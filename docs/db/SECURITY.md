@@ -162,8 +162,10 @@ each reading the code once; neither found a way to reach keys. They found three 
 were then fixed: an email lookup that a backend could have pointed at another account, a session
 that could revoke devices before it belonged to a device, and device factors that were not
 offered when an account moved from passwords to tickets. The fixes on the client were read again
-by a reviewer; the fixes on the server were read by the project's coordinator (also an AI), not
-by an independent reviewer. No outside audit.
+by a reviewer, who found one more thing (a server staging six failed first sign-ins in a row
+could push a device's real factors out of its storage); that was fixed with a limit of three.
+The fixes on the server, and that last fix on the client, were read by the project's
+coordinator (also an AI), not by an independent reviewer. No outside audit.
 
 **What the platform can and cannot do with this.** Whoever holds the service key (your backend,
 and so anyone who takes it, and the server operator) can get a ticket for any user, including

@@ -792,7 +792,10 @@ await db.from('notes').delete().eq('id', id)
   for `userId` never enrols over them: an answer of `enrolled: false` is then refused, with one
   exception: a record the device itself marked unconfirmed (its first enrolment never heard
   the server's last answer) may be replaced, when every record it holds for that user carries
-  that mark. The mark is the device's own and is cleared when the record unlocks. Factors the
+  that mark, and it holds fewer than three such records (so a server that keeps answering as if
+  the last step failed cannot push a real record out of the five a device keeps; a marked
+  record is never dropped for room). The mark is the device's own and is cleared when the
+  record unlocks. Factors the
   device holds for the same user id under an email (an account that also has a password) are
   offered too. `userId` must match `[A-Za-z0-9_-]{1,64}`; `signUp` and `signIn` refuse an
   email that starts with `id:`. A ticket
