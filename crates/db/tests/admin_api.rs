@@ -813,6 +813,7 @@ async fn rows_view_shows_cells_exactly_as_stored() {
 async fn bulk_insert_validates_every_row_before_any_sql() {
     let s = start().await;
     s.notes().await;
+    s.import_user("imp_x", "x@example.com").await;
     let path = "/admin/tables/notes/rows";
     let count = || async {
         s.pg()
@@ -858,7 +859,7 @@ async fn bulk_insert_validates_every_row_before_any_sql() {
         .admin(
             "POST",
             path,
-            Some(Value::Array(vec![json!({ "owner": "u" }); 5000])),
+            Some(Value::Array(vec![json!({ "owner": "imp_x" }); 5000])),
         )
         .await;
     assert_eq!(
@@ -930,20 +931,41 @@ async fn bulk_insert_options_skip_existing_rows_and_unknown_owners() {
             .get::<_, i64>(0)
     };
 
-    // Without options, as before: unknown owners are inserted, a JSON null is SQL NULL (also in
-    // jsonb), and an existing key is refused with nothing written.
-    let r = insert(
-        "",
-        json!([
-            { "code": "p1", "owner": a, "data": { "k": 1 }, "secret": null },
-            { "code": "p2", "owner": "nobody", "data": null, "secret": null },
-        ]),
-    )
-    .await;
+    // Without options a row whose owner the Key Gate does not know is refused, with how many and
+    // up to five of them, and nothing is written: such a row would block every later lock.
+    let rows = json!([
+        { "code": "p1", "owner": a, "data": { "k": 1 }, "secret": null },
+        { "code": "p2", "owner": "nobody", "data": null, "secret": null },
+    ]);
+    let r = insert("", rows.clone()).await;
+    assert_eq!((r.status, r.code()), (400, "unknown_owner"), "{}", r.body);
+    assert_eq!(r.body["count"], 1, "{}", r.body);
+    assert_eq!(r.body["examples"], json!(["nobody"]), "{}", r.body);
+    assert_eq!(count().await, 0);
+    let many: Vec<Value> = (0..7)
+        .map(|i| json!({ "code": format!("x{i}"), "owner": format!("ghost{i}") }))
+        .chain([json!({ "code": "x7", "owner": null })])
+        .collect();
+    let r = insert("", json!(many)).await;
+    assert_eq!((r.status, r.code()), (400, "unknown_owner"), "{}", r.body);
+    assert_eq!(r.body["count"], 8, "{}", r.body);
+    assert_eq!(
+        r.body["examples"].as_array().unwrap().len(),
+        5,
+        "{}",
+        r.body
+    );
+    assert_eq!(count().await, 0);
+    let r = insert("?unknown_owners=maybe", rows.clone()).await;
+    assert_eq!((r.status, r.code()), (400, "invalid_query"), "{}", r.body);
+
+    // unknown_owners=allow inserts them anyway, and says how many; a JSON null is SQL NULL (also
+    // in jsonb), and an existing key is refused with nothing written.
+    let r = insert("?unknown_owners=allow", rows).await;
     assert_eq!(r.status, 201, "{}", r.body);
     assert_eq!(
         r.body,
-        json!({ "inserted": 2, "existing": 0, "unknown_owner": 0 })
+        json!({ "inserted": 2, "existing": 0, "unknown_owner": 1 })
     );
     assert_eq!(data("p2").await, Some(None), "SQL NULL, not a JSON null");
     let r = insert(

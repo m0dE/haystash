@@ -843,6 +843,15 @@ async fn repair_policies(State(st): St, Path(table): Path<String>) -> Response {
     )
 }
 
+/// "1 row has", "2 rows have".
+fn rows_have(n: u64) -> String {
+    if n == 1 {
+        "1 row has".into()
+    } else {
+        format!("{n} rows have")
+    }
+}
+
 /// "1 value is", "2 values are".
 fn values(n: u64) -> String {
     if n == 1 {
@@ -1063,9 +1072,35 @@ fn check_rows(t: &Table, rows: &[Map<String, Value>]) -> Result<Vec<String>, Api
 struct InsertOptions {
     /// `skip`: rows whose primary key already exists are left as they are.
     on_conflict: Option<String>,
-    /// `skip`: rows whose owner is not a user or imported user in the Key Gate are left out.
+    /// For a table with an `owner` column, rows whose owner is not a user or imported user in the
+    /// Key Gate: refused by default, `skip` leaves them out, `allow` inserts them anyway.
     unknown_owners: Option<String>,
 }
+
+/// What a bulk insert does with rows whose owner the Key Gate does not know (§6.3).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UnknownOwners {
+    Refuse,
+    Skip,
+    Allow,
+}
+
+impl UnknownOwners {
+    fn parse(value: Option<&str>) -> Result<UnknownOwners, ApiError> {
+        match value {
+            None => Ok(UnknownOwners::Refuse),
+            Some("skip") => Ok(UnknownOwners::Skip),
+            Some("allow") => Ok(UnknownOwners::Allow),
+            Some(_) => Err(ApiError::bad(
+                "invalid_query",
+                "unknown_owners may only be \"skip\" or \"allow\"",
+            )),
+        }
+    }
+}
+
+/// Owner values a refused bulk insert names as examples.
+const UNKNOWN_OWNER_EXAMPLES: usize = 5;
 
 fn skip_option(value: Option<&str>, name: &str) -> Result<bool, ApiError> {
     match value {
@@ -1097,7 +1132,7 @@ async fn insert_rows(
     done(
         async {
             let skip_existing = skip_option(opts.on_conflict.as_deref(), "on_conflict")?;
-            let skip_unknown = skip_option(opts.unknown_owners.as_deref(), "unknown_owners")?;
+            let unknown_owners = UnknownOwners::parse(opts.unknown_owners.as_deref())?;
             let rows: Vec<Map<String, Value>> = match read_json(req.into_body()).await? {
                 Value::Array(a) if !a.is_empty() && a.len() <= MAX_INSERT_ROWS => a
                     .into_iter()
@@ -1136,13 +1171,13 @@ async fn insert_rows(
             let keys = check_rows(&t, &rows)?;
             let mut rows = rows;
             let mut unknown_owner = 0;
-            if skip_unknown {
-                if t.column("owner").is_none() {
-                    return Err(ApiError::bad(
-                        "no_owner_column",
-                        format!("table {table:?} has no owner column; drop unknown_owners=skip"),
-                    ));
-                }
+            if t.column("owner").is_none() && opts.unknown_owners.is_some() {
+                return Err(ApiError::bad(
+                    "no_owner_column",
+                    format!("table {table:?} has no owner column; drop unknown_owners"),
+                ));
+            }
+            if t.column("owner").is_some() {
                 // Each distinct owner once, in the Key Gate, off the async worker threads.
                 let owners: Vec<String> = rows
                     .iter()
@@ -1161,13 +1196,50 @@ async fn insert_rows(
                     })
                     .await
                     .map_err(ApiError::internal)?;
-                let before = rows.len();
-                rows.retain(|r| {
+                // A row without an owner, or with one that is not text, has no known owner.
+                let is_known = |r: &Map<String, Value>| {
                     r.get("owner")
                         .and_then(Value::as_str)
                         .is_some_and(|o| known.contains(o))
-                });
-                unknown_owner = before - rows.len();
+                };
+                let unknown: Vec<Value> = rows
+                    .iter()
+                    .filter(|r| !is_known(r))
+                    .map(|r| r.get("owner").cloned().unwrap_or(Value::Null))
+                    .collect();
+                unknown_owner = unknown.len();
+                match unknown_owners {
+                    UnknownOwners::Refuse if unknown_owner > 0 => {
+                        let mut examples: Vec<Value> = Vec::new();
+                        for o in unknown {
+                            if examples.len() == UNKNOWN_OWNER_EXAMPLES {
+                                break;
+                            }
+                            if !examples.contains(&o) {
+                                examples.push(o);
+                            }
+                        }
+                        return Ok((
+                            StatusCode::BAD_REQUEST,
+                            Json(json!({
+                                "error": "unknown_owner",
+                                "message": format!(
+                                    "{} an owner that is not a user or imported user in the Key \
+                                     Gate, and would block every lock on this table; nothing was \
+                                     inserted. Import those users first, or send \
+                                     unknown_owners=skip to leave such rows out (or \
+                                     unknown_owners=allow to insert them anyway)",
+                                    rows_have(unknown_owner as u64)
+                                ),
+                                "count": unknown_owner,
+                                "examples": examples,
+                            })),
+                        )
+                            .into_response());
+                    }
+                    UnknownOwners::Skip => rows.retain(is_known),
+                    UnknownOwners::Refuse | UnknownOwners::Allow => {}
+                }
             }
             let conflict = if skip_existing {
                 if t.pk.is_empty() {
