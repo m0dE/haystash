@@ -24,7 +24,7 @@ One running `haystash-db` process is one project. It serves:
 
 | Prefix | What |
 |---|---|
-| `/gate/*` | The Key Gate router, unchanged paths |
+| `/gate/*`, `/gate/v1/*` | The Key Gate router, unchanged paths, mounted at both prefixes: clients built on `haystash-sdk` call `/gate/v1/…`, the console and CLI call `/gate/admin/…` |
 | `/v1/*` | Data API (§6.2) |
 | `/admin/*` | Admin API (§6.3) |
 | `/console/` | Console |
@@ -43,6 +43,7 @@ Configuration, by flag or environment variable:
 | `HAYSTASH_BIND` | `127.0.0.1` | Listen address. |
 | `HAYSTASH_ORIGINS` | none | Comma-separated browser origins allowed to call `/v1` and `/gate` (CORS). `*` allows any. `/admin` never sends CORS headers. |
 | `HAYSTASH_WEB_DIR` | repo root | Where `apps/` and `packages/` are found for static files. |
+| `HAYSTASH_TRUST_PROXY` | off | Set to `1` only behind a reverse proxy that sets `x-forwarded-for`: the per-address request limit then uses that header. |
 
 ## 2. Cells
 
@@ -268,7 +269,9 @@ precision`). The server maps Postgres's own spellings to them: `character varyin
 `character` and `citext` → `text`; `smallint` → `integer`; `real` → `double precision`;
 `numeric(p,s)` → `numeric`; `json` → `jsonb`; `timestamp with time zone` → `timestamptz`. A
 column of any other type cannot be locked (a §5 blocker: "convert it to a supported type
-first").
+first"). The server records the original logical type as the SQL `COMMENT` on the
+`hs_lock_` constraint, so an interrupted lock can be finished at startup (§5); every lock
+constraint is created through one function that does both.
 
 The constraint is the last line of defence, not the first: the server checks every value bound
 for a locked column itself and refuses a bad one before any SQL runs, for every caller, so that
