@@ -37,7 +37,7 @@ Configuration, by flag or environment variable:
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `DATABASE_URL` | required | Postgres 15+ connection string. `sslmode=require` (or `verify-full`) in it makes the server use TLS to Postgres, checking the certificate against the system's trusted roots; hosted Postgres needs it. At start the server waits up to 60 s for Postgres to accept connections. The role must own the database and be able to create roles. |
+| `DATABASE_URL` | required | Postgres 15+ connection string. `sslmode=require` (or `verify-full`) in it makes the server use TLS to Postgres, checking the certificate against the system's trusted roots; hosted Postgres needs it. Without an `sslmode` (or with `disable`, `allow`, `prefer`) the connection is not encrypted, which is meant for a database on the same machine or private network. At start the server waits up to 60 s for Postgres to accept connections. The role must own the database and be able to create roles. |
 | `HAYSTASH_DATA_DIR` | `.haystash-db` | Holds `gate.db`, `gate.master.key`, `admin.token`, `service.key.hash`. Created with mode 0700; secrets 0600. |
 | `PORT` | `7400` | Listen port. |
 | `HAYSTASH_BIND` | `127.0.0.1` | Listen address. |
@@ -341,8 +341,8 @@ It works in batches of at most 500 rows per transaction, and every replacement i
 `UPDATE … SET c = $new WHERE pk = $pk AND owner = $owner AND c = $old` (the server compares
 a hash of the old cell, so the readable value is not sent back to Postgres), so a newer value
 written by the user is never overwritten. The sealer runs right after a lock starts, every 60
-seconds while any column is `locking`, and for a user at the start of that user's first `/v1`
-request after a lock started.
+seconds while any column is `locking`, and for a user whom an earlier pass left waiting (no
+keys yet), at the start of that user's next `/v1` request once they have keys.
 
 When a `locking` column has no Waiting cells left, the server, in one transaction holding an
 `ACCESS EXCLUSIVE` lock on the table, checks again and swaps the constraint to `CHECK_LOCKED`,
@@ -441,7 +441,8 @@ Response shapes (the console relies on these names):
   `Table = {name, access, pk, row_count, policies_intact, columns: [{name, type, nullable, default, lock}]}`.
   `policies_intact` is `false` when the table's access policies no longer match what the server
   installed (the table is then unreachable for users until its access mode is set again).
-  `pk` is `null` when there is no single-column primary key; `type` is the logical type, or
+  `row_count`, the three row counts in `lock`, and the overview's `waiting_cells` are `null`
+  when counting took longer than 10 s. `pk` is `null` when there is no single-column primary key; `type` is the logical type, or
   the Postgres spelling when there is none; `default` is the SQL text or `null`.
 - Lock report blockers are `{code, count, detail}` with `code` one of `no_primary_key`,
   `no_owner_column`, `access_public_read`, `rows_without_owner`, `column_is_primary_key`,
@@ -450,7 +451,9 @@ Response shapes (the console relies on these names):
   `unrepresentable_values`, `value_too_large`, `column_name_too_long`. A lock request that is
   blocked answers `409 lock_blocked` with `{blockers, report}`.
 - A lock that starts → `{state: "locking" | "locked", manifest_version}`.
-  `POST …/purge` → `{purged, state, manifest_version}`. `POST …/scrub` → `{scrubbed: true}`.
+  `POST …/purge` → `{sealed, purged, state, manifest_version}`, or `409 purge_incomplete` when
+  values of active users who have no keys on record remain (they are never removed silently).
+  `POST …/scrub` → `{scrubbed: true}`.
   Deleting a table or a locked column also returns `manifest_version`.
 - `GET /admin/tables/{t}/rows` → `{rows, total}`
 - `GET /admin/keys` → `{suffix, created}`; `POST /admin/keys/rotate` → `{key, created}`
