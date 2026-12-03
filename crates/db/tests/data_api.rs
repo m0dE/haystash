@@ -1895,6 +1895,87 @@ async fn columns_named_like_row_aliases_round_trip() {
     }
 }
 
+/// L2 (§4.1): one server per database. A second start on the same database is refused with a
+/// clear message; once the first stops, a new one starts.
+#[tokio::test]
+async fn a_second_server_on_the_same_database_is_refused() {
+    let mut s = start().await;
+    let cfg = s.st().cfg.clone();
+    let err = haystash_db::start(cfg.clone())
+        .await
+        .err()
+        .expect("a second server is refused");
+    let err = format!("{err:#}");
+    assert!(
+        err.contains("another haystash-db server") && err.contains("database"),
+        "{err}"
+    );
+    assert_eq!(
+        s.get("/health", As::Anon).await.status,
+        200,
+        "the first serves on"
+    );
+    let cfg = s.stop().await;
+    s.resume(cfg).await;
+    assert_eq!(s.get("/health", As::Anon).await.status, 200);
+}
+
+/// L2: the lock is held on a connection of its own. If that connection drops, the server takes
+/// the lock again and serves on; if another session took it meanwhile, the server stops serving.
+#[tokio::test]
+async fn the_server_lock_is_taken_again_or_the_server_stops() {
+    let s = start().await;
+    let pg = s.pg().await;
+    let kill = "SELECT count(pg_terminate_backend(pid))::int8 FROM pg_stat_activity
+                WHERE datname = current_database() AND application_name = 'haystash-db lock'";
+    let killed: i64 = pg.query_one(kill, &[]).await.unwrap().get(0);
+    assert_eq!(killed, 1, "one lock connection");
+    let held = || async {
+        pg.query_one(
+            "SELECT count(*)::int8 FROM pg_locks WHERE locktype = 'advisory' AND granted
+               AND database = (SELECT oid FROM pg_database WHERE datname = current_database())",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get::<_, i64>(0)
+    };
+    let mut retaken = false;
+    for _ in 0..100 {
+        if held().await == 1 {
+            retaken = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(retaken, "the lock is taken again");
+    assert_eq!(s.get("/health", As::Anon).await.status, 200);
+    let run = s.run.as_ref().unwrap();
+    assert!(!run.lock_lost());
+
+    // Now another session takes it while the server's lock connection is down.
+    let killed: i64 = pg.query_one(kill, &[]).await.unwrap().get(0);
+    assert_eq!(killed, 1);
+    pg.execute(
+        "SELECT pg_advisory_lock($1)",
+        &[&haystash_db::pg::SERVER_LOCK_KEY],
+    )
+    .await
+    .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(10), run.stopped())
+        .await
+        .expect("the server stops serving");
+    assert!(run.lock_lost());
+    assert!(
+        s.http
+            .get(format!("{}/health", s.base))
+            .send()
+            .await
+            .is_err(),
+        "nothing listens any more"
+    );
+}
+
 #[tokio::test]
 async fn reconcile_racing_create_table_never_retires_a_live_column() {
     let s = start().await;

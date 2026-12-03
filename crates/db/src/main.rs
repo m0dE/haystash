@@ -38,9 +38,18 @@ async fn run() -> anyhow::Result<()> {
              rotate it later in the console)"
         );
     }
-    shutdown_signal().await;
-    tracing::info!("shutting down");
+    tokio::select! {
+        _ = shutdown_signal() => tracing::info!("shutting down"),
+        _ = running.stopped() => {}
+    }
+    let lost = running.lock_lost();
     running.stop().await;
+    if lost {
+        anyhow::bail!(
+            "another haystash-db server took this database's server lock; this one stopped \
+             (one database serves one server only)"
+        );
+    }
     Ok(())
 }
 

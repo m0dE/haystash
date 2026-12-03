@@ -91,18 +91,22 @@ pub struct Running {
     /// Whether the admin token was created by this start.
     pub new_admin_token: bool,
     pub state: Arc<AppState>,
-    shutdown: Option<tokio::sync::oneshot::Sender<()>>,
+    /// Set to stop serving: by [`Running::stop`], or when the server lock is lost.
+    stop: tokio::sync::watch::Sender<bool>,
+    /// Turns true once the listener has stopped serving.
+    served: tokio::sync::watch::Receiver<bool>,
+    /// Another server took the database's server lock (§4.1).
+    lock_lost: Arc<std::sync::atomic::AtomicBool>,
     server: Option<tokio::task::JoinHandle<()>>,
     sealer: Option<tokio::task::JoinHandle<()>>,
+    lock: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl Running {
     /// Stop accepting connections, let requests in flight finish, stop the sealer after its
-    /// current batch, and wait.
+    /// current batch, release the server lock, and wait.
     pub async fn stop(mut self) {
-        if let Some(tx) = self.shutdown.take() {
-            let _ = tx.send(());
-        }
+        self.stop.send_replace(true);
         self.state.sealer.shutdown();
         if let Some(server) = self.server.take() {
             let _ = server.await;
@@ -110,26 +114,78 @@ impl Running {
         if let Some(sealer) = self.sealer.take() {
             let _ = sealer.await;
         }
+        if let Some(lock) = self.lock.take() {
+            let _ = lock.await;
+        }
         self.state.pool.close();
         self.state.admin_pool.close();
+    }
+
+    /// Resolves once the server has stopped serving: after [`Running::stop`], or on its own
+    /// when the server lock was lost ([`Running::lock_lost`]).
+    pub async fn stopped(&self) {
+        let mut served = self.served.clone();
+        let _ = served.wait_for(|done| *done).await;
+    }
+
+    /// Whether the server stopped because another server took the database's lock (§4.1). The
+    /// binary then exits.
+    pub fn lock_lost(&self) -> bool {
+        self.lock_lost.load(std::sync::atomic::Ordering::SeqCst)
     }
 }
 
 impl Drop for Running {
     fn drop(&mut self) {
         self.state.sealer.shutdown();
-        if let Some(server) = self.server.take() {
-            server.abort();
-        }
-        if let Some(sealer) = self.sealer.take() {
-            sealer.abort();
+        for task in [self.server.take(), self.sealer.take(), self.lock.take()]
+            .into_iter()
+            .flatten()
+        {
+            task.abort();
         }
     }
 }
 
-/// Start the server: data directory and secrets, Key Gate, Postgres bootstrap (§4.1, §4.2),
-/// manifest reconciliation (§3), policies on every table (§4.3), then listen.
+/// Start the server: the server lock (one server per database, §4.1), data directory and
+/// secrets, Key Gate, Postgres bootstrap (§4.1, §4.2), manifest reconciliation (§3), policies
+/// on every table (§4.3), then listen.
 pub async fn start(cfg: Config) -> anyhow::Result<Running> {
+    let pool = pg::pool(&cfg.database_url)?;
+    let admin_pool = pg::admin_pool(&cfg.database_url)?;
+    // Wait for Postgres (§1), then take the lock before anything is changed.
+    drop(pg::first_connection(&pool, &pg::target(&cfg.database_url), cfg.startup_wait).await?);
+    let lock = pg::ServerLock::acquire(&cfg.database_url).await?;
+    let mut running = match start_locked(cfg, pool, admin_pool).await {
+        Ok(running) => running,
+        Err(e) => {
+            // Released now, so a start right after this failed one finds it free.
+            lock.release().await;
+            return Err(e);
+        }
+    };
+    let (st, stop, lost) = (
+        running.state.clone(),
+        running.stop.clone(),
+        running.lock_lost.clone(),
+    );
+    let signal = stop.subscribe();
+    running.lock = Some(tokio::spawn(async move {
+        if lock.hold(signal).await == pg::LockEnd::Lost {
+            lost.store(true, std::sync::atomic::Ordering::SeqCst);
+            st.sealer.shutdown();
+            stop.send_replace(true);
+        }
+    }));
+    Ok(running)
+}
+
+/// [`start`] once the server lock is held.
+async fn start_locked(
+    cfg: Config,
+    pool: deadpool_postgres::Pool,
+    admin_pool: deadpool_postgres::Pool,
+) -> anyhow::Result<Running> {
     let dir = cfg.data_dir.clone();
     config::create_data_dir(&dir)?;
     let (master, _) =
@@ -168,8 +224,6 @@ pub async fn start(cfg: Config) -> anyhow::Result<Running> {
     })
     .with_context(|| format!("cannot open the Key Gate database {gate_db_name}"))?;
 
-    let pool = pg::pool(&cfg.database_url)?;
-    let admin_pool = pg::admin_pool(&cfg.database_url)?;
     let (project, roles) =
         pg::bootstrap(&pool, &pg::target(&cfg.database_url), cfg.startup_wait).await?;
     let current = manifest::load(&gate, &project)?;
@@ -205,18 +259,20 @@ pub async fn start(cfg: Config) -> anyhow::Result<Running> {
     // Seals what an earlier run left `locking`, then every interval (§5).
     let sealer = tokio::spawn(sealer::run(state.clone()));
     let app = router(state.clone());
-    let (shutdown, signal) = tokio::sync::oneshot::channel::<()>();
+    let (stop, mut signal) = tokio::sync::watch::channel(false);
+    let (served_tx, served) = tokio::sync::watch::channel(false);
     let server = tokio::spawn(async move {
         let serve = axum::serve(
             listener,
             app.into_make_service_with_connect_info::<SocketAddr>(),
         )
-        .with_graceful_shutdown(async {
-            let _ = signal.await;
+        .with_graceful_shutdown(async move {
+            let _ = signal.wait_for(|s| *s).await;
         });
         if let Err(e) = serve.await {
             tracing::error!("server stopped: {e}");
         }
+        served_tx.send_replace(true);
     });
     Ok(Running {
         base_url: format!("http://{addr}"),
@@ -224,9 +280,12 @@ pub async fn start(cfg: Config) -> anyhow::Result<Running> {
         service_key: new_service_key,
         new_admin_token,
         state,
-        shutdown: Some(shutdown),
+        stop,
+        served,
+        lock_lost: Default::default(),
         server: Some(server),
         sealer: Some(sealer),
+        lock: None,
     })
 }
 

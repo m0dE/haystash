@@ -49,14 +49,20 @@ pub async fn admin_conn(st: &crate::AppState) -> Result<Object, ApiError> {
 }
 
 /// A pool of `size` connections; `announce` logs how TLS certificates are checked.
-fn build_pool(database_url: &str, size: usize, announce: bool) -> anyhow::Result<Pool> {
+/// The TLS mode and the parsed connection settings of `database_url`.
+fn parsed(database_url: &str) -> anyhow::Result<(crate::tls::Mode, tokio_postgres::Config)> {
     let (mode, rest) = crate::tls::split(database_url)?;
     // The parser's own message can quote part of the string, password included: not shown.
-    let mut cfg: tokio_postgres::Config = rest.parse().map_err(|_| {
+    let cfg = rest.parse().map_err(|_| {
         anyhow::anyhow!(
             "DATABASE_URL is not a valid Postgres connection string (its text is not shown, as it may hold a password)"
         )
     })?;
+    Ok((mode, cfg))
+}
+
+fn build_pool(database_url: &str, size: usize, announce: bool) -> anyhow::Result<Pool> {
+    let (mode, mut cfg) = parsed(database_url)?;
     let manager = ManagerConfig {
         recycling_method: RecyclingMethod::Clean,
     };
@@ -81,6 +87,177 @@ fn build_pool(database_url: &str, size: usize, announce: bool) -> anyhow::Result
         .recycle_timeout(Some(RECYCLE_TIMEOUT))
         .build()
         .context("cannot build the connection pool")
+}
+
+/// The advisory lock that allows one server per database (§4.1). Advisory locks belong to one
+/// database, so a fixed key is this project's.
+pub const SERVER_LOCK_KEY: i64 = 0x6873_6462_5f6f_6e65;
+/// The `application_name` of the connection holding it, so operators can tell it apart.
+const SERVER_LOCK_APP: &str = "haystash-db lock";
+/// How often the lock's connection is checked, and how long a check may take.
+const SERVER_LOCK_CHECK: Duration = Duration::from_secs(10);
+/// How long to wait between attempts to take the lock again after its connection dropped.
+const SERVER_LOCK_RETRY: Duration = Duration::from_millis(500);
+
+fn already_running() -> anyhow::Error {
+    anyhow::anyhow!(
+        "another haystash-db server is already running on this database (it holds the server \
+         lock); one database serves one server only. Stop the other server first"
+    )
+}
+
+/// A connection of its own, outside the pools (whose resets would release an advisory lock).
+async fn connect_alone(
+    database_url: &str,
+) -> anyhow::Result<(tokio_postgres::Client, tokio::task::JoinHandle<()>)> {
+    let (mode, mut cfg) = parsed(database_url)?;
+    cfg.application_name(SERVER_LOCK_APP);
+    cfg.connect_timeout(Duration::from_secs(10));
+    let (client, task) = match mode {
+        crate::tls::Mode::Plain => {
+            let (client, conn) = cfg.connect(NoTls).await?;
+            (client, tokio::spawn(async move { drop(conn.await) }))
+        }
+        crate::tls::Mode::Verified { root_file } => {
+            let (tls, _) = crate::tls::MakeRustls::new(root_file.as_deref())?;
+            cfg.ssl_mode(SslMode::Require);
+            let (client, conn) = cfg.connect(tls).await?;
+            (client, tokio::spawn(async move { drop(conn.await) }))
+        }
+    };
+    Ok((client, task))
+}
+
+/// One server per database (§4.1): an advisory lock held on a connection of its own for the
+/// life of the process.
+pub struct ServerLock {
+    database_url: String,
+    client: tokio_postgres::Client,
+    /// Ends when the connection does.
+    connection: tokio::task::JoinHandle<()>,
+}
+
+/// How holding the lock ended.
+#[derive(Debug, PartialEq, Eq)]
+pub enum LockEnd {
+    /// The server stopped and released it.
+    Released,
+    /// The connection dropped and another session took the lock meanwhile.
+    Lost,
+}
+
+impl ServerLock {
+    /// Take the lock, or fail at once when another server holds it.
+    pub async fn acquire(database_url: &str) -> anyhow::Result<ServerLock> {
+        let (client, connection) = connect_alone(database_url)
+            .await
+            .context("cannot open the connection that holds the server lock")?;
+        if !Self::try_lock(&client).await? {
+            bail!(already_running());
+        }
+        Ok(ServerLock {
+            database_url: database_url.to_string(),
+            client,
+            connection,
+        })
+    }
+
+    async fn try_lock(client: &tokio_postgres::Client) -> anyhow::Result<bool> {
+        Ok(client
+            .query_one("SELECT pg_try_advisory_lock($1)", &[&SERVER_LOCK_KEY])
+            .await
+            .context("cannot take the server lock")?
+            .get(0))
+    }
+
+    /// Release the lock now (rather than when the connection closes, which Postgres notices a
+    /// little later), so a server started right after this one finds it free.
+    pub async fn release(self) {
+        let _ = self
+            .client
+            .execute("SELECT pg_advisory_unlock($1)", &[&SERVER_LOCK_KEY])
+            .await;
+    }
+
+    /// Hold the lock until `stop` turns true (then release it). If its connection drops, open
+    /// another and take the lock again; when another session holds it by then, return
+    /// [`LockEnd::Lost`]: this server must stop serving.
+    pub async fn hold(mut self, mut stop: tokio::sync::watch::Receiver<bool>) -> LockEnd {
+        enum Event {
+            Stop,
+            Dropped,
+            Check,
+        }
+        loop {
+            let event = tokio::select! {
+                _ = stop.wait_for(|s| *s) => Event::Stop,
+                _ = &mut self.connection => Event::Dropped,
+                _ = tokio::time::sleep(SERVER_LOCK_CHECK) => Event::Check,
+            };
+            match event {
+                Event::Stop => {
+                    self.release().await;
+                    return LockEnd::Released;
+                }
+                Event::Dropped => {
+                    tracing::warn!(
+                        "the connection holding the server lock dropped; taking the lock again"
+                    );
+                    match self.retake(&mut stop).await {
+                        Some(end) => return end,
+                        None => tracing::info!("server lock taken again"),
+                    }
+                }
+                Event::Check => {
+                    let check = self.client.simple_query("SELECT 1");
+                    if !matches!(
+                        tokio::time::timeout(SERVER_LOCK_CHECK, check).await,
+                        Ok(Ok(_))
+                    ) {
+                        // Ends the connection task; the next turn takes the lock again.
+                        self.connection.abort();
+                    }
+                }
+            }
+        }
+    }
+
+    /// After the connection dropped: `None` once the lock is held again on a new connection,
+    /// `Some(end)` when the server stops or another session holds the lock.
+    async fn retake(&mut self, stop: &mut tokio::sync::watch::Receiver<bool>) -> Option<LockEnd> {
+        let mut failures = 0u32;
+        loop {
+            tokio::select! {
+                _ = stop.wait_for(|s| *s) => return Some(LockEnd::Released),
+                _ = tokio::time::sleep(SERVER_LOCK_RETRY) => {}
+            }
+            let attempt = async {
+                let (client, connection) = connect_alone(&self.database_url).await?;
+                let held = Self::try_lock(&client).await?;
+                anyhow::Ok((held, client, connection))
+            };
+            match attempt.await {
+                Ok((true, client, connection)) => {
+                    self.client = client;
+                    self.connection = connection;
+                    return None;
+                }
+                Ok((false, ..)) => {
+                    tracing::error!(
+                        "another haystash-db server took this database's server lock while its \
+                         connection was down; this server stops serving"
+                    );
+                    return Some(LockEnd::Lost);
+                }
+                Err(e) => {
+                    failures += 1;
+                    if failures % 20 == 1 {
+                        tracing::warn!("cannot take the server lock again yet: {e:#}");
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Where `database_url` points, as `host:port` (several joined with `,`), never more: for
