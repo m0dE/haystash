@@ -75,17 +75,22 @@ fn manifest_error(e: ManifestError) -> DbError {
     )
 }
 
-/// A Key Gate failure. `other` names a failure found on this device.
+/// A Key Gate failure. `other` names a failure found on this device. The gate's own codes (§7
+/// item 12) come first: a session that has ended is `unauthorized`, as from `/v1` (§8).
 fn gate_error(e: Error, other: &'static str) -> DbError {
     match e {
-        Error::Api(status, message) => DbError {
-            code: match status {
-                400 => "bad_request",
-                401 => "invalid_credentials",
-                403 => "forbidden",
-                404 => "not_found",
-                409 => "conflict",
-                429 => "too_many_attempts",
+        Error::Api(status, message, code) => DbError {
+            code: match (code.as_deref(), status) {
+                (Some("session_expired"), _) => "unauthorized",
+                (Some("email_taken"), _) => "email_taken",
+                (Some("device_revoked"), _) => "device_revoked",
+                (Some("device_incomplete"), _) => "device_incomplete",
+                (_, 400) => "bad_request",
+                (_, 401) => "invalid_credentials",
+                (_, 403) => "forbidden",
+                (_, 404) => "not_found",
+                (_, 409) => "conflict",
+                (_, 429) => "too_many_attempts",
                 _ => "gate_error",
             },
             message,
@@ -639,7 +644,7 @@ impl Client {
             Err(e) => Err(self.failed(
                 generation,
                 match e {
-                    Error::Api(status @ (401 | 403), message) => DbError {
+                    Error::Api(status @ (401 | 403), message, _) => DbError {
                         code: "session_refused",
                         message,
                         status,
@@ -660,7 +665,15 @@ impl Client {
         generation: u32,
     ) -> Result<SignInOutcome, DbError> {
         let (p, device) = self.start(generation)?;
-        let r = match Account::sign_in(&p, email, password, creds, &device).await {
+        let r = match Account::sign_in(&p, email, password, creds.clone(), &device).await {
+            // This device was revoked: its factors open nothing any more, and the gate ended
+            // that sign-in's session. Sign in again as a new device (§8, "A revoked device").
+            Err(e) if creds.is_some() && e.code() == Some("device_revoked") => {
+                Account::sign_in(&p, email, password, None, &device).await
+            }
+            r => r,
+        };
+        let r = match r {
             Ok(r) => r,
             Err(Error::Unconfirmed(u)) => {
                 return Ok(SignInOutcome::Unconfirmed(
@@ -781,35 +794,69 @@ impl Client {
     }
 
     /// Approve a waiting device with the code it shows.
-    pub async fn approve_device(&self, id: &str, code: &str) -> Result<(), DbError> {
-        self.signed_in()?
-            .approve_device(id, code)
-            .await
-            .map_err(|e| gate_error(e, "approval_failed"))
+    ///
+    /// This and the next two calls use the session signed in when they are made (not when
+    /// first polled), so a caller that reads [`session`](Client::session) just before knows
+    /// which session an `unauthorized` answer is about.
+    pub fn approve_device(
+        &self,
+        id: &str,
+        code: &str,
+    ) -> impl std::future::Future<Output = Result<(), DbError>> {
+        let (account, id, code) = (self.signed_in(), id.to_string(), code.to_string());
+        async move {
+            account?
+                .approve_device(&id, &code)
+                .await
+                .map_err(|e| gate_error(e, "approval_failed"))
+        }
     }
 
     /// Devices waiting for approval: `{id, name, created}`. Their codes are not listed: the
     /// user reads the code on the new device and types it here.
-    pub async fn pending_devices(&self) -> Result<Vec<Value>, DbError> {
-        let list = self
-            .signed_in()?
-            .pending_devices()
-            .await
-            .map_err(|e| gate_error(e, "gate_error"))?;
-        Ok(list
-            .iter()
-            .map(|d| json!({ "id": d["id"], "name": d["name"], "created": d["created"] }))
-            .collect())
+    pub fn pending_devices(
+        &self,
+    ) -> impl std::future::Future<Output = Result<Vec<Value>, DbError>> {
+        let account = self.signed_in();
+        async move {
+            let list = account?
+                .pending_devices()
+                .await
+                .map_err(|e| gate_error(e, "gate_error"))?;
+            Ok(list
+                .iter()
+                .map(|d| json!({ "id": d["id"], "name": d["name"], "created": d["created"] }))
+                .collect())
+        }
     }
 
     /// A new recovery code (needs the password); the old one stops working.
-    pub async fn new_recovery_code(&self, password: &str) -> Result<String, DbError> {
-        let code = self
-            .signed_in()?
-            .new_recovery_code(password)
-            .await
-            .map_err(|e| gate_error(e, "gate_error"))?;
-        Ok(code.display())
+    pub fn new_recovery_code(
+        &self,
+        password: &str,
+    ) -> impl std::future::Future<Output = Result<String, DbError>> {
+        let (account, password) = (self.signed_in(), password.to_string());
+        async move {
+            let code = account?
+                .new_recovery_code(&password)
+                .await
+                .map_err(|e| gate_error(e, "gate_error"))?;
+            Ok(code.display())
+        }
+    }
+
+    /// The server answered `unauthorized` to a call made with `session` (§8, "When the session
+    /// ends on the server"). If it is still this device's session, sign out here at once: the
+    /// keys are forgotten and nothing is sent, since the server has already ended it. Returns
+    /// whether it was. A later sign-in's session is never touched, and calls already made keep
+    /// their turn: this is not the app's `signOut`.
+    pub fn session_ended(&self, session: &str) -> bool {
+        let mut i = self.inner.borrow_mut();
+        let current = i.account.as_ref().is_some_and(|a| a.session == session);
+        if current {
+            i.account = None;
+        }
+        current
     }
 
     /// End a gate session this device stored but could not delete, best effort.

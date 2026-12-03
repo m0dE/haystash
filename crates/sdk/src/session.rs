@@ -57,6 +57,7 @@ impl Platform {
             return Err(Error::Api(
                 r.status,
                 v["error"].as_str().unwrap_or("request failed").into(),
+                v["code"].as_str().map(String::from),
             ));
         }
         Ok(v)
@@ -258,7 +259,7 @@ pub(crate) async fn gate_signup(
             Ok(_) => break,
             Err(e) => e,
         };
-        let unheard = matches!(e, Error::Network(_) | Error::Api(500..=599, _));
+        let unheard = matches!(e, Error::Network(_) | Error::Api(500..=599, _, _));
         if !unheard && attempt == 1 {
             return Err(e);
         }

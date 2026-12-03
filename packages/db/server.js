@@ -56,6 +56,7 @@ export class Query {
     this.count = undefined;
     this.skip = undefined;
     this.one = null;     // null | 'single' | 'maybe'
+    this.withStored = false;
     this.problem = null; // a builder misuse, reported when awaited
     if (typeof table !== 'string' || table === '' || table === '.' || table === '..' || BAD_TABLE.test(table)) {
       this.problem = local('bad_table', 'not a table name');
@@ -134,6 +135,11 @@ export class Query {
   single() { this.one = 'single'; return this; }
   /** One row or `null` as `data`; more than one is an error. */
   maybeSingle() { this.one = 'maybe'; return this; }
+  /**
+   * Also return `stored`: the rows exactly as the server sent them (locked values unopened),
+   * in the same order as `data`, from the same response. Reads only.
+   */
+  includeStored() { this.withStored = true; return this; }
 
   get isWrite() { return this.method !== 'GET'; }
 
@@ -161,12 +167,20 @@ export class Query {
     if ((this.method === 'PATCH' || this.method === 'DELETE') && !this.filters.length) {
       return { data: null, error: local('filter_required', 'update and delete need at least one filter') };
     }
-    let rows;
+    if (this.withStored && this.isWrite) return { data: null, error: local('bad_query', 'includeStored() is for select') };
+    let out;
     try {
-      rows = await this.conn.execute(this);
+      out = await this.conn.execute(this);
     } catch (e) {
       return fail(e);
     }
+    const r = this.shape(out.rows);
+    if (!this.withStored || r.error) return r;
+    return { ...r, stored: this.shape(out.received).data };
+  }
+
+  /** `rows` as this query returns them: all of them, or the one row `single`/`maybeSingle` asks for. */
+  shape(rows) {
     if (!this.one) return ok(rows);
     if (rows.length === 1) return ok(rows[0]);
     if (rows.length === 0 && this.one === 'maybe') return ok(null);
@@ -222,7 +236,8 @@ export class Connection {
     return { ...this.headers(), 'x-haystash-manifest': String(this.version()) };
   }
 
-  /** Run a query; resolves to its rows or throws a coded error. */
+  /** Run a query; resolves to `{ rows, received }` (its rows, and the rows as the server sent
+   * them) or throws a coded error. */
   async execute(q) {
     this.check();
     this.checkColumns(q.table, q.usedColumns);
@@ -255,7 +270,7 @@ export class Connection {
     const rows = r.json?.rows;
     if (!Array.isArray(rows)) throw new HaystashError({ code: 'bad_response', message: 'the server sent no rows', stored: q.isWrite });
     try {
-      return this.openRows(q.table, rows);
+      return { rows: this.openRows(q.table, rows), received: rows };
     } catch (e) {
       throw q.isWrite ? new HaystashError({ ...errorOf(e), stored: true }) : e;
     }

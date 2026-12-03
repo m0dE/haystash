@@ -4,7 +4,7 @@
 import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
 import { createClient, createServiceClient, memoryStorage } from '../db.js';
-import { cannedFetch, startGate } from './support.mjs';
+import { cannedFetch, startGate, until } from './support.mjs';
 
 const PW = 'a long enough password';
 let gate;
@@ -548,7 +548,7 @@ test('a signUp whose first answer is lost can be made again with the same passwo
   assert.equal(first.error?.code, 'network');
   assert.equal(first.data, null);
 
-  assert.equal((await x.auth.signUp({ email: mail, password: 'some other long password' })).error?.code, 'conflict');
+  assert.equal((await x.auth.signUp({ email: mail, password: 'some other long password' })).error?.code, 'email_taken');
   const again = data(await x.auth.signUp({ email: mail, password: PW }));
   assert.equal(typeof again.recoveryCode, 'string');
   assert.deepEqual(x.auth.user, again.user);
@@ -577,4 +577,30 @@ test('a stored session that cannot be deleted before another sign-in is still en
   const r = await b.auth.signUp({ email: email(), password: PW });
   assert.equal(r.error?.code, 'storage_failed');
   assert.equal(await accepted(stored), false, 'the stored session was ended at the gate');
+});
+
+test('a 401 for an earlier session, after a newer sign-in, changes nothing', async () => {
+  let release;
+  const held = new Promise(r => { release = r; });
+  const f = cannedFetch(async req => {
+    if (req.path === '/v1/rows/notes') {
+      await held;
+      return { status: 401, body: { error: 'unauthorized', message: 'sign in again: the session is not valid' } };
+    }
+    return { body: { rows: [] } };
+  }, gate.url);
+  const storage = memoryStorage();
+  const db = await createClient(gate.url, { fetch: f, storage, persistSession: true });
+  const seen = watch(db);
+  const ua = data(await db.auth.signUp({ email: email(), password: PW })).user;
+  const reading = db.from('notes').select().then(r => r); // a query starts when awaited
+  await until(() => f.calls.some(c => c.path === '/v1/rows/notes'));
+  const ub = data(await db.auth.signUp({ email: email(), password: PW })).user;
+  release();
+  const r = await reading;
+  assert.deepEqual(r.error && { code: r.error.code, status: r.error.status }, { code: 'unauthorized', status: 401 });
+  assert.deepEqual(db.auth.user, ub, 'the newer user stays signed in');
+  assert.deepEqual(seen, [ua.id, null, ub.id], 'no onChange for the earlier session');
+  assert.equal((await record(storage)).session.email, ub.email, 'the stored session is kept');
+  assert.equal((await db.auth.pendingDevices()).error, null);
 });

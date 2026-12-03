@@ -180,6 +180,38 @@ test('settling pairs each cell with its own row, even if the app reorders data a
   assert.equal(settles.length, n);
 });
 
+test('a settle refused as manifest_stale is retried once, after a refresh', async () => {
+  const was = await gate.advance([['notes', 'calm', 'text', 'locking']]);
+  const s = rowServer();
+  s.version = () => String(was);
+  const settles = [];
+  let next;
+  s.extra = req => {
+    if (req.path === '/v1/schema') return { body: { tables: { notes: { pk: 'id' } } } };
+    if (req.path !== '/v1/settle/notes') return null;
+    settles.push(req);
+    if (req.headers['x-haystash-manifest'] !== String(next)) {
+      return { status: 409, body: { error: 'manifest_stale', message: 'newer manifest' }, headers: { 'x-haystash-manifest': String(next) } };
+    }
+    return { body: { settled: req.body.length } };
+  };
+  const { db, user } = await signedUp(s);
+  const manifests = () => s.fetch.calls.filter(c => c.path === '/v1/manifest').length;
+  // The lock completes on the server while the read is on its way; its response still names
+  // the version before.
+  next = await gate.advance([['notes', 'calm', 'text', 'locked']]);
+  s.rows = [{ id: 'c1', owner: user.id, calm: 'hs0."still"' }];
+  const m = manifests();
+  assert.equal(data(await db.from('notes').select())[0].calm, 'still');
+  await until(() => settles.length === 2);
+  assert.equal(manifests(), m + 1, 'one refresh before the retry');
+  assert.equal(settles[0].headers['x-haystash-manifest'], String(was));
+  assert.equal(settles[1].headers['x-haystash-manifest'], String(next));
+  assert.deepEqual(settles[1].body, settles[0].body);
+  await new Promise(r => setTimeout(r, 100));
+  assert.equal(settles.length, 2, 'retried once only');
+});
+
 test('a background settle sends nothing once the client has refused a manifest', async () => {
   const s = rowServer();
   s.version = () => '3';
@@ -366,6 +398,7 @@ test('new devices: recovery code, approval, imported users; storage survives a r
   const pending = data(await a.auth.pendingDevices());
   assert.equal(pending.length, 1);
   assert.deepEqual(Object.keys(pending[0]).sort(), ['created', 'id', 'name']);
+  assert.equal(pending[0].name, 'Node.js', 'the default name outside a browser');
   assert.deepEqual(data(await a.auth.approveDevice(pending[0].id, code)), null);
   assert.deepEqual(data(await done), { user });
   assert.deepEqual(c.auth.user, user);

@@ -587,7 +587,7 @@ async fn auth_errors_carry_codes_and_no_secrets() {
         .await
         .err()
         .unwrap();
-    assert_eq!((dup.code, dup.status), ("conflict", 409));
+    assert_eq!((dup.code, dup.status), ("email_taken", 409));
 }
 
 #[test]
@@ -937,4 +937,120 @@ fn stored_state_must_be_one_a_device_could_write() {
             "{bad}"
         );
     }
+}
+
+/// Never delivers `/signup/complete`; everything else goes through.
+struct DropsCompletion(haystash_sdk::Http);
+
+impl haystash_sdk::Transport for DropsCompletion {
+    fn request(
+        &self,
+        method: &str,
+        url: &str,
+        headers: Vec<(String, String)>,
+        body: Option<Vec<u8>>,
+    ) -> haystash_sdk::transport::Fut<Result<haystash_sdk::Response, String>> {
+        if url.ends_with("/signup/complete") {
+            return Box::pin(async { Err("connection reset".into()) });
+        }
+        self.0.request(method, url, headers, body)
+    }
+    fn sleep(&self, ms: u64) -> haystash_sdk::transport::Fut<()> {
+        self.0.sleep(ms)
+    }
+    fn now(&self) -> u64 {
+        self.0.now()
+    }
+}
+
+/// A session ended on the server (here: its device revoked) answers `unauthorized`; the client
+/// signs out only if that session is still its own (SPEC §8, "When the session ends").
+#[tokio::test]
+async fn a_session_ended_on_the_server_is_unauthorized() {
+    let t = start().await;
+    let a = t.client();
+    let up = a.sign_up("ada@x.com", PW, "Ada", 0).await.unwrap();
+    let session = a.session().unwrap();
+    let p = Platform::new(&t.base, Native::new(std::time::Duration::from_secs(5)));
+    p.gate(
+        "DELETE",
+        &format!("/devices/{}", up.creds.device_id),
+        Some(&session),
+        None,
+    )
+    .await
+    .unwrap();
+    for e in [
+        a.pending_devices().await.err().unwrap(),
+        a.approve_device("p_x", "AAAA").await.err().unwrap(),
+        a.new_recovery_code(PW).await.err().unwrap(),
+    ] {
+        assert_eq!((e.code, e.status), ("unauthorized", 401));
+    }
+    assert!(
+        a.user().is_some(),
+        "nothing changes until the app reports it"
+    );
+    assert!(
+        !a.session_ended("another session"),
+        "not this device's session"
+    );
+    assert!(a.user().is_some());
+    assert!(a.session_ended(&session));
+    assert!(a.user().is_none() && a.session().is_none());
+    assert!(!a.session_ended(&session), "once");
+}
+
+/// A revoked device's sign-in is offered the new-device path; an unfinished sign-up's device is
+/// told apart (SPEC §7 items 10 and 12, §8 "A revoked device").
+#[tokio::test]
+async fn a_revoked_device_signs_in_again_as_a_new_device() {
+    let t = start().await;
+    let a = t.client();
+    let up = a.sign_up("ada@x.com", PW, "Ada", 0).await.unwrap();
+    let p = Platform::new(&t.base, Native::new(std::time::Duration::from_secs(5)));
+    p.gate(
+        "DELETE",
+        &format!("/devices/{}", up.creds.device_id),
+        Some(&a.session().unwrap()),
+        None,
+    )
+    .await
+    .unwrap();
+
+    let b = t.client();
+    match b
+        .sign_in("ada@x.com", PW, Some(up.creds.clone()), 0)
+        .await
+        .unwrap()
+    {
+        SignInOutcome::NewDevice(u) => assert_eq!(u, up.user),
+        _ => panic!("expected a new device"),
+    }
+    assert!(b.user().is_none());
+    let code = up.recovery_code.clone().unwrap();
+    let e = b.recover(&code, 0).await.unwrap();
+    assert_eq!(e.user, up.user);
+    assert_ne!(e.creds.device_id, up.creds.device_id, "enrolled afresh");
+
+    // A sign-up whose last step never reached the gate: its device cannot unlock.
+    let flaky = Client::new(
+        Platform::new(
+            &t.base,
+            Arc::new(DropsCompletion(Native::new(
+                std::time::Duration::from_secs(5),
+            ))),
+        ),
+        ManifestState::default(),
+        Options::default(),
+    );
+    let e = flaky.sign_up("bo@x.com", PW, "Bo", 0).await.unwrap();
+    assert!(e.unconfirmed.is_some());
+    let refused = t
+        .client()
+        .sign_in("bo@x.com", PW, Some(e.creds), 0)
+        .await
+        .err()
+        .unwrap();
+    assert_eq!((refused.code, refused.status), ("device_incomplete", 403));
 }

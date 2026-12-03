@@ -146,7 +146,7 @@ function __wbg_adapter_28(arg0, arg1, arg2) {
     wasm.closure94_externref_shim(arg0, arg1, arg2);
 }
 
-function __wbg_adapter_85(arg0, arg1, arg2, arg3) {
+function __wbg_adapter_86(arg0, arg1, arg2, arg3) {
     wasm.closure184_externref_shim(arg0, arg1, arg2, arg3);
 }
 
@@ -216,6 +216,18 @@ export class DbClient {
         return ret;
     }
     /**
+     * The server answered 401 to a call made with `session`: if it is still this device's
+     * session, sign out here at once, with no request. Returns whether it was.
+     * @param {string} session
+     * @returns {boolean}
+     */
+    sessionEnded(session) {
+        const ptr0 = passStringToWasm0(session, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.dbclient_sessionEnded(this.__wbg_ptr, ptr0, len0);
+        return ret !== 0;
+    }
+    /**
      * Check and use a `GET /v1/manifest` response. Returns the accepted version.
      * @param {string} json
      * @returns {number}
@@ -230,6 +242,7 @@ export class DbClient {
         return ret[0];
     }
     /**
+     * This and the next two use the session signed in now, when they are called.
      * @param {string} id
      * @param {string} code
      * @returns {Promise<any>}
@@ -577,7 +590,7 @@ function __wbg_get_imports() {
                 const a = state0.a;
                 state0.a = 0;
                 try {
-                    return __wbg_adapter_85(a, state0.b, arg0, arg1);
+                    return __wbg_adapter_86(a, state0.b, arg0, arg1);
                 } finally {
                     state0.a = a;
                 }
@@ -690,7 +703,7 @@ function __wbg_get_imports() {
         const ret = false;
         return ret;
     };
-    imports.wbg.__wbindgen_closure_wrapper384 = function(arg0, arg1, arg2) {
+    imports.wbg.__wbindgen_closure_wrapper388 = function(arg0, arg1, arg2) {
         const ret = makeMutClosure(arg0, arg1, 95, __wbg_adapter_28);
         return ret;
     };

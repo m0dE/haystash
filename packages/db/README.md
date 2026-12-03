@@ -36,7 +36,9 @@ if (notes.error) return showError(notes.error)
 ```
 
 Every query and every `db.auth` call resolves to `{ data, error }` and never throws for an
-error from the server; only a missing argument throws. `error` is `{ code, message, status }`.
+error from the server; only a missing argument throws. `error` is `{ code, message, status }`:
+branch on `code` (see [Errors](#errors)). The `message` is for developers and logs, not for
+the people using your app: write your own text for each code you handle.
 The builder has `select insert update delete eq neq gt gte lt lte like ilike in is not order
 limit range single maybeSingle`. `is(column, null)` and `not(column, 'is', null)` test for
 null. `update` and `delete` need a filter.
@@ -116,6 +118,13 @@ if (!pending.error) await db.auth.approveDevice(pending.data[0].id, typedCode)
 
 `db.auth.newRecoveryCode(password)` replaces a lost or exposed recovery code.
 
+A device that was removed from the account (revoked by the user or the database owner) is not
+stuck: the next `signIn` with the right password deletes its old factors and answers
+`new_device`, so the person recovers or is approved again, as on any new device.
+
+The name the other device sees in `pendingDevices()` is `deviceName`, by default the browser
+and system ("Chrome on Linux", "Safari on iPhone"), or "Node.js".
+
 ## Staying signed in
 
 In a browser the device's own credentials, and the session, are stored encrypted in
@@ -129,12 +138,33 @@ does nothing while a user is signed in). Only a refusal by the server deletes it
 `signOut()` deletes the stored session (the device stays enrolled). With
 `persistSession: false`, `createClient` deletes a session an earlier run stored.
 
+**When the session ends on the server** (the database owner signs the user out or suspends
+them, the device is revoked, or the session expires), the call that finds out returns
+`unauthorized` (status 401), whichever part of the server answered, and the client signs itself
+out at once: `db.auth.user` becomes `null`, the stored session is deleted and `onChange(null)`
+fires once. React to `onChange` (show sign-in); there is nothing to call. A 401 for a session
+that is no longer this device's (someone else signed in here meanwhile) changes nothing.
+
 Each request gives up after 30 seconds as a `network` error (option `timeoutMs`, a whole
 number of milliseconds up to 600000).
 
 Outside a browser nothing is kept unless you pass `storage` (`{ get, set, delete }`, async,
 string values; `get` returns null only for a key never set). That storage receives the
 device's credentials (and with `persistSession`, the session) as they are, so protect it.
+
+## Showing what the server stores
+
+```js
+const { data, stored, error } = await db.from('notes').select('*').includeStored()
+// data[0].body   === 'only I can read this'
+// stored[0].body === 'hs1.k.1.Xq3V…'   (the cell the database holds)
+```
+
+`includeStored()` adds `stored`: the same rows, in the same order, exactly as the server sent
+them, from the same response (no extra request; `data` is opened and settled as usual). With
+`single()` or `maybeSingle()` it is one row or `null`. Use it to show users, or yourself, what
+the server, its backups or anyone who copies the database can see. It is for selects only; a
+backend's `stored` equals its `data`.
 
 ## Backends
 
@@ -146,6 +176,38 @@ const { data, error } = await db.from('notes').select('*')
 if (error) throw new Error(error.message)
 isLocked(data[0].body) // true: a backend sees ciphertext, and can write only null there
 ```
+
+## Errors
+
+`error.code` is one of these (typed in `index.d.ts`); `status` is the HTTP status, or 0 when
+the client refused before sending anything. Messages are for developers and logs, not for end
+users.
+
+| Code | When | What the app should do |
+|---|---|---|
+| `invalid_credentials` | Wrong email or password (an unknown email looks the same). 401. | Say the email and password do not match. |
+| `email_taken` | `signUp` with an email that already has an account. 409. | Offer to sign in instead. |
+| `too_many_attempts` | Too many failed attempts for this email, or too many requests. 429. | Ask the person to wait a few minutes. |
+| `unauthorized` | The session ended on the server (signed out, suspended, device revoked, expired). 401. The client has signed out. | Show sign-in (react to `onChange(null)`). |
+| `device_incomplete` | This device's sign-up was never finished. 403. | Ask the person to create the account again with the same email and password. |
+| `device_revoked` | The server refused this device as revoked. Rare: `signIn` answers `new_device` instead. 403. | Sign in again. |
+| `forbidden` | The server refused: account suspended or deleted, invite-only sign-up. 403. | Show that the account cannot be used; contact the operator. |
+| `bad_request` | The server refused the input, for example a password under 10 characters. 400. | Show what to fix (the message says, for you). |
+| `network` | The server could not be reached, or did not answer in time. | Offer to try again (writes: see `stored` above). |
+| `cancelled` | `signOut` was called while this auth call was running. | Nothing; show a recovery code if `data` has one. |
+| `unconfirmed` | A sign-up's last step was never confirmed. | Show `data.recoveryCode`, then sign in. |
+| `storage_failed`, `storage_unreadable` | This device's storage is full, blocked, or unreadable. | Ask the person to free space, or clear the site's data and sign in as a new device. |
+| `session_refused`, `resume_failed` | `resume` was refused (the stored session is deleted), or could not finish. | Show sign-in; or retry `resume()`. |
+| `not_signed_in` | A locked value or an account call needs a signed-in user. | Show sign-in. |
+| `recovery_failed`, `approval_failed` | The recovery code, or the typed approval code, was not accepted. | Ask the person to check the code. |
+| `locked_column` | A filter or ordering on a locked column, or a server refusal of a locked value. | Fix the query: filter on other columns. |
+| `bad_cell` | A locked value could not be opened: nothing is returned. | Report it; the data on the server is not what this user wrote. |
+| `invalid_value`, `invalid_rows`, `owner_mismatch` | A value does not fit its column; rows are not objects; a row with locked values belongs to someone else. | Fix the write. |
+| `account_not_active` | The account is suspended or not yet active. 403. | As `forbidden`. |
+| `bad_query`, `bad_filter`, `bad_table`, `filter_required`, `not_one_row` | A builder mistake, or `single()` got another number of rows. | Fix the code. |
+| `manifest_refresh_failed` | The newer list of locked columns could not be fetched; nothing was read. | Retry; a write with `stored: true` was saved. |
+| `manifest_bad_signature`, `manifest_gate_key_changed`, `manifest_wrong_project`, `manifest_rollback`, `manifest_downgrade`, `manifest_pin_missing`, `manifest_malformed`, `bad_pin` | The list of locked columns breaks a rule (above): the client has stopped. | Stop and tell the operator. A development server reset at the same address also causes this: clear the site's data. |
+| `conflict`, `not_found`, `gate_error`, `bad_response`, `unexpected`, `http_<status>`, others | Anything else, with the server's own code when it sent one. | Show a generic failure; log the message. |
 
 ## Limits
 

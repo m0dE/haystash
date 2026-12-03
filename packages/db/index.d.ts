@@ -1,8 +1,110 @@
 // Types for @haystash/db (docs/db/SPEC.md §8).
 
+/**
+ * The codes an error can carry. Branch on the code, never on `message`: messages are for
+ * developers and logs, not for showing to users. A code the server sends that is not listed
+ * here is passed on as it is, hence `string`. The README explains what an app should do for
+ * each.
+ */
+export type ErrorCode =
+  // Accounts and devices
+  /** Wrong email or password (an unknown email looks the same). 401. */
+  | 'invalid_credentials'
+  /** `signUp`: an account with this email already exists; sign in instead. 409. */
+  | 'email_taken'
+  /** Too many failed attempts for this email, or too many requests: wait, then retry. 429. */
+  | 'too_many_attempts'
+  /** The session ended on the server (signed out by an admin, suspended, device revoked, expired). The client has already signed out. 401. */
+  | 'unauthorized'
+  /** This device's sign-up was never finished: sign up again with the same email and password. 403. */
+  | 'device_incomplete'
+  /** The Key Gate refused this device as revoked. `signIn` answers `new_device` instead, so apps rarely see it. 403. */
+  | 'device_revoked'
+  /** The Key Gate refused (for example: the account is suspended or deleted; invite-only sign-up). 403. */
+  | 'forbidden'
+  /** The Key Gate refused the request as malformed (for example: a password under 10 characters). 400. */
+  | 'bad_request'
+  /** A Key Gate conflict other than `email_taken`. 409. */
+  | 'conflict'
+  /** No such thing on the server (a waiting device that is gone, a table that does not exist). 404. */
+  | 'not_found'
+  /** Any other Key Gate failure. */
+  | 'gate_error'
+  /** The server could not be reached, or did not answer within `timeoutMs`. */
+  | 'network'
+  /** `signOut` was called while this auth call was waiting or on its way; nobody was signed in. */
+  | 'cancelled'
+  /** A sign-up's last step was never confirmed: show `data.recoveryCode`, then `signIn`. */
+  | 'unconfirmed'
+  /** This device could not write its storage (full or blocked). */
+  | 'storage_failed'
+  /** This device's stored state is there but cannot be read (`createClient` rejects). */
+  | 'storage_unreadable'
+  /** `resume`: the server refused the stored session, which was deleted. Sign in. */
+  | 'session_refused'
+  /** `resume`: could not finish for another reason; retry. */
+  | 'resume_failed'
+  /** A locked value needs the user's keys, or an account call needs a signed-in user: sign in. */
+  | 'not_signed_in'
+  /** `recover` or `requestApproval` without a `signIn` that answered `new_device` first. */
+  | 'not_signing_in'
+  /** The recovery code was not accepted. */
+  | 'recovery_failed'
+  /** An approval failed: the typed code does not match the new device's, or the request is gone. */
+  | 'approval_failed'
+  /** Sign-up failed on this device (not at the server). */
+  | 'sign_up_failed'
+  /** Unlocking this device's keys failed on this device. */
+  | 'unlock_failed'
+  // Queries
+  /** A filter or ordering on a locked column (status 0: refused before any request), or a server refusal of a locked value. */
+  | 'locked_column'
+  /** A locked value read back could not be opened (not a cell, wrong key, damaged): nothing was returned. */
+  | 'bad_cell'
+  /** A value does not fit its column (a locked column's type, or the server's). */
+  | 'invalid_value'
+  /** Rows must be objects; a key differs from a locked column only in letter case. */
+  | 'invalid_rows'
+  /** A row with locked values must belong to the signed-in user. */
+  | 'owner_mismatch'
+  /** The signed-in account is suspended or not yet active. 403. */
+  | 'account_not_active'
+  /** A builder mistake: one of insert, update or delete; limit or range; `includeStored` on a write. */
+  | 'bad_query'
+  /** `in` values with `,` `(` `)` or `"`; `is`/`not` other than null. */
+  | 'bad_filter'
+  /** Not a table name. */
+  | 'bad_table'
+  /** `update` or `delete` without a filter. */
+  | 'filter_required'
+  /** `single`/`maybeSingle` got another number of rows. */
+  | 'not_one_row'
+  /** The server's answer had no rows. */
+  | 'bad_response'
+  /** A write was refused because the list of locked columns changed; already retried once. 409. */
+  | 'manifest_stale'
+  // The list of locked columns (each stops the client until it is reloaded, except the first)
+  /** The newer list of locked columns could not be fetched; nothing was read (see `stored` for writes). */
+  | 'manifest_refresh_failed'
+  | 'manifest_bad_signature'
+  | 'manifest_gate_key_changed'
+  | 'manifest_wrong_project'
+  | 'manifest_rollback'
+  | 'manifest_downgrade'
+  /** A `pinned` column is not locked on this server (also: the table is not set up yet). */
+  | 'manifest_pin_missing'
+  | 'manifest_malformed'
+  /** A `pinned` entry is not `"table.column"`. */
+  | 'bad_pin'
+  /** Something failed on this device that has no code of its own. */
+  | 'unexpected'
+  /** `http_<status>`, or a code from the server not listed here. */
+  | (string & {});
+
 /** Every error has a stable `code`. `status` is the HTTP status, or 0 if found on this device. */
 export interface ErrorInfo {
-  code: string;
+  code: ErrorCode;
+  /** For developers and logs. Not written for end users: show your own text for each code. */
   message: string;
   status: number;
   /**
@@ -19,13 +121,20 @@ export interface ErrorInfo {
 /** What `createClient` rejects with. Every other call resolves to `{ data, error }`. */
 export class HaystashError extends Error implements ErrorInfo {
   name: 'HaystashError';
-  code: string;
+  code: ErrorCode;
   status: number;
   stored?: true;
 }
 
 /** What every query resolves to. Exactly one of `data` and `error` is set. */
 export type Result<T> = { data: T; error: null } | { data: null; error: ErrorInfo };
+
+/**
+ * A select with `includeStored()`: `stored` is what `data` was made from, the rows exactly as
+ * the server sent them (locked values as cells), in the same order (one row or `null` with
+ * `single`/`maybeSingle`). Absent on an error.
+ */
+export type ResultWithStored<T> = { data: T; error: null; stored: T } | { data: null; error: ErrorInfo; stored?: undefined };
 
 /**
  * Like `Result`, except that when the server created a recovery code but this device then
@@ -77,7 +186,10 @@ export interface ClientOptions {
    * `createClient`, with no password. Default: true in browsers, false elsewhere.
    */
   persistSession?: boolean;
-  /** The name other devices see when this one asks for approval. */
+  /**
+   * The name other devices see when this one asks for approval. Default: the browser and
+   * system ("Chrome on Linux", "Safari on iPhone"; "Web browser" if not known), or "Node.js".
+   */
   deviceName?: string;
 }
 
@@ -118,6 +230,10 @@ export type SignInResult =
 /**
  * Every method resolves to `{ data, error }`; only a missing argument throws (rejects).
  *
+ * When the session ends on the server (signed out by an admin, suspended, this device revoked,
+ * expired), the call that finds out returns `unauthorized` and the client signs itself out:
+ * `user` becomes null, the stored session is deleted and `onChange(null)` fires once.
+ *
  * Order of auth calls: `signUp`, `signIn`, `recover`, `requestApproval`, `resume` and
  * `newRecoveryCode` run one at a time, in the order called. `signOut` takes effect at once: it
  * clears the user and the stored session, and every auth call made before it ends with error
@@ -128,7 +244,8 @@ export interface Auth {
    * even when `error` is set (see ResultWithCode and Unconfirmed). */
   signUp(credentials: { email: string; password: string; name?: string }): Promise<ResultWithCode<{ user: User; recoveryCode: string }> | Unconfirmed>;
   /** Show `data.recoveryCode` when present (an imported user's first sign-in), even when
-   * `error` is set (see ResultWithCode and Unconfirmed). */
+   * `error` is set (see ResultWithCode and Unconfirmed). On a device that was revoked, the
+   * right password answers `new_device` (its old factors are deleted). */
   signIn(credentials: { email: string; password: string }): Promise<ResultWithCode<SignInResult> | Unconfirmed>;
   /**
    * With `persistSession`: sign in again with the stored session, no password. `createClient`
@@ -158,37 +275,45 @@ export interface Auth {
  * A query on one table: chain, then `await` for `{ data, error }`. Filters and ordering on a
  * locked column fail with `locked_column` before any request.
  */
-export interface Query<T = Row[]> extends PromiseLike<Result<T>> {
+export interface Query<T = Row[], WithStored extends boolean = false>
+  extends PromiseLike<WithStored extends true ? ResultWithStored<T> : Result<T>> {
   /** `'*'` (default), `'id,title'` or `['id', 'title']`. Reads only; writes return whole rows. */
-  select(columns?: string | string[]): Query<T>;
+  select(columns?: string | string[]): Query<T, WithStored>;
   /** One row or an array (up to 1000). Resolves to the inserted rows. */
   insert(rows: Row | Row[]): Query<Row[]>;
   /** Needs a filter. Resolves to the changed rows. */
   update(values: Row): Query<Row[]>;
   /** Needs a filter. Resolves to the deleted rows. */
   delete(): Query<Row[]>;
-  eq(column: string, value: unknown): Query<T>;
-  neq(column: string, value: unknown): Query<T>;
-  gt(column: string, value: unknown): Query<T>;
-  gte(column: string, value: unknown): Query<T>;
-  lt(column: string, value: unknown): Query<T>;
-  lte(column: string, value: unknown): Query<T>;
-  like(column: string, pattern: string): Query<T>;
-  ilike(column: string, pattern: string): Query<T>;
+  eq(column: string, value: unknown): Query<T, WithStored>;
+  neq(column: string, value: unknown): Query<T, WithStored>;
+  gt(column: string, value: unknown): Query<T, WithStored>;
+  gte(column: string, value: unknown): Query<T, WithStored>;
+  lt(column: string, value: unknown): Query<T, WithStored>;
+  lte(column: string, value: unknown): Query<T, WithStored>;
+  like(column: string, pattern: string): Query<T, WithStored>;
+  ilike(column: string, pattern: string): Query<T, WithStored>;
   /** Values may not contain `,` `(` `)` or `"`. */
-  in(column: string, values: readonly unknown[]): Query<T>;
-  is(column: string, value: null): Query<T>;
+  in(column: string, values: readonly unknown[]): Query<T, WithStored>;
+  is(column: string, value: null): Query<T, WithStored>;
   /** The only `not` form: `not(column, 'is', null)`. */
-  not(column: string, op: 'is', value: null): Query<T>;
-  order(column: string, options?: { ascending?: boolean }): Query<T>;
+  not(column: string, op: 'is', value: null): Query<T, WithStored>;
+  order(column: string, options?: { ascending?: boolean }): Query<T, WithStored>;
   /** A whole number; default 100, at most 1000. */
-  limit(count: number): Query<T>;
+  limit(count: number): Query<T, WithStored>;
   /** Rows `from` to `to`, both included, counting from 0. */
-  range(from: number, to: number): Query<T>;
+  range(from: number, to: number): Query<T, WithStored>;
   /** Exactly one row, or an error (`not_one_row`). */
-  single(): Query<Row>;
+  single(): Query<Row, WithStored>;
   /** One row or `null`; more than one is an error. */
-  maybeSingle(): Query<Row | null>;
+  maybeSingle(): Query<Row | null, WithStored>;
+  /**
+   * Also return `stored`: the same rows exactly as the server sent them, locked values as the
+   * cells it holds, from the same response (no extra request; `data` is opened and settled as
+   * usual). For showing what the server, or anyone who copies the database, can see. With the
+   * service client `stored` equals `data`. Selects only (`bad_query` on a write).
+   */
+  includeStored(): Query<T, true>;
 }
 
 export interface Client {

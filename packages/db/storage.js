@@ -115,3 +115,19 @@ export function browserStorage(dbName = 'haystash-db') {
 export function defaultStorage() {
   return typeof indexedDB === 'undefined' ? memoryStorage() : browserStorage();
 }
+
+/**
+ * This device's name as other devices see it when it asks for approval, from a browser's user
+ * agent: "Chrome on Linux", "Safari on iPhone"; "Web browser" when the browser is not known.
+ */
+export function deviceNameFor(userAgent) {
+  const ua = String(userAgent ?? '');
+  const browsers = [[/Edg(e|A|iOS)?\//, 'Edge'], [/OPR\/|Opera/, 'Opera'], [/Firefox\/|FxiOS\//, 'Firefox'],
+    [/Chrome\/|CriOS\//, 'Chrome'], [/Safari\//, 'Safari']];
+  const systems = [[/iPhone/, 'iPhone'], [/iPad/, 'iPad'], [/Android/, 'Android'], [/CrOS/, 'ChromeOS'],
+    [/Mac OS X|Macintosh/, 'macOS'], [/Windows/, 'Windows'], [/Linux/, 'Linux']];
+  const browser = browsers.find(([re]) => re.test(ua))?.[1];
+  const system = systems.find(([re]) => re.test(ua))?.[1];
+  if (!browser) return 'Web browser';
+  return system ? `${browser} on ${system}` : browser;
+}

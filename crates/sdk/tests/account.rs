@@ -321,7 +321,34 @@ async fn revoked_device_cannot_unlock() {
         "laptop",
     )
     .await;
-    assert_eq!(refused.err().and_then(|e| e.status()), Some(403));
+    let refused = refused.err().unwrap();
+    assert_eq!(
+        (refused.status(), refused.code()),
+        (Some(403), Some("device_revoked"))
+    );
+    // Revoking the laptop ended its session at once (SPEC §7 item 11), with a stable code.
+    let ended =
+        t.p.gate("GET", "/pending", Some(&laptop.session), None)
+            .await
+            .unwrap_err();
+    assert_eq!(
+        (ended.status(), ended.code()),
+        (Some(401), Some("session_expired"))
+    );
+    // A sign-up at the same email says the email is taken; a wrong password carries no code.
+    let taken = Account::sign_up(&t.p, "alice@x.com", "Alice", PW, "laptop")
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(
+        (taken.status(), taken.code()),
+        (Some(409), Some("email_taken"))
+    );
+    let wrong = Account::sign_in(&t.p, "alice@x.com", "not the password", None, "laptop")
+        .await
+        .err()
+        .unwrap();
+    assert_eq!((wrong.status(), wrong.code()), (Some(401), None));
     let (still, _) = signed_in(
         Account::sign_in(&t.p, "alice@x.com", PW, Some(phone.creds.clone()), "phone")
             .await

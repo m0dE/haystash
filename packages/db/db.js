@@ -6,7 +6,7 @@ import init, { DbClient } from './pkg/haystash_db_wasm.js';
 import {
   Connection, HaystashError, Query, createServiceClient, errorOf, fail, isLocked, normalizeUrl, ok, timed,
 } from './server.js';
-import { browserStorage, defaultStorage, memoryStorage } from './storage.js';
+import { browserStorage, defaultStorage, deviceNameFor, memoryStorage } from './storage.js';
 
 export { HaystashError, createServiceClient, isLocked, browserStorage, memoryStorage };
 
@@ -14,6 +14,9 @@ const isNode = typeof process !== 'undefined' && !!process.versions?.node && typ
 const isBrowser = typeof indexedDB !== 'undefined';
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const APPROVAL_POLL_MS = 1500;
+
+/** "Chrome on Linux" in a browser (from its user agent), "Node.js" in Node. */
+const defaultDeviceName = () => (isNode ? 'Node.js' : deviceNameFor(globalThis.navigator?.userAgent));
 
 let ready;
 function loadWasm() {
@@ -108,6 +111,16 @@ class DeviceConnection extends Connection {
     this.store = store;
     this.pks = new Map();
     this.refreshing = null;
+    /** Told the session of every request answered 401 (see `Auth.ended`). */
+    this.ended = async () => {};
+  }
+
+  /** A 401 to a request made with this device's session ends it here too (§8). */
+  async send(method, url, headers, body) {
+    const r = await super.send(method, url, headers, body);
+    const auth = headers?.authorization;
+    if (r.status === 401 && auth) await this.ended(auth.slice('Bearer '.length));
+    return r;
   }
 
   check() { this.wasm.check(); }
@@ -160,7 +173,10 @@ class DeviceConnection extends Connection {
     await this.store.saveManifest(this.wasm.manifestState());
   }
 
-  /** Write Sealed and Waiting cells back as Device cells, in the background (§2.5). */
+  /**
+   * Write Sealed and Waiting cells back as Device cells, in the background (§2.5). A settle is
+   * a write: refused as `manifest_stale`, it is retried once after a refresh (§3.2).
+   */
   settle(table, plan) {
     (async () => {
       this.check();
@@ -168,8 +184,13 @@ class DeviceConnection extends Connection {
       if (!pk) return;
       const entries = plan.filter(p => p.row[pk] != null).map(p => ({ pk: p.row[pk], set: p.set }));
       if (!entries.length) return;
+      const url = `${this.base}/v1/settle/${encodeURIComponent(table)}`;
       this.check();
-      await this.send('POST', `${this.base}/v1/settle/${encodeURIComponent(table)}`, this.writeHeaders(), entries);
+      const r = await this.send('POST', url, this.writeHeaders(), entries);
+      if (r.status !== 409 || r.json?.error !== 'manifest_stale') return;
+      await this.catchUp(r.header);
+      this.check();
+      await this.send('POST', url, this.writeHeaders(), entries);
     })().catch(() => {}); // best-effort: a failed settle never fails the read
   }
 
@@ -270,6 +291,29 @@ class Auth {
     return r.unconfirmed ? new HaystashError(r.unconfirmed) : null;
   }
 
+  /**
+   * The server answered 401 to a call made with session `token` (§8, "When the session ends on
+   * the server"). If it is still this device's session, sign out here at once: forget the keys
+   * and the stored session, tell `onChange`, and send nothing (the server already ended it).
+   * Calls already made keep their turn; a later sign-in's session is left alone.
+   */
+  async ended(token) {
+    if (!token || !this.wasm.sessionEnded(token)) return;
+    this.changed();
+    await this.forget(token).catch(() => {});
+  }
+
+  /** Call the WebAssembly client with this device's session; a 401 signs it out (`ended`). */
+  async withSession(method, ...args) {
+    const token = this.wasm.session(); // the session the call uses: it reads it at once
+    try {
+      return await call(this.wasm, method, ...args);
+    } catch (e) {
+      if (e.code === 'unauthorized') await this.ended(token);
+      throw e;
+    }
+  }
+
   /** Delete the stored session, if there is one; with `token`, only if it is still that one. */
   forget(token) {
     return this.store.updateAccount(a => {
@@ -330,9 +374,13 @@ class Auth {
     need(args, 'email', 'password');
     return this.turn(async g => {
       await this.signOutFirst();
-      const creds = (await this.store.account()).devices[args.email.trim().toLowerCase()];
+      const email = args.email.trim().toLowerCase();
+      const creds = (await this.store.account()).devices[email];
       const r = await call(this.wasm, 'signIn', args.email, args.password, creds ? JSON.stringify(creds) : '', g);
       if (r.status === 'new_device') {
+        // The factors kept for this email open nothing (the device was revoked, or they were
+        // another account's): forget them, so this device is new to the account (§8).
+        if (creds) await this.store.updateAccount(a => { delete a.devices[email]; }).catch(() => {});
         return ok({
           status: 'new_device',
           user: r.user,
@@ -425,7 +473,7 @@ class Auth {
   /** Devices waiting for approval: `{ id, name, created }`. */
   async pendingDevices() {
     try {
-      return ok(await call(this.wasm, 'pendingDevices'));
+      return ok(await this.withSession('pendingDevices'));
     } catch (e) {
       return fail(e);
     }
@@ -435,7 +483,7 @@ class Auth {
   async approveDevice(id, code) {
     if (typeof id !== 'string' || typeof code !== 'string') throw new TypeError('id and code are required');
     try {
-      await call(this.wasm, 'approveDevice', id, code);
+      await this.withSession('approveDevice', id, code);
       return ok(null);
     } catch (e) {
       return fail(e);
@@ -447,7 +495,7 @@ class Auth {
     if (typeof password !== 'string') throw new TypeError('password is required');
     // Final: once the server issued the code, the old one no longer works; it is returned
     // even if a signOut came meanwhile.
-    return this.turn(async () => ok({ recoveryCode: await call(this.wasm, 'newRecoveryCode', password) }), undefined, { final: true });
+    return this.turn(async () => ok({ recoveryCode: await this.withSession('newRecoveryCode', password) }), undefined, { final: true });
   }
 }
 
@@ -470,7 +518,7 @@ export async function createClient(url, options = {}) {
     if (session && !persist) await store.updateAccount(a => { a.session = null; });
     wasm = new DbClient(
       base, transport(fetch), sleep, state ?? undefined, options.gateKey ?? undefined,
-      JSON.stringify(options.pinned ?? []), options.deviceName ?? (isBrowser ? 'Web browser' : 'Node.js'),
+      JSON.stringify(options.pinned ?? []), options.deviceName ?? defaultDeviceName(),
     );
     conn = new DeviceConnection(base, fetch, wasm, store);
     await conn.refresh();
@@ -478,6 +526,7 @@ export async function createClient(url, options = {}) {
     throw new HaystashError(errorOf(e));
   }
   const auth = new Auth(wasm, store, persist);
+  conn.ended = token => auth.ended(token);
   await auth.resume();
   return {
     auth,

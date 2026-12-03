@@ -108,6 +108,11 @@ pub struct DbClient {
     c: Client,
 }
 
+/// A Promise of `call`'s value as a JSON string.
+fn later(call: impl std::future::Future<Output = Result<Value, JsValue>> + 'static) -> Promise {
+    future_to_promise(async move { Ok(JsValue::from_str(&call.await?.to_string())) })
+}
+
 macro_rules! promise {
     ($self:ident, |$c:ident| $body:expr) => {{
         let $c = $self.c.clone();
@@ -339,25 +344,33 @@ impl DbClient {
         )
     }
 
+    /// This and the next two use the session signed in now, when they are called.
     #[wasm_bindgen(js_name = approveDevice)]
     pub fn approve_device(&self, id: String, code: String) -> Promise {
-        promise!(self, |c| {
-            c.approve_device(&id, &code).await.map_err(err)?;
-            json!(true)
+        let call = self.c.approve_device(&id, &code);
+        later(async move {
+            call.await.map_err(err)?;
+            Ok(json!(true))
         })
     }
 
     #[wasm_bindgen(js_name = pendingDevices)]
     pub fn pending_devices(&self) -> Promise {
-        promise!(self, |c| json!(c.pending_devices().await.map_err(err)?))
+        let call = self.c.pending_devices();
+        later(async move { Ok(json!(call.await.map_err(err)?)) })
     }
 
     #[wasm_bindgen(js_name = newRecoveryCode)]
     pub fn new_recovery_code(&self, password: String) -> Promise {
-        promise!(self, |c| json!(c
-            .new_recovery_code(&password)
-            .await
-            .map_err(err)?))
+        let call = self.c.new_recovery_code(&password);
+        later(async move { Ok(json!(call.await.map_err(err)?)) })
+    }
+
+    /// The server answered 401 to a call made with `session`: if it is still this device's
+    /// session, sign out here at once, with no request. Returns whether it was.
+    #[wasm_bindgen(js_name = sessionEnded)]
+    pub fn session_ended(&self, session: &str) -> bool {
+        self.c.session_ended(session)
     }
 
     /// End a stored session at the gate that could not be deleted here, best effort.

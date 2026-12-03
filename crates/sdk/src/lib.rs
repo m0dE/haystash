@@ -23,8 +23,10 @@ pub use vault::Vault;
 pub enum Error {
     #[error("network: {0}")]
     Network(String),
+    /// An error answer: the HTTP status, the server's sentence, and the stable code it carries
+    /// where a client must tell cases apart (the Key Gate's `code`, SPEC §7 item 12).
     #[error("{1} (HTTP {0})")]
-    Api(u16, String),
+    Api(u16, String, Option<String>),
     #[error("{0}")]
     Protocol(String),
     #[error(transparent)]
@@ -38,7 +40,15 @@ pub enum Error {
 impl Error {
     pub fn status(&self) -> Option<u16> {
         match self {
-            Error::Api(s, _) => Some(*s),
+            Error::Api(s, _, _) => Some(*s),
+            _ => None,
+        }
+    }
+
+    /// The server's stable code for this error, if it gave one.
+    pub fn code(&self) -> Option<&str> {
+        match self {
+            Error::Api(_, _, code) => code.as_deref(),
             _ => None,
         }
     }
