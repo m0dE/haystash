@@ -104,14 +104,31 @@ pub async fn advance_manifest(st: &AppState, changes: &[ManifestColumn]) -> Resu
     Ok(version)
 }
 
-/// Startup check (§3, §5): every `hs_lock_` constraint is in the manifest (a lock interrupted
-/// between its two steps is completed here), and every `locking` or `locked` manifest column
-/// still has its constraint. A locked column is never silently treated as open.
-pub(crate) async fn reconcile(st: &AppState) -> anyhow::Result<()> {
-    let client = st.pool.get().await?;
-    let tables = catalog::tables(&**client, None)
-        .await
-        .map_err(|e| anyhow!("reading the catalog: {e}"))?;
+/// A reconcile finding that must stop the server rather than guess.
+fn mismatch(message: String) -> ApiError {
+    tracing::error!("{message}");
+    ApiError::new(
+        axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+        "manifest_mismatch",
+        message,
+    )
+}
+
+/// Reconcile the manifest with the `hs_lock_` constraints in Postgres (§3, §5). Run at startup,
+/// and callable at any time (the admin API uses it after an interrupted lock):
+///
+/// - a constraint with no manifest entry is advanced into the manifest (`locking` or `locked`
+///   as the constraint says, with the type recorded in its comment): a lock interrupted
+///   between its two steps is completed;
+/// - a `locking` entry whose constraint is now the locked check is advanced to `locked`;
+/// - a `locking`/`locked` entry whose table or column no longer exists becomes `dropped` (an
+///   absent column holds no data), with a warning;
+/// - a column that exists but whose constraint is missing, weaker than the manifest says, or
+///   not one of the two exact forms is an error naming the column (`manifest_mismatch`). A
+///   locked column is never silently treated as open.
+pub async fn reconcile(st: &AppState) -> Result<(), ApiError> {
+    let client = crate::pg::conn(&st.pool).await?;
+    let tables = catalog::tables(&**client, None).await?;
     let current = st.manifest();
     let listed = |t: &str, c: &str| {
         current.body.as_ref().and_then(|b| {
@@ -121,31 +138,42 @@ pub(crate) async fn reconcile(st: &AppState) -> anyhow::Result<()> {
                 .cloned()
         })
     };
+    let change = |m: &ManifestColumn, state: &str| ManifestColumn {
+        state: state.into(),
+        since: 0,
+        ..m.clone()
+    };
     let mut changes = Vec::new();
     for t in &tables {
         for c in &t.columns {
             let Some(state) = c.constraint else { continue };
             let name = format!("{}.{}", t.name, c.name);
-            match (
-                listed(&t.name, &c.name).as_ref().map(|m| m.state.as_str()),
-                state,
-            ) {
-                (None, _) | (Some("locking"), LockState::Locked) => changes.push(ManifestColumn {
+            if c.constraint_malformed {
+                return Err(mismatch(format!(
+                    "column {name} has an hs_lock_ constraint that is not one the server makes; \
+                     restore it with the server's definition"
+                )));
+            }
+            let entry = listed(&t.name, &c.name);
+            match (entry.as_ref().map(|m| m.state.as_str()), state) {
+                (None, _) => changes.push(ManifestColumn {
                     table: t.name.clone(),
                     column: c.name.clone(),
-                    logical_type: listed(&t.name, &c.name)
-                        .map(|m| m.logical_type)
-                        .or_else(|| c.constraint_type.clone())
-                        .unwrap_or_else(|| "text".into()),
+                    logical_type: c.constraint_type.clone().unwrap_or_else(|| "text".into()),
                     state: state.as_str().into(),
                     since: 0,
                 }),
+                (Some("locking"), LockState::Locked) => {
+                    changes.push(change(entry.as_ref().unwrap(), "locked"))
+                }
                 (Some("locking"), LockState::Locking) | (Some("locked"), LockState::Locked) => {}
-                (Some(m), s) => bail!(
-                    "column {name} is {m} in the manifest but its hs_lock_ constraint says {}; \
-                     restore the constraint the manifest describes",
-                    s.as_str()
-                ),
+                (Some(m), s) => {
+                    return Err(mismatch(format!(
+                        "column {name} is {m} in the manifest but its hs_lock_ constraint says {}; \
+                         restore the constraint the manifest describes",
+                        s.as_str()
+                    )))
+                }
             }
         }
     }
@@ -153,35 +181,41 @@ pub(crate) async fn reconcile(st: &AppState) -> anyhow::Result<()> {
         if m.state == "dropped" {
             continue;
         }
-        let has = tables
+        let column = tables
             .iter()
             .find(|t| t.name == m.table)
-            .and_then(|t| t.column(&m.column))
-            .is_some_and(|c| c.constraint.is_some());
-        if !has {
-            bail!(
-                "column {}.{} is {} in the manifest but has no hs_lock_{} constraint in Postgres; \
-                 the server will not treat a locked column as open. Restore the column and its \
-                 constraint from a backup",
-                m.table,
-                m.column,
-                m.state,
-                m.column
-            );
+            .and_then(|t| t.column(&m.column));
+        match column {
+            None => {
+                tracing::warn!(
+                    "column {}.{} is {} in the manifest but no longer exists; marking it dropped",
+                    m.table,
+                    m.column,
+                    m.state
+                );
+                changes.push(change(m, "dropped"));
+            }
+            Some(c) if c.constraint.is_none() => {
+                return Err(mismatch(format!(
+                    "column {}.{} is {} in the manifest but has no hs_lock_{} constraint in \
+                     Postgres; the server will not treat a locked column as open. Restore the \
+                     constraint (or the column from a backup)",
+                    m.table, m.column, m.state, m.column
+                )))
+            }
+            Some(_) => {}
         }
     }
     if !changes.is_empty() {
         for ch in &changes {
             tracing::warn!(
-                "completing an interrupted lock: {}.{} is now {} in the manifest",
+                "reconciling the manifest: {}.{} is now {}",
                 ch.table,
                 ch.column,
                 ch.state
             );
         }
-        advance_manifest(st, &changes)
-            .await
-            .map_err(|e| anyhow!("advancing the manifest at startup: {}", e.message))?;
+        advance_manifest(st, &changes).await?;
     }
     Ok(())
 }

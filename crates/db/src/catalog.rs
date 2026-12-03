@@ -4,7 +4,7 @@
 
 use crate::access::Access;
 use crate::error::ApiError;
-use haystash_core::locked::ManifestBody;
+use haystash_core::locked::{ManifestBody, CHECK_LOCKED, CHECK_LOCKING};
 use serde::Deserialize;
 use tokio_postgres::types::Json;
 use tokio_postgres::GenericClient;
@@ -35,8 +35,12 @@ pub struct Column {
     pub default: Option<String>,
     pub generated: bool,
     pub identity: bool,
-    /// State given by the column's `hs_lock_<column>` constraint, if it has one.
+    /// State given by the column's `hs_lock_<column>` constraint, if it has one. A constraint
+    /// that is neither of the two exact forms counts as `Locked` (fail closed) and sets
+    /// `constraint_malformed`.
     pub constraint: Option<LockState>,
+    /// The column has an `hs_lock_` constraint whose definition is not one the server makes.
+    pub constraint_malformed: bool,
     /// The logical type recorded with that constraint (its comment), if any.
     pub constraint_type: Option<String>,
     /// The column's lock state: the manifest's, or else the constraint's (§3: a column is
@@ -55,6 +59,11 @@ pub struct Table {
     pub columns: Vec<Column>,
     /// Primary key columns, in key order.
     pub pk: Vec<String>,
+    /// Row-level security is enabled (`relrowsecurity`). Users and anonymous callers never
+    /// reach a table where it is off, whatever its mode says (§4.3).
+    pub rls: bool,
+    /// The table has a row in `haystash.tables`: the server manages its policies.
+    pub registered: bool,
 }
 
 impl Table {
@@ -77,6 +86,12 @@ impl Table {
     /// `public."<name>"`.
     pub fn sql_name(&self) -> String {
         format!("public.{}", quote_ident(&self.name))
+    }
+
+    /// The server manages this table's policies and grants (§4.3): it has a row in
+    /// `haystash.tables` or a lock constraint. The server changes no other table.
+    pub fn managed(&self) -> bool {
+        self.registered || self.columns.iter().any(|c| c.constraint.is_some())
     }
 
     pub fn locked_columns(&self) -> impl Iterator<Item = &Column> {
@@ -110,11 +125,6 @@ impl Table {
 /// `"name"`, with any `"` doubled. The only way an identifier enters SQL.
 pub fn quote_ident(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
-}
-
-/// `'text'`, with any `'` doubled. Only for constants the server itself defines.
-pub fn quote_literal(text: &str) -> String {
-    format!("'{}'", text.replace('\'', "''"))
 }
 
 /// The ten logical types a locked column may have (§4.4, §6.3).
@@ -163,6 +173,7 @@ struct RawColumn {
 #[derive(Deserialize)]
 struct RawLock {
     column: String,
+    quoted: String,
     def: String,
     #[serde(rename = "type")]
     logical_type: Option<String>,
@@ -171,7 +182,7 @@ struct RawLock {
 /// One query for one table (`Some(name)`) or every table in `public` (`None`).
 const CATALOG_SQL: &str = r#"
 SELECT c.relname::text,
-  coalesce((SELECT t.access FROM haystash.tables t WHERE t.name = c.relname), 'private'),
+  coalesce((SELECT t.access FROM haystash.tables t WHERE t.name = c.relname), ''),
   coalesce((SELECT jsonb_agg(jsonb_build_object(
       'name', a.attname, 'type', format_type(a.atttypid, a.atttypmod), 'not_null', a.attnotnull,
       'default', pg_get_expr(d.adbin, d.adrelid),
@@ -183,23 +194,33 @@ SELECT c.relname::text,
     FROM pg_index i JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY (i.indkey)
     WHERE i.indrelid = c.oid AND i.indisprimary), '[]'::jsonb),
   coalesce((SELECT jsonb_agg(jsonb_build_object(
-      'column', a.attname, 'def', pg_get_constraintdef(k.oid),
+      'column', a.attname, 'quoted', quote_ident(a.attname), 'def', pg_get_constraintdef(k.oid),
       'type', obj_description(k.oid, 'pg_constraint')))
     FROM pg_constraint k JOIN pg_attribute a ON a.attrelid = k.conrelid AND a.attnum = k.conkey[1]
-    WHERE k.conrelid = c.oid AND k.contype = 'c' AND k.conname LIKE 'hs\_lock\_%'), '[]'::jsonb)
+    WHERE k.conrelid = c.oid AND k.contype = 'c' AND k.conname LIKE 'hs\_lock\_%'), '[]'::jsonb),
+  c.relrowsecurity
 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
 WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p') AND NOT c.relispartition
   AND ($1::text IS NULL OR c.relname = $1)
 ORDER BY c.relname
 "#;
 
-/// A constraint definition that admits Waiting cells is the `locking` check (§4.4).
-fn constraint_state(def: &str) -> LockState {
-    if def.contains("hs0") {
-        LockState::Locking
-    } else {
-        LockState::Locked
+/// The state of an `hs_lock_` constraint whose definition, as Postgres prints it, is exactly one
+/// of the two the server makes (§4.4), or `None` for anything else. `quoted` is the column name
+/// as Postgres quotes it. Postgres doubles backslashes in the printed regex when
+/// `standard_conforming_strings` is off, so both spellings are accepted.
+pub fn constraint_state(quoted: &str, def: &str) -> Option<LockState> {
+    for (state, regex) in [
+        (LockState::Locked, CHECK_LOCKED),
+        (LockState::Locking, CHECK_LOCKING),
+    ] {
+        for literal in [regex.to_string(), regex.replace('\\', "\\\\")] {
+            if def == format!("CHECK ((({quoted} IS NULL) OR ({quoted} ~ '{literal}'::text)))") {
+                return Some(state);
+            }
+        }
     }
+    None
 }
 
 async fn load<C: GenericClient>(client: &C, name: Option<&str>) -> Result<Vec<Table>, ApiError> {
@@ -210,12 +231,16 @@ async fn load<C: GenericClient>(client: &C, name: Option<&str>) -> Result<Vec<Ta
         let Json(pk): Json<Vec<String>> = row.get(3);
         let Json(locks): Json<Vec<RawLock>> = row.get(4);
         let access: String = row.get(1);
+        let registered = !access.is_empty();
+        let access = if registered { access } else { "private".into() };
         let columns = raw
             .into_iter()
             .map(|c| {
                 let lock = locks.iter().find(|l| l.column == c.name);
+                let state = lock.map(|l| constraint_state(&l.quoted, &l.def));
                 Column {
-                    constraint: lock.map(|l| constraint_state(&l.def)),
+                    constraint: state.map(|s| s.unwrap_or(LockState::Locked)),
+                    constraint_malformed: state.is_some_and(|s| s.is_none()),
                     constraint_type: lock.and_then(|l| l.logical_type.clone()),
                     lock: None,
                     logical_type: None,
@@ -237,6 +262,8 @@ async fn load<C: GenericClient>(client: &C, name: Option<&str>) -> Result<Vec<Ta
             })?,
             columns,
             pk,
+            rls: row.get(5),
+            registered,
         });
     }
     Ok(out)
@@ -272,10 +299,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn constraint_definitions_must_match_exactly() {
+        let locked = format!("CHECK (((body IS NULL) OR (body ~ '{CHECK_LOCKED}'::text)))");
+        let locking = format!("CHECK (((body IS NULL) OR (body ~ '{CHECK_LOCKING}'::text)))");
+        assert_eq!(constraint_state("body", &locked), Some(LockState::Locked));
+        assert_eq!(constraint_state("body", &locking), Some(LockState::Locking));
+        let doubled = locked.replace('\\', "\\\\");
+        assert_eq!(constraint_state("body", &doubled), Some(LockState::Locked));
+        assert_eq!(constraint_state("other", &locked), None);
+        for bad in [
+            "CHECK (true)".to_string(),
+            "CHECK (((body IS NULL) OR (body ~ '^hs0\\.'::text)))".to_string(),
+            locked.replace("IS NULL", "IS NOT NULL"),
+            format!("{locked} NOT VALID"),
+        ] {
+            assert_eq!(constraint_state("body", &bad), None, "{bad}");
+        }
+    }
+
+    #[test]
     fn quoting_doubles_quotes() {
         assert_eq!(quote_ident("notes"), "\"notes\"");
         assert_eq!(quote_ident("a\"b"), "\"a\"\"b\"");
-        assert_eq!(quote_literal("it's"), "'it''s'");
     }
 
     #[test]

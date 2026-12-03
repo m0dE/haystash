@@ -2,10 +2,12 @@
 //! the tests now and by the admin API.
 
 use crate::access::Access;
-use crate::catalog::{self, quote_ident, quote_literal, LockState, LOGICAL_TYPES};
+use crate::catalog::{self, quote_ident, LockState, LOGICAL_TYPES};
 use crate::error::ApiError;
 use crate::manifest::advance_manifest;
+use crate::pg;
 use crate::AppState;
+use axum::http::StatusCode;
 use haystash_core::locked::{ManifestColumn, CHECK_LOCKED, CHECK_LOCKING};
 use tokio_postgres::Transaction;
 
@@ -154,8 +156,9 @@ pub async fn create_table(
         defs.push(format!("PRIMARY KEY ({})", pk.join(", ")));
     }
 
-    let mut conn = st.pool.get().await?;
+    let mut conn = pg::conn(&st.pool).await?;
     let tx = conn.transaction().await?;
+    tx.batch_execute(pg::LOCK_TIMEOUT).await?;
     if catalog::table(&*tx, name, None).await?.is_some() {
         return Err(ApiError::conflict(
             "table_exists",
@@ -191,7 +194,16 @@ pub async fn create_table(
             since: 0,
         })
         .collect();
-    advance_manifest(st, &locked).await?;
+    // The table is committed; if the gate cannot advance now, the constraint keeps the column
+    // locked meanwhile, and a retry or the next reconcile lists it (§5).
+    advance_manifest(st, &locked).await.map_err(|e| {
+        tracing::warn!("table {name:?} created, manifest not yet advanced: {}", e.message);
+        ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "manifest_pending",
+            "the table was created and its locked columns are enforced, but the manifest is not updated yet; retry shortly",
+        )
+    })?;
     Ok(())
 }
 
@@ -203,14 +215,26 @@ fn owner_required() -> ApiError {
 }
 
 /// Set a table's access mode (§4.3): its policies and grants are dropped and recreated in one
-/// transaction.
+/// transaction holding `ACCESS EXCLUSIVE` on the table, so it cannot interleave with a lock.
+/// Waits at most 5 s for the table (`409 busy`).
 pub async fn set_access(st: &AppState, table: &str, access: Access) -> Result<(), ApiError> {
-    let manifest = st.manifest_body();
-    let mut conn = st.pool.get().await?;
+    let mut conn = pg::conn(&st.pool).await?;
     let tx = conn.transaction().await?;
+    tx.batch_execute(pg::LOCK_TIMEOUT).await?;
+    let missing = || ApiError::not_found(format!("no table named {table:?}"));
+    let t = catalog::table(&*tx, table, None)
+        .await?
+        .ok_or_else(missing)?;
+    tx.batch_execute(&format!(
+        "LOCK TABLE {} IN ACCESS EXCLUSIVE MODE",
+        t.sql_name()
+    ))
+    .await?;
+    // Read again under the lock, with the manifest as it is now.
+    let manifest = st.manifest_body();
     let t = catalog::table(&*tx, table, manifest.as_ref())
         .await?
-        .ok_or_else(|| ApiError::not_found(format!("no table named {table:?}")))?;
+        .ok_or_else(missing)?;
     if access == Access::PublicRead && t.locked_columns().next().is_some() {
         return Err(ApiError::bad(
             "access_public_read",
@@ -241,27 +265,42 @@ pub async fn set_access(st: &AppState, table: &str, access: Access) -> Result<()
     Ok(())
 }
 
+/// Dollar-quoting tag for the server's own constants in SQL, so their meaning never depends
+/// on `standard_conforming_strings`.
+const TAG: &str = "$hs_q$";
+
+/// `$hs_q$text$hs_q$`. Only for constants the server itself defines.
+fn dollar(text: &str) -> String {
+    assert!(!text.contains(TAG), "a constant contains the quoting tag");
+    format!("{TAG}{text}{TAG}")
+}
+
 /// `<column> IS NULL OR <column> ~ CHECK_LOCKED` for every locked column, `AND`ed.
 fn locked_checks(columns: &[String]) -> String {
     columns
         .iter()
         .map(|c| {
             let c = quote_ident(c);
-            format!(
-                " AND ({c} IS NULL OR {c} ~ {})",
-                quote_literal(CHECK_LOCKED)
-            )
+            format!(" AND ({c} IS NULL OR {c} ~ {})", dollar(CHECK_LOCKED))
         })
         .collect()
 }
 
 /// Drop the server's policies (`hs_*`) and grants on `table` and recreate them from its access
 /// mode and its `hs_lock_` constraints (§4.3, §4.4). Row-level security is always enabled.
-/// Call it inside the transaction that changed the table.
+/// For `hs_user` the owner rule is installed twice: as the permissive policy that grants
+/// access and as a restrictive one, so a permissive policy added by hand cannot widen access
+/// to other users' rows. Call it inside the transaction that changed the table; the table must
+/// be one the server manages (registered in `haystash.tables`, or with a lock constraint).
 pub async fn rebuild_policies(tx: &Transaction<'_>, table: &str) -> Result<(), ApiError> {
     let t = catalog::table(tx, table, None)
         .await?
         .ok_or_else(|| ApiError::not_found(format!("no table named {table:?}")))?;
+    if !t.managed() {
+        return Err(ApiError::internal(format!(
+            "rebuild_policies called on table {table:?}, which the server does not manage"
+        )));
+    }
     let name = t.sql_name();
     let policies = tx
         .query(
@@ -295,7 +334,8 @@ pub async fn rebuild_policies(tx: &Transaction<'_>, table: &str) -> Result<(), A
             }
             sql.push_str(&format!(
                 "GRANT SELECT, INSERT, UPDATE, DELETE ON {name} TO hs_user;\n\
-                 CREATE POLICY hs_owner ON {name} FOR ALL TO hs_user USING ({mine}) WITH CHECK ({check});\n"
+                 CREATE POLICY hs_owner ON {name} FOR ALL TO hs_user USING ({mine}) WITH CHECK ({check});\n\
+                 CREATE POLICY hs_owner_only ON {name} AS RESTRICTIVE FOR ALL TO hs_user USING ({mine}) WITH CHECK ({check});\n"
             ));
         }
         Access::PublicRead => {
@@ -308,7 +348,10 @@ pub async fn rebuild_policies(tx: &Transaction<'_>, table: &str) -> Result<(), A
                  CREATE POLICY hs_read ON {name} FOR SELECT TO hs_user, hs_anon USING (true);\n\
                  CREATE POLICY hs_insert ON {name} FOR INSERT TO hs_user WITH CHECK ({check});\n\
                  CREATE POLICY hs_update ON {name} FOR UPDATE TO hs_user USING ({mine}) WITH CHECK ({check});\n\
-                 CREATE POLICY hs_delete ON {name} FOR DELETE TO hs_user USING ({mine});\n"
+                 CREATE POLICY hs_delete ON {name} FOR DELETE TO hs_user USING ({mine});\n\
+                 CREATE POLICY hs_insert_only ON {name} AS RESTRICTIVE FOR INSERT TO hs_user WITH CHECK ({check});\n\
+                 CREATE POLICY hs_update_only ON {name} AS RESTRICTIVE FOR UPDATE TO hs_user USING ({mine}) WITH CHECK ({check});\n\
+                 CREATE POLICY hs_delete_only ON {name} AS RESTRICTIVE FOR DELETE TO hs_user USING ({mine});\n"
             ));
         }
     }
@@ -364,28 +407,34 @@ pub async fn put_lock_constraint(
         "ALTER TABLE {t} DROP CONSTRAINT IF EXISTS {k};\n\
          ALTER TABLE {t} ADD CONSTRAINT {k} CHECK ({c} IS NULL OR {c} ~ {});\n\
          COMMENT ON CONSTRAINT {k} ON {t} IS {};",
-        quote_literal(regex),
-        quote_literal(logical_type)
+        dollar(regex),
+        dollar(logical_type)
     ))
     .await?;
     Ok(())
 }
 
-/// Make sure every table in `public` has row-level security and the server's policies (§4.3),
-/// whoever created it.
+/// At startup, make sure every table the server manages has row-level security and the
+/// server's policies (§4.3). No other table is touched. A table locked by someone else for more
+/// than 5 s stops startup with its name rather than hanging.
 pub(crate) async fn rebuild_all(st: &AppState) -> anyhow::Result<()> {
     let mut conn = st.pool.get().await?;
     let names: Vec<String> = catalog::tables(&**conn, None)
         .await?
         .into_iter()
+        .filter(|t| t.managed())
         .map(|t| t.name)
         .collect();
     for name in names {
         let tx = conn.transaction().await?;
+        tx.batch_execute(pg::LOCK_TIMEOUT).await?;
         match rebuild_policies(&tx, &name).await {
             Ok(()) => tx.commit().await?,
-            // Left as it was (the transaction rolls back); the table stays unreachable through
-            // `/v1` for users only if its mode says so.
+            Err(e) if e.code == "busy" => anyhow::bail!(
+                "table {name:?} stayed locked by another session for 5 s; the server could not \
+                 check its row-level security policies. Retry when it is free"
+            ),
+            // Left as it was (the transaction rolls back).
             Err(e) => tracing::error!("table {name:?}: cannot rebuild its policies: {}", e.message),
         }
     }

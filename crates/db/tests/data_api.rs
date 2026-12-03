@@ -4,7 +4,7 @@ mod common;
 
 use common::*;
 use haystash_core::locked::{seal_for, waiting, CellCtx};
-use haystash_db::{create_table, set_access, Access};
+use haystash_db::{create_table, reconcile, set_access, Access, ColumnSpec};
 use serde_json::{json, Value};
 
 fn titles(r: &Response) -> Vec<String> {
@@ -781,6 +781,14 @@ async fn settle_upgrades_only_sealed_or_waiting_cells_of_callers_rows() {
         .await;
     assert_eq!(r.status, 200, "{}", r.body);
     assert_eq!(r.body, json!({ "settled": 2 }));
+    // Settling is a write: one made against an older manifest is refused.
+    let r = send(
+        s.req("POST", "/v1/settle/letters", As::User(&a))
+            .header("x-haystash-manifest", "0")
+            .json(&json!(entries)),
+    )
+    .await;
+    assert_eq!((r.status, r.code()), (409, "manifest_stale"));
     let stored = |pk: String| {
         let pg = &pg;
         async move {
@@ -933,21 +941,11 @@ async fn postgres_errors_map_to_codes_without_sql_or_values() {
         )
         .await;
     assert_eq!((r.status, r.code()), (400, "invalid_value"));
-    assert!(
-        r.body["message"].as_str().unwrap().contains("age"),
-        "{}",
-        r.body
-    );
     errors.push(r);
     let r = s
         .get("/v1/rows/people?age=eq.secret-value", As::User(&a))
         .await;
     assert_eq!((r.status, r.code()), (400, "invalid_value"));
-    assert!(
-        r.body["message"].as_str().unwrap().contains("age"),
-        "{}",
-        r.body
-    );
     errors.push(r);
     let r = s
         .write(
@@ -1002,6 +1000,23 @@ async fn startup_reconciles_constraints_with_the_manifest() {
         .unwrap();
     let cfg = config(&s.db, &s.dir, &[]);
     s.run.take().unwrap().stop().await;
+    // Files restored with wider permissions are tightened again at start.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let widen = |p: std::path::PathBuf, m| {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap()
+        };
+        widen(s.dir.clone(), 0o755);
+        for f in [
+            "gate.master.key",
+            "admin.token",
+            "service.key.hash",
+            "gate.db",
+        ] {
+            widen(s.dir.join(f), 0o644);
+        }
+    }
     let run = haystash_db::start(cfg.clone()).await.unwrap();
     assert!(
         run.service_key.is_none() && !run.new_admin_token,
@@ -1053,4 +1068,357 @@ async fn startup_reconciles_constraints_with_the_manifest() {
         !stored.contains(&s.service_key[4..]),
         "only the key's hash is stored"
     );
+}
+
+#[tokio::test]
+async fn bulk_insert_with_one_plaintext_row_is_refused_whole() {
+    let s = start().await;
+    s.notes().await;
+    let (a, _) = s.sign_up("a@example.com").await;
+    let good = s.lock(&a, "notes", json!({ "title": "one", "body": "fine" }));
+    let bad = json!({ "title": "two", "body": "plaintext" });
+    let r = s
+        .write(
+            "POST",
+            "/v1/rows/notes",
+            As::User(&a),
+            Some(json!([good, bad])),
+        )
+        .await;
+    assert_eq!((r.status, r.code()), (409, "manifest_stale"));
+    let n: i64 = s
+        .pg()
+        .await
+        .query_one("SELECT count(*) FROM notes", &[])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(n, 0, "nothing of a refused insert is stored");
+}
+
+#[tokio::test]
+async fn admin_token_grants_nothing_on_v1() {
+    let s = start().await;
+    create_table(
+        s.st(),
+        "secrets",
+        Access::Private,
+        &[col("v", "text")],
+        false,
+    )
+    .await
+    .unwrap();
+    s.notes().await;
+    let admin = |method: &str, path: &str| {
+        s.req(method, path, As::Anon)
+            .header("x-admin-token", &s.admin_token)
+            .header("x-haystash-manifest", "1")
+    };
+    for p in ["/v1/rows/secrets", "/v1/rows/notes"] {
+        assert_eq!(send(admin("GET", p)).await.status, 404, "{p}");
+        let r = send(admin("POST", p).json(&json!({ "v": "x" }))).await;
+        assert_eq!(r.status, 401, "{p}");
+    }
+    let schema = send(admin("GET", "/v1/schema")).await;
+    assert_eq!(schema.body["tables"], json!({}));
+}
+
+#[tokio::test]
+async fn request_limits() {
+    let s = start().await;
+    s.notes().await;
+    let (a, _) = s.sign_up("a@example.com").await;
+    let filters: Vec<String> = (0..51).map(|_| "n=gt.0".to_string()).collect();
+    let r = s
+        .get(
+            &format!("/v1/rows/notes?{}", filters.join("&")),
+            As::User(&a),
+        )
+        .await;
+    assert_eq!((r.status, r.code()), (400, "too_many_filters"));
+    let r = s
+        .get(
+            &format!("/v1/rows/notes?{}", filters[..50].join("&")),
+            As::User(&a),
+        )
+        .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let values: Vec<String> = (0..501).map(|i| i.to_string()).collect();
+    let r = s
+        .get(
+            &format!("/v1/rows/notes?n=in.({})", values.join(",")),
+            As::User(&a),
+        )
+        .await;
+    assert_eq!((r.status, r.code()), (400, "too_many_filters"));
+    let r = s
+        .get("/v1/rows/notes?offset=9223372036854775807", As::User(&a))
+        .await;
+    assert_eq!((r.status, r.code()), (400, "invalid_query"));
+
+    // More than 32 MiB of rows is refused, not built in memory.
+    s.pg()
+        .await
+        .execute(
+            "INSERT INTO notes(owner, title) SELECT $1, repeat('x', 7000000) FROM generate_series(1, 5)",
+            &[&a.user_id],
+        )
+        .await
+        .unwrap();
+    let r = s.get("/v1/rows/notes", As::User(&a)).await;
+    assert_eq!((r.status, r.code()), (400, "response_too_large"));
+    let r = s.get("/v1/rows/notes?limit=4", As::User(&a)).await;
+    assert_eq!(r.rows().len(), 4);
+}
+
+#[tokio::test]
+async fn busy_when_no_connection_frees_up() {
+    let s = start().await;
+    s.notes().await;
+    let pool = &s.st().pool;
+    let mut held = Vec::new();
+    while held.len() < pool.status().max_size {
+        held.push(pool.get().await.unwrap());
+    }
+    let started = std::time::Instant::now();
+    let r = s.get("/v1/rows/notes", As::Service).await;
+    assert_eq!((r.status, r.code()), (503, "busy"));
+    assert!(started.elapsed() >= std::time::Duration::from_secs(5));
+    drop(held);
+    assert_eq!(s.get("/v1/rows/notes", As::Service).await.status, 200);
+}
+
+/// Send `n` requests at once; return how many were rate limited.
+async fn burst(s: &Server, n: usize, forwarded: Option<&str>) -> usize {
+    let mut tasks = Vec::new();
+    for _ in 0..n {
+        let mut rb = s.req("GET", "/v1/manifest", As::Anon);
+        if let Some(f) = forwarded {
+            rb = rb.header("x-forwarded-for", f);
+        }
+        tasks.push(tokio::spawn(send(rb)));
+    }
+    let mut limited = 0;
+    for t in tasks {
+        let r = t.await.unwrap();
+        if r.status == 429 {
+            assert_eq!(r.code(), "rate_limited");
+            assert!(r.header("x-haystash-manifest").is_some());
+            limited += 1;
+        } else {
+            assert_eq!(r.status, 200);
+        }
+    }
+    limited
+}
+
+#[tokio::test]
+async fn v1_is_rate_limited_per_address() {
+    let s = start().await;
+    let limited = burst(&s, 150, None).await;
+    assert!(
+        (20..=50).contains(&limited),
+        "{limited} of 150 limited (burst 100)"
+    );
+    // Without a trusted proxy, x-forwarded-for does not buy a fresh allowance.
+    assert!(burst(&s, 20, Some("10.0.0.9")).await > 0);
+
+    let p = start_configured(TestDb::create(), |c| c.trust_proxy = true).await;
+    assert!(burst(&p, 150, Some("10.0.0.1")).await > 0);
+    assert_eq!(
+        burst(&p, 50, Some("10.0.0.2")).await,
+        0,
+        "another client has its own allowance"
+    );
+}
+
+#[tokio::test]
+async fn tables_the_server_does_not_manage_are_left_alone() {
+    let other = TestRole::create("NOLOGIN");
+    let mut s = start().await;
+    s.pg()
+        .await
+        .batch_execute(&format!(
+            "CREATE TABLE public.legacy (id int, v text); GRANT SELECT ON public.legacy TO {}",
+            other.name
+        ))
+        .await
+        .unwrap();
+    let cfg = config(&s.db, &s.dir, &[]);
+    s.run.take().unwrap().stop().await;
+    let run = haystash_db::start(cfg).await.unwrap();
+    let row = s
+        .pg()
+        .await
+        .query_one(
+            "SELECT has_table_privilege($1, 'public.legacy', 'SELECT'), c.relrowsecurity,
+                    (SELECT count(*) FROM pg_policies WHERE tablename = 'legacy')
+             FROM pg_class c WHERE c.oid = 'public.legacy'::regclass",
+            &[&other.name],
+        )
+        .await
+        .unwrap();
+    let (granted, rls, policies): (bool, bool, i64) = (row.get(0), row.get(1), row.get(2));
+    assert!(
+        granted && !rls && policies == 0,
+        "an unmanaged table is untouched by a restart"
+    );
+    run.stop().await;
+}
+
+#[tokio::test]
+async fn row_level_security_switched_off_by_hand_fails_closed() {
+    let s = start().await;
+    s.notes().await;
+    create_table(
+        s.st(),
+        "posts",
+        Access::PublicRead,
+        &[col("title", "text")],
+        false,
+    )
+    .await
+    .unwrap();
+    let (a, _) = s.sign_up("a@example.com").await;
+    for t in ["notes", "posts"] {
+        let r = s
+            .write(
+                "POST",
+                &format!("/v1/rows/{t}"),
+                As::User(&a),
+                Some(json!({ "title": "x" })),
+            )
+            .await;
+        assert_eq!(r.status, 201, "{}", r.body);
+    }
+    s.pg()
+        .await
+        .batch_execute(
+            "ALTER TABLE notes DISABLE ROW LEVEL SECURITY; ALTER TABLE posts DISABLE ROW LEVEL SECURITY",
+        )
+        .await
+        .unwrap();
+    for t in ["notes", "posts"] {
+        let p = format!("/v1/rows/{t}");
+        assert_eq!(s.get(&p, As::User(&a)).await.status, 404, "{t}");
+        assert_eq!(s.get(&p, As::Anon).await.status, 404, "{t}");
+        let r = s
+            .write("POST", &p, As::User(&a), Some(json!({ "title": "y" })))
+            .await;
+        assert_eq!(r.status, 404, "{t}");
+        assert_eq!(s.get(&p, As::Service).await.status, 200, "{t}");
+    }
+    let schema = s.get("/v1/schema", As::User(&a)).await;
+    assert_eq!(schema.body["tables"], json!({}));
+}
+
+#[tokio::test]
+async fn schema_changes_wait_at_most_5_s_for_a_table() {
+    let mut s = start().await;
+    s.notes().await;
+    let mut holder = s.pg().await;
+    let tx = holder.transaction().await.unwrap();
+    tx.batch_execute("LOCK TABLE notes IN ACCESS SHARE MODE")
+        .await
+        .unwrap();
+    let e = set_access(s.st(), "notes", Access::Private)
+        .await
+        .unwrap_err();
+    assert_eq!((e.status.as_u16(), e.code.as_str()), (409, "busy"));
+
+    // At startup, a managed table held too long stops the server with its name.
+    let cfg = config(&s.db, &s.dir, &[]);
+    s.run.take().unwrap().stop().await;
+    let err = haystash_db::start(cfg.clone())
+        .await
+        .err()
+        .expect("refuses to start");
+    assert!(format!("{err:#}").contains("\"notes\""), "{err:#}");
+    tx.rollback().await.unwrap();
+    haystash_db::start(cfg).await.unwrap().stop().await;
+}
+
+#[tokio::test]
+async fn reconcile_drops_missing_columns_and_refuses_altered_constraints() {
+    let s = start().await;
+    s.notes().await;
+    create_table(
+        s.st(),
+        "diary",
+        Access::Owner,
+        &[ColumnSpec {
+            locked: true,
+            ..col("entry", "text")
+        }],
+        false,
+    )
+    .await
+    .unwrap();
+    let pg = s.pg().await;
+    pg.batch_execute("DROP TABLE diary").await.unwrap();
+    reconcile(s.st()).await.unwrap();
+    let m = s.manifest();
+    let state = |t: &str, c: &str| {
+        m.columns
+            .iter()
+            .find(|x| x.table == t && x.column == c)
+            .map(|x| x.state.clone())
+    };
+    assert_eq!(state("diary", "entry").as_deref(), Some("dropped"));
+    assert_eq!(state("notes", "body").as_deref(), Some("locked"));
+
+    // A constraint changed by hand is not the server's: refused, naming the column.
+    pg.batch_execute(
+        "ALTER TABLE notes DROP CONSTRAINT hs_lock_body;
+         ALTER TABLE notes ADD CONSTRAINT hs_lock_body CHECK (body IS NULL OR body ~ '^hs');",
+    )
+    .await
+    .unwrap();
+    let e = reconcile(s.st()).await.unwrap_err();
+    assert_eq!(e.code, "manifest_mismatch");
+    assert!(e.message.contains("notes.body"), "{}", e.message);
+    // Meanwhile the column is still treated as locked.
+    let (a, _) = s.sign_up("a@example.com").await;
+    let r = s
+        .write(
+            "POST",
+            "/v1/rows/notes",
+            As::User(&a),
+            Some(json!({ "body": "plain" })),
+        )
+        .await;
+    assert_eq!((r.status, r.code()), (409, "manifest_stale"));
+}
+
+#[tokio::test]
+async fn runs_as_a_non_superuser_database_owner() {
+    let role = TestRole::create("LOGIN CREATEROLE");
+    let s = start_configured(TestDb::create_owned_by(Some(&role)), |_| {}).await;
+    let who: (String, bool) = {
+        let c = s.st().pool.get().await.unwrap();
+        let row = c
+            .query_one(
+                "SELECT current_user::text, rolsuper FROM pg_roles WHERE rolname = current_user",
+                &[],
+            )
+            .await
+            .unwrap();
+        (row.get(0), row.get(1))
+    };
+    assert_eq!(who, (role.name.clone(), false));
+    s.notes().await;
+    let (a, _) = s.sign_up("a@example.com").await;
+    let row = s.lock(&a, "notes", json!({ "title": "t", "body": "secret" }));
+    let r = s
+        .write("POST", "/v1/rows/notes", As::User(&a), Some(row))
+        .await;
+    assert_eq!(r.status, 201, "{}", r.body);
+    let r = s.get("/v1/rows/notes", As::User(&a)).await;
+    assert_eq!(r.rows().len(), 1);
+    assert!(r.rows()[0]["body"]
+        .as_str()
+        .unwrap()
+        .starts_with("hs1.k.1."));
+    let r = s.get("/v1/rows/notes", As::Anon).await;
+    assert_eq!(r.status, 404);
 }

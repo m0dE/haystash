@@ -3,7 +3,7 @@
 use anyhow::{bail, Context};
 use std::path::{Path, PathBuf};
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Config {
     /// Postgres connection string. Its role owns the database and can create roles.
     pub database_url: String,
@@ -17,16 +17,54 @@ pub struct Config {
     pub origins: Vec<String>,
     /// Where `apps/` and `packages/` are found for static files.
     pub web_dir: PathBuf,
+    /// Behind a reverse proxy that sets `x-forwarded-for`: per-address limits use that header
+    /// (`HAYSTASH_TRUST_PROXY=1`). Off by default.
+    pub trust_proxy: bool,
+}
+
+/// Never prints the database password.
+impl std::fmt::Debug for Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Config")
+            .field("database_url", &redact_url(&self.database_url))
+            .field("data_dir", &self.data_dir)
+            .field("bind", &self.bind)
+            .field("port", &self.port)
+            .field("origins", &self.origins)
+            .field("web_dir", &self.web_dir)
+            .field("trust_proxy", &self.trust_proxy)
+            .finish()
+    }
+}
+
+/// A connection string with any password replaced by `***`, in URL form
+/// (`postgres://user:pw@host`) and key-value form (`password=pw`, also as a URL query).
+pub fn redact_url(url: &str) -> String {
+    let mut out = url.to_string();
+    if let Some(scheme_end) = out.find("://") {
+        let rest = &out[scheme_end + 3..];
+        let authority_end = rest.find(['/', '?']).unwrap_or(rest.len());
+        if let Some(at) = rest[..authority_end].rfind('@') {
+            if let Some(colon) = rest[..at].find(':') {
+                let (start, end) = (scheme_end + 3 + colon + 1, scheme_end + 3 + at);
+                out.replace_range(start..end, "***");
+            }
+        }
+    }
+    let kv = regex::Regex::new(r"(?i)(password\s*=\s*)('(?:[^'\\]|\\.)*'|[^\s&]*)")
+        .expect("valid regex");
+    kv.replace_all(&out, "${1}***").into_owned()
 }
 
 /// Flags and environment variables, flag first: `--database-url`/`DATABASE_URL` and so on.
-const SETTINGS: [(&str, &str); 6] = [
+const SETTINGS: [(&str, &str); 7] = [
     ("--database-url", "DATABASE_URL"),
     ("--data-dir", "HAYSTASH_DATA_DIR"),
     ("--port", "PORT"),
     ("--bind", "HAYSTASH_BIND"),
     ("--origins", "HAYSTASH_ORIGINS"),
     ("--web-dir", "HAYSTASH_WEB_DIR"),
+    ("--trust-proxy", "HAYSTASH_TRUST_PROXY"),
 ];
 
 impl Config {
@@ -39,6 +77,7 @@ impl Config {
             port: 7400,
             origins: Vec::new(),
             web_dir: default_web_dir(),
+            trust_proxy: false,
         }
     }
 
@@ -99,6 +138,13 @@ impl Config {
         }
         if let Some(w) = get("--web-dir", "HAYSTASH_WEB_DIR") {
             cfg.web_dir = w.into();
+        }
+        if let Some(t) = get("--trust-proxy", "HAYSTASH_TRUST_PROXY") {
+            cfg.trust_proxy = match t.to_ascii_lowercase().as_str() {
+                "1" | "true" | "yes" | "on" => true,
+                "0" | "false" | "no" | "off" => false,
+                _ => bail!("HAYSTASH_TRUST_PROXY {t:?} must be 1 or 0"),
+            };
         }
         Ok(cfg)
     }
@@ -177,7 +223,11 @@ pub fn load_or_create(
     make: impl FnOnce() -> String,
 ) -> anyhow::Result<(String, bool)> {
     match std::fs::read_to_string(path) {
-        Ok(s) if !s.trim().is_empty() => Ok((s.trim().to_string(), false)),
+        Ok(s) if !s.trim().is_empty() => {
+            // A file restored or copied with wider permissions is tightened again.
+            restrict_file(path)?;
+            Ok((s.trim().to_string(), false))
+        }
         Ok(_) => bail!("{} is empty; restore it or remove it", path.display()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let s = make();
@@ -246,6 +296,63 @@ mod tests {
         assert!(Config::from_args_and_env(args(&["--port", "many"]), &e).is_err());
         assert!(Config::from_args_and_env(args(&["--colour", "red"]), &e).is_err());
         assert!(Config::from_args_and_env(args(&["--port"]), &e).is_err());
+    }
+
+    #[test]
+    fn the_database_password_is_never_printed() {
+        for (url, shown) in [
+            (
+                "postgres://u:s3cret@h:5432/db",
+                "postgres://u:***@h:5432/db",
+            ),
+            (
+                "postgres://u:s3cret@h/db?sslmode=require",
+                "postgres://u:***@h/db?sslmode=require",
+            ),
+            (
+                "postgres://u@h/db?password=s3cret&x=1",
+                "postgres://u@h/db?password=***&x=1",
+            ),
+            (
+                "host=h user=u password=s3cret dbname=d",
+                "host=h user=u password=*** dbname=d",
+            ),
+            (
+                "host=h password='s3 cret' dbname=d",
+                "host=h password=*** dbname=d",
+            ),
+            ("postgres://u@h/db", "postgres://u@h/db"),
+        ] {
+            assert_eq!(redact_url(url), shown);
+        }
+        let c = Config::new("postgres://u:s3cret@h/db");
+        let debug = format!("{c:?}");
+        assert!(
+            !debug.contains("s3cret") && debug.contains("u:***@h"),
+            "{debug}"
+        );
+    }
+
+    #[test]
+    fn trust_proxy_is_off_unless_set() {
+        let e = |v: &'static str| {
+            env(&[
+                ("DATABASE_URL", "postgres://x/y"),
+                ("HAYSTASH_TRUST_PROXY", v),
+            ])
+        };
+        assert!(!Config::new("x").trust_proxy);
+        assert!(
+            Config::from_args_and_env(args(&[]), e("1"))
+                .unwrap()
+                .trust_proxy
+        );
+        assert!(
+            !Config::from_args_and_env(args(&[]), e("0"))
+                .unwrap()
+                .trust_proxy
+        );
+        assert!(Config::from_args_and_env(args(&[]), e("maybe")).is_err());
     }
 
     #[test]

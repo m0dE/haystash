@@ -56,9 +56,12 @@ impl ServiceKey {
 
     pub fn load(path: &Path) -> anyhow::Result<Option<ServiceKey>> {
         match std::fs::read_to_string(path) {
-            Ok(text) => Ok(Some(serde_json::from_str(&text).map_err(|e| {
-                anyhow::anyhow!("{} is not a service key record: {e}", path.display())
-            })?)),
+            Ok(text) => {
+                crate::config::restrict_file(path)?;
+                Ok(Some(serde_json::from_str(&text).map_err(|e| {
+                    anyhow::anyhow!("{} is not a service key record: {e}", path.display())
+                })?))
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e.into()),
         }

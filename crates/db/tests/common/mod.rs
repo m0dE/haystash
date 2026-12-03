@@ -39,7 +39,12 @@ fn url_for(db: &str) -> String {
     format!("{base}/{db}")
 }
 
-fn psql(sql: &str) {
+/// The same database URL connecting as `user`.
+pub fn url_as(url: &str, user: &str) -> String {
+    url.replacen("://haystash@", &format!("://{user}@"), 1)
+}
+
+pub fn psql(sql: &str) {
     let out = Command::new("psql")
         .arg(url_for("haystash"))
         .args(["-v", "ON_ERROR_STOP=1", "-qAtc", sql])
@@ -60,12 +65,45 @@ pub struct TestDb {
 
 impl TestDb {
     pub fn create() -> TestDb {
+        Self::create_owned_by(None)
+    }
+
+    /// A database owned by `owner` (a role on the cluster), connected to as that role.
+    pub fn create_owned_by(owner: Option<&TestRole>) -> TestDb {
         let name = format!("hs_test_{}", base32(&crypto::random::<10>()).to_lowercase());
-        psql(&format!("CREATE DATABASE {name}"));
+        match owner {
+            None => psql(&format!("CREATE DATABASE {name}")),
+            Some(r) => psql(&format!("CREATE DATABASE {name} OWNER {}", r.name)),
+        }
+        let url = url_for(&name);
         TestDb {
-            url: url_for(&name),
+            url: owner.map_or(url.clone(), |r| url_as(&url, &r.name)),
             name,
         }
+    }
+}
+
+/// A role on the dev cluster, `hs_test_role_<random>`, dropped when this is dropped. Declare it
+/// before anything that uses it, so it is dropped after them.
+pub struct TestRole {
+    pub name: String,
+}
+
+impl TestRole {
+    /// `attributes`: e.g. `"LOGIN CREATEROLE"` or `"NOLOGIN"`.
+    pub fn create(attributes: &str) -> TestRole {
+        let name = format!(
+            "hs_test_role_{}",
+            base32(&crypto::random::<8>()).to_lowercase()
+        );
+        psql(&format!("CREATE ROLE {name} {attributes}"));
+        TestRole { name }
+    }
+}
+
+impl Drop for TestRole {
+    fn drop(&mut self) {
+        psql(&format!("DROP ROLE IF EXISTS {}", self.name));
     }
 }
 
@@ -139,11 +177,18 @@ pub async fn start() -> Server {
 }
 
 pub async fn start_with(origins: &[&str]) -> Server {
-    let db = TestDb::create();
+    start_configured(TestDb::create(), |c| {
+        c.origins = origins.iter().map(|s| s.to_string()).collect()
+    })
+    .await
+}
+
+/// A server on `db`, with the test configuration adjusted by `adjust`.
+pub async fn start_configured(db: TestDb, adjust: impl FnOnce(&mut Config)) -> Server {
     let dir = temp_dir();
-    let run = haystash_db::start(config(&db, &dir, origins))
-        .await
-        .expect("server starts");
+    let mut cfg = config(&db, &dir, &[]);
+    adjust(&mut cfg);
+    let run = haystash_db::start(cfg).await.expect("server starts");
     run.state.gate.set_failure_floor_ms(0);
     let service_key = run
         .service_key

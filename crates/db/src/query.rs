@@ -8,6 +8,11 @@ use tokio_postgres::types::ToSql;
 
 pub const DEFAULT_LIMIT: i64 = 100;
 pub const MAX_LIMIT: i64 = 1000;
+/// Largest `offset`: far from any overflow of `offset + limit` in Postgres's `int8`.
+pub const MAX_OFFSET: i64 = 1_000_000_000_000;
+/// Filters per request and values in one `in` list (§6).
+pub const MAX_FILTERS: usize = 50;
+pub const MAX_IN_VALUES: usize = 500;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Op {
@@ -132,6 +137,15 @@ fn parse_filter(column: &str, spec: &str) -> Result<Filter, ApiError> {
     Ok(filter(op, value))
 }
 
+fn too_many_filters() -> ApiError {
+    ApiError::bad(
+        "too_many_filters",
+        format!(
+            "at most {MAX_FILTERS} filters per request and {MAX_IN_VALUES} values in an in list"
+        ),
+    )
+}
+
 fn parse_int(name: &str, v: &str) -> Result<i64, ApiError> {
     v.parse::<i64>()
         .ok()
@@ -190,8 +204,25 @@ impl RowQuery {
                     }
                 }
                 "limit" => q.limit = parse_int("limit", v)?.min(MAX_LIMIT),
-                "offset" => q.offset = parse_int("offset", v)?,
-                column => q.filters.push(parse_filter(column, v)?),
+                "offset" => {
+                    q.offset = parse_int("offset", v)?;
+                    if q.offset > MAX_OFFSET {
+                        return Err(ApiError::bad(
+                            "invalid_query",
+                            format!("offset must be at most {MAX_OFFSET}"),
+                        ));
+                    }
+                }
+                column => {
+                    if q.filters.len() == MAX_FILTERS {
+                        return Err(too_many_filters());
+                    }
+                    let f = parse_filter(column, v)?;
+                    if matches!(&f.op, Op::In(vs) if vs.len() > MAX_IN_VALUES) {
+                        return Err(too_many_filters());
+                    }
+                    q.filters.push(f);
+                }
             }
         }
         Ok(q)
@@ -322,20 +353,6 @@ pub fn where_clause(t: &Table, filters: &[Filter], alias: &str, sql: &mut Sql) -
     }
 }
 
-/// The values a filter sends to Postgres, as `(column, value)`, to find which one a type error
-/// came from.
-pub fn filter_values(filters: &[Filter]) -> Vec<(String, Value)> {
-    let mut out = Vec::new();
-    for f in filters {
-        match &f.op {
-            Op::In(vs) => out.extend(vs.iter().map(|v| (f.column.clone(), json!(v)))),
-            Op::IsNull | Op::NotNull | Op::Like | Op::Ilike => {}
-            _ => out.push((f.column.clone(), json!(f.value))),
-        }
-    }
-    out
-}
-
 /// ` ORDER BY …` (empty if none).
 pub fn order_clause(order: &[Order], alias: &str) -> String {
     if order.is_empty() {
@@ -421,6 +438,35 @@ mod tests {
             ]
         );
         assert_eq!((q.limit, q.offset), (MAX_LIMIT, 7));
+    }
+
+    #[test]
+    fn bounds_filters_and_offset() {
+        let many: Vec<(String, String)> = (0..=MAX_FILTERS)
+            .map(|i| (format!("c{i}"), "eq.1".to_string()))
+            .collect();
+        assert_eq!(
+            RowQuery::parse(&many[..MAX_FILTERS]).unwrap().filters.len(),
+            MAX_FILTERS
+        );
+        assert_eq!(RowQuery::parse(&many).unwrap_err().code, "too_many_filters");
+        let list = |n: usize| {
+            let vs: Vec<String> = (0..n).map(|i| i.to_string()).collect();
+            p(&[("a", &format!("in.({})", vs.join(",")))])
+        };
+        assert!(RowQuery::parse(&list(MAX_IN_VALUES)).is_ok());
+        assert_eq!(
+            RowQuery::parse(&list(MAX_IN_VALUES + 1)).unwrap_err().code,
+            "too_many_filters"
+        );
+        assert!(RowQuery::parse(&p(&[("offset", "1000000000000")])).is_ok());
+        assert_eq!(
+            RowQuery::parse(&p(&[("offset", "1000000000001")]))
+                .unwrap_err()
+                .code,
+            "invalid_query"
+        );
+        assert!(RowQuery::parse(&p(&[("offset", "99999999999999999999")])).is_err());
     }
 
     #[test]

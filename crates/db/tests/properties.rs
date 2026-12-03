@@ -52,10 +52,13 @@ async fn l2_postgres_rejects_plaintext_for_every_role() {
     s.notes().await; // body: locked
     s.letters_locking().await; // body: locking
     let mut pg = s.pg().await;
-    // Give both API roles write access with a policy that admits anything, so the constraint is
-    // the only thing left standing between them and the column.
+    // Give both API roles write access with a policy that admits anything, and remove the
+    // server's restrictive owner rule, so the constraint is the only thing left standing between
+    // them and the column.
     pg.batch_execute(
         "GRANT SELECT, INSERT, UPDATE ON notes, letters TO hs_user, hs_anon;
+         DROP POLICY hs_owner_only ON notes;
+         DROP POLICY hs_owner_only ON letters;
          CREATE POLICY test_open ON notes TO hs_user, hs_anon USING (true) WITH CHECK (true);
          CREATE POLICY test_open ON letters TO hs_user, hs_anon USING (true) WITH CHECK (true);
          INSERT INTO notes(owner, title) VALUES ('u1', 'existing');
@@ -296,6 +299,73 @@ async fn l3_users_are_isolated() {
         let (code, _) = failure(as_role(&mut pg, Some("hs_user"), b_uid, sql, &[]).await);
         assert_eq!(code, SqlState::INSUFFICIENT_PRIVILEGE, "hs_user: {sql}");
     }
+
+    // In a public_read table, B reads A's post but cannot change, take or delete it.
+    let read = as_role(
+        &mut pg,
+        Some("hs_user"),
+        b_uid,
+        "SELECT 1 FROM posts WHERE owner = $1",
+        &[&a_uid],
+    )
+    .await;
+    assert_eq!(read.unwrap(), 1);
+    for sql in [
+        "UPDATE posts SET title = 'mine' WHERE owner = $1",
+        "DELETE FROM posts WHERE owner = $1",
+    ] {
+        let r = as_role(&mut pg, Some("hs_user"), b_uid, sql, &[&a_uid]).await;
+        assert_eq!(r.unwrap(), 0, "{sql}");
+    }
+    let (code, _) = failure(
+        as_role(
+            &mut pg,
+            Some("hs_user"),
+            b_uid,
+            "INSERT INTO posts(owner, title) VALUES ($1, 'forged')",
+            &[&a_uid],
+        )
+        .await,
+    );
+    assert_eq!(code, SqlState::INSUFFICIENT_PRIVILEGE);
+
+    // A permissive policy added by hand cannot widen hs_user's access to other users' rows:
+    // the server's owner rule is also restrictive.
+    pg.batch_execute(
+        "CREATE POLICY dev_open ON notes FOR ALL TO hs_user USING (true) WITH CHECK (true);
+         CREATE POLICY dev_open ON posts FOR ALL TO hs_user USING (true) WITH CHECK (true);",
+    )
+    .await
+    .unwrap();
+    let r = as_role(
+        &mut pg,
+        Some("hs_user"),
+        b_uid,
+        "SELECT 1 FROM notes WHERE owner = $1",
+        &[&a_uid],
+    )
+    .await;
+    assert_eq!(r.unwrap(), 0, "B still cannot see A's notes");
+    for sql in [
+        "UPDATE notes SET title = 'x' WHERE owner = $1",
+        "DELETE FROM notes WHERE owner = $1",
+        "UPDATE posts SET title = 'x' WHERE owner = $1",
+        "DELETE FROM posts WHERE owner = $1",
+    ] {
+        let r = as_role(&mut pg, Some("hs_user"), b_uid, sql, &[&a_uid]).await;
+        assert_eq!(r.unwrap(), 0, "with a permissive policy by hand: {sql}");
+    }
+    for sql in [
+        "INSERT INTO notes(owner, title) VALUES ($1, 'forged')",
+        "INSERT INTO posts(owner, title) VALUES ($1, 'forged')",
+    ] {
+        let (code, _) = failure(as_role(&mut pg, Some("hs_user"), b_uid, sql, &[&a_uid]).await);
+        assert_eq!(code, SqlState::INSUFFICIENT_PRIVILEGE, "{sql}");
+    }
+    assert!(
+        s.get(&by_id, As::User(&b)).await.rows().is_empty(),
+        "nor through the API"
+    );
 }
 
 /// `/gate/v1/signup` without `/signup/complete`: a session for a pending account.
@@ -377,6 +447,19 @@ async fn l8_revoked_or_suspended_is_refused() {
     .await;
     assert_eq!(r.status, 403);
 
+    // Deleted: the account's session is refused.
+    let (d, _) = s.sign_up("d@example.com").await;
+    assert_eq!(s.get("/v1/rows/notes", As::User(&d)).await.status, 200);
+    let r = send(
+        s.http
+            .delete(format!("{}/gate/admin/users/{}", s.base, d.user_id))
+            .header("x-admin-token", &s.admin_token),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(s.get("/v1/rows/notes", As::User(&d)).await.status, 401);
+    assert_eq!(s.get("/v1/schema", As::User(&d)).await.status, 401);
+
     // A revoked device can no longer unlock.
     let r = s
         .admin_post(&format!("/gate/admin/devices/{}/revoke", c.creds.device_id))
@@ -446,7 +529,7 @@ async fn l1_dump_contains_no_plaintext() {
     assert!(!r.rows().is_empty());
     hidden.push(secret);
 
-    let dump = std::process::Command::new("/usr/lib/postgresql/15/bin/pg_dump")
+    let dump = std::process::Command::new(pg_dump())
         .arg(&s.db.url)
         .output()
         .expect("pg_dump");
@@ -467,7 +550,8 @@ async fn l1_dump_contains_no_plaintext() {
             haystack.extend(std::fs::read(&path).unwrap());
         }
     }
-    let found = |m: &str| haystack.windows(m.len()).any(|w| w == m.as_bytes());
+    let contains = |needle: &[u8]| haystack.windows(needle.len()).any(|w| w == needle);
+    let found = |m: &str| encodings(m).iter().any(|form| contains(form));
     for m in &visible {
         assert!(found(m), "the search works: an open value is in the dump");
     }
@@ -482,4 +566,76 @@ async fn l1_dump_contains_no_plaintext() {
         !rows.to_string().contains("L1-locked"),
         "the service key sees only cells"
     );
+}
+
+/// `pg_dump`: in `$PG_BIN`, else in `pg_config --bindir`, else on the PATH.
+fn pg_dump() -> std::path::PathBuf {
+    if let Ok(dir) = std::env::var("PG_BIN") {
+        return std::path::Path::new(&dir).join("pg_dump");
+    }
+    let bindir = std::process::Command::new("pg_config")
+        .arg("--bindir")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
+    match bindir {
+        Some(dir) if std::path::Path::new(&dir).join("pg_dump").exists() => {
+            std::path::Path::new(&dir).join("pg_dump")
+        }
+        _ => "pg_dump".into(),
+    }
+}
+
+/// Every form in which `marker` could sit in a file unencrypted: raw; hex in both cases; and
+/// standard base64 and base64url at each of the three byte alignments (only the characters
+/// that depend on the marker alone, so the bytes around it do not matter).
+fn encodings(marker: &str) -> Vec<Vec<u8>> {
+    let raw = marker.as_bytes();
+    let hex: String = raw.iter().map(|b| format!("{b:02x}")).collect();
+    let mut out = vec![
+        raw.to_vec(),
+        hex.clone().into_bytes(),
+        hex.to_uppercase().into_bytes(),
+    ];
+    for offset in 0..3usize {
+        let mut bytes = vec![0u8; offset];
+        bytes.extend_from_slice(raw);
+        let url = b64(&bytes); // base64url, no padding
+        let (start, end) = ((8 * offset).div_ceil(6), (8 * bytes.len()) / 6);
+        let url = &url[start..end];
+        out.push(url.as_bytes().to_vec());
+        out.push(url.replace('-', "+").replace('_', "/").into_bytes());
+    }
+    out
+}
+
+#[test]
+fn encodings_find_a_marker_however_it_is_stored() {
+    let marker = "L1-check-ABCDEFGH";
+    let forms = encodings(marker);
+    let hay =
+        |bytes: Vec<u8>| move |form: &Vec<u8>| bytes.windows(form.len()).any(|w| w == &form[..]);
+    for prefix in ["", "x", "xy", "xyz"] {
+        let mut data = prefix.as_bytes().to_vec();
+        data.extend_from_slice(marker.as_bytes());
+        data.extend_from_slice(b"tail");
+        let std64 = b64(&data).replace('-', "+").replace('_', "/");
+        let hex: String = data.iter().map(|b| format!("{b:02X}")).collect();
+        for stored in [
+            data.clone(),
+            b64(&data).into_bytes(),
+            std64.into_bytes(),
+            hex.into_bytes(),
+        ] {
+            assert!(
+                forms.iter().any(hay(stored.clone())),
+                "{prefix:?} {:?}",
+                String::from_utf8_lossy(&stored)
+            );
+        }
+    }
+    assert!(!forms
+        .iter()
+        .any(hay(b64(b"something else entirely").into_bytes())));
 }

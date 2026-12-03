@@ -1014,6 +1014,7 @@ dependencies = [
  "anyhow",
  "axum",
  "deadpool-postgres",
+ "futures",
  "haystash-core",
  "haystash-gate",
  "haystash-sdk",

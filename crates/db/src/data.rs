@@ -5,7 +5,8 @@
 use crate::access::Access;
 use crate::auth::{caller, Caller};
 use crate::catalog::{self, quote_ident, Table};
-use crate::error::{is_data_exception, ApiError};
+use crate::error::ApiError;
+use crate::pg;
 use crate::pg::act_as;
 use crate::query::{self, known, Param, RowQuery, Sql};
 use crate::AppState;
@@ -15,6 +16,7 @@ use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use futures::StreamExt;
 use haystash_core::locked::{form, Origin, CHECK_LOCKED};
 use serde_json::{json, Map, Value};
 use std::sync::{Arc, LazyLock};
@@ -22,6 +24,8 @@ use tokio_postgres::GenericClient;
 
 /// Request bodies are limited to 8 MiB (§6).
 pub const MAX_BODY: usize = 8 << 20;
+/// Largest response body (§6).
+pub const MAX_RESPONSE: usize = 32 << 20;
 /// Rows in one insert, and entries in one settle (§6.2).
 pub const MAX_ROWS: usize = 1000;
 /// The precondition header on writes and the freshness header on every response (§3.2).
@@ -118,12 +122,21 @@ async fn reachable<C: GenericClient>(
         return Err(ApiError::unauthorized("sign in to change data"));
     }
     let m = st.manifest_body();
-    let t = catalog::table(client, name, m.as_ref()).await?;
-    match t {
-        Some(t) if write && t.access.writable_by(who) => Ok(t),
-        Some(t) if !write && t.access.readable_by(who) => Ok(t),
+    match catalog::table(client, name, m.as_ref()).await? {
+        Some(t) if visible(&t, who, write) => Ok(t),
         _ => Err(ApiError::not_found(format!("no table named {name:?}"))),
     }
+}
+
+/// Whether `who` may reach `t` (for writing if `write`). A user or anonymous caller never
+/// reaches a table whose row-level security is off, whatever its mode says (§4.3).
+fn visible(t: &Table, who: &Caller, write: bool) -> bool {
+    let mode = if write {
+        t.access.writable_by(who)
+    } else {
+        t.access.readable_by(who)
+    };
+    mode && (t.rls || *who == Caller::Service)
 }
 
 /// Check one row bound for a write: known columns, values for locked columns (§6.2) and the
@@ -165,64 +178,37 @@ fn check_row(
     Ok(())
 }
 
-/// After a Postgres type error, find which column's value caused it, trying each value alone.
-/// Runs no SQL that reads or writes a table.
-async fn find_bad_column<C: GenericClient>(
-    client: &C,
-    t: &Table,
-    candidates: &[(String, Value)],
-) -> Option<String> {
-    for (column, value) in candidates {
-        let sql = format!(
-            "SELECT (jsonb_populate_record(NULL::{}, $1::jsonb)).{} IS NULL",
-            t.sql_name(),
-            quote_ident(column)
-        );
-        if client
-            .query_one(&sql, &[&json!({ column: value })])
-            .await
-            .is_err()
-        {
-            return Some(column.clone());
-        }
-    }
-    None
-}
-
-/// Run `sql` for `who` in one transaction on table `t` and return the rows (JSON text). A
-/// Postgres type error names the column whose value caused it, when it can be found.
+/// Run `sql` for `who` in one transaction on table `name` and return the rows (JSON text).
+/// Rows are read one at a time; past `MAX_RESPONSE` bytes the request is refused and its
+/// transaction rolled back.
 async fn run(
     st: &AppState,
     who: &Caller,
     name: &str,
     write: bool,
-    build: impl FnOnce(&Table) -> Result<(Sql, Vec<(String, Value)>), ApiError>,
-) -> Result<(Vec<String>, u64), ApiError> {
-    let mut conn = st.pool.get().await?;
-    let (t, outcome, candidates) = {
-        let tx = conn.transaction().await?;
-        let t = reachable(st, &*tx, who, name, write).await?;
-        let (sql, candidates) = build(&t)?;
-        act_as(&tx, who).await?;
-        let outcome = match tx.query(&sql.text, &sql.refs()).await {
-            Ok(rows) => {
-                tx.commit().await?;
-                Ok(rows)
-            }
-            Err(e) => Err(e),
-        };
-        (t, outcome, candidates)
-    };
-    match outcome {
-        Ok(rows) => {
-            let n = rows.len() as u64;
-            Ok((rows.iter().map(|r| r.get::<_, String>(0)).collect(), n))
+    build: impl FnOnce(&Table) -> Result<Sql, ApiError>,
+) -> Result<Vec<String>, ApiError> {
+    let mut conn = pg::conn(&st.pool).await?;
+    let tx = conn.transaction().await?;
+    let t = reachable(st, &*tx, who, name, write).await?;
+    let sql = build(&t)?;
+    act_as(&tx, who).await?;
+    let stream = tx.query_raw(&sql.text, sql.refs()).await?;
+    futures::pin_mut!(stream);
+    let (mut rows, mut size) = (Vec::new(), 0usize);
+    while let Some(row) = stream.next().await {
+        let text: String = row?.get(0);
+        size += text.len() + 1;
+        if size > MAX_RESPONSE {
+            return Err(ApiError::bad(
+                "response_too_large",
+                "the response would exceed 32 MiB; select fewer rows or columns",
+            ));
         }
-        Err(e) if is_data_exception(&e) => Err(ApiError::invalid_value(
-            find_bad_column(&**conn, &t, &candidates).await.as_deref(),
-        )),
-        Err(e) => Err(e.into()),
+        rows.push(text);
     }
+    tx.commit().await?;
+    Ok(rows)
 }
 
 async fn manifest(State(st): St) -> Json<Value> {
@@ -236,11 +222,11 @@ async fn schema(State(st): St, headers: HeaderMap) -> Response {
 
 async fn schema_inner(st: &AppState, headers: &HeaderMap) -> Result<Response, ApiError> {
     let who = caller(st, headers)?;
-    let conn = st.pool.get().await?;
+    let conn = pg::conn(&st.pool).await?;
     let m = st.manifest_body();
     let mut out = Map::new();
     for t in catalog::tables(&**conn, m.as_ref()).await? {
-        if !t.access.readable_by(&who) {
+        if !visible(&t, &who, false) {
             continue;
         }
         let columns: Vec<Value> = t
@@ -280,7 +266,7 @@ async fn select_inner(
 ) -> Result<Response, ApiError> {
     let who = caller(st, headers)?;
     let q = RowQuery::parse(params)?;
-    let (rows, _) = run(st, &who, name, false, |t| {
+    let rows = run(st, &who, name, false, |t| {
         q.check(t)?;
         let mut sql = Sql::default();
         let filters = query::where_clause(t, &q.filters, "t", &mut sql);
@@ -291,7 +277,7 @@ async fn select_inner(
             t.sql_name(),
             query::order_clause(&q.order, "t"),
         );
-        Ok((sql, query::filter_values(&q.filters)))
+        Ok(sql)
     })
     .await?;
     Ok(rows_response(StatusCode::OK, &rows))
@@ -333,7 +319,7 @@ async fn insert_inner(st: &AppState, name: &str, req: Request) -> Result<Respons
             ))
         }
     };
-    let (rows, _) = run(st, &who, name, true, |t| {
+    let rows = run(st, &who, name, true, |t| {
         if let Caller::User(uid) = &who {
             if t.has_owner() {
                 for r in &mut rows {
@@ -354,10 +340,6 @@ async fn insert_inner(st: &AppState, name: &str, req: Request) -> Result<Respons
             check_row(t, &who, r, true)?;
         }
         let mut sql = Sql::default();
-        let candidates = rows
-            .iter()
-            .flat_map(|r| r.iter().map(|(k, v)| (k.clone(), v.clone())))
-            .collect();
         let p = sql.bind(Param::Json(Value::Array(
             rows.iter().cloned().map(Value::Object).collect(),
         )));
@@ -371,7 +353,7 @@ async fn insert_inner(st: &AppState, name: &str, req: Request) -> Result<Respons
             )
         };
         sql.text = format!("WITH r AS ({insert} RETURNING *) SELECT to_json(r)::text FROM r");
-        Ok((sql, candidates))
+        Ok(sql)
     })
     .await?;
     Ok(rows_response(StatusCode::CREATED, &rows))
@@ -418,7 +400,7 @@ async fn update_inner(
             "send at least one column to set",
         ));
     }
-    let (rows, _) = run(st, &who, name, true, |t| {
+    let rows = run(st, &who, name, true, |t| {
         q.check(t)?;
         check_row(t, &who, &set, false)?;
         let mut sql = Sql::default();
@@ -435,10 +417,7 @@ async fn update_inner(
              r AS (UPDATE {table} AS t SET {assignments} FROM s{filters} RETURNING t.*) \
              SELECT to_json(r)::text FROM r"
         );
-        let mut candidates: Vec<(String, Value)> =
-            set.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-        candidates.extend(query::filter_values(&q.filters));
-        Ok((sql, candidates))
+        Ok(sql)
     })
     .await?;
     Ok(rows_response(StatusCode::OK, &rows))
@@ -463,7 +442,7 @@ async fn delete_inner(
     check_manifest_header(st, headers, &who)?;
     let q = RowQuery::parse(params)?;
     filters_required(&q)?;
-    let (rows, _) = run(st, &who, name, true, |t| {
+    let rows = run(st, &who, name, true, |t| {
         q.check(t)?;
         let mut sql = Sql::default();
         let filters = query::where_clause(t, &q.filters, "t", &mut sql);
@@ -471,7 +450,7 @@ async fn delete_inner(
             "WITH r AS (DELETE FROM {} AS t{filters} RETURNING t.*) SELECT to_json(r)::text FROM r",
             t.sql_name()
         );
-        Ok((sql, query::filter_values(&q.filters)))
+        Ok(sql)
     })
     .await?;
     Ok(rows_response(StatusCode::OK, &rows))
@@ -500,7 +479,7 @@ async fn settle_inner(st: &AppState, name: &str, req: Request) -> Result<Respons
             ))
         }
     };
-    let mut conn = st.pool.get().await?;
+    let mut conn = pg::conn(&st.pool).await?;
     let tx = conn.transaction().await?;
     let t = reachable(st, &*tx, &who, name, true).await?;
     if t.access != Access::Owner {

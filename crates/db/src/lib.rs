@@ -18,7 +18,7 @@ pub use access::Access;
 pub use auth::{Caller, ServiceKey};
 pub use config::Config;
 pub use error::ApiError;
-pub use manifest::{advance_manifest, Manifest};
+pub use manifest::{advance_manifest, reconcile, Manifest};
 pub use schema::{create_table, rebuild_policies, set_access, ColumnSpec};
 
 use anyhow::Context;
@@ -32,8 +32,10 @@ use haystash_core::crypto;
 use haystash_core::encoding::{b64, unb64_fixed};
 use haystash_gate::{Gate, GateConfig};
 use serde_json::json;
-use std::net::SocketAddr;
-use std::sync::{Arc, RwLock};
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Instant;
 
 /// Per-IP request rate for the Key Gate's routes.
 const GATE_RATE_PER_SEC: f64 = 20.0;
@@ -50,6 +52,8 @@ pub struct AppState {
     pub service_key: RwLock<ServiceKey>,
     /// The verified current manifest. Changed only by `advance_manifest`.
     pub(crate) manifest: RwLock<Manifest>,
+    /// Token buckets of the per-address limit on `/v1` (§6).
+    pub(crate) v1_buckets: Mutex<HashMap<IpAddr, (f64, Instant)>>,
 }
 
 /// A started server.
@@ -121,7 +125,7 @@ pub async fn start(cfg: Config) -> anyhow::Result<Running> {
         services: vec![],
         witnesses: vec![],
         rate_per_sec: GATE_RATE_PER_SEC,
-        trust_forwarded: false,
+        trust_forwarded: cfg.trust_proxy,
         max_deletes_ceiling: 20,
     })
     .context("cannot open the Key Gate database")?;
@@ -137,8 +141,11 @@ pub async fn start(cfg: Config) -> anyhow::Result<Running> {
         admin_token: admin_token.clone(),
         service_key: RwLock::new(service_key),
         manifest: RwLock::new(current),
+        v1_buckets: Mutex::new(HashMap::new()),
     });
-    manifest::reconcile(&state).await?;
+    manifest::reconcile(&state)
+        .await
+        .map_err(|e| anyhow::anyhow!("{}", e.message))?;
     schema::rebuild_all(&state).await?;
 
     let listener = tokio::net::TcpListener::bind((cfg.bind.as_str(), cfg.port))
@@ -173,8 +180,9 @@ pub async fn start(cfg: Config) -> anyhow::Result<Running> {
 /// Every route the server serves, in one place (§1).
 pub fn router(st: Arc<AppState>) -> Router {
     let gate = st.gate.clone();
-    let v1 =
-        data::router(st.clone()).layer(middleware::from_fn_with_state(st.clone(), manifest_header));
+    let v1 = data::router(st.clone())
+        .layer(middleware::from_fn_with_state(st.clone(), rate_limit))
+        .layer(middleware::from_fn_with_state(st.clone(), manifest_header));
     Router::new()
         .route("/health", get(|| async { Json(json!({ "ok": true })) }))
         .nest("/v1", v1)
@@ -182,6 +190,63 @@ pub fn router(st: Arc<AppState>) -> Router {
         // The client SDK calls the gate at `/gate/v1/…`, as every other Haystash app mounts it.
         .nest("/gate/v1", gate.router())
         .layer(middleware::from_fn_with_state(st, cors))
+}
+
+/// Requests per second per client address on `/v1`, and the burst allowed (§6).
+const V1_RATE_PER_SEC: f64 = 50.0;
+const V1_BURST: f64 = 100.0;
+
+/// The client address: the peer, or the first `x-forwarded-for` entry when the operator said a
+/// proxy sets it (`HAYSTASH_TRUST_PROXY`).
+fn client_ip(st: &AppState, req: &Request) -> IpAddr {
+    let forwarded = st
+        .cfg
+        .trust_proxy
+        .then(|| {
+            req.headers()
+                .get("x-forwarded-for")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.split(',').next()?.trim().parse().ok())
+        })
+        .flatten();
+    forwarded
+        .or_else(|| {
+            req.extensions()
+                .get::<axum::extract::ConnectInfo<SocketAddr>>()
+                .map(|c| c.0.ip())
+        })
+        .unwrap_or(IpAddr::from([0, 0, 0, 0]))
+}
+
+/// Per-address token bucket on `/v1`: `429 rate_limited` beyond it.
+async fn rate_limit(State(st): State<Arc<AppState>>, req: Request, next: Next) -> Response {
+    let ip = client_ip(&st, &req);
+    let allowed = {
+        let now = Instant::now();
+        let mut buckets = st.v1_buckets.lock().unwrap();
+        if buckets.len() > 100_000 {
+            buckets.retain(|_, (_, t)| now.duration_since(*t).as_secs() < 60);
+        }
+        let b = buckets.entry(ip).or_insert((V1_BURST, now));
+        b.0 = (b.0 + now.duration_since(b.1).as_secs_f64() * V1_RATE_PER_SEC).min(V1_BURST);
+        b.1 = now;
+        if b.0 >= 1.0 {
+            b.0 -= 1.0;
+            true
+        } else {
+            false
+        }
+    };
+    if allowed {
+        next.run(req).await
+    } else {
+        ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            "too many requests from this address; slow down",
+        )
+        .into_response()
+    }
 }
 
 /// Freshness (§3.2): every `/v1` response carries the current manifest version.

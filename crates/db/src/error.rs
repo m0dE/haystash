@@ -88,11 +88,6 @@ fn constraint_column(constraint: &str) -> &str {
     constraint.strip_prefix("hs_lock_").unwrap_or(constraint)
 }
 
-/// Is this a Postgres data exception (class 22: a value that does not fit a type)?
-pub fn is_data_exception(e: &tokio_postgres::Error) -> bool {
-    e.code().is_some_and(|c| c.code().starts_with("22"))
-}
-
 impl From<tokio_postgres::Error> for ApiError {
     fn from(e: tokio_postgres::Error) -> Self {
         let Some(db) = e.as_db_error() else {
@@ -144,12 +139,28 @@ impl From<tokio_postgres::Error> for ApiError {
             // The message would quote the value; it is deliberately not logged or returned.
             return ApiError::invalid_value(db.column());
         }
-        ApiError::internal(format!("postgres {}: {}", code.code(), db.message()))
+        if *code == SqlState::LOCK_NOT_AVAILABLE {
+            return ApiError::conflict(
+                "busy",
+                "the table is in use by another change; try again shortly",
+            );
+        }
+        // Only names go to the log: a Postgres message can quote a stored value.
+        ApiError::internal(format!(
+            "postgres error {} (table {:?}, column {:?}, constraint {:?})",
+            code.code(),
+            db.table(),
+            db.column(),
+            db.constraint()
+        ))
     }
 }
 
 impl From<deadpool_postgres::PoolError> for ApiError {
     fn from(e: deadpool_postgres::PoolError) -> Self {
-        ApiError::internal(format!("connection pool: {e}"))
+        match e {
+            deadpool_postgres::PoolError::Backend(e) => e.into(),
+            e => ApiError::internal(format!("connection pool: {e}")),
+        }
     }
 }

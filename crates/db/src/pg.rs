@@ -3,13 +3,22 @@
 
 use crate::auth::Caller;
 use crate::error::ApiError;
-use anyhow::Context;
-use deadpool_postgres::{Manager, ManagerConfig, Pool, RecyclingMethod};
+use anyhow::{bail, Context};
+use axum::http::StatusCode;
+use deadpool_postgres::{
+    Manager, ManagerConfig, Object, Pool, PoolError, RecyclingMethod, Runtime,
+};
 use haystash_core::crypto;
 use haystash_core::encoding::base32;
+use std::time::Duration;
 use tokio_postgres::{NoTls, Transaction};
 
 const POOL_SIZE: usize = 16;
+/// How long a request waits for a connection before `503 busy` (§6).
+pub const POOL_WAIT: Duration = Duration::from_secs(5);
+/// How long schema changes wait for a table lock before giving up (`409 busy`, or a startup
+/// error naming the table).
+pub const LOCK_TIMEOUT: &str = "SET LOCAL lock_timeout = '5s'";
 
 /// A pool whose connections are reset (`RESET ALL`, `SET SESSION AUTHORIZATION DEFAULT`, …)
 /// every time they are handed out, so no role or `hs.uid` ever outlives its transaction.
@@ -26,8 +35,23 @@ pub fn pool(database_url: &str) -> anyhow::Result<Pool> {
     );
     Pool::builder(mgr)
         .max_size(POOL_SIZE)
+        .runtime(Runtime::Tokio1)
+        .wait_timeout(Some(POOL_WAIT))
+        .create_timeout(Some(Duration::from_secs(10)))
         .build()
         .context("cannot build the connection pool")
+}
+
+/// A connection for one request: `503 busy` when none frees up within `POOL_WAIT`.
+pub async fn conn(pool: &Pool) -> Result<Object, ApiError> {
+    pool.get().await.map_err(|e| match e {
+        PoolError::Timeout(_) => ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "busy",
+            "the database is busy; try again shortly",
+        ),
+        e => ApiError::from(e),
+    })
 }
 
 /// Run `sql` and ignore "already exists" races with another server starting on the same
@@ -38,13 +62,34 @@ fn idempotent(sql: &str) -> String {
     )
 }
 
+/// The membership the server's role needs to `SET ROLE` to `role`. Postgres 16 split
+/// membership into ADMIN, INHERIT and SET options; before 16, membership is enough.
+fn membership_sql(server_version_num: i32, role: &str) -> String {
+    if server_version_num >= 160_000 {
+        format!(
+            "IF NOT pg_has_role(current_user, '{role}', 'SET') THEN GRANT {role} TO CURRENT_USER WITH SET TRUE; END IF"
+        )
+    } else {
+        format!(
+            "IF NOT pg_has_role(current_user, '{role}', 'MEMBER') THEN GRANT {role} TO CURRENT_USER; END IF"
+        )
+    }
+}
+
 /// Create roles, schema `haystash` and its tables if missing; return the project id, creating it
-/// on first start.
+/// on first start. Works for a non-superuser role that owns the database and has CREATEROLE.
 pub async fn bootstrap(pool: &Pool) -> anyhow::Result<String> {
     let mut client = pool
         .get()
         .await
         .context("cannot connect to Postgres (DATABASE_URL)")?;
+    let version: i32 = client
+        .query_one("SELECT current_setting('server_version_num')::int", &[])
+        .await?
+        .get(0);
+    if version < 140_000 {
+        bail!("Postgres 14 or later is required");
+    }
     for role in ["hs_user", "hs_anon"] {
         client
             .batch_execute(&idempotent(&format!(
@@ -53,11 +98,20 @@ pub async fn bootstrap(pool: &Pool) -> anyhow::Result<String> {
             .await
             .with_context(|| format!("cannot create role {role}: the database role needs CREATEROLE"))?;
         client
-            .batch_execute(&idempotent(&format!(
-                "IF NOT pg_has_role(current_user, '{role}', 'MEMBER') THEN GRANT {role} TO CURRENT_USER; END IF"
-            )))
+            .batch_execute(&idempotent(&membership_sql(version, role)))
             .await
             .with_context(|| format!("cannot grant role {role} to the server's role"))?;
+    }
+    // Prove the server can act as both roles before it serves anyone.
+    for role in ["hs_user", "hs_anon"] {
+        let tx = client.transaction().await?;
+        tx.batch_execute(&format!("SET LOCAL ROLE {role}"))
+            .await
+            .with_context(|| {
+                format!("the server's database role cannot SET ROLE {role}; grant it with: GRANT {role} TO <role>{}",
+                    if version >= 160_000 { " WITH SET TRUE" } else { "" })
+            })?;
+        tx.rollback().await?;
     }
     let tx = client.transaction().await?;
     tx.batch_execute(
@@ -91,7 +145,7 @@ pub async fn bootstrap(pool: &Pool) -> anyhow::Result<String> {
 }
 
 /// Set up a request's transaction for its caller (§4.1). Nothing is interpolated: the role names
-/// are constants and the user id is a bound parameter. Both settings are transaction-local.
+/// are constants and the user id is a bound parameter. Every setting is transaction-local.
 pub async fn act_as(tx: &Transaction<'_>, caller: &Caller) -> Result<(), ApiError> {
     match caller {
         Caller::User(uid) => {
@@ -101,10 +155,23 @@ pub async fn act_as(tx: &Transaction<'_>, caller: &Caller) -> Result<(), ApiErro
                 .await?;
         }
         Caller::Anon => {
-            tx.batch_execute("SET LOCAL ROLE hs_anon; SET LOCAL statement_timeout = '10s'")
+            tx.batch_execute("SET LOCAL ROLE hs_anon; SET LOCAL statement_timeout = '3s'")
                 .await?;
         }
         Caller::Service => {}
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::membership_sql;
+
+    #[test]
+    fn postgres_16_grants_with_set() {
+        assert!(membership_sql(160_000, "hs_user").contains("WITH SET TRUE"));
+        assert!(membership_sql(160_000, "hs_user").contains("'SET'"));
+        assert!(!membership_sql(150_008, "hs_user").contains("WITH SET"));
+        assert!(membership_sql(150_008, "hs_user").contains("'MEMBER'"));
+    }
 }
