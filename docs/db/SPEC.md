@@ -44,6 +44,7 @@ Configuration, by flag or environment variable:
 | `HAYSTASH_ORIGINS` | none | Comma-separated browser origins allowed to call `/v1` and `/gate` (CORS). `*` allows any. `/admin` never sends CORS headers. |
 | `HAYSTASH_WEB_DIR` | repo root | Where `apps/` and `packages/` are found for static files. |
 | `HAYSTASH_TRUST_PROXY` | off | Set to `1` only behind a reverse proxy that sets `x-forwarded-for`: the per-address request limits then use the last address in that header (the one the proxy added; earlier entries are chosen by the client). IPv6 clients are counted per /64. |
+| `HAYSTASH_RATE_PER_SEC` | unset | Requests per second allowed from one client address, for `/v1` and for the Key Gate alike, with a burst of twice that. Unset: 50 for `/v1` (burst 100) and the Key Gate's own default of 20. Must be above 0: the limit can be raised, not switched off. |
 
 ## 2. Cells
 
