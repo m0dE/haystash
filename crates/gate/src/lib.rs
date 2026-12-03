@@ -80,9 +80,44 @@ pub struct Gate {
 #[derive(Debug)]
 pub struct ApiError(pub StatusCode, pub String);
 
+/// The sentence of every error a client must tell apart, with its stable `code` (SPEC §7 item
+/// 12). The code is found from the status and the sentence, so `ApiError` keeps the same two
+/// fields for every app that builds one. Every other error carries no code: in particular none
+/// of the answers that must not show whether an email exists (§7 items 2 to 4) gains one.
+const SESSION_EXPIRED: &str = "session expired";
+const EMAIL_TAKEN: &str = "an account with this email already exists";
+const CODES: [(StatusCode, &str, &str); 4] = [
+    (StatusCode::UNAUTHORIZED, SESSION_EXPIRED, "session_expired"),
+    (StatusCode::CONFLICT, EMAIL_TAKEN, "email_taken"),
+    (
+        StatusCode::FORBIDDEN,
+        "unlock refused: device revoked",
+        "device_revoked",
+    ),
+    (
+        StatusCode::FORBIDDEN,
+        "unlock refused: device setup incomplete",
+        "device_incomplete",
+    ),
+];
+
+impl ApiError {
+    /// The stable code a client branches on, for the few errors that have one.
+    pub fn code(&self) -> Option<&'static str> {
+        CODES
+            .iter()
+            .find(|(status, sentence, _)| *status == self.0 && *sentence == self.1)
+            .map(|(_, _, code)| *code)
+    }
+}
+
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        (self.0, Json(json!({ "error": self.1 }))).into_response()
+        let body = match self.code() {
+            Some(code) => json!({ "error": self.1, "code": code }),
+            None => json!({ "error": self.1 }),
+        };
+        (self.0, Json(body)).into_response()
     }
 }
 
@@ -105,6 +140,42 @@ pub fn forbidden(m: impl Into<String>) -> ApiError {
 }
 pub fn not_found(m: impl Into<String>) -> ApiError {
     ApiError(StatusCode::NOT_FOUND, m.into())
+}
+
+/// The bearer token of a request, if it carries one.
+fn bearer(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+}
+
+/// How a request's session is stored: the hash of its bearer token.
+fn session_hash(headers: &HeaderMap) -> Option<Vec<u8>> {
+    bearer(headers).map(|t| crypto::sha256(t.as_bytes()).to_vec())
+}
+
+/// Tie a session that belongs to no device yet to `device` (SPEC §7 item 11). A session already
+/// tied to a device stays with it.
+fn tie_session(db: &Connection, hash: &[u8], device: &str) -> rusqlite::Result<()> {
+    db.execute(
+        "UPDATE sessions SET device_id=?2 WHERE hash=?1 AND device_id IS NULL",
+        params![hash, device],
+    )?;
+    Ok(())
+}
+
+/// Mark a device revoked and end its sessions, in `db`'s transaction. Returns whether `id` was
+/// a device of `user` (any user's when `None`).
+fn revoke_device(db: &Connection, id: &str, user: Option<&str>) -> rusqlite::Result<bool> {
+    let n = db.execute(
+        "UPDATE devices SET status='revoked', secret=NULL, wrap=NULL WHERE id=?1 AND (?2 IS NULL OR user_id=?2)",
+        params![id, user],
+    )?;
+    if n == 1 {
+        db.execute("DELETE FROM sessions WHERE device_id=?1", params![id])?;
+    }
+    Ok(n == 1)
 }
 
 fn key_of(s: &str, len: usize) -> Option<Vec<u8>> {
@@ -182,7 +253,7 @@ impl Gate {
              CREATE TABLE IF NOT EXISTS devices(id TEXT PRIMARY KEY, user_id TEXT NOT NULL, name TEXT NOT NULL, sign_pub TEXT NOT NULL, wrap TEXT, secret BLOB,
                status TEXT NOT NULL, created INTEGER NOT NULL, last_unlock INTEGER, unlocks INTEGER NOT NULL DEFAULT 0);
              CREATE INDEX IF NOT EXISTS devices_user ON devices(user_id);
-             CREATE TABLE IF NOT EXISTS sessions(hash BLOB PRIMARY KEY, user_id TEXT NOT NULL, created INTEGER NOT NULL, expires INTEGER NOT NULL);
+             CREATE TABLE IF NOT EXISTS sessions(hash BLOB PRIMARY KEY, user_id TEXT NOT NULL, created INTEGER NOT NULL, expires INTEGER NOT NULL, device_id TEXT);
              CREATE INDEX IF NOT EXISTS sessions_user ON sessions(user_id);
              CREATE TABLE IF NOT EXISTS pending(id TEXT PRIMARY KEY, user_id TEXT NOT NULL, name TEXT NOT NULL, sign_pub TEXT NOT NULL, box_pub TEXT NOT NULL,
                code TEXT NOT NULL, sealed TEXT, status TEXT NOT NULL, created INTEGER NOT NULL);
@@ -202,6 +273,9 @@ impl Gate {
         // Columns added after these tables first shipped.
         add_column(&conn, "imports", "deleted", "INTEGER")?;
         add_column(&conn, "attempts", "updated", "INTEGER NOT NULL DEFAULT 0")?;
+        // The device a session was unlocked or enrolled on (SPEC §7 item 11); null until then.
+        add_column(&conn, "sessions", "device_id", "TEXT")?;
+        conn.execute_batch("CREATE INDEX IF NOT EXISTS sessions_device ON sessions(device_id)")?;
         let sign = crypto::SigningKey::from_seed(&crypto::hkdf32(&cfg.master_key, "gate-sign"));
         let leaves: Vec<Hash> = {
             let mut q = conn.prepare("SELECT entry FROM kt ORDER BY idx")?;
@@ -461,12 +535,7 @@ impl Gate {
     // ---- session / admin auth (also used by the host app) ---------------------
 
     pub fn session(&self, headers: &HeaderMap) -> ApiResult<Session> {
-        let tok = headers
-            .get("authorization")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.strip_prefix("Bearer "))
-            .ok_or_else(|| unauthorized("sign in required"))?;
-        let hash = crypto::sha256(tok.as_bytes()).to_vec();
+        let hash = session_hash(headers).ok_or_else(|| unauthorized("sign in required"))?;
         let db = self.db.lock().unwrap();
         let row: Option<(String, i64, String)> = db
             .query_row("SELECT s.user_id, s.expires, u.status FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.hash=?1", params![hash], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
@@ -482,7 +551,7 @@ impl Gate {
                 )?;
                 Ok(Session { user })
             }
-            _ => Err(unauthorized("session expired")),
+            _ => Err(unauthorized(SESSION_EXPIRED)),
         }
     }
 
@@ -500,16 +569,24 @@ impl Gate {
         }
     }
 
-    fn new_session(&self, db: &Connection, user: &str) -> rusqlite::Result<String> {
+    /// A new session for `user`, tied to `device` if it already has one (sign-up). A sign-in's
+    /// session is tied later, by its first unlock or enrolment.
+    fn new_session(
+        &self,
+        db: &Connection,
+        user: &str,
+        device: Option<&str>,
+    ) -> rusqlite::Result<String> {
         let tok = b64(&crypto::random::<32>());
         let exp = now_ms() + self.policy_in(db).session_hours * 3_600_000;
         db.execute(
-            "INSERT INTO sessions(hash, user_id, created, expires) VALUES(?1, ?2, ?3, ?4)",
+            "INSERT INTO sessions(hash, user_id, created, expires, device_id) VALUES(?1, ?2, ?3, ?4, ?5)",
             params![
                 crypto::sha256(tok.as_bytes()).to_vec(),
                 user,
                 now_ms() as i64,
-                exp as i64
+                exp as i64,
+                device
             ],
         )?;
         Ok(tok)
@@ -884,12 +961,7 @@ async fn signup_checked(g: &Arc<Gate>, r: SignupReq, checked: &mut bool) -> ApiR
             params![code, now_ms() as i64],
         )?;
     }
-    let conflict = || {
-        ApiError(
-            StatusCode::CONFLICT,
-            "an account with this email already exists".into(),
-        )
-    };
+    let conflict = || ApiError(StatusCode::CONFLICT, EMAIL_TAKEN.into());
     let user = match &claim {
         Some(i) if imports::begin_claim(&tx, &i.id, &email)? => i.id.clone(),
         Some(_) => return Err(conflict()),
@@ -921,7 +993,7 @@ async fn signup_checked(g: &Arc<Gate>, r: SignupReq, checked: &mut bool) -> ApiR
         params![user, email, name, hash, now, r.sign_pub, r.box_pub, serde_json::to_string(&r.entry).unwrap(), g.enc_secret(&format!("{user}/recovery"), &rsecret)],
     )?;
     tx.execute("INSERT INTO devices(id, user_id, name, sign_pub, secret, status, created) VALUES(?1, ?2, ?3, ?4, ?5, 'active', ?6)", params![device, user, r.device.name, r.device.key, g.enc_secret(&device, &dsecret), now])?;
-    let session = g.new_session(&tx, &user)?;
+    let session = g.new_session(&tx, &user, Some(&device))?;
     tx.commit()?;
     g.kt_append(&db, &user, &r.entry)?;
     Gate::log_in(
@@ -953,20 +1025,16 @@ async fn signup_complete(
     h: HeaderMap,
     Json(r): Json<CompleteReq>,
 ) -> ApiResult<Json<Value>> {
-    let tok = h
-        .get("authorization")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-        .ok_or_else(|| unauthorized("sign in required"))?;
+    let hash = session_hash(&h).ok_or_else(|| unauthorized("sign in required"))?;
     let mut db = g.db.lock().unwrap();
     let user: String = db
         .query_row(
             "SELECT user_id FROM sessions WHERE hash=?1 AND expires>?2",
-            params![crypto::sha256(tok.as_bytes()).to_vec(), now_ms() as i64],
+            params![hash, now_ms() as i64],
             |r| r.get(0),
         )
         .optional()?
-        .ok_or_else(|| unauthorized("session expired"))?;
+        .ok_or_else(|| unauthorized(SESSION_EXPIRED))?;
     unb64(&r.device_wrap).map_err(|_| bad("bad wrap"))?;
     unb64(&r.recovery_wrap).map_err(|_| bad("bad wrap"))?;
     let tx = db.transaction()?;
@@ -1057,20 +1125,15 @@ async fn login(State(g): G, Json(r): Json<LoginReq>) -> ApiResult<Json<Value>> {
             "this account is {status}; contact the platform"
         )));
     }
-    let session = g.new_session(&g.db.lock().unwrap(), &user)?;
+    let session = g.new_session(&g.db.lock().unwrap(), &user, None)?;
     Ok(Json(json!({ "user_id": user, "session": session })))
 }
 
 async fn logout(State(g): G, h: HeaderMap) -> ApiResult<Json<Value>> {
-    if let Some(tok) = h
-        .get("authorization")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-    {
-        g.db.lock().unwrap().execute(
-            "DELETE FROM sessions WHERE hash=?1",
-            params![crypto::sha256(tok.as_bytes()).to_vec()],
-        )?;
+    if let Some(hash) = session_hash(&h) {
+        g.db.lock()
+            .unwrap()
+            .execute("DELETE FROM sessions WHERE hash=?1", params![hash])?;
     }
     Ok(Json(json!({ "ok": true })))
 }
@@ -1124,6 +1187,7 @@ struct UnlockReq {
 /// HTTP around `custody::decide_unlock`, the one place the gate decides to release its factor.
 async fn unlock(State(g): G, h: HeaderMap, Json(r): Json<UnlockReq>) -> ApiResult<Json<Value>> {
     let s = g.session(&h)?;
+    let hash = session_hash(&h).unwrap_or_default();
     let db = g.db.lock().unwrap();
     let policy = g.policy_in(&db);
     let now = now_ms();
@@ -1160,6 +1224,10 @@ async fn unlock(State(g): G, h: HeaderMap, Json(r): Json<UnlockReq>) -> ApiResul
             d.risk,
             json!({ "reason": d.reason, "device": r.device_id, "device_name": dev.as_ref().map(|d| d.4.clone()) }),
         )?;
+        if d.reason == "device revoked" {
+            // A session that presents a revoked device ends with the refusal (SPEC §7 item 11).
+            db.execute("DELETE FROM sessions WHERE hash=?1", params![hash])?;
+        }
         let code = if d.reason == "rate limited" {
             StatusCode::TOO_MANY_REQUESTS
         } else {
@@ -1175,6 +1243,7 @@ async fn unlock(State(g): G, h: HeaderMap, Json(r): Json<UnlockReq>) -> ApiResul
         "UPDATE devices SET last_unlock=?2, unlocks = unlocks + 1 WHERE id=?1",
         params![r.device_id, now as i64],
     )?;
+    tie_session(&db, &hash, &r.device_id)?;
     Gate::log_in(
         &db,
         &s.user,
@@ -1302,7 +1371,8 @@ async fn register_device(
     if r.name.is_empty() || r.name.len() > 80 {
         return Err(bad("device name must be 1-80 characters"));
     }
-    let db = g.db.lock().unwrap();
+    let hash = session_hash(&h).unwrap_or_default();
+    let mut db = g.db.lock().unwrap();
     let user_pub: String = db.query_row(
         "SELECT sign_pub FROM users WHERE id=?1",
         params![s.user],
@@ -1322,14 +1392,18 @@ async fn register_device(
     }
     let id = new_id("d");
     let secret = crypto::random::<32>();
-    db.execute("INSERT INTO devices(id, user_id, name, sign_pub, secret, status, created) VALUES(?1, ?2, ?3, ?4, ?5, 'active', ?6)", params![id, s.user, r.name, r.key, g.enc_secret(&id, &secret), now_ms() as i64])?;
+    // The sign-in that enrolls this device (after recovery or approval) now belongs to it.
+    let tx = db.transaction()?;
+    tx.execute("INSERT INTO devices(id, user_id, name, sign_pub, secret, status, created) VALUES(?1, ?2, ?3, ?4, ?5, 'active', ?6)", params![id, s.user, r.name, r.key, g.enc_secret(&id, &secret), now_ms() as i64])?;
+    tie_session(&tx, &hash, &id)?;
     Gate::log_in(
-        &db,
+        &tx,
         &s.user,
         "device_added",
         "medium",
         json!({ "device": id, "device_name": r.name }),
     )?;
+    tx.commit()?;
     Ok(Json(
         json!({ "device_id": id, "gate_secret": b64(&secret) }),
     ))
@@ -1361,21 +1435,19 @@ async fn revoke_own_device(
     Path(id): Path<String>,
 ) -> ApiResult<Json<Value>> {
     let s = g.session(&h)?;
-    let db = g.db.lock().unwrap();
-    let n = db.execute(
-        "UPDATE devices SET status='revoked', secret=NULL, wrap=NULL WHERE id=?1 AND user_id=?2",
-        params![id, s.user],
-    )?;
-    if n != 1 {
+    let mut db = g.db.lock().unwrap();
+    let tx = db.transaction()?;
+    if !revoke_device(&tx, &id, Some(&s.user))? {
         return Err(not_found("no such device"));
     }
     Gate::log_in(
-        &db,
+        &tx,
         &s.user,
         "device_revoked",
         "medium",
         json!({ "device": id, "by": "user" }),
     )?;
+    tx.commit()?;
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -1889,8 +1961,9 @@ async fn admin_revoke_device(
     Path(id): Path<String>,
 ) -> ApiResult<Json<Value>> {
     g.require_admin(&h)?;
-    let db = g.db.lock().unwrap();
-    let user: String = db
+    let mut db = g.db.lock().unwrap();
+    let tx = db.transaction()?;
+    let user: String = tx
         .query_row(
             "SELECT user_id FROM devices WHERE id=?1",
             params![id],
@@ -1898,17 +1971,15 @@ async fn admin_revoke_device(
         )
         .optional()?
         .ok_or_else(|| not_found("no such device"))?;
-    db.execute(
-        "UPDATE devices SET status='revoked', secret=NULL, wrap=NULL WHERE id=?1",
-        params![id],
-    )?;
+    revoke_device(&tx, &id, None)?;
     Gate::log_in(
-        &db,
+        &tx,
         &user,
         "device_revoked",
         "high",
         json!({ "device": id, "by": "platform" }),
     )?;
+    tx.commit()?;
     Ok(Json(json!({ "ok": true })))
 }
 

@@ -256,7 +256,7 @@ async fn unfinished_signup_can_be_restarted_with_its_password() {
         (st, body),
         (
             409,
-            json!({ "error": "an account with this email already exists" })
+            json!({ "error": "an account with this email already exists", "code": "email_taken" })
         )
     );
 
@@ -366,7 +366,7 @@ async fn finished_account_is_never_replaced_by_signup() {
                 (st, body),
                 (
                     409,
-                    json!({ "error": "an account with this email already exists" })
+                    json!({ "error": "an account with this email already exists", "code": "email_taken" })
                 ),
                 "{email}"
             );
