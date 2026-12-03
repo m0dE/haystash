@@ -884,6 +884,7 @@ async fn rename_and_unlock_are_refused() {
     assert_eq!(e.code, "manifest_mismatch");
     let run = s.run.take().unwrap();
     let cfg = run.state.cfg.clone();
+    let roles = run.state.roles.clone();
     run.stop().await;
     let err = haystash_db::start(cfg)
         .await
@@ -904,7 +905,7 @@ async fn rename_and_unlock_are_refused() {
         put_lock_constraint(&tx, "notes", "body", "text", LockState::Locked)
             .await
             .unwrap();
-        rebuild_policies(&tx, "notes").await.unwrap();
+        rebuild_policies(&tx, &roles, "notes").await.unwrap();
         tx.commit().await.unwrap();
         pg.batch_execute("ALTER TABLE notes RENAME COLUMN body TO body2")
             .await
@@ -1205,7 +1206,7 @@ async fn interrupted_lock_is_repaired_at_startup() {
         put_lock_constraint(&tx, "diary", "note", "text", LockState::Locked)
             .await
             .unwrap();
-        rebuild_policies(&tx, "diary").await.unwrap();
+        rebuild_policies(&tx, &s.st().roles, "diary").await.unwrap();
         tx.commit().await.unwrap();
     }
     assert_eq!(

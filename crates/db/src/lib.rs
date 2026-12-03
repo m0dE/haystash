@@ -57,6 +57,8 @@ pub struct AppState {
     pub gate: Arc<Gate>,
     /// `p_…`, from `haystash.meta` (§4.2).
     pub project: String,
+    /// This project's API roles, `hs_user_<id>` and `hs_anon_<id>` (§4.1).
+    pub roles: pg::ApiRoles,
     pub admin_token: String,
     /// The stored record of the current service key; replaced on rotation.
     pub service_key: RwLock<ServiceKey>,
@@ -161,13 +163,15 @@ pub async fn start(cfg: Config) -> anyhow::Result<Running> {
     .with_context(|| format!("cannot open the Key Gate database {gate_db_name}"))?;
 
     let pool = pg::pool(&cfg.database_url)?;
-    let project = pg::bootstrap(&pool, &pg::target(&cfg.database_url), cfg.startup_wait).await?;
+    let (project, roles) =
+        pg::bootstrap(&pool, &pg::target(&cfg.database_url), cfg.startup_wait).await?;
     let current = manifest::load(&gate, &project)?;
     let state = Arc::new(AppState {
         cfg: cfg.clone(),
         pool,
         gate,
         project,
+        roles,
         admin_token: admin_token.clone(),
         service_key: RwLock::new(service_key),
         manifest: RwLock::new(current),

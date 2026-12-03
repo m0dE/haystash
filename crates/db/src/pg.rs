@@ -185,9 +185,57 @@ fn membership_sql(server_version_num: i32, role: &str) -> String {
     }
 }
 
-/// Create roles, schema `haystash` and its tables if missing; return the project id, creating it
-/// on first start. Works for a non-superuser role that owns the database and has CREATEROLE.
-pub async fn bootstrap(pool: &Pool, target: &str, wait: Duration) -> anyhow::Result<String> {
+/// This project's two API roles (§4.1): `hs_user_<id>` and `hs_anon_<id>`, where `<id>` is the
+/// project id's 16 characters in lower case. Roles belong to the whole cluster, so the names
+/// carry the project id: two projects on one cluster never share one. Made once at startup and
+/// kept in the app state; every statement that names a role takes it from here.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ApiRoles {
+    /// The role a signed-in user's request runs as.
+    pub user: String,
+    /// The role an anonymous request runs as.
+    pub anon: String,
+}
+
+/// The API roles of databases bootstrapped before the names carried the project id.
+const SHARED_ROLES: [&str; 2] = ["hs_user", "hs_anon"];
+
+impl ApiRoles {
+    /// The roles of project `project` (`p_` and 16 base32 characters). Anything else is refused,
+    /// so a role name is always a plain lower-case identifier.
+    pub fn for_project(project: &str) -> anyhow::Result<ApiRoles> {
+        let id = project
+            .strip_prefix("p_")
+            .filter(|id| id.len() == 16 && id.chars().all(|c| c.is_ascii_alphanumeric()))
+            .with_context(|| {
+                format!(
+                    "haystash.meta holds a project id {project:?} that is not p_ and 16 letters                      or digits; restore it from a backup"
+                )
+            })?
+            .to_ascii_lowercase();
+        Ok(ApiRoles {
+            user: format!("hs_user_{id}"),
+            anon: format!("hs_anon_{id}"),
+        })
+    }
+
+    /// Both roles, user first.
+    pub fn both(&self) -> [&str; 2] {
+        [&self.user, &self.anon]
+    }
+}
+
+/// Create schema `haystash` and its tables if missing, then this project's API roles (§4.1),
+/// and return the project id, creating it on first start. Works for a non-superuser role that
+/// owns the database and has CREATEROLE. Also: `CONNECT` and `TEMPORARY` on the database are
+/// taken from `PUBLIC`; a role other than the server's own that is a member of an API role stops
+/// startup; a database bootstrapped with the earlier shared roles (`hs_user`, `hs_anon`) has
+/// their grants revoked here (their policies are rebuilt with the rest at startup).
+pub async fn bootstrap(
+    pool: &Pool,
+    target: &str,
+    wait: Duration,
+) -> anyhow::Result<(String, ApiRoles)> {
     let mut client = first_connection(pool, target, wait).await?;
     let version: i32 = client
         .query_one("SELECT current_setting('server_version_num')::int", &[])
@@ -200,7 +248,9 @@ pub async fn bootstrap(pool: &Pool, target: &str, wait: Duration) -> anyhow::Res
             version / 10_000
         );
     }
-    for role in ["hs_user", "hs_anon"] {
+    let project = metadata(&mut client).await?;
+    let roles = ApiRoles::for_project(&project)?;
+    for role in roles.both() {
         client
             .batch_execute(&idempotent(&format!(
                 "IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{role}') THEN CREATE ROLE {role} NOLOGIN; END IF"
@@ -212,8 +262,9 @@ pub async fn bootstrap(pool: &Pool, target: &str, wait: Duration) -> anyhow::Res
             .await
             .with_context(|| format!("cannot grant role {role} to the server's role"))?;
     }
+    refuse_other_members(&client, &roles).await?;
     // Prove the server can act as both roles before it serves anyone.
-    for role in ["hs_user", "hs_anon"] {
+    for role in roles.both() {
         let tx = client.transaction().await?;
         tx.batch_execute(&format!("SET LOCAL ROLE {role}"))
             .await
@@ -224,14 +275,46 @@ pub async fn bootstrap(pool: &Pool, target: &str, wait: Duration) -> anyhow::Res
         tx.rollback().await?;
     }
     let tx = client.transaction().await?;
+    tx.batch_execute(LOCK_TIMEOUT).await?;
+    let (user, anon) = (&roles.user, &roles.anon);
+    tx.batch_execute(&format!(
+        "DO $hs$ BEGIN
+           EXECUTE format('REVOKE CONNECT, TEMPORARY ON DATABASE %I FROM PUBLIC', current_database());
+         END $hs$;
+         REVOKE ALL ON SCHEMA haystash FROM {user}, {anon};
+         REVOKE ALL ON ALL TABLES IN SCHEMA haystash FROM {user}, {anon};
+         GRANT USAGE ON SCHEMA public TO {user}, {anon};"
+    ))
+    .await
+    .map_err(|e| startup_sql_error(e, "cannot set up the API roles' privileges"))?;
+    let open: bool = tx
+        .query_one(
+            "SELECT has_database_privilege('public', current_database(), 'CONNECT')",
+            &[],
+        )
+        .await?
+        .get(0);
+    if open {
+        bail!(
+            "every role on the cluster may still connect to this database (CONNECT for PUBLIC), \
+             and the server could not revoke it: the server's database role must own the database"
+        );
+    }
+    forget_shared_roles(&tx).await?;
+    tx.commit().await?;
+    Ok((project, roles))
+}
+
+/// Schema `haystash`, its tables and the project id (created on first start).
+async fn metadata(client: &mut Object) -> anyhow::Result<String> {
+    let tx = client.transaction().await?;
     // Every statement below waits at most 5 s for a lock (a session holding schema `haystash`
     // or one of its tables), then startup stops and says so.
     tx.batch_execute(LOCK_TIMEOUT).await?;
     tx.batch_execute(
         "CREATE SCHEMA IF NOT EXISTS haystash;
-         REVOKE ALL ON SCHEMA haystash FROM PUBLIC, hs_user, hs_anon;
+         REVOKE ALL ON SCHEMA haystash FROM PUBLIC;
          REVOKE CREATE ON SCHEMA public FROM PUBLIC;
-         GRANT USAGE ON SCHEMA public TO hs_user, hs_anon;
          CREATE TABLE IF NOT EXISTS haystash.meta(key text PRIMARY KEY, value jsonb NOT NULL);
          CREATE TABLE IF NOT EXISTS haystash.tables(name text PRIMARY KEY,
            access text NOT NULL CHECK (access IN ('private', 'owner', 'public_read')));
@@ -243,20 +326,15 @@ pub async fn bootstrap(pool: &Pool, target: &str, wait: Duration) -> anyhow::Res
              ALTER TABLE haystash.tables ADD COLUMN policies jsonb;
            END IF;
          END $hs$;
-         REVOKE ALL ON ALL TABLES IN SCHEMA haystash FROM PUBLIC, hs_user, hs_anon;
+         REVOKE ALL ON ALL TABLES IN SCHEMA haystash FROM PUBLIC;
          INSERT INTO haystash.meta VALUES ('schema_version', '1') ON CONFLICT DO NOTHING;",
     )
     .await
     .map_err(|e| {
-        if e.code() == Some(&tokio_postgres::error::SqlState::LOCK_NOT_AVAILABLE) {
-            anyhow::anyhow!(
-                "schema haystash or one of its tables stayed locked by another session for 5 s; \
-                 the server could not start. Find the session holding it (pg_locks) and retry"
-            )
-        } else {
-            anyhow::Error::new(e)
-                .context("cannot create schema haystash: the database role must own the database")
-        }
+        startup_sql_error(
+            e,
+            "cannot create schema haystash: the database role must own the database",
+        )
     })?;
     let fresh = format!("p_{}", base32(&crypto::random::<10>()));
     tx.execute(
@@ -275,20 +353,105 @@ pub async fn bootstrap(pool: &Pool, target: &str, wait: Duration) -> anyhow::Res
     Ok(project)
 }
 
-/// Set up a request's transaction for its caller (§4.1). Nothing is interpolated: the role names
-/// are constants and the user id is a bound parameter. Every setting is transaction-local.
-/// Statement timeouts: 10 s for a user, 3 s for anonymous, 60 s for the service key.
-pub async fn act_as(tx: &Transaction<'_>, caller: &Caller) -> Result<(), ApiError> {
+/// A startup statement's failure: a lock held too long says so; anything else gets `context`.
+fn startup_sql_error(e: tokio_postgres::Error, context: &'static str) -> anyhow::Error {
+    if e.code() == Some(&SqlState::LOCK_NOT_AVAILABLE) {
+        anyhow::anyhow!(
+            "schema haystash or one of its tables stayed locked by another session for 5 s; \
+             the server could not start. Find the session holding it (pg_locks) and retry"
+        )
+    } else {
+        anyhow::Error::new(e).context(context)
+    }
+}
+
+/// §4.1: no role but the server's own may be a member of an API role, or it could act as any
+/// user. Startup stops and names the role.
+async fn refuse_other_members(client: &Object, roles: &ApiRoles) -> anyhow::Result<()> {
+    let others = client
+        .query(
+            "SELECT m.member::regrole::text, m.roleid::regrole::text FROM pg_auth_members m
+             WHERE m.roleid IN (to_regrole($1), to_regrole($2))
+               AND m.member <> (SELECT oid FROM pg_roles WHERE rolname = current_user)
+             ORDER BY 1, 2",
+            &[&roles.user, &roles.anon],
+        )
+        .await?;
+    if let Some(row) = others.first() {
+        let (member, role): (String, String) = (row.get(0), row.get(1));
+        bail!(
+            "role {member} is a member of {role}, so it can act as any user of this project; \
+             only the server's own role may be. Remove it (REVOKE {role} FROM {member}) and \
+             start again"
+        );
+    }
+    Ok(())
+}
+
+/// §4.1: a database bootstrapped with the earlier shared roles `hs_user` and `hs_anon` loses
+/// their grants here (schemas `public` and `haystash`, their tables and sequences). The roles
+/// themselves stay: another database on the cluster may still use them. Their policies are
+/// replaced when startup rebuilds every managed table's policies.
+async fn forget_shared_roles(tx: &Transaction<'_>) -> anyhow::Result<()> {
+    let granted: Vec<String> = tx
+        .query(
+            "SELECT r.rolname::text FROM pg_roles r
+             WHERE r.rolname = ANY($1) AND (
+               EXISTS (SELECT 1 FROM pg_namespace n, aclexplode(n.nspacl) a
+                       WHERE n.nspname IN ('public', 'haystash') AND a.grantee = r.oid)
+               OR EXISTS (SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace,
+                          aclexplode(c.relacl) a
+                          WHERE n.nspname IN ('public', 'haystash') AND a.grantee = r.oid))
+             ORDER BY 1",
+            &[&SHARED_ROLES.as_slice()],
+        )
+        .await?
+        .iter()
+        .map(|r| r.get(0))
+        .collect();
+    if granted.is_empty() {
+        return Ok(());
+    }
+    // Only the two constant names can be here.
+    let old = granted.join(", ");
+    tracing::info!("moving this database from the shared roles {old} to its own API roles");
+    tx.batch_execute(&format!(
+        "REVOKE ALL ON ALL TABLES IN SCHEMA public FROM {old};
+         REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM {old};
+         REVOKE ALL ON ALL TABLES IN SCHEMA haystash FROM {old};
+         REVOKE ALL ON SCHEMA public FROM {old};
+         REVOKE ALL ON SCHEMA haystash FROM {old};"
+    ))
+    .await
+    .map_err(|e| startup_sql_error(e, "cannot revoke the shared roles' grants"))?;
+    Ok(())
+}
+
+/// Set up a request's transaction for its caller (§4.1). The role names are this project's
+/// (plain identifiers, checked when made) and the user id is a bound parameter. Every setting
+/// is transaction-local. Statement timeouts: 10 s for a user, 3 s for anonymous, 60 s for the
+/// service key.
+pub async fn act_as(
+    tx: &Transaction<'_>,
+    roles: &ApiRoles,
+    caller: &Caller,
+) -> Result<(), ApiError> {
     match caller {
         Caller::User(uid) => {
-            tx.batch_execute("SET LOCAL ROLE hs_user; SET LOCAL statement_timeout = '10s'")
-                .await?;
+            tx.batch_execute(&format!(
+                "SET LOCAL ROLE {}; SET LOCAL statement_timeout = '10s'",
+                roles.user
+            ))
+            .await?;
             tx.execute("SELECT set_config('hs.uid', $1, true)", &[uid])
                 .await?;
         }
         Caller::Anon => {
-            tx.batch_execute("SET LOCAL ROLE hs_anon; SET LOCAL statement_timeout = '3s'")
-                .await?;
+            tx.batch_execute(&format!(
+                "SET LOCAL ROLE {}; SET LOCAL statement_timeout = '3s'",
+                roles.anon
+            ))
+            .await?;
         }
         Caller::Service => {
             tx.batch_execute("SET LOCAL statement_timeout = '60s'")
@@ -300,7 +463,7 @@ pub async fn act_as(tx: &Transaction<'_>, caller: &Caller) -> Result<(), ApiErro
 
 #[cfg(test)]
 mod tests {
-    use super::{membership_sql, pool};
+    use super::{membership_sql, pool, ApiRoles};
 
     #[test]
     fn an_unparsable_database_url_is_not_echoed() {
@@ -312,6 +475,21 @@ mod tests {
             let e = format!("{:#}", pool(url).map(|_| ()).expect_err("refused"));
             assert!(!e.contains("s3cret") && !e.contains("notaport"), "{e}");
             assert!(e.starts_with("DATABASE_URL "), "{e}");
+        }
+    }
+
+    #[test]
+    fn api_roles_carry_the_project_id() {
+        let r = ApiRoles::for_project("p_ABCDEFGH23456712").unwrap();
+        assert_eq!(r.user, "hs_user_abcdefgh23456712");
+        assert_eq!(r.anon, "hs_anon_abcdefgh23456712");
+        for bad in [
+            "p_short",
+            "x_ABCDEFGH23456712",
+            "p_ABCDEFGH2345671;",
+            "p_ABCDEFGH234567123",
+        ] {
+            assert!(ApiRoles::for_project(bad).is_err(), "{bad}");
         }
     }
 

@@ -52,21 +52,22 @@ async fn l2_postgres_rejects_plaintext_for_every_role() {
     s.notes().await; // body: locked
     s.letters_locking().await; // body: locking
     let mut pg = s.pg().await;
+    let (user, anon) = (s.st().roles.user.as_str(), s.st().roles.anon.as_str());
     // Give both API roles write access with a policy that admits anything, and remove the
     // server's restrictive owner rule, so the constraint is the only thing left standing between
     // them and the column.
-    pg.batch_execute(
-        "GRANT SELECT, INSERT, UPDATE ON notes, letters TO hs_user, hs_anon;
+    pg.batch_execute(&format!(
+        "GRANT SELECT, INSERT, UPDATE ON notes, letters TO {user}, {anon};
          DROP POLICY hs_owner_only ON notes;
          DROP POLICY hs_owner_only ON letters;
-         CREATE POLICY test_open ON notes TO hs_user, hs_anon USING (true) WITH CHECK (true);
-         CREATE POLICY test_open ON letters TO hs_user, hs_anon USING (true) WITH CHECK (true);
+         CREATE POLICY test_open ON notes TO {user}, {anon} USING (true) WITH CHECK (true);
+         CREATE POLICY test_open ON letters TO {user}, {anon} USING (true) WITH CHECK (true);
          INSERT INTO notes(owner, title) VALUES ('u1', 'existing');
          INSERT INTO letters(owner) VALUES ('u1');",
-    )
+    ))
     .await
     .unwrap();
-    for role in [Some("hs_user"), Some("hs_anon"), None] {
+    for role in [Some(user), Some(anon), None] {
         let who = role.unwrap_or("owner role");
         for table in ["notes", "letters"] {
             let insert = format!("INSERT INTO {table}(owner, body) VALUES ('u1', $1)");
@@ -104,16 +105,21 @@ async fn l2_postgres_rejects_plaintext_for_every_role() {
         .await
         .unwrap();
     let insert = "INSERT INTO letters(owner, body) VALUES ('u1', $1)";
-    let (code, _) =
-        failure(as_role(&mut pg, Some("hs_user"), "u1", insert, &[&WAITING_CELL]).await);
+    let (code, _) = failure(as_role(&mut pg, Some(user), "u1", insert, &[&WAITING_CELL]).await);
     assert_eq!(code, SqlState::INSUFFICIENT_PRIVILEGE);
-    let r = as_role(&mut pg, Some("hs_user"), "u1", insert, &[&DEVICE_CELL]).await;
+    let r = as_role(&mut pg, Some(user), "u1", insert, &[&DEVICE_CELL]).await;
     assert_eq!(r.unwrap(), 1);
 }
 
 #[tokio::test]
 async fn l3_users_are_isolated() {
     let s = start().await;
+    notes_and_posts(&s).await;
+    users_are_isolated(&s).await;
+}
+
+/// `notes` (owner, `body` locked) and `posts` (public_read, `title`).
+async fn notes_and_posts(s: &Server) {
     s.notes().await;
     create_table(
         s.st(),
@@ -124,6 +130,97 @@ async fn l3_users_are_isolated() {
     )
     .await
     .unwrap();
+}
+
+/// §4.1: a database bootstrapped when the API roles were the cluster-wide `hs_user` and
+/// `hs_anon` moves to its own roles at startup; users stay isolated, and the shared roles keep
+/// nothing in it (they are not dropped: another database may use them).
+#[tokio::test]
+async fn l3_users_are_isolated_after_moving_from_the_shared_roles() {
+    let mut s = start().await;
+    notes_and_posts(&s).await;
+    let roles = s.st().roles.clone();
+    let cfg = s.stop().await;
+    // Put the database back the way the earlier server left it: policies and grants for the
+    // shared roles, CONNECT for everyone, and no project roles at all.
+    let shared = "DO $$ BEGIN
+           CREATE ROLE hs_user NOLOGIN;
+         EXCEPTION WHEN duplicate_object OR unique_violation THEN NULL; END $$;
+         DO $$ BEGIN
+           CREATE ROLE hs_anon NOLOGIN;
+         EXCEPTION WHEN duplicate_object OR unique_violation THEN NULL; END $$;";
+    let old = format!(
+        "{shared}
+         ALTER POLICY hs_owner ON notes TO hs_user;
+         ALTER POLICY hs_owner_only ON notes TO hs_user;
+         ALTER POLICY hs_read ON posts TO hs_user, hs_anon;
+         ALTER POLICY hs_insert ON posts TO hs_user;
+         ALTER POLICY hs_update ON posts TO hs_user;
+         ALTER POLICY hs_delete ON posts TO hs_user;
+         ALTER POLICY hs_insert_only ON posts TO hs_user;
+         ALTER POLICY hs_update_only ON posts TO hs_user;
+         ALTER POLICY hs_delete_only ON posts TO hs_user;
+         REVOKE ALL ON notes, posts FROM {user}, {anon};
+         REVOKE ALL ON SCHEMA public FROM {user}, {anon};
+         GRANT SELECT, INSERT, UPDATE, DELETE ON notes TO hs_user;
+         GRANT SELECT ON posts TO hs_user, hs_anon;
+         GRANT INSERT, UPDATE, DELETE ON posts TO hs_user;
+         GRANT USAGE ON SCHEMA public TO hs_user, hs_anon;
+         GRANT CONNECT, TEMPORARY ON DATABASE {db} TO PUBLIC;
+         DROP ROLE {user}, {anon};",
+        user = roles.user,
+        anon = roles.anon,
+        db = s.db.name
+    );
+    psql_in(&s.db.name, &old).unwrap();
+    s.resume(cfg).await;
+    assert_eq!(s.st().roles, roles, "the same project gets the same roles");
+    users_are_isolated(&s).await;
+
+    let pg = s.pg().await;
+    let left: Vec<String> = pg
+        .query(
+            "SELECT format('%s %s', r, p) FROM unnest(array['hs_user', 'hs_anon']) r,
+               unnest(array['notes', 'posts']) t,
+               unnest(array['SELECT', 'INSERT', 'UPDATE', 'DELETE']) p
+             WHERE has_table_privilege(r, t, p)
+             UNION ALL
+             SELECT format('%s on schema %s', a.grantee::regrole, n.nspname)
+             FROM pg_namespace n, aclexplode(n.nspacl) a
+             WHERE a.grantee IN ('hs_user'::regrole, 'hs_anon'::regrole)
+             UNION ALL
+             SELECT format('policy %s', policyname) FROM pg_policies
+             WHERE roles && array['hs_user', 'hs_anon']::name[]",
+            &[],
+        )
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| r.get(0))
+        .collect();
+    assert!(left.is_empty(), "the shared roles keep {left:?}");
+    let kept: i64 = pg
+        .query_one(
+            "SELECT count(*) FROM pg_roles WHERE rolname IN ('hs_user', 'hs_anon')",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(kept, 2, "the shared roles are not dropped");
+    let open: bool = pg
+        .query_one(
+            "SELECT has_database_privilege('public', current_database(), 'CONNECT')",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert!(!open, "CONNECT is taken from PUBLIC again");
+}
+
+/// L3 on a server with `notes_and_posts`: through the API and directly as the API roles.
+async fn users_are_isolated(s: &Server) {
     let (a, _) = s.sign_up("a@example.com").await;
     let (b, _) = s.sign_up("b@example.com").await;
     let row = s.lock(&a, "notes", json!({ "title": "a's", "body": "a's secret" }));
@@ -187,11 +284,14 @@ async fn l3_users_are_isolated() {
 
     // Directly in Postgres, as hs_user with B's id.
     let mut pg = s.pg().await;
+    let (user, anon) = (s.st().roles.user.as_str(), s.st().roles.anon.as_str());
     let count = |n: Result<u64, tokio_postgres::Error>| n.unwrap();
     let b_uid = b.user_id.as_str();
     let a_uid = a.user_id.as_str();
     let tx = pg.transaction().await.unwrap();
-    tx.batch_execute("SET LOCAL ROLE hs_user").await.unwrap();
+    tx.batch_execute(&format!("SET LOCAL ROLE {user}"))
+        .await
+        .unwrap();
     tx.execute("SELECT set_config('hs.uid', $1, true)", &[&b_uid])
         .await
         .unwrap();
@@ -221,12 +321,12 @@ async fn l3_users_are_isolated() {
         "UPDATE notes SET owner = $1",
         "INSERT INTO notes(owner, title) VALUES ($1, 'forged')",
     ] {
-        let (code, _) = failure(as_role(&mut pg, Some("hs_user"), b_uid, sql, &[&a_uid]).await);
+        let (code, _) = failure(as_role(&mut pg, Some(user), b_uid, sql, &[&a_uid]).await);
         assert_eq!(code, SqlState::INSUFFICIENT_PRIVILEGE, "{sql}");
     }
     let r = as_role(
         &mut pg,
-        Some("hs_user"),
+        Some(user),
         b_uid,
         "DELETE FROM notes WHERE owner = $1",
         &[&a_uid],
@@ -243,25 +343,20 @@ async fn l3_users_are_isolated() {
     let seen: i64 = {
         let mut fresh = fresh;
         let tx = fresh.transaction().await.unwrap();
-        tx.batch_execute("SET LOCAL ROLE hs_user").await.unwrap();
+        tx.batch_execute(&format!("SET LOCAL ROLE {user}"))
+            .await
+            .unwrap();
         tx.query_one("SELECT count(*) FROM notes", &[])
             .await
             .unwrap()
             .get(0)
     };
     assert_eq!(seen, 0, "hs.uid unset");
-    let r = as_role(
-        &mut pg,
-        Some("hs_user"),
-        "",
-        "UPDATE notes SET title = 'x'",
-        &[],
-    )
-    .await;
+    let r = as_role(&mut pg, Some(user), "", "UPDATE notes SET title = 'x'", &[]).await;
     assert_eq!(r.unwrap(), 0, "hs.uid empty");
     let r = as_role(
         &mut pg,
-        Some("hs_user"),
+        Some(user),
         "",
         "INSERT INTO notes(title) VALUES ('x')",
         &[],
@@ -279,7 +374,7 @@ async fn l3_users_are_isolated() {
         )
         .await;
     assert_eq!(r.status, 201);
-    let r = as_role(&mut pg, Some("hs_anon"), "", "SELECT 1 FROM posts", &[]).await;
+    let r = as_role(&mut pg, Some(anon), "", "SELECT 1 FROM posts", &[]).await;
     assert_eq!(r.unwrap(), 1);
     for sql in [
         "SELECT 1 FROM notes",
@@ -288,7 +383,7 @@ async fn l3_users_are_isolated() {
         "DELETE FROM posts",
         "SELECT 1 FROM haystash.meta",
     ] {
-        let (code, _) = failure(as_role(&mut pg, Some("hs_anon"), "", sql, &[]).await);
+        let (code, _) = failure(as_role(&mut pg, Some(anon), "", sql, &[]).await);
         assert_eq!(code, SqlState::INSUFFICIENT_PRIVILEGE, "hs_anon: {sql}");
     }
     for sql in [
@@ -296,14 +391,14 @@ async fn l3_users_are_isolated() {
         "SELECT 1 FROM haystash.tables",
         "CREATE TABLE public.mine(x int)",
     ] {
-        let (code, _) = failure(as_role(&mut pg, Some("hs_user"), b_uid, sql, &[]).await);
+        let (code, _) = failure(as_role(&mut pg, Some(user), b_uid, sql, &[]).await);
         assert_eq!(code, SqlState::INSUFFICIENT_PRIVILEGE, "hs_user: {sql}");
     }
 
     // In a public_read table, B reads A's post but cannot change, take or delete it.
     let read = as_role(
         &mut pg,
-        Some("hs_user"),
+        Some(user),
         b_uid,
         "SELECT 1 FROM posts WHERE owner = $1",
         &[&a_uid],
@@ -314,13 +409,13 @@ async fn l3_users_are_isolated() {
         "UPDATE posts SET title = 'mine' WHERE owner = $1",
         "DELETE FROM posts WHERE owner = $1",
     ] {
-        let r = as_role(&mut pg, Some("hs_user"), b_uid, sql, &[&a_uid]).await;
+        let r = as_role(&mut pg, Some(user), b_uid, sql, &[&a_uid]).await;
         assert_eq!(r.unwrap(), 0, "{sql}");
     }
     let (code, _) = failure(
         as_role(
             &mut pg,
-            Some("hs_user"),
+            Some(user),
             b_uid,
             "INSERT INTO posts(owner, title) VALUES ($1, 'forged')",
             &[&a_uid],
@@ -331,15 +426,15 @@ async fn l3_users_are_isolated() {
 
     // A permissive policy added by hand cannot widen hs_user's access to other users' rows:
     // the server's owner rule is also restrictive.
-    pg.batch_execute(
-        "CREATE POLICY dev_open ON notes FOR ALL TO hs_user USING (true) WITH CHECK (true);
-         CREATE POLICY dev_open ON posts FOR ALL TO hs_user USING (true) WITH CHECK (true);",
-    )
+    pg.batch_execute(&format!(
+        "CREATE POLICY dev_open ON notes FOR ALL TO {user} USING (true) WITH CHECK (true);
+         CREATE POLICY dev_open ON posts FOR ALL TO {user} USING (true) WITH CHECK (true);",
+    ))
     .await
     .unwrap();
     let r = as_role(
         &mut pg,
-        Some("hs_user"),
+        Some(user),
         b_uid,
         "SELECT 1 FROM notes WHERE owner = $1",
         &[&a_uid],
@@ -352,14 +447,14 @@ async fn l3_users_are_isolated() {
         "UPDATE posts SET title = 'x' WHERE owner = $1",
         "DELETE FROM posts WHERE owner = $1",
     ] {
-        let r = as_role(&mut pg, Some("hs_user"), b_uid, sql, &[&a_uid]).await;
+        let r = as_role(&mut pg, Some(user), b_uid, sql, &[&a_uid]).await;
         assert_eq!(r.unwrap(), 0, "with a permissive policy by hand: {sql}");
     }
     for sql in [
         "INSERT INTO notes(owner, title) VALUES ($1, 'forged')",
         "INSERT INTO posts(owner, title) VALUES ($1, 'forged')",
     ] {
-        let (code, _) = failure(as_role(&mut pg, Some("hs_user"), b_uid, sql, &[&a_uid]).await);
+        let (code, _) = failure(as_role(&mut pg, Some(user), b_uid, sql, &[&a_uid]).await);
         assert_eq!(code, SqlState::INSUFFICIENT_PRIVILEGE, "{sql}");
     }
     assert!(

@@ -112,11 +112,44 @@ impl Drop for TestRole {
 }
 
 impl Drop for TestDb {
+    /// Drops the database, then the API roles its server made (`hs_user_<id>`, `hs_anon_<id>`):
+    /// roles belong to the cluster and would outlive it.
     fn drop(&mut self) {
+        let project = Command::new("psql")
+            .arg(url_for(&self.name))
+            .args([
+                "-qAtc",
+                "SELECT value #>> '{}' FROM haystash.meta WHERE key = 'project_id'",
+            ])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
         psql(&format!(
             "DROP DATABASE IF EXISTS {} WITH (FORCE)",
             self.name
         ));
+        if let Some(roles) = project
+            .as_deref()
+            .and_then(|p| haystash_db::pg::ApiRoles::for_project(p).ok())
+        {
+            let drop = format!("DROP ROLE IF EXISTS {}, {}", roles.user, roles.anon);
+            let _ = psql_in("haystash", &drop);
+        }
+    }
+}
+
+/// Run `sql` as the cluster's superuser in database `db`; its output, or the error text.
+pub fn psql_in(db: &str, sql: &str) -> Result<String, String> {
+    let out = Command::new("psql")
+        .arg(url_for(db))
+        .args(["-v", "ON_ERROR_STOP=1", "-qAtc", sql])
+        .output()
+        .expect("psql");
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).to_string())
     }
 }
 
@@ -356,7 +389,9 @@ impl Server {
         put_lock_constraint(&tx, "letters", "body", "text", LockState::Locking)
             .await
             .unwrap();
-        rebuild_policies(&tx, "letters").await.unwrap();
+        rebuild_policies(&tx, &self.st().roles, "letters")
+            .await
+            .unwrap();
         tx.commit().await.unwrap();
         advance_manifest(
             self.st(),
@@ -410,9 +445,21 @@ impl Server {
     /// Stop the server and start a new one on the same database and data directory, as a
     /// restart (or a crash and restart) would.
     pub async fn restart(&mut self) {
+        let cfg = self.stop().await;
+        self.resume(cfg).await;
+    }
+
+    /// Stop the server (the database and data directory stay); its configuration, for
+    /// [`Server::resume`].
+    pub async fn stop(&mut self) -> Config {
         let run = self.run.take().expect("running");
         let cfg = run.state.cfg.clone();
         run.stop().await;
+        cfg
+    }
+
+    /// Start a stopped server again with `cfg`.
+    pub async fn resume(&mut self, cfg: Config) {
         let run = haystash_db::start(cfg).await.expect("server restarts");
         run.state.gate.set_failure_floor_ms(0);
         self.base = run.base_url.clone();

@@ -649,7 +649,7 @@ async fn add_column(State(st): St, Path(table): Path<String>, req: Request) -> R
             .await?;
             if spec.locked {
                 put_lock_constraint(&tx, &table, &spec.name, &spec.ty, LockState::Locked).await?;
-                rebuild_policies(&tx, &table).await?;
+                rebuild_policies(&tx, &st.roles, &table).await?;
             }
             tx.commit().await?;
             drop(conn);
@@ -719,7 +719,7 @@ async fn drop_column(
                 ))
                 .await?;
                 if t.registered {
-                    rebuild_policies(&tx, &table).await?;
+                    rebuild_policies(&tx, &st.roles, &table).await?;
                 }
             }
             tx.batch_execute(&format!("ALTER TABLE {} DROP COLUMN {q}", t.sql_name()))

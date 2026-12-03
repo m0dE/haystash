@@ -557,7 +557,7 @@ pub async fn begin_locked(
     ))
     .await?;
     put_lock_constraint(&tx, table, column, &logical, state).await?;
-    rebuild_policies(&tx, table).await?;
+    rebuild_policies(&tx, &st.roles, table).await?;
     tx.commit().await?;
     Ok(Begin::Started {
         state,
@@ -712,7 +712,7 @@ pub async fn finish_locked(
         return Ok(Finish::Waiting);
     }
     put_lock_constraint(&tx, table, column, &logical, LockState::Locked).await?;
-    rebuild_policies(&tx, table).await?;
+    rebuild_policies(&tx, &st.roles, table).await?;
     tx.commit().await?;
     drop(conn);
     if listed.is_none() {

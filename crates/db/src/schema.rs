@@ -5,7 +5,7 @@ use crate::access::Access;
 use crate::catalog::{self, quote_ident, LockState, LOGICAL_TYPES};
 use crate::error::ApiError;
 use crate::manifest::{advance_manifest, reconcile_locked, schema_guard, SchemaGuard};
-use crate::pg;
+use crate::pg::{self, ApiRoles};
 use crate::AppState;
 use axum::http::StatusCode;
 use haystash_core::locked::{ManifestColumn, CHECK_LOCKED, CHECK_LOCKING};
@@ -150,7 +150,7 @@ pub async fn create_table_locked(
         &[&name, &access.as_str()],
     )
     .await?;
-    rebuild_policies(&tx, name).await?;
+    rebuild_policies(&tx, &st.roles, name).await?;
     tx.commit().await?;
     drop(conn);
 
@@ -312,7 +312,7 @@ pub async fn set_access_locked(
         ))
         .await?;
     }
-    rebuild_policies(&tx, table).await?;
+    rebuild_policies(&tx, &st.roles, table).await?;
     tx.commit().await?;
     // The policies are the server's again: warn afresh if they are ever altered.
     st.policy_warned.lock().unwrap().remove(table);
@@ -346,7 +346,12 @@ fn locked_checks(columns: &[String]) -> String {
 /// access and as a restrictive one, so a permissive policy added by hand cannot widen access
 /// to other users' rows. Call it inside the transaction that changed the table; the table must
 /// be one the server manages (registered in `haystash.tables`, or with a lock constraint).
-pub async fn rebuild_policies(tx: &Transaction<'_>, table: &str) -> Result<(), ApiError> {
+/// `roles` are this project's API roles (`AppState::roles`).
+pub async fn rebuild_policies(
+    tx: &Transaction<'_>,
+    roles: &ApiRoles,
+    table: &str,
+) -> Result<(), ApiError> {
     let t = catalog::table(tx, table, None)
         .await?
         .ok_or_else(|| ApiError::not_found(format!("no table named {table:?}")))?;
@@ -364,13 +369,14 @@ pub async fn rebuild_policies(tx: &Transaction<'_>, table: &str) -> Result<(), A
             &[&table],
         )
         .await?;
+    let (user, anon) = (&roles.user, &roles.anon);
     let mut sql = String::new();
     for p in policies {
         let p: String = p.get(0);
         sql.push_str(&format!("DROP POLICY {} ON {name};\n", quote_ident(&p)));
     }
     sql.push_str(&format!(
-        "REVOKE ALL ON {name} FROM PUBLIC, hs_user, hs_anon;\n\
+        "REVOKE ALL ON {name} FROM PUBLIC, {user}, {anon};\n\
          ALTER TABLE {name} ENABLE ROW LEVEL SECURITY;\n"
     ));
     let locked: Vec<String> = t
@@ -388,9 +394,9 @@ pub async fn rebuild_policies(tx: &Transaction<'_>, table: &str) -> Result<(), A
                 return Err(owner_required());
             }
             sql.push_str(&format!(
-                "GRANT SELECT, INSERT, UPDATE, DELETE ON {name} TO hs_user;\n\
-                 CREATE POLICY hs_owner ON {name} FOR ALL TO hs_user USING ({mine}) WITH CHECK ({check});\n\
-                 CREATE POLICY hs_owner_only ON {name} AS RESTRICTIVE FOR ALL TO hs_user USING ({mine}) WITH CHECK ({check});\n"
+                "GRANT SELECT, INSERT, UPDATE, DELETE ON {name} TO {user};\n\
+                 CREATE POLICY hs_owner ON {name} FOR ALL TO {user} USING ({mine}) WITH CHECK ({check});\n\
+                 CREATE POLICY hs_owner_only ON {name} AS RESTRICTIVE FOR ALL TO {user} USING ({mine}) WITH CHECK ({check});\n"
             ));
         }
         Access::PublicRead => {
@@ -398,15 +404,15 @@ pub async fn rebuild_policies(tx: &Transaction<'_>, table: &str) -> Result<(), A
                 return Err(owner_required());
             }
             sql.push_str(&format!(
-                "GRANT SELECT ON {name} TO hs_user, hs_anon;\n\
-                 GRANT INSERT, UPDATE, DELETE ON {name} TO hs_user;\n\
-                 CREATE POLICY hs_read ON {name} FOR SELECT TO hs_user, hs_anon USING (true);\n\
-                 CREATE POLICY hs_insert ON {name} FOR INSERT TO hs_user WITH CHECK ({check});\n\
-                 CREATE POLICY hs_update ON {name} FOR UPDATE TO hs_user USING ({mine}) WITH CHECK ({check});\n\
-                 CREATE POLICY hs_delete ON {name} FOR DELETE TO hs_user USING ({mine});\n\
-                 CREATE POLICY hs_insert_only ON {name} AS RESTRICTIVE FOR INSERT TO hs_user WITH CHECK ({check});\n\
-                 CREATE POLICY hs_update_only ON {name} AS RESTRICTIVE FOR UPDATE TO hs_user USING ({mine}) WITH CHECK ({check});\n\
-                 CREATE POLICY hs_delete_only ON {name} AS RESTRICTIVE FOR DELETE TO hs_user USING ({mine});\n"
+                "GRANT SELECT ON {name} TO {user}, {anon};\n\
+                 GRANT INSERT, UPDATE, DELETE ON {name} TO {user};\n\
+                 CREATE POLICY hs_read ON {name} FOR SELECT TO {user}, {anon} USING (true);\n\
+                 CREATE POLICY hs_insert ON {name} FOR INSERT TO {user} WITH CHECK ({check});\n\
+                 CREATE POLICY hs_update ON {name} FOR UPDATE TO {user} USING ({mine}) WITH CHECK ({check});\n\
+                 CREATE POLICY hs_delete ON {name} FOR DELETE TO {user} USING ({mine});\n\
+                 CREATE POLICY hs_insert_only ON {name} AS RESTRICTIVE FOR INSERT TO {user} WITH CHECK ({check});\n\
+                 CREATE POLICY hs_update_only ON {name} AS RESTRICTIVE FOR UPDATE TO {user} USING ({mine}) WITH CHECK ({check});\n\
+                 CREATE POLICY hs_delete_only ON {name} AS RESTRICTIVE FOR DELETE TO {user} USING ({mine});\n"
             ));
         }
     }
@@ -422,7 +428,7 @@ pub async fn rebuild_policies(tx: &Transaction<'_>, table: &str) -> Result<(), A
             .await?;
         for s in seqs {
             let s: String = s.get(0);
-            sql.push_str(&format!("GRANT USAGE ON SEQUENCE {s} TO hs_user;\n"));
+            sql.push_str(&format!("GRANT USAGE ON SEQUENCE {s} TO {user};\n"));
         }
     }
     tx.batch_execute(&sql).await?;
@@ -491,7 +497,7 @@ pub(crate) async fn rebuild_all(st: &AppState) -> anyhow::Result<()> {
     for name in names {
         let tx = conn.transaction().await?;
         tx.batch_execute(pg::LOCK_TIMEOUT).await?;
-        match rebuild_policies(&tx, &name).await {
+        match rebuild_policies(&tx, &st.roles, &name).await {
             Ok(()) => tx.commit().await?,
             Err(e) if e.code == "busy" => anyhow::bail!(
                 "table {name:?} stayed locked by another session for 5 s; the server could not \

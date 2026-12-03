@@ -1433,6 +1433,123 @@ async fn runs_as_a_non_superuser_database_owner() {
     assert_eq!(r.status, 404);
 }
 
+/// H3 (§4.1): the API roles are this project's own, nobody else on the cluster may connect to
+/// the database, and only the server's role is a member of the API roles; another member stops
+/// the next start, naming it.
+#[tokio::test]
+async fn api_roles_are_the_projects_own_and_the_database_is_closed() {
+    let other = TestRole::create("NOLOGIN");
+    let role = TestRole::create("LOGIN CREATEROLE");
+    let mut s = start_configured(TestDb::create_owned_by(Some(&role)), |_| {}).await;
+    let id = s.st().project.strip_prefix("p_").unwrap().to_lowercase();
+    assert_eq!(id.len(), 16);
+    assert_eq!(s.st().roles.user, format!("hs_user_{id}"));
+    assert_eq!(s.st().roles.anon, format!("hs_anon_{id}"));
+    let pg = s.pg().await;
+    let open: bool = pg
+        .query_one(
+            "SELECT has_database_privilege('public', current_database(), 'CONNECT')
+                 OR has_database_privilege('public', current_database(), 'TEMPORARY')",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert!(!open, "PUBLIC may not connect or make temporary tables");
+    for api in [&s.st().roles.user, &s.st().roles.anon] {
+        let members: Vec<String> = pg
+            .query(
+                "SELECT member::regrole::text FROM pg_auth_members WHERE roleid = $1::text::regrole",
+                &[api],
+            )
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.get(0))
+            .collect();
+        assert_eq!(members, [role.name.as_str()], "members of {api}");
+    }
+    drop(pg);
+
+    psql(&format!("GRANT {} TO {}", s.st().roles.user, other.name));
+    let cfg = s.stop().await;
+    let err = haystash_db::start(cfg.clone())
+        .await
+        .err()
+        .expect("startup refuses");
+    let err = format!("{err:#}");
+    assert!(err.contains(&other.name) && err.contains("member"), "{err}");
+    psql(&format!("REVOKE hs_user_{id} FROM {}", other.name));
+    s.resume(cfg).await;
+}
+
+/// H3: two projects on one cluster get different roles, and neither project's server role nor
+/// API roles can act in the other's database.
+#[tokio::test]
+async fn two_projects_on_one_cluster_share_no_role() {
+    let role_a = TestRole::create("LOGIN CREATEROLE");
+    let role_b = TestRole::create("LOGIN CREATEROLE");
+    let a = start_configured(TestDb::create_owned_by(Some(&role_a)), |_| {}).await;
+    let b = start_configured(TestDb::create_owned_by(Some(&role_b)), |_| {}).await;
+    let (ra, rb) = (a.st().roles.clone(), b.st().roles.clone());
+    assert_ne!(ra.user, rb.user);
+    assert_ne!(ra.anon, rb.anon);
+    a.notes().await;
+    b.notes().await;
+
+    // B's server role cannot even connect to A's database.
+    let url = a.db.url.replacen(
+        &format!("://{}@", role_a.name),
+        &format!("://{}@", role_b.name),
+        1,
+    );
+    let refused = tokio_postgres::connect(&url, tokio_postgres::NoTls)
+        .await
+        .err()
+        .expect("B's role cannot connect to A's database");
+    assert_eq!(
+        refused.as_db_error().map(|e| e.code().clone()),
+        Some(tokio_postgres::error::SqlState::INSUFFICIENT_PRIVILEGE),
+        "{refused}"
+    );
+    // Nor become A's API roles, anywhere.
+    let pg_b = b.pg().await;
+    for api in [&ra.user, &ra.anon] {
+        let e = pg_b
+            .batch_execute(&format!("SET ROLE {api}"))
+            .await
+            .expect_err("B's role is not a member of A's roles");
+        assert_eq!(
+            e.as_db_error().map(|e| e.code().clone()),
+            Some(tokio_postgres::error::SqlState::INSUFFICIENT_PRIVILEGE),
+            "{e}"
+        );
+    }
+    // A's API roles hold nothing in B's database, and B's nothing in A's (checked as the
+    // cluster's superuser; USAGE on schema public that every role has through PUBLIC aside).
+    for (db, foreign) in [(&b.db.name, &ra), (&a.db.name, &rb)] {
+        for api in [&foreign.user, &foreign.anon] {
+            let r = psql_in(
+                db,
+                &format!(
+                    "SELECT has_database_privilege('{api}', current_database(), 'CONNECT'),
+                            EXISTS (SELECT 1 FROM pg_namespace n, aclexplode(n.nspacl) a
+                                    WHERE a.grantee = '{api}'::regrole),
+                            has_table_privilege('{api}', 'public.notes', 'SELECT')"
+                ),
+            )
+            .unwrap();
+            assert_eq!(r, "f|f|f", "{api} in {db}");
+            let e = psql_in(
+                db,
+                &format!("SET ROLE {api}; SELECT count(*) FROM public.notes"),
+            )
+            .expect_err("a foreign API role reads nothing");
+            assert!(e.contains("permission denied"), "{e}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn reconcile_racing_create_table_never_retires_a_live_column() {
     let s = start().await;
@@ -1551,10 +1668,11 @@ async fn hitting_the_response_cap_cancels_the_query() {
     )
     .await
     .unwrap();
-    pg.batch_execute(
-        "CREATE POLICY slow ON notes AS RESTRICTIVE FOR SELECT TO hs_user
+    pg.batch_execute(&format!(
+        "CREATE POLICY slow ON notes AS RESTRICTIVE FOR SELECT TO {}
            USING (length(title) > 1000 OR pg_sleep(0.1) IS NOT NULL)",
-    )
+        s.st().roles.user
+    ))
     .await
     .unwrap();
     let r = s.get("/v1/rows/notes", As::User(&a)).await;
@@ -1609,13 +1727,14 @@ async fn tables_without_the_restrictive_policies_are_unreachable() {
     // Registered by hand, with only a permissive policy: no server restrictive policy.
     s.pg()
         .await
-        .batch_execute(
+        .batch_execute(&format!(
             "CREATE TABLE public.hand (id serial PRIMARY KEY, owner text NOT NULL, v text);
              INSERT INTO haystash.tables VALUES ('hand', 'owner');
              ALTER TABLE public.hand ENABLE ROW LEVEL SECURITY;
-             GRANT SELECT, INSERT ON public.hand TO hs_user;
-             CREATE POLICY wide ON public.hand FOR ALL TO hs_user USING (true) WITH CHECK (true);",
-        )
+             GRANT SELECT, INSERT ON public.hand TO {user};
+             CREATE POLICY wide ON public.hand FOR ALL TO {user} USING (true) WITH CHECK (true);",
+            user = s.st().roles.user
+        ))
         .await
         .unwrap();
     assert_eq!(s.get("/v1/rows/hand", As::User(&a)).await.status, 404);
@@ -1718,11 +1837,12 @@ async fn a_restrictive_policy_altered_by_hand_does_not_count() {
     // Same name, same kind, but it lets every row through.
     s.pg()
         .await
-        .batch_execute(
+        .batch_execute(&format!(
             "DROP POLICY hs_owner_only ON notes;
-             CREATE POLICY hs_owner_only ON notes AS RESTRICTIVE FOR ALL TO hs_user
+             CREATE POLICY hs_owner_only ON notes AS RESTRICTIVE FOR ALL TO {}
                USING (true) WITH CHECK (true);",
-        )
+            s.st().roles.user
+        ))
         .await
         .unwrap();
     assert_eq!(s.get("/v1/rows/notes", As::User(&a)).await.status, 404);
@@ -1731,11 +1851,12 @@ async fn a_restrictive_policy_altered_by_hand_does_not_count() {
     // Same expression for the wrong roles does not count either.
     s.pg()
         .await
-        .batch_execute(
+        .batch_execute(&format!(
             "DROP POLICY hs_owner_only ON notes;
-             CREATE POLICY hs_owner_only ON notes AS RESTRICTIVE FOR SELECT TO hs_anon
+             CREATE POLICY hs_owner_only ON notes AS RESTRICTIVE FOR SELECT TO {}
                USING (owner = nullif(current_setting('hs.uid', true), ''));",
-        )
+            s.st().roles.anon
+        ))
         .await
         .unwrap();
     assert_eq!(s.get("/v1/rows/notes", As::User(&a)).await.status, 404);

@@ -466,10 +466,11 @@ async fn access_route_and_altered_policies_are_reported() {
     );
     s.pg()
         .await
-        .batch_execute(
+        .batch_execute(&format!(
             "DROP POLICY hs_owner_only ON notes;
-             CREATE POLICY hs_owner_only ON notes AS RESTRICTIVE TO hs_user USING (true) WITH CHECK (true)",
-        )
+             CREATE POLICY hs_owner_only ON notes AS RESTRICTIVE TO {} USING (true) WITH CHECK (true)",
+            s.st().roles.user
+        ))
         .await
         .unwrap();
     assert_eq!(s.get("/v1/rows/notes", As::User(&alice)).await.status, 404);

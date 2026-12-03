@@ -254,7 +254,7 @@ async fn run(
         let tx = conn.transaction().await?;
         let t = reachable(st, &tx, who, name, write).await?;
         let sql = build(&t)?;
-        act_as(&tx, who).await?;
+        act_as(&tx, &st.roles, who).await?;
         let stream = tx.query_raw(&sql.text, sql.refs()).await?;
         futures::pin_mut!(stream);
         let (mut rows, mut size) = (Vec::new(), 0usize);
@@ -631,7 +631,7 @@ async fn settle_inner(st: &AppState, name: &str, req: Request) -> Result<Respons
         );
         statements.push(sql);
     }
-    act_as(&tx, &who).await?;
+    act_as(&tx, &st.roles, &who).await?;
     let mut settled = 0u64;
     for sql in &statements {
         settled += tx.execute(&sql.text, &sql.refs()).await?;
