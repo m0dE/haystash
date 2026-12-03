@@ -39,15 +39,26 @@ impl std::fmt::Debug for Config {
 
 /// A connection string with any password replaced by `***`, in URL form
 /// (`postgres://user:pw@host`) and key-value form (`password=pw`, also as a URL query).
+///
+/// tokio-postgres takes a URL's user-info up to its first `@`, so a password may hold `/` or
+/// `?`. Redaction runs from the first `:` of the user-info to that `@`, or to a later `@` that
+/// still comes before the end of the host, so an unescaped `@` in a password is hidden too.
 pub fn redact_url(url: &str) -> String {
     let mut out = url.to_string();
-    if let Some(scheme_end) = out.find("://") {
-        let rest = &out[scheme_end + 3..];
-        let authority_end = rest.find(['/', '?']).unwrap_or(rest.len());
-        if let Some(at) = rest[..authority_end].rfind('@') {
-            if let Some(colon) = rest[..at].find(':') {
-                let (start, end) = (scheme_end + 3 + colon + 1, scheme_end + 3 + at);
-                out.replace_range(start..end, "***");
+    let prefix = ["postgres://", "postgresql://"]
+        .into_iter()
+        .find(|p| url.starts_with(p));
+    if let Some(prefix) = prefix {
+        let base = prefix.len();
+        let rest = &url[base..];
+        if let Some(first_at) = rest.find('@') {
+            let after = &rest[first_at + 1..];
+            let host_end = after.find(['/', '?']).unwrap_or(after.len());
+            let end = after[..host_end]
+                .rfind('@')
+                .map_or(first_at, |i| first_at + 1 + i);
+            if let Some(colon) = rest[..first_at].find(':') {
+                out.replace_range(base + colon + 1..base + end, "***");
             }
         }
     }
@@ -322,6 +333,33 @@ mod tests {
                 "host=h password=*** dbname=d",
             ),
             ("postgres://u@h/db", "postgres://u@h/db"),
+            // A password holding '/', '?' or '@' is redacted whole.
+            (
+                "postgres://u:s3/cr?et@h:5432/db",
+                "postgres://u:***@h:5432/db",
+            ),
+            (
+                "postgresql://u:s?3cret@h/db?sslmode=require",
+                "postgresql://u:***@h/db?sslmode=require",
+            ),
+            ("postgres://u:s3@cret@h/db", "postgres://u:***@h/db"),
+            (
+                "postgres://u:s3cret@h/db?application_name=a@b",
+                "postgres://u:***@h/db?application_name=a@b",
+            ),
+            (
+                "postgres://u@h:5432/db?application_name=a@b",
+                "postgres://u@h:5432/db?application_name=a@b",
+            ),
+            // Key/value and query forms, any case, quoted with escapes.
+            (
+                "postgres://h/db?sslmode=require&PASSWORD=s3cret",
+                "postgres://h/db?sslmode=require&PASSWORD=***",
+            ),
+            (
+                "host=h password = 's3\\' cret' dbname=d",
+                "host=h password = *** dbname=d",
+            ),
         ] {
             assert_eq!(redact_url(url), shown);
         }

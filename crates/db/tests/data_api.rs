@@ -1230,6 +1230,13 @@ async fn v1_is_rate_limited_per_address() {
         0,
         "another client has its own allowance"
     );
+    // Only the entry the proxy appended (the last) counts: a client cannot pick its address
+    // by sending its own header, which the proxy keeps in front.
+    assert!(
+        burst(&p, 20, Some("10.0.0.2, 10.0.0.1")).await > 0,
+        "a forged first entry bought a fresh allowance"
+    );
+    assert_eq!(burst(&p, 20, Some("10.0.0.1, 10.0.0.3")).await, 0);
 }
 
 #[tokio::test]
@@ -1421,4 +1428,255 @@ async fn runs_as_a_non_superuser_database_owner() {
         .starts_with("hs1.k.1."));
     let r = s.get("/v1/rows/notes", As::Anon).await;
     assert_eq!(r.status, 404);
+}
+
+#[tokio::test]
+async fn reconcile_racing_create_table_never_retires_a_live_column() {
+    let s = start().await;
+    let st = s.st().clone();
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let looping = {
+        let (st, stop) = (st.clone(), stop.clone());
+        tokio::spawn(async move {
+            let mut runs = 0u32;
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                let _ = reconcile(&st).await;
+                runs += 1;
+            }
+            runs
+        })
+    };
+    for i in 0..40 {
+        create_table(
+            &st,
+            &format!("race_{i}"),
+            Access::Owner,
+            &[ColumnSpec {
+                locked: true,
+                ..col("secret", "text")
+            }],
+            false,
+        )
+        .await
+        .unwrap();
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let runs = looping.await.unwrap();
+    assert!(runs >= 20, "reconcile ran only {runs} times alongside");
+    reconcile(&st).await.unwrap();
+    let dropped: Vec<String> = s
+        .manifest()
+        .columns
+        .iter()
+        .filter(|c| c.state == "dropped")
+        .map(|c| c.table.clone())
+        .collect();
+    assert!(dropped.is_empty(), "live columns retired: {dropped:?}");
+    assert_eq!(s.manifest().columns.len(), 40);
+}
+
+#[tokio::test]
+async fn a_dropped_column_back_with_its_constraint_stops_reconcile_with_advice() {
+    let s = start().await;
+    create_table(
+        s.st(),
+        "diary",
+        Access::Owner,
+        &[ColumnSpec {
+            locked: true,
+            ..col("entry", "text")
+        }],
+        false,
+    )
+    .await
+    .unwrap();
+    let pg = s.pg().await;
+    pg.batch_execute("DROP TABLE diary").await.unwrap();
+    reconcile(s.st()).await.unwrap();
+    // The name comes back by hand, constraint and all.
+    pg.batch_execute(
+        "CREATE TABLE public.diary (id uuid PRIMARY KEY, owner text NOT NULL, entry text)",
+    )
+    .await
+    .unwrap();
+    {
+        let mut conn = s.st().pool.get().await.unwrap();
+        let tx = conn.transaction().await.unwrap();
+        haystash_db::schema::put_lock_constraint(
+            &tx,
+            "diary",
+            "entry",
+            "text",
+            haystash_db::catalog::LockState::Locked,
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
+    let e = reconcile(s.st()).await.unwrap_err();
+    assert_eq!(e.code, "manifest_mismatch");
+    assert!(
+        e.message.contains("diary.entry is dropped")
+            && e.message
+                .contains(r#"ALTER TABLE public."diary" DROP COLUMN "entry""#),
+        "{}",
+        e.message
+    );
+    // Following the advice clears it.
+    pg.batch_execute("ALTER TABLE diary DROP COLUMN entry")
+        .await
+        .unwrap();
+    reconcile(s.st()).await.unwrap();
+}
+
+#[tokio::test]
+async fn hitting_the_response_cap_cancels_the_query() {
+    let s = start().await;
+    s.notes().await;
+    let (a, _) = s.sign_up("a@example.com").await;
+    let pg = s.pg().await;
+    // Five rows that pass the 32 MiB cap, then rows that each take 100 ms to check.
+    pg.execute(
+        "INSERT INTO notes(owner, title) SELECT $1, repeat('x', 7000000) FROM generate_series(1, 5)",
+        &[&a.user_id],
+    )
+    .await
+    .unwrap();
+    pg.execute(
+        "INSERT INTO notes(owner, title) SELECT $1, 'small' FROM generate_series(1, 80)",
+        &[&a.user_id],
+    )
+    .await
+    .unwrap();
+    pg.batch_execute(
+        "CREATE POLICY slow ON notes AS RESTRICTIVE FOR SELECT TO hs_user
+           USING (length(title) > 1000 OR pg_sleep(0.1) IS NOT NULL)",
+    )
+    .await
+    .unwrap();
+    let r = s.get("/v1/rows/notes", As::User(&a)).await;
+    assert_eq!((r.status, r.code()), (400, "response_too_large"));
+    let running = || async {
+        pg.query_one(
+            "SELECT count(*) FROM pg_stat_activity
+             WHERE datname = current_database() AND state = 'active' AND pid <> pg_backend_pid()
+               AND query LIKE '%to_json%'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get::<_, i64>(0)
+    };
+    let started = std::time::Instant::now();
+    while running().await > 0 {
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "the abandoned query is still running in Postgres"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
+#[tokio::test]
+async fn v1_requests_wait_at_most_5_s_for_a_schema_change() {
+    let s = start().await;
+    s.notes().await;
+    let (a, _) = s.sign_up("a@example.com").await;
+    let mut holder = s.pg().await;
+    let tx = holder.transaction().await.unwrap();
+    tx.batch_execute("LOCK TABLE notes IN ACCESS EXCLUSIVE MODE")
+        .await
+        .unwrap();
+    let started = std::time::Instant::now();
+    let r = s.get("/v1/rows/notes", As::User(&a)).await;
+    assert_eq!((r.status, r.code()), (409, "busy"), "{}", r.body);
+    let waited = started.elapsed();
+    assert!(
+        waited >= std::time::Duration::from_secs(5) && waited < std::time::Duration::from_secs(9),
+        "{waited:?}"
+    );
+    tx.rollback().await.unwrap();
+    assert_eq!(s.get("/v1/rows/notes", As::User(&a)).await.status, 200);
+}
+
+#[tokio::test]
+async fn tables_without_the_restrictive_policies_are_unreachable() {
+    let s = start().await;
+    let (a, _) = s.sign_up("a@example.com").await;
+    // Registered by hand, with only a permissive policy: no server restrictive policy.
+    s.pg()
+        .await
+        .batch_execute(
+            "CREATE TABLE public.hand (id serial PRIMARY KEY, owner text NOT NULL, v text);
+             INSERT INTO haystash.tables VALUES ('hand', 'owner');
+             ALTER TABLE public.hand ENABLE ROW LEVEL SECURITY;
+             GRANT SELECT, INSERT ON public.hand TO hs_user;
+             CREATE POLICY wide ON public.hand FOR ALL TO hs_user USING (true) WITH CHECK (true);",
+        )
+        .await
+        .unwrap();
+    assert_eq!(s.get("/v1/rows/hand", As::User(&a)).await.status, 404);
+    let schema = s.get("/v1/schema", As::User(&a)).await;
+    assert_eq!(schema.body["tables"], json!({}));
+    set_access(s.st(), "hand", Access::Owner).await.unwrap();
+    assert_eq!(s.get("/v1/rows/hand", As::User(&a)).await.status, 200);
+
+    // A public_read table missing one of its three is unreachable to users and anonymous
+    // callers alike, and still served to the service key.
+    create_table(
+        s.st(),
+        "posts",
+        Access::PublicRead,
+        &[col("title", "text")],
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(s.get("/v1/rows/posts", As::Anon).await.status, 200);
+    s.pg()
+        .await
+        .batch_execute("DROP POLICY hs_update_only ON posts")
+        .await
+        .unwrap();
+    assert_eq!(s.get("/v1/rows/posts", As::Anon).await.status, 404);
+    assert_eq!(s.get("/v1/rows/posts", As::User(&a)).await.status, 404);
+    assert_eq!(s.get("/v1/rows/posts", As::Service).await.status, 200);
+    set_access(s.st(), "posts", Access::PublicRead)
+        .await
+        .unwrap();
+    assert_eq!(s.get("/v1/rows/posts", As::Anon).await.status, 200);
+}
+
+#[tokio::test]
+async fn a_request_checks_the_table_definition_its_statement_runs_against() {
+    let s = start().await;
+    s.notes().await;
+    let (a, _) = s.sign_up("a@example.com").await;
+    let (b, _) = s.sign_up("b@example.com").await;
+    for who in [&a, &b] {
+        let r = s
+            .write(
+                "POST",
+                "/v1/rows/notes",
+                As::User(who),
+                Some(json!({ "title": "mine" })),
+            )
+            .await;
+        assert_eq!(r.status, 201, "{}", r.body);
+    }
+    // A schema change in progress switches row-level security off while a request arrives.
+    let mut holder = s.pg().await;
+    let tx = holder.transaction().await.unwrap();
+    tx.batch_execute(
+        "LOCK TABLE notes IN ACCESS EXCLUSIVE MODE; ALTER TABLE notes DISABLE ROW LEVEL SECURITY",
+    )
+    .await
+    .unwrap();
+    let request = tokio::spawn(send(s.req("GET", "/v1/rows/notes", As::User(&a))));
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    tx.commit().await.unwrap();
+    let r = request.await.unwrap();
+    // The request waited for the change and judged the table as it now is: not reachable.
+    // Checked against the old definition, it would have run unprotected and shown b's row.
+    assert_eq!(r.status, 404, "{}", r.body);
 }

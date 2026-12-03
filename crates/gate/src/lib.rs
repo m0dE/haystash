@@ -24,6 +24,7 @@ use haystash_core::kt::{self, Hash};
 pub mod custody;
 mod imports;
 mod manifest;
+pub mod ratelimit;
 use custody::DeviceRecord;
 use haystash_core::{crypto, hlc::now_ms};
 pub use imports::{AccountState, ImportReport, ImportUser};
@@ -45,7 +46,8 @@ pub struct GateConfig {
     pub witnesses: Vec<String>,
     /// Per-IP requests per second (0 = no limit).
     pub rate_per_sec: f64,
-    /// Take the client IP from `x-forwarded-for` (only when behind a proxy that sets it).
+    /// Behind a trusted reverse proxy: take the client IP from the last `x-forwarded-for`
+    /// entry (the one the proxy appended). Off, the TCP peer address is used.
     pub trust_forwarded: bool,
     /// The highest `max_deletes_per_hour` the admin API may set. Fixed by the operator at start,
     /// so the admin token the deletion guard limits cannot lift its own limit.
@@ -68,9 +70,9 @@ pub struct Gate {
     witnesses: Vec<String>,
     witness_lock: tokio::sync::Mutex<()>,
     http: reqwest::Client,
-    rate_per_sec: f64,
     trust_forwarded: bool,
-    buckets: Mutex<std::collections::HashMap<std::net::IpAddr, (f64, std::time::Instant)>>,
+    /// `None` when `rate_per_sec` is 0 (no limit).
+    limiter: Option<ratelimit::RateLimiter>,
     max_deletes_ceiling: i64,
     failure_floor_ms: std::sync::atomic::AtomicU64,
 }
@@ -222,9 +224,14 @@ impl Gate {
                 .timeout(std::time::Duration::from_secs(5))
                 .build()
                 .unwrap(),
-            rate_per_sec: cfg.rate_per_sec,
             trust_forwarded: cfg.trust_forwarded,
-            buckets: Mutex::new(Default::default()),
+            limiter: (cfg.rate_per_sec > 0.0).then(|| {
+                ratelimit::RateLimiter::new(
+                    cfg.rate_per_sec,
+                    cfg.rate_per_sec * 2.0,
+                    ratelimit::DEFAULT_CAPACITY,
+                )
+            }),
             max_deletes_ceiling: cfg.max_deletes_ceiling,
             failure_floor_ms: FAILURE_FLOOR_MS.into(),
         }))
@@ -634,46 +641,21 @@ impl Gate {
     }
 }
 
-/// Per-IP token bucket for every gate endpoint (sign-in, unlock, recovery...).
+/// Per-client token bucket for every gate endpoint (sign-in, unlock, recovery...); see
+/// [`ratelimit`] for how the client address is found.
 async fn gate_rate_limit(
     State(g): G,
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
-    if g.rate_per_sec > 0.0 {
-        let forwarded = g
-            .trust_forwarded
-            .then(|| {
-                req.headers()
-                    .get("x-forwarded-for")
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|v| v.split(',').next()?.trim().parse().ok())
-            })
-            .flatten();
-        let ip = forwarded
-            .or_else(|| {
-                req.extensions()
-                    .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
-                    .map(|c| c.0.ip())
-            })
-            .unwrap_or(std::net::IpAddr::from([0, 0, 0, 0]));
-        let now = std::time::Instant::now();
-        let burst = g.rate_per_sec * 2.0;
-        let mut b = g.buckets.lock().unwrap();
-        if b.len() > 100_000 {
-            b.retain(|_, (_, t)| now.duration_since(*t).as_secs() < 60);
-        }
-        let e = b.entry(ip).or_insert((burst, now));
-        e.0 = (e.0 + now.duration_since(e.1).as_secs_f64() * g.rate_per_sec).min(burst);
-        e.1 = now;
-        if e.0 < 1.0 {
+    if let Some(limiter) = &g.limiter {
+        if !limiter.allow(ratelimit::request_ip(&req, g.trust_forwarded)) {
             return ApiError(
                 StatusCode::TOO_MANY_REQUESTS,
                 "too many requests; slow down".into(),
             )
             .into_response();
         }
-        e.0 -= 1.0;
     }
     next.run(req).await
 }

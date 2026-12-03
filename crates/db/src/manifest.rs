@@ -1,6 +1,12 @@
 //! The manifest of locked columns (`docs/db/SPEC.md` §3). The Key Gate owns and signs it; the
 //! server keeps a verified copy in memory, changes it only through `advance_manifest`, and at
 //! startup reconciles it with the `hs_lock_` constraints in Postgres.
+//!
+//! **The schema-change lock.** Every change to the schema or the manifest (create a table,
+//! change its access, each lock step, reconciliation) runs while holding [`schema_guard`], so a
+//! reconciliation never sees a schema change half done. Admin handlers take it once at the top
+//! and keep it until they have answered. The lock is not reentrant: while holding it, call
+//! [`reconcile_locked`], never [`reconcile`], `create_table` or `set_access` (which take it).
 
 use crate::catalog::{self, LockState};
 use crate::error::ApiError;
@@ -104,6 +110,14 @@ pub async fn advance_manifest(st: &AppState, changes: &[ManifestColumn]) -> Resu
     Ok(version)
 }
 
+/// Proof that the schema-change lock is held. Drop it to release the lock.
+pub type SchemaGuard<'a> = tokio::sync::MutexGuard<'a, ()>;
+
+/// Take the schema-change lock, waiting for any schema change in progress to finish.
+pub async fn schema_guard(st: &AppState) -> SchemaGuard<'_> {
+    st.schema_lock.lock().await
+}
+
 /// A reconcile finding that must stop the server rather than guess.
 fn mismatch(message: String) -> ApiError {
     tracing::error!("{message}");
@@ -114,8 +128,14 @@ fn mismatch(message: String) -> ApiError {
     )
 }
 
-/// Reconcile the manifest with the `hs_lock_` constraints in Postgres (§3, §5). Run at startup,
-/// and callable at any time (the admin API uses it after an interrupted lock):
+/// Reconcile the manifest with the `hs_lock_` constraints in Postgres (§3, §5), taking the
+/// schema-change lock. Run at startup and before every schema change; see [`reconcile_locked`].
+pub async fn reconcile(st: &AppState) -> Result<(), ApiError> {
+    let guard = schema_guard(st).await;
+    reconcile_locked(st, &guard).await
+}
+
+/// Reconcile while the caller holds the schema-change lock:
 ///
 /// - a constraint with no manifest entry is advanced into the manifest (`locking` or `locked`
 ///   as the constraint says, with the type recorded in its comment): a lock interrupted
@@ -125,11 +145,17 @@ fn mismatch(message: String) -> ApiError {
 ///   absent column holds no data), with a warning;
 /// - a column that exists but whose constraint is missing, weaker than the manifest says, or
 ///   not one of the two exact forms is an error naming the column (`manifest_mismatch`). A
-///   locked column is never silently treated as open.
-pub async fn reconcile(st: &AppState) -> Result<(), ApiError> {
+///   locked column is never silently treated as open;
+/// - a column `dropped` in the manifest that still carries an `hs_lock_` constraint is an error:
+///   a dropped name is retired for good, so the column has to be dropped.
+///
+/// The manifest is read before the catalog: anything the manifest lists was created before it,
+/// so a column missing from the later catalog read really is gone.
+pub async fn reconcile_locked(st: &AppState, _held: &SchemaGuard<'_>) -> Result<(), ApiError> {
+    let current = st.manifest();
     let client = crate::pg::conn(&st.pool).await?;
     let tables = catalog::tables(&**client, None).await?;
-    let current = st.manifest();
+    drop(client);
     let listed = |t: &str, c: &str| {
         current.body.as_ref().and_then(|b| {
             b.columns
@@ -167,6 +193,16 @@ pub async fn reconcile(st: &AppState) -> Result<(), ApiError> {
                     changes.push(change(entry.as_ref().unwrap(), "locked"))
                 }
                 (Some("locking"), LockState::Locking) | (Some("locked"), LockState::Locked) => {}
+                (Some("dropped"), _) => {
+                    return Err(mismatch(format!(
+                        "column {name} is dropped in the manifest but still has its hs_lock_ \
+                         constraint; a dropped column name is retired and cannot be locked \
+                         again. Drop the column (ALTER TABLE public.{} DROP COLUMN {}), first copying \
+                         its values into a new locked column if they are still needed",
+                        catalog::quote_ident(&t.name),
+                        catalog::quote_ident(&c.name)
+                    )))
+                }
                 (Some(m), s) => {
                     return Err(mismatch(format!(
                         "column {name} is {m} in the manifest but its hs_lock_ constraint says {}; \

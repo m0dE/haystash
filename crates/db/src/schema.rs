@@ -4,7 +4,7 @@
 use crate::access::Access;
 use crate::catalog::{self, quote_ident, LockState, LOGICAL_TYPES};
 use crate::error::ApiError;
-use crate::manifest::advance_manifest;
+use crate::manifest::{advance_manifest, reconcile_locked, schema_guard, SchemaGuard};
 use crate::pg;
 use crate::AppState;
 use axum::http::StatusCode;
@@ -65,7 +65,7 @@ fn check_logical_type(ty: &str) -> Result<(), ApiError> {
 /// Create a table in `public` (§6.3 `POST /admin/tables`). Unless `bare`, adds
 /// `id uuid primary key default gen_random_uuid()`, `owner text not null` and
 /// `created_at timestamptz not null default now()`. Columns created `locked` go straight to
-/// `locked` in the manifest (§5).
+/// `locked` in the manifest (§5). Takes the schema-change lock.
 pub async fn create_table(
     st: &AppState,
     name: &str,
@@ -74,6 +74,9 @@ pub async fn create_table(
     bare: bool,
 ) -> Result<(), ApiError> {
     check_new_name(name)?;
+    validate_columns(access, columns, bare)?;
+    let guard = schema_guard(st).await;
+    complete_pending(st, &guard).await;
     if st
         .manifest_body()
         .is_some_and(|m| m.columns.iter().any(|c| c.table == name))
@@ -82,53 +85,6 @@ pub async fn create_table(
             "name_retired",
             format!("the table name {name:?} held locked columns and cannot be used again"),
         ));
-    }
-    let mut seen = std::collections::BTreeSet::new();
-    for c in columns {
-        check_new_name(&c.name)?;
-        check_logical_type(&c.ty)?;
-        if !seen.insert(c.name.as_str()) {
-            return Err(ApiError::bad(
-                "duplicate_column",
-                format!("column {:?} is listed twice", c.name),
-            ));
-        }
-        if !bare && STANDARD_COLUMNS.contains(&c.name.as_str()) {
-            return Err(ApiError::bad(
-                "duplicate_column",
-                format!(
-                    "column {:?} is added by the server; use bare to define it yourself",
-                    c.name
-                ),
-            ));
-        }
-        if c.primary_key && !bare {
-            return Err(ApiError::bad(
-                "invalid_primary_key",
-                "only a bare table takes primary_key columns",
-            ));
-        }
-        if c.locked {
-            if c.primary_key || c.name == "owner" {
-                return Err(ApiError::bad(
-                    "invalid_lock",
-                    format!(
-                        "column {:?} cannot be locked: it is the primary key or the owner column",
-                        c.name
-                    ),
-                ));
-            }
-            if access == Access::PublicRead {
-                return Err(ApiError::bad(
-                    "access_public_read",
-                    "a table with a locked column must be private or owner",
-                ));
-            }
-        }
-    }
-    let owner_spec = columns.iter().find(|c| c.name == "owner");
-    if bare && access != Access::Private && !owner_spec.is_some_and(|c| c.ty == "text") {
-        return Err(owner_required());
     }
 
     let mut defs = Vec::new();
@@ -182,6 +138,7 @@ pub async fn create_table(
     .await?;
     rebuild_policies(&tx, name).await?;
     tx.commit().await?;
+    drop(conn);
 
     let locked: Vec<ManifestColumn> = columns
         .iter()
@@ -195,15 +152,83 @@ pub async fn create_table(
         })
         .collect();
     // The table is committed; if the gate cannot advance now, the constraint keeps the column
-    // locked meanwhile, and a retry or the next reconcile lists it (§5).
+    // locked meanwhile, and the next admin change or restart reconciles it into the manifest (§5).
     advance_manifest(st, &locked).await.map_err(|e| {
-        tracing::warn!("table {name:?} created, manifest not yet advanced: {}", e.message);
+        tracing::warn!(
+            "table {name:?} created, manifest not yet advanced: {}",
+            e.message
+        );
         ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
             "manifest_pending",
-            "the table was created and its locked columns are enforced, but the manifest is not updated yet; retry shortly",
+            "the table was created and its locked columns are enforced, but the manifest could \
+             not be updated yet; the server adds them to the manifest automatically at the next \
+             admin change or restart",
         )
     })?;
+    Ok(())
+}
+
+/// Before a schema change: complete anything an earlier change left pending (a lock constraint
+/// the manifest does not list yet). A failure is logged and does not stop the change.
+async fn complete_pending(st: &AppState, guard: &SchemaGuard<'_>) {
+    if let Err(e) = reconcile_locked(st, guard).await {
+        tracing::warn!(
+            "reconciling the manifest before a schema change: {}",
+            e.message
+        );
+    }
+}
+
+/// The checks on a `create_table` request that need neither Postgres nor the manifest.
+fn validate_columns(access: Access, columns: &[ColumnSpec], bare: bool) -> Result<(), ApiError> {
+    let mut seen = std::collections::BTreeSet::new();
+    for c in columns {
+        check_new_name(&c.name)?;
+        check_logical_type(&c.ty)?;
+        if !seen.insert(c.name.as_str()) {
+            return Err(ApiError::bad(
+                "duplicate_column",
+                format!("column {:?} is listed twice", c.name),
+            ));
+        }
+        if !bare && STANDARD_COLUMNS.contains(&c.name.as_str()) {
+            return Err(ApiError::bad(
+                "duplicate_column",
+                format!(
+                    "column {:?} is added by the server; use bare to define it yourself",
+                    c.name
+                ),
+            ));
+        }
+        if c.primary_key && !bare {
+            return Err(ApiError::bad(
+                "invalid_primary_key",
+                "only a bare table takes primary_key columns",
+            ));
+        }
+        if c.locked {
+            if c.primary_key || c.name == "owner" {
+                return Err(ApiError::bad(
+                    "invalid_lock",
+                    format!(
+                        "column {:?} cannot be locked: it is the primary key or the owner column",
+                        c.name
+                    ),
+                ));
+            }
+            if access == Access::PublicRead {
+                return Err(ApiError::bad(
+                    "access_public_read",
+                    "a table with a locked column must be private or owner",
+                ));
+            }
+        }
+    }
+    let owner_spec = columns.iter().find(|c| c.name == "owner");
+    if bare && access != Access::Private && !owner_spec.is_some_and(|c| c.ty == "text") {
+        return Err(owner_required());
+    }
     Ok(())
 }
 
@@ -216,8 +241,10 @@ fn owner_required() -> ApiError {
 
 /// Set a table's access mode (§4.3): its policies and grants are dropped and recreated in one
 /// transaction holding `ACCESS EXCLUSIVE` on the table, so it cannot interleave with a lock.
-/// Waits at most 5 s for the table (`409 busy`).
+/// Waits at most 5 s for the table (`409 busy`). Takes the schema-change lock.
 pub async fn set_access(st: &AppState, table: &str, access: Access) -> Result<(), ApiError> {
+    let guard = schema_guard(st).await;
+    complete_pending(st, &guard).await;
     let mut conn = pg::conn(&st.pool).await?;
     let tx = conn.transaction().await?;
     tx.batch_execute(pg::LOCK_TIMEOUT).await?;
@@ -305,7 +332,8 @@ pub async fn rebuild_policies(tx: &Transaction<'_>, table: &str) -> Result<(), A
     let policies = tx
         .query(
             "SELECT policyname::text FROM pg_policies
-             WHERE schemaname = 'public' AND tablename = $1 AND policyname LIKE 'hs\\_%'",
+             WHERE schemaname = 'public' AND tablename = $1
+               AND starts_with(policyname::text, 'hs_')",
             &[&table],
         )
         .await?;
@@ -379,6 +407,10 @@ pub async fn rebuild_policies(tx: &Transaction<'_>, table: &str) -> Result<(), A
 /// startup can complete an interrupted lock (§5). The column must already be `text`. Adding the
 /// constraint checks every existing row. Call `rebuild_policies` afterwards in the same
 /// transaction.
+///
+/// The caller holds the schema-change lock ([`schema_guard`]) and has run
+/// `pg::LOCK_TIMEOUT` in `tx`, so a busy table fails with `409 busy` after 5 s instead of
+/// queueing every other request on the table behind the `ALTER TABLE`.
 pub async fn put_lock_constraint(
     tx: &Transaction<'_>,
     table: &str,

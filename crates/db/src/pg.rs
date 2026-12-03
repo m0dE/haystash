@@ -19,9 +19,13 @@ pub const POOL_WAIT: Duration = Duration::from_secs(5);
 /// How long schema changes wait for a table lock before giving up (`409 busy`, or a startup
 /// error naming the table).
 pub const LOCK_TIMEOUT: &str = "SET LOCAL lock_timeout = '5s'";
+/// How long the reset of a returned connection may take before the connection is thrown away
+/// and another one used, so a connection still draining an abandoned query holds up no one.
+const RECYCLE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// A pool whose connections are reset (`RESET ALL`, `SET SESSION AUTHORIZATION DEFAULT`, …)
-/// every time they are handed out, so no role or `hs.uid` ever outlives its transaction.
+/// every time they are handed out, so no role or `hs.uid` ever outlives its transaction. A
+/// reset that takes longer than `RECYCLE_TIMEOUT` discards the connection.
 pub fn pool(database_url: &str) -> anyhow::Result<Pool> {
     let cfg: tokio_postgres::Config = database_url
         .parse()
@@ -38,6 +42,7 @@ pub fn pool(database_url: &str) -> anyhow::Result<Pool> {
         .runtime(Runtime::Tokio1)
         .wait_timeout(Some(POOL_WAIT))
         .create_timeout(Some(Duration::from_secs(10)))
+        .recycle_timeout(Some(RECYCLE_TIMEOUT))
         .build()
         .context("cannot build the connection pool")
 }
@@ -87,8 +92,12 @@ pub async fn bootstrap(pool: &Pool) -> anyhow::Result<String> {
         .query_one("SELECT current_setting('server_version_num')::int", &[])
         .await?
         .get(0);
-    if version < 140_000 {
-        bail!("Postgres 14 or later is required");
+    if version < 150_000 {
+        bail!(
+            "Postgres 15 or later is required, and DATABASE_URL points at Postgres {}; \
+             upgrade the server or point DATABASE_URL at a newer one",
+            version / 10_000
+        );
     }
     for role in ["hs_user", "hs_anon"] {
         client
@@ -146,6 +155,7 @@ pub async fn bootstrap(pool: &Pool) -> anyhow::Result<String> {
 
 /// Set up a request's transaction for its caller (§4.1). Nothing is interpolated: the role names
 /// are constants and the user id is a bound parameter. Every setting is transaction-local.
+/// Statement timeouts: 10 s for a user, 3 s for anonymous, 60 s for the service key.
 pub async fn act_as(tx: &Transaction<'_>, caller: &Caller) -> Result<(), ApiError> {
     match caller {
         Caller::User(uid) => {
@@ -158,7 +168,10 @@ pub async fn act_as(tx: &Transaction<'_>, caller: &Caller) -> Result<(), ApiErro
             tx.batch_execute("SET LOCAL ROLE hs_anon; SET LOCAL statement_timeout = '3s'")
                 .await?;
         }
-        Caller::Service => {}
+        Caller::Service => {
+            tx.batch_execute("SET LOCAL statement_timeout = '60s'")
+                .await?;
+        }
     }
     Ok(())
 }

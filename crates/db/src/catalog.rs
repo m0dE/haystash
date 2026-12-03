@@ -64,6 +64,8 @@ pub struct Table {
     pub rls: bool,
     /// The table has a row in `haystash.tables`: the server manages its policies.
     pub registered: bool,
+    /// Names of the restrictive `hs_` policies on the table.
+    pub restrictive: Vec<String>,
 }
 
 impl Table {
@@ -92,6 +94,20 @@ impl Table {
     /// `haystash.tables` or a lock constraint. The server changes no other table.
     pub fn managed(&self) -> bool {
         self.registered || self.columns.iter().any(|c| c.constraint.is_some())
+    }
+
+    /// The server's restrictive policies for the table's access mode are in place (§4.3), so a
+    /// permissive policy added by hand cannot widen what users reach. Users and anonymous
+    /// callers are not served a table without them; rebuilding its policies restores them.
+    pub fn restrictive_in_place(&self) -> bool {
+        let needed: &[&str] = match self.access {
+            Access::Private => &[],
+            Access::Owner => &["hs_owner_only"],
+            Access::PublicRead => &["hs_insert_only", "hs_update_only", "hs_delete_only"],
+        };
+        needed
+            .iter()
+            .all(|n| self.restrictive.iter().any(|r| r == n))
     }
 
     pub fn locked_columns(&self) -> impl Iterator<Item = &Column> {
@@ -197,8 +213,12 @@ SELECT c.relname::text,
       'column', a.attname, 'quoted', quote_ident(a.attname), 'def', pg_get_constraintdef(k.oid),
       'type', obj_description(k.oid, 'pg_constraint')))
     FROM pg_constraint k JOIN pg_attribute a ON a.attrelid = k.conrelid AND a.attnum = k.conkey[1]
-    WHERE k.conrelid = c.oid AND k.contype = 'c' AND k.conname LIKE 'hs\_lock\_%'), '[]'::jsonb),
-  c.relrowsecurity
+    WHERE k.conrelid = c.oid AND k.contype = 'c' AND starts_with(k.conname::text, 'hs_lock_')),
+    '[]'::jsonb),
+  c.relrowsecurity,
+  coalesce((SELECT array_agg(p.polname::text ORDER BY p.polname) FROM pg_policy p
+    WHERE p.polrelid = c.oid AND NOT p.polpermissive AND starts_with(p.polname::text, 'hs_')),
+    '{}'::text[])
 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
 WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p') AND NOT c.relispartition
   AND ($1::text IS NULL OR c.relname = $1)
@@ -264,6 +284,7 @@ async fn load<C: GenericClient>(client: &C, name: Option<&str>) -> Result<Vec<Ta
             pk,
             rls: row.get(5),
             registered,
+            restrictive: row.get(6),
         });
     }
     Ok(out)

@@ -20,7 +20,8 @@ use futures::StreamExt;
 use haystash_core::locked::{form, Origin, CHECK_LOCKED};
 use serde_json::{json, Map, Value};
 use std::sync::{Arc, LazyLock};
-use tokio_postgres::GenericClient;
+use tokio_postgres::error::SqlState;
+use tokio_postgres::{NoTls, Transaction};
 
 /// Request bodies are limited to 8 MiB (§6).
 pub const MAX_BODY: usize = 8 << 20;
@@ -111,9 +112,13 @@ fn check_manifest_header(st: &AppState, headers: &HeaderMap, who: &Caller) -> Re
 
 /// The table, if this caller may reach it this way. Tables outside `public`, and tables the
 /// caller may not reach, are `404` as if they did not exist; anonymous writes are `401`.
-async fn reachable<C: GenericClient>(
+///
+/// Inside the request's transaction, the table is locked `ACCESS SHARE` (waiting at most 5 s,
+/// else `409 busy`) before the catalog read that decides access, row-level security and the
+/// locked columns, so no schema change can land between those checks and the statement.
+async fn reachable(
     st: &AppState,
-    client: &C,
+    tx: &Transaction<'_>,
     who: &Caller,
     name: &str,
     write: bool,
@@ -121,22 +126,52 @@ async fn reachable<C: GenericClient>(
     if write && *who == Caller::Anon {
         return Err(ApiError::unauthorized("sign in to change data"));
     }
+    let missing = || ApiError::not_found(format!("no table named {name:?}"));
+    let exists = tx
+        .query_opt(
+            "SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+             WHERE n.nspname = 'public' AND c.relname = $1 AND c.relkind IN ('r', 'p')
+               AND NOT c.relispartition",
+            &[&name],
+        )
+        .await?
+        .is_some();
+    if !exists {
+        return Err(missing());
+    }
+    tx.batch_execute(pg::LOCK_TIMEOUT).await?;
+    let lock = format!(
+        "LOCK TABLE public.{} IN ACCESS SHARE MODE",
+        quote_ident(name)
+    );
+    if let Err(e) = tx.batch_execute(&lock).await {
+        // Dropped since the check above, or not the server's to read: as if absent.
+        return Err(match e.code() {
+            Some(c)
+                if *c == SqlState::UNDEFINED_TABLE || *c == SqlState::INSUFFICIENT_PRIVILEGE =>
+            {
+                missing()
+            }
+            _ => e.into(),
+        });
+    }
     let m = st.manifest_body();
-    match catalog::table(client, name, m.as_ref()).await? {
+    match catalog::table(tx, name, m.as_ref()).await? {
         Some(t) if visible(&t, who, write) => Ok(t),
-        _ => Err(ApiError::not_found(format!("no table named {name:?}"))),
+        _ => Err(missing()),
     }
 }
 
 /// Whether `who` may reach `t` (for writing if `write`). A user or anonymous caller never
-/// reaches a table whose row-level security is off, whatever its mode says (§4.3).
+/// reaches a table whose row-level security is off, or which lacks the server's restrictive
+/// policies for its mode, whatever its mode says (§4.3).
 fn visible(t: &Table, who: &Caller, write: bool) -> bool {
     let mode = if write {
         t.access.writable_by(who)
     } else {
         t.access.readable_by(who)
     };
-    mode && (t.rls || *who == Caller::Service)
+    mode && (*who == Caller::Service || (t.rls && t.restrictive_in_place()))
 }
 
 /// Check one row bound for a write: known columns, values for locked columns (§6.2) and the
@@ -179,8 +214,8 @@ fn check_row(
 }
 
 /// Run `sql` for `who` in one transaction on table `name` and return the rows (JSON text).
-/// Rows are read one at a time; past `MAX_RESPONSE` bytes the request is refused and its
-/// transaction rolled back.
+/// Rows are read one at a time; past `MAX_RESPONSE` bytes the request is refused, the query
+/// cancelled in Postgres and its connection closed.
 async fn run(
     st: &AppState,
     who: &Caller,
@@ -189,26 +224,45 @@ async fn run(
     build: impl FnOnce(&Table) -> Result<Sql, ApiError>,
 ) -> Result<Vec<String>, ApiError> {
     let mut conn = pg::conn(&st.pool).await?;
-    let tx = conn.transaction().await?;
-    let t = reachable(st, &*tx, who, name, write).await?;
-    let sql = build(&t)?;
-    act_as(&tx, who).await?;
-    let stream = tx.query_raw(&sql.text, sql.refs()).await?;
-    futures::pin_mut!(stream);
-    let (mut rows, mut size) = (Vec::new(), 0usize);
-    while let Some(row) = stream.next().await {
-        let text: String = row?.get(0);
-        size += text.len() + 1;
-        if size > MAX_RESPONSE {
-            return Err(ApiError::bad(
+    let rows = {
+        let tx = conn.transaction().await?;
+        let t = reachable(st, &tx, who, name, write).await?;
+        let sql = build(&t)?;
+        act_as(&tx, who).await?;
+        let stream = tx.query_raw(&sql.text, sql.refs()).await?;
+        futures::pin_mut!(stream);
+        let (mut rows, mut size) = (Vec::new(), 0usize);
+        let mut over = false;
+        while let Some(row) = stream.next().await {
+            let text: String = row?.get(0);
+            size += text.len() + 1;
+            if size > MAX_RESPONSE {
+                over = true;
+                break;
+            }
+            rows.push(text);
+        }
+        if over {
+            // Stop Postgres producing the rest, rather than only stop reading it.
+            let _ = tx.cancel_token().cancel_query(NoTls).await;
+            None
+        } else {
+            tx.commit().await?;
+            Some(rows)
+        }
+    };
+    match rows {
+        Some(rows) => Ok(rows),
+        None => {
+            // The cancel signal may arrive after the query ended and hit whatever the connection
+            // runs next, so the connection is closed rather than returned to the pool.
+            drop(deadpool_postgres::Object::take(conn));
+            Err(ApiError::bad(
                 "response_too_large",
                 "the response would exceed 32 MiB; select fewer rows or columns",
-            ));
+            ))
         }
-        rows.push(text);
     }
-    tx.commit().await?;
-    Ok(rows)
 }
 
 async fn manifest(State(st): St) -> Json<Value> {
@@ -481,7 +535,7 @@ async fn settle_inner(st: &AppState, name: &str, req: Request) -> Result<Respons
     };
     let mut conn = pg::conn(&st.pool).await?;
     let tx = conn.transaction().await?;
-    let t = reachable(st, &*tx, &who, name, true).await?;
+    let t = reachable(st, &tx, &who, name, true).await?;
     if t.access != Access::Owner {
         return Err(ApiError::bad(
             "not_locked",

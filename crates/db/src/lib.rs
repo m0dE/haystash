@@ -18,7 +18,7 @@ pub use access::Access;
 pub use auth::{Caller, ServiceKey};
 pub use config::Config;
 pub use error::ApiError;
-pub use manifest::{advance_manifest, reconcile, Manifest};
+pub use manifest::{advance_manifest, reconcile, schema_guard, Manifest, SchemaGuard};
 pub use schema::{create_table, rebuild_policies, set_access, ColumnSpec};
 
 use anyhow::Context;
@@ -30,12 +30,11 @@ use axum::routing::get;
 use axum::{Json, Router};
 use haystash_core::crypto;
 use haystash_core::encoding::{b64, unb64_fixed};
+use haystash_gate::ratelimit::{self, RateLimiter};
 use haystash_gate::{Gate, GateConfig};
 use serde_json::json;
-use std::collections::HashMap;
-use std::net::{IpAddr, SocketAddr};
-use std::sync::{Arc, Mutex, RwLock};
-use std::time::Instant;
+use std::net::SocketAddr;
+use std::sync::{Arc, RwLock};
 
 /// Per-IP request rate for the Key Gate's routes.
 const GATE_RATE_PER_SEC: f64 = 20.0;
@@ -52,8 +51,11 @@ pub struct AppState {
     pub service_key: RwLock<ServiceKey>,
     /// The verified current manifest. Changed only by `advance_manifest`.
     pub(crate) manifest: RwLock<Manifest>,
-    /// Token buckets of the per-address limit on `/v1` (§6).
-    pub(crate) v1_buckets: Mutex<HashMap<IpAddr, (f64, Instant)>>,
+    /// The per-address limit on `/v1` (§6).
+    pub(crate) v1_limiter: RateLimiter,
+    /// Held by every schema change, lock step and reconciliation; take it with
+    /// [`schema_guard`].
+    pub(crate) schema_lock: tokio::sync::Mutex<()>,
 }
 
 /// A started server.
@@ -141,7 +143,8 @@ pub async fn start(cfg: Config) -> anyhow::Result<Running> {
         admin_token: admin_token.clone(),
         service_key: RwLock::new(service_key),
         manifest: RwLock::new(current),
-        v1_buckets: Mutex::new(HashMap::new()),
+        v1_limiter: RateLimiter::new(V1_RATE_PER_SEC, V1_BURST, ratelimit::DEFAULT_CAPACITY),
+        schema_lock: tokio::sync::Mutex::new(()),
     });
     manifest::reconcile(&state)
         .await
@@ -178,6 +181,10 @@ pub async fn start(cfg: Config) -> anyhow::Result<Running> {
 }
 
 /// Every route the server serves, in one place (§1).
+///
+/// Serve it with `into_make_service_with_connect_info::<SocketAddr>()`: the per-address rate
+/// limits read the peer address from `ConnectInfo`, and without it every client shares one
+/// bucket.
 pub fn router(st: Arc<AppState>) -> Router {
     let gate = st.gate.clone();
     let v1 = data::router(st.clone())
@@ -196,48 +203,14 @@ pub fn router(st: Arc<AppState>) -> Router {
 const V1_RATE_PER_SEC: f64 = 50.0;
 const V1_BURST: f64 = 100.0;
 
-/// The client address: the peer, or the first `x-forwarded-for` entry when the operator said a
-/// proxy sets it (`HAYSTASH_TRUST_PROXY`).
-fn client_ip(st: &AppState, req: &Request) -> IpAddr {
-    let forwarded = st
-        .cfg
-        .trust_proxy
-        .then(|| {
-            req.headers()
-                .get("x-forwarded-for")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|v| v.split(',').next()?.trim().parse().ok())
-        })
-        .flatten();
-    forwarded
-        .or_else(|| {
-            req.extensions()
-                .get::<axum::extract::ConnectInfo<SocketAddr>>()
-                .map(|c| c.0.ip())
-        })
-        .unwrap_or(IpAddr::from([0, 0, 0, 0]))
-}
-
-/// Per-address token bucket on `/v1`: `429 rate_limited` beyond it.
+/// Per-address token bucket on `/v1`: `429 rate_limited` beyond it. The address is the peer,
+/// or the last `x-forwarded-for` entry behind a trusted proxy (`HAYSTASH_TRUST_PROXY`); see
+/// `haystash_gate::ratelimit`.
 async fn rate_limit(State(st): State<Arc<AppState>>, req: Request, next: Next) -> Response {
-    let ip = client_ip(&st, &req);
-    let allowed = {
-        let now = Instant::now();
-        let mut buckets = st.v1_buckets.lock().unwrap();
-        if buckets.len() > 100_000 {
-            buckets.retain(|_, (_, t)| now.duration_since(*t).as_secs() < 60);
-        }
-        let b = buckets.entry(ip).or_insert((V1_BURST, now));
-        b.0 = (b.0 + now.duration_since(b.1).as_secs_f64() * V1_RATE_PER_SEC).min(V1_BURST);
-        b.1 = now;
-        if b.0 >= 1.0 {
-            b.0 -= 1.0;
-            true
-        } else {
-            false
-        }
-    };
-    if allowed {
+    if st
+        .v1_limiter
+        .allow(ratelimit::request_ip(&req, st.cfg.trust_proxy))
+    {
         next.run(req).await
     } else {
         ApiError::new(
