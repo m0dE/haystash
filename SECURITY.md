@@ -4,6 +4,11 @@
 > use it for production data until an external audit is complete. The design and its known
 > limits are described in [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md).
 
+> **Haystash DB** (Postgres with locked columns: `crates/db`, `crates/db-wasm`, `packages/db`,
+> `packages/cli`, `apps/console`, `apps/journal`) is in scope too, reported the same way. Its
+> threat model, guarantees with their tests, and known limits are in
+> [`docs/db/SECURITY.md`](docs/db/SECURITY.md).
+
 ## Reporting a vulnerability
 
 Please report vulnerabilities **privately**. Do not open a public issue, pull request or

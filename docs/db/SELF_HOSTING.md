@@ -1,0 +1,285 @@
+# Self-hosting
+
+*This page is for whoever runs a Haystash DB server: on one machine with Docker Compose, or by
+hand. It lists every setting, how to put TLS in front, TLS to Postgres, what to back up and how,
+upgrades, limits and timeouts, and how to run the tests. Read the warnings in bold; most of them
+are about not losing every user's data.*
+
+## What runs
+
+```
+ browsers, apps, backends
+        │ HTTPS
+        ▼
+ reverse proxy (TLS)                      ← you provide it
+        │ HTTP
+        ▼
+ haystash-db  (one process)               data directory (back it up)
+   /gate   Key Gate ───────────────────▶  gate.db, gate.master.key   users, devices, keys, signed list of locked columns
+   /v1     data API                       admin.token, service.key.hash
+   /admin  admin API
+   /console/  /sdk/  /journal/            static files
+        │ SQL (TLS if sslmode=require)
+        ▼
+ Postgres 15 or later                     tables, metadata schema "haystash"
+```
+
+- **One server process per database.** The lock that serialises schema changes lives in the
+  process. Do not run two servers against one database, and do not run a second copy for
+  failover.
+- **The data directory and Postgres belong together.** Back them up together and restore them
+  together (see [Backups](#backups)).
+
+## Docker Compose
+
+> **Not verified on the machine these docs were written on:** `docker build -f Dockerfile.db`
+> and the CI workflow were not run. `docker compose -f deploy/docker-compose.db.yml config`
+> was, and parses.
+
+`deploy/docker-compose.db.yml` runs Postgres 17 and the server.
+
+```sh
+cp deploy/db.env.example deploy/.env
+# Put two different long random passwords in deploy/.env (letters and digits only):
+#   POSTGRES_PASSWORD=$(openssl rand -hex 32)
+#   HAYSTASH_DB_PASSWORD=$(openssl rand -hex 32)
+docker compose -f deploy/docker-compose.db.yml up -d --build
+
+# First start: the server prints the admin token and the service key once, in its log.
+docker compose -f deploy/docker-compose.db.yml logs server | grep -E 'Admin token|Service key'
+```
+
+Then open <http://127.0.0.1:7400/console/> and sign in with the admin token. The admin token is
+also in the data volume (`docker compose -f deploy/docker-compose.db.yml exec server cat /data/admin.token`).
+The service key is kept only as a hash: copy it now, or rotate it later in the console.
+
+What the compose file sets up:
+
+- Postgres is not published on the host; only the server reaches it.
+- The server connects as `haystash_server`, created on the first start by
+  `deploy/db-init/10-haystash-role.sh`: it can log in, owns the `haystash` database, can create
+  roles, and is not a superuser.
+- The server is published on `127.0.0.1:7400` only. To serve other machines, put a reverse proxy
+  with TLS in front (below).
+- Two volumes: `postgres-data` and `haystash-data`. **Keep `haystash-data`.** It holds the Key
+  Gate's database and master key. If it is lost, every user is locked out of their locked data
+  for good, and nobody, including you, can get it back.
+- Keep `deploy/.env`: the passwords are written into the Postgres volume on the first start.
+
+## Running the binary yourself
+
+```sh
+cargo build --release -p haystash-db          # or a debug build to try it
+DATABASE_URL=postgres://app_owner:PASSWORD@db-host:5432/myapp \
+HAYSTASH_DATA_DIR=/var/lib/haystash-db \
+HAYSTASH_WEB_DIR=/path/to/haystash \
+  target/release/haystash-db
+```
+
+(The commands in these docs were run with a debug build.) The server stops cleanly on SIGTERM or
+Ctrl-C.
+
+## Settings
+
+Each setting is an environment variable or a flag (`--port 9000` or `--port=9000`); a flag wins.
+An unknown flag, or a value that does not parse, stops the server with a message.
+
+| Variable | Flag | Default | Meaning |
+|---|---|---|---|
+| `DATABASE_URL` | `--database-url` | required | Postgres 15+ connection string. See [The Postgres role](#the-postgres-role) and [TLS to Postgres](#tls-to-postgres). At start the server waits up to 60 s for Postgres to accept connections. |
+| `HAYSTASH_DATA_DIR` | `--data-dir` | `.haystash-db` | The data directory. Created with mode 0700; secret files 0600. |
+| `PORT` | `--port` | `7400` | Listen port. |
+| `HAYSTASH_BIND` | `--bind` | `127.0.0.1` | Listen address. The Docker image sets `0.0.0.0`. |
+| `HAYSTASH_ORIGINS` | `--origins` | none | Comma-separated browser origins allowed to call `/v1` and `/gate` from another site (CORS), e.g. `https://app.example.com`. `*` allows any. `/admin` never sends CORS headers. `/sdk/` is always importable from any origin. |
+| `HAYSTASH_WEB_DIR` | `--web-dir` | the repository the binary was built from, else the current directory | Where `apps/` and `packages/` are found for the console, the client and the example app. |
+| `HAYSTASH_TRUST_PROXY` | `--trust-proxy` | `0` | Set to `1` only behind a reverse proxy that sets `X-Forwarded-For`. The per-address limits then use the last address in that header. Without a proxy, leave it off: clients could choose their own address. |
+| `RUST_LOG` | | `info` | Log level (`warn`, `debug`, …). Logs go to standard output. |
+| `NO_COLOR` | | | Set to turn off coloured logs (they are only coloured on a terminal anyway). |
+
+Compose-only, in `deploy/.env`: `POSTGRES_PASSWORD`, `HAYSTASH_DB_PASSWORD` (required);
+`HAYSTASH_PUBLISH` (default `127.0.0.1:7400`), `HAYSTASH_DB_IMAGE`, and the server settings
+above.
+
+A page on another origin also needs that origin listed: from a page at `http://127.0.0.1:27315`
+with `HAYSTASH_ORIGINS=http://127.0.0.1:27315`, the client signed up and read back a locked
+value; the same page at `http://localhost:27315` was blocked by the browser.
+
+## The Postgres role
+
+The server's role must **own its database** and be able to **create roles** (`CREATEROLE`). At
+start it creates two roles if they are missing, `hs_user` and `hs_anon` (both `NOLOGIN`, used
+with `SET ROLE` for each request), a schema `haystash` for its metadata, and it removes
+`CREATE` on schema `public` from `PUBLIC`.
+
+```sql
+CREATE ROLE app_owner LOGIN CREATEROLE PASSWORD '…';
+CREATE DATABASE myapp OWNER app_owner;
+```
+
+- **Not a superuser.** The server needs no more than the above (tested:
+  `runs_as_a_non_superuser_database_owner`), and a smaller role does less harm if its password
+  leaks.
+- **Not named `haystash`.** A role's default `search_path` starts with a schema of its own name,
+  so tables a role named `haystash` creates by hand land in the server's metadata schema, not in
+  `public` (checked: `CREATE TABLE docs_probe(x int)` as `haystash` went to schema `haystash`).
+  The private cluster from `scripts/pg-dev.sh` uses a superuser named `haystash`; that is for
+  development only.
+- `hs_user` and `hs_anon` exist once per Postgres cluster, shared by every database on it. On
+  Postgres 16 and later, a role needs `ADMIN` on a role to grant it, so if another owner role on
+  the same cluster created them first, your role cannot grant itself membership. Grant it once as
+  a superuser: `GRANT hs_user, hs_anon TO app_owner WITH SET TRUE;` ([SPEC §4.1](SPEC.md#41-roles)).
+  This was not tried here: the cluster used for these docs runs Postgres 15.
+- The server only changes tables it manages: those with a row in `haystash.tables` or a locked
+  column. Tables you create by hand in `public` are `private` (unreachable for users and
+  visitors; the service key reaches them) until you set an access mode.
+
+## The data directory
+
+| File | Holds | If lost |
+|---|---|---|
+| `gate.db` (with `gate.db-wal`, `gate.db-shm`) | The Key Gate's database: users, emails, password hashes, devices, wrapped key shares, imported users, the signed list of locked columns | **Every user is locked out of their locked data, for good.** |
+| `gate.master.key` | The key that encrypts the Key Gate's secrets | The same |
+| `admin.token` | The admin token, readable | A new one is made at the next start |
+| `service.key.hash` | The SHA-256 of the service key | A new key is made and printed at the next start |
+
+Keep the directory on persistent storage, readable by the server's user only. Resetting it on a
+development server makes browsers that used the old one refuse the new one until their site data
+is cleared ([Concepts](CONCEPTS.md#the-list-of-locked-columns)).
+
+`scripts/db-dev.sh` prints the admin token at every start. That is for development only; in
+production the token is printed once, on the first start.
+
+## TLS in front
+
+The server speaks plain HTTP. Anything beyond `127.0.0.1` must reach it through a reverse proxy
+that terminates TLS: passwords, session tokens and the admin token travel in requests. Set
+`HAYSTASH_TRUST_PROXY=1` so the per-address limits count the client, not the proxy.
+
+An nginx server block that was run in front of a test server (with a self-signed certificate; the
+console, `/v1`, `/gate` and the Node client all worked through it):
+
+```nginx
+server {
+  listen 443 ssl;
+  server_name db.example.com;
+  ssl_certificate     /etc/ssl/db.example.com/fullchain.pem;
+  ssl_certificate_key /etc/ssl/db.example.com/privkey.pem;
+  client_max_body_size 8m;                     # the server's own request limit
+
+  location / {
+    proxy_pass http://127.0.0.1:7400;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto https;
+  }
+}
+```
+
+Caddy (`reverse_proxy 127.0.0.1:7400`) or Traefik work the same way; they were not tried.
+
+## TLS to Postgres
+
+Set `sslmode` in `DATABASE_URL`. The server takes it out of the string and handles TLS itself
+(rustls), so its meanings differ from `libpq`'s:
+
+| `sslmode` | Connection |
+|---|---|
+| none, `disable`, `allow`, `prefer` | **Plain, not encrypted.** For a Postgres on the same machine or a private network only. |
+| `require`, `verify-ca`, `verify-full` | TLS, with the certificate chain **and** the host name checked against the system's trusted roots (stricter than `libpq`'s `require`, which checks nothing). Hosted Postgres needs one of these. |
+| `sslrootcert=/path/ca.pem` (with one of the above) | Use that PEM file instead of the system's roots, for a database with its own certificate authority. |
+
+- The `PGSSLMODE` environment variable is ignored: only the URL counts.
+- The system's roots are `SSL_CERT_FILE`, else the usual bundle files (`/etc/ssl/certs/ca-certificates.crt`
+  and others); the Docker image installs them.
+- A connection that cannot do TLS fails at once with a message naming the host and port, never
+  the URL (it may hold a password). An unknown `sslmode` is refused.
+
+Checked here: `require`, `verify-ca` and `verify-full` against a Postgres without TLS were each
+refused (`server does not support TLS`); a missing `sslrootcert` file was refused; `prefer` with
+`PGSSLMODE=require` connected in plain text. A TLS connection to a real TLS Postgres was not
+tried on this machine.
+
+## Backups
+
+**Back up Postgres and the data directory together, at the same moment.** One without the other
+is not a backup: the Postgres tables say which columns are locked, the data directory holds the
+users and their keys, and the signed list of locked columns must match both.
+
+The simplest consistent backup stops the server for the moment of the copy:
+
+```sh
+# stop the server (docker compose -f deploy/docker-compose.db.yml stop server, or SIGTERM)
+pg_dump -Fc -f backup.dump "$DATABASE_URL"
+cp -a "$HAYSTASH_DATA_DIR" backup-data            # all of it, including gate.db-wal
+# start the server again
+```
+
+Restore both, from the same backup:
+
+```sh
+psql "$ADMIN_URL" -c "DROP DATABASE myapp WITH (FORCE)" -c "CREATE DATABASE myapp OWNER app_owner"
+pg_restore --no-owner -d postgres://app_owner@db-host:5432/myapp backup.dump
+rm -rf "$HAYSTASH_DATA_DIR" && cp -a backup-data "$HAYSTASH_DATA_DIR"
+```
+
+What a restore costs, as seen when this was run:
+
+- Everything since the backup is gone, including accounts created since (their locked data with
+  them) and locks started since.
+- **Every device that saw a newer list of locked columns refuses the restored server**
+  (`manifest_rollback`: a device that had seen version 25 refused the restored version 24). Those
+  users must clear the site's data and sign in again as on a new device. This is the protection
+  against a server that rolls a lock back, and it cannot tell a restore from an attack.
+
+Backups made before a column was locked, or before it was scrubbed, still hold its earlier values
+in plaintext. Expire them on your own schedule.
+
+## Upgrades
+
+1. Back up (above).
+2. Stop the server, replace the binary and the static files (`apps/`, `packages/db/`), start it.
+3. At start the server adds what is missing to its metadata schema and to the Key Gate database,
+   and checks every lock constraint against the signed list of locked columns.
+
+There is one released version so far; an upgrade between versions has not been tested. There is
+no downgrade.
+
+## Limits and timeouts
+
+| What | Value |
+|---|---|
+| Request body | 8 MiB |
+| Rows per read / per insert / per admin bulk insert | 1000 / 1000 / 5000 |
+| Filters per request / values in one `in` | 50 / 500 |
+| Response size | 32 MiB |
+| Query time | 10 s signed-in user, 3 s visitor, 60 s service key |
+| Waiting for a database connection | 5 s, then `503 busy` |
+| Schema changes waiting for a table in use | 5 s, then `409 busy` |
+| `/v1` rate per client address | 50 per second, bursts of 100 |
+| Key Gate rate per client address | 20 per second |
+| Failed sign-ins per email | 8, then that email is locked for 10 minutes |
+| Wrong admin tokens per address | 10, then 2 s |
+| Failed sign-in answer | at least 500 ms |
+| Sealer | right after a lock starts, then every 60 s while a column is locking |
+| Row counts in admin responses | `null` if counting takes over 10 s |
+| Startup wait for Postgres | 60 s |
+| Admin deletions of users or imports | 20 per hour (fixed in this version) |
+| Sessions | 7 days |
+
+## Running the tests
+
+```sh
+scripts/pg-dev.sh start          # the private Postgres on port 54329 the tests use
+scripts/test-db.sh               # every suite, in order; a summary at the end
+scripts/test-db.sh --no-browser  # without the console and browser suites
+scripts/test-db.sh --only db     # one suite: core gate sdk db-wasm db pkg node-db cli console e2e-db e2e-console
+```
+
+The browser suites need `playwright-core` and Chromium (`/usr/bin/chromium`, or `CHROME=…`).
+`--pg-image postgres:17` runs the server's Rust tests against that Postgres image in Docker. The
+tests create their own databases on the private cluster and remove them afterwards. The
+guarantee tests alone are listed in [Security](SECURITY.md#guarantees-and-their-tests).
+
+> **Not verified on this machine:** the CI workflow (`.github/workflows/ci.yml`). The full
+> `scripts/test-db.sh` run was not repeated while writing these docs; the guarantee tests and the
+> tests cited in these pages were.

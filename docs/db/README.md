@@ -1,0 +1,223 @@
+# Haystash DB
+
+*This page is for a developer deciding whether to try Haystash DB, and for anyone who wants the
+short version before reading the rest. It says what the product is and is not, walks through a
+five-minute trial on your own machine, compares it with the usual alternatives, and links to
+the other pages.*
+
+## What it is
+
+Haystash DB is a Postgres database with a data API, sign-in, and a JavaScript client, like
+Supabase or Neon. You can mark the columns that hold personal data as **locked**. A locked
+value is encrypted on the user's own device with a key the server never holds, so the database,
+its backups, the server, and anyone who copies any of them see only ciphertext for that column.
+
+Everything else is ordinary Postgres: you can connect with `psql`, other columns stay readable
+and queryable, and access to rows is enforced by Postgres row-level security that the server
+writes for you.
+
+## What it is not
+
+- **Not audited.** Nobody outside the project has reviewed the code. Do not put production data
+  in it until someone has.
+- **Not a way to search private data.** The server cannot filter, sort, index, join or search on
+  a locked column, because it cannot read it. See [Concepts](CONCEPTS.md#what-a-locked-column-cannot-do).
+- **Not protection against your own app.** The app's code runs on the device with the user's
+  keys. A malicious app update can read what the user can read.
+- **Not integrity against the server.** A compromised server cannot read a locked value, but it
+  can replace one, as with any column. See [Security](SECURITY.md).
+- **Not for values the server must read.** Email addresses used for sign-in, anything a backend
+  job must process, values shared between two users: none of these can be locked in this version.
+  a private pilot assessment is a worked example of how little of a real app fits.
+- **Not highly available.** One server process and one Postgres. There is no cluster mode.
+
+## Try it in five minutes
+
+You need: this repository, Rust, Node 22, and Postgres 15 or later installed (the helper script
+uses its `initdb`, `pg_ctl` and `psql`). Every command below was run on Linux against a real
+server, with other role and database names and another port so as not to disturb other work on
+the same machine; the output is from that run.
+
+### 1. Start Postgres and the server
+
+```sh
+cargo build -p haystash-db                 # a debug build is fine for trying it
+
+scripts/pg-dev.sh start                    # a private Postgres on 127.0.0.1:54329
+# postgres://haystash@127.0.0.1:54329/haystash
+
+# A role for the server that owns its database and can create roles. Not a superuser, and not
+# named "haystash" (see Self-hosting).
+psql postgres://haystash@127.0.0.1:54329/postgres \
+  -c "CREATE ROLE app_owner LOGIN CREATEROLE" \
+  -c "CREATE DATABASE myapp OWNER app_owner"
+
+DATABASE_URL=postgres://app_owner@127.0.0.1:54329/myapp \
+HAYSTASH_DATA_DIR=.haystash-db/myapp \
+  target/debug/haystash-db
+```
+
+On its first start the server prints two secrets, once:
+
+```
+2026-12-03T15:00:08.984024Z  INFO haystash_db: haystash-db listening on http://127.0.0.1:7400
+Admin token: <32 characters>
+  (stored in .haystash-db/myapp/admin.token; read it there later)
+Service key: hsk_<43 characters>
+  (shown only this once: only its hash is kept; copy it now, or rotate it later in the console)
+```
+
+The admin token opens the console and the admin API. The service key is for your backend. The
+data directory (`.haystash-db/myapp`) holds the Key Gate: users, devices and the signed list of
+locked columns. **Losing it locks every user out of their locked data for good.**
+
+`scripts/db-dev.sh` does all of this in one command for development (it uses a superuser and
+prints the admin token at every start), but it was not run while writing this page.
+
+### 2. Create a table and lock a column in the console
+
+Open <http://127.0.0.1:7400/console/> and paste the admin token.
+
+1. **Tables → Create table.** Name it `notes`. Keep access **Owner** (each signed-in user reaches
+   only their own rows). The dialog suggests two columns, `title` and `body`, with **Lock**
+   ticked on `body`. Untick it for now, so you can see the lock procedure. Create.
+2. On the table's **Columns** tab, press **Lock** on `body`. The console runs a dry run and shows
+   what would happen to each existing row and anything that blocks the lock. Type
+   `notes.body` to confirm and press **Lock column**. On an empty table it is locked at once.
+
+![The lock dry run in the console: what happens to each row, before anything changes](../../apps/console/shots/04-lock-dry-run-desktop-light.png)
+
+On a table that already has rows, the column then shows its progress while values are sealed:
+
+![A column that is locking, with sealed and waiting counts](../../apps/console/shots/06-columns-locking-desktop-dark.png)
+
+The same two steps without the console:
+
+```sh
+TOKEN=$(cat .haystash-db/myapp/admin.token)
+curl -s -X POST http://127.0.0.1:7400/admin/tables -H "x-admin-token: $TOKEN" \
+  -H 'content-type: application/json' \
+  -d '{"name":"notes","access":"owner","columns":[{"name":"title","type":"text"},{"name":"body","type":"text"}]}'
+curl -s -X POST http://127.0.0.1:7400/admin/tables/notes/columns/body/lock -H "x-admin-token: $TOKEN" \
+  -H 'content-type: application/json' -d '{}'
+# {"manifest_version":1,"state":"locked"}
+```
+
+### 3. Read and write it from the client
+
+In a scratch directory:
+
+```sh
+npm init -y && npm install /path/to/haystash/packages/db
+```
+
+`quickstart.mjs`:
+
+```js
+import { createClient } from '@haystash/db'
+
+const db = await createClient(process.env.HAYSTASH_URL, {
+  pinned: ['notes.body'],          // refuse to run unless notes.body is locked
+})
+
+const up = await db.auth.signUp({ email: 'ada@example.com', password: 'correct horse battery', name: 'Ada' })
+if (up.error) throw new Error(up.error.message)
+console.log('recovery code (show it once):', up.data.recoveryCode.slice(0, 4) + '…')
+
+const ins = await db.from('notes').insert({ title: 'Monday', body: 'only I can read this' })
+if (ins.error) throw new Error(ins.error.message)
+
+const { data, stored, error } = await db.from('notes').select('title, body').includeStored()
+if (error) throw new Error(error.message)
+console.log(data[0])     // what the app sees
+console.log(stored[0])   // what the server sent, and what Postgres holds
+```
+
+```
+$ HAYSTASH_URL=http://127.0.0.1:7400 node quickstart.mjs
+recovery code (show it once): RSSE…
+{ body: 'only I can read this', title: 'Monday' }
+{
+  title: 'Monday',
+  body: 'hs1.k.1.E92QpQnklcSQtzpqyWn4FLiiwTH-Pk2TPeVFxrUSA1GUb0DW4y0XHBjKw3Daya-kR9t7Knfg…'
+}
+```
+
+In Node nothing is kept between runs unless you pass `storage` (see [API](API.md#staying-signed-in-in-node)),
+so this script makes a new device each time; run it once.
+
+In a browser, import the same client from the server itself, with no build step:
+
+```html
+<script type="module">
+  import { createClient } from 'http://127.0.0.1:7400/sdk/db.js'
+  const db = await createClient('http://127.0.0.1:7400', { pinned: ['notes.body'] })
+</script>
+```
+
+A page on another origin must be listed in `HAYSTASH_ORIGINS` (see [Self-hosting](SELF_HOSTING.md)).
+The server also serves an example app, a private journal, at <http://127.0.0.1:7400/journal/>;
+it needs a table `entries` with `title` and a locked `body`, which is exactly what the console's
+Create table dialog suggests.
+
+### 4. Look at what Postgres stores
+
+```
+$ psql postgres://app_owner@127.0.0.1:54329/myapp -c "SELECT title, left(body, 40) AS body FROM notes"
+ title  |                   body
+--------+------------------------------------------
+ Monday | hs1.k.1.E92QpQnklcSQtzpqyWn4FLiiwTH-Pk2T
+
+$ psql postgres://app_owner@127.0.0.1:54329/myapp \
+    -c "INSERT INTO notes(owner, title, body) VALUES ('someone', 'x', 'plain text')"
+ERROR:  new row for relation "notes" violates check constraint "hs_lock_body"
+```
+
+Postgres itself refuses plaintext in a locked column, even from the role that owns the table.
+The console's **What the database holds** tab shows the same rows as stored:
+
+![What the database holds: locked cells shown as ciphertext](../../apps/console/shots/10-held-locked-desktop-dark.png)
+
+To stop: Ctrl-C the server. `scripts/pg-dev.sh stop` stops Postgres.
+
+## How it compares
+
+| | Postgres with row-level security (for example Supabase) | Encrypting in your app yourself | Haystash DB |
+|---|---|---|---|
+| A copy of the database or a backup | Readable | Ciphertext for what you encrypted | Ciphertext in locked columns; other columns readable |
+| An access-rule mistake | Leaks rows to other users | Leaks ciphertext | Leaks ciphertext in locked columns; row isolation as with RLS |
+| The server or its operator | Reads everything | Reads what you did not encrypt | Reads everything but locked columns |
+| Keys per user, devices, recovery | Not applicable | You build them | Built in: device approval, recovery code |
+| Existing data | Not applicable | You migrate it | Dry run, then sealed to each owner; waiting values for users without keys yet |
+| A server that claims a column is not encrypted | Not applicable | Depends on your design | Devices refuse a list of locked columns that drops one ([Concepts](CONCEPTS.md#the-list-of-locked-columns)) |
+| Filter, sort, search on the protected value | Yes | No | No |
+| Integrity of the protected value against the server | No | Depends on your design | No |
+| Lost every device and the recovery code | Data still there | Depends on your design | Locked values are gone |
+| Maturity | Production | Yours | Prototype, not audited |
+
+## The other pages
+
+| Page | Read it when |
+|---|---|
+| [Concepts](CONCEPTS.md) | You want to know how locking works: cells, the list of locked columns, keys and devices, access modes, the lock procedure, what a locked column cannot do. |
+| [Security](SECURITY.md) | You are deciding whether the claims are honest: threat model, each guarantee with its test, every known limit, how to report a problem. |
+| [Migrating](MIGRATING.md) | You have an existing Postgres or MongoDB database and users with passwords. |
+| [API](API.md) | You are writing code: the data API, the admin API, the JavaScript client by example, errors. |
+| [Self-hosting](SELF_HOSTING.md) | You are running it: Docker Compose, every setting, TLS, backups, upgrades, limits, tests. |
+| [SPEC.md](SPEC.md) | You need the exact contract (cell format, manifest rules, every route). |
+| a private pilot assessment | You want a worked assessment of a real app against version 1. |
+
+The client's own reference is [`packages/db/README.md`](../../packages/db/README.md); the
+importer's is [`packages/cli/README.md`](../../packages/cli/README.md).
+
+## What's next
+
+Not built yet, in rough order of what a real app needs (from a private pilot assessment):
+
+- sign-in without a password (OAuth-only users cannot hold keys today);
+- sharing a locked value with another user (so no private messages between two people yet);
+- write-only services (a webhook or backend that adds locked data without reading it);
+- exact-match lookup on a locked column (for example finding an account by email);
+- a second factor when an imported user claims their account;
+- the Key Gate and the API in separate processes;
+- more than one admin, with separate permissions.

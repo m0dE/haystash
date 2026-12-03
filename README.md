@@ -57,6 +57,28 @@ machine-checked in [`docs/proofs/`](docs/proofs/).
 Security-relevant code that exists outside the core: none. Every signature transcript and every
 verification goes through `core`.
 
+## Haystash DB: Postgres with locked columns
+
+A second product in this repository, built on the same cryptography and Key Gate. Haystash DB is
+a Postgres database with a data API, sign-in, a console and a JavaScript client. A developer
+marks the columns that hold personal data as **locked**: their values are encrypted on each
+user's device with a key the server never holds, so the database, its backups and the server
+see only ciphertext for them. Everything else is ordinary Postgres. It is a prototype and has not
+been audited.
+
+| Page | For |
+|---|---|
+| [`docs/db/README.md`](docs/db/README.md) | What it is and is not, a five-minute trial, a comparison |
+| [`docs/db/CONCEPTS.md`](docs/db/CONCEPTS.md) | How locking works |
+| [`docs/db/SECURITY.md`](docs/db/SECURITY.md) | Threat model, guarantees with their tests, known limits |
+| [`docs/db/MIGRATING.md`](docs/db/MIGRATING.md) | Importing from Postgres or MongoDB, with users' passwords |
+| [`docs/db/API.md`](docs/db/API.md) | Data API, admin API, JavaScript client |
+| [`docs/db/SELF_HOSTING.md`](docs/db/SELF_HOSTING.md) | Docker Compose, settings, TLS, backups |
+| [`docs/db/SPEC.md`](docs/db/SPEC.md) | The technical contract |
+
+The code: `crates/db` (the server), `packages/db` (`@haystash/db`), `packages/cli` (the
+importer), `apps/console`, `apps/journal` (an example app).
+
 ## What's in the repo
 
 One monorepo: the network, the SDKs, the website and the example apps.
