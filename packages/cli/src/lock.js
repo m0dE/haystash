@@ -25,10 +25,13 @@ export async function lockColumn({ client, table, column, opts, confirm, io }) {
     progress: null,
     waiting_for_users: false,
     stalled: false,
+    current: null,
     notes: [],
   };
   result.report = await client.lockReport(table, column);
   result.blocked = result.report.blockers.length > 0;
+  // Locked or still locking: which one, and how far, is in the table's lock state.
+  if (result.report.blockers.some(b => b.code === 'already_locked')) result.current = lockOf(await client.table(table), column);
   if (dryRun || result.blocked) return result;
 
   const target = `${table}.${column}`;

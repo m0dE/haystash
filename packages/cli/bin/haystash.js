@@ -3,6 +3,7 @@
 // command from src/commands.js and prints its result with src/output.js.
 // Exit codes: 0 done; 1 an error, or a table that was refused or failed; 2 a lock has blockers.
 
+import { readFileSync } from 'node:fs';
 import { parseArgs } from 'node:util';
 import { createInterface } from 'node:readline/promises';
 import { AdminClient } from '../src/client.js';
@@ -14,20 +15,26 @@ const USAGE = `haystash: import an existing database into Haystash DB and lock c
 
 Usage:
   haystash status
-  haystash import postgres <source-url> [--tables a,b] [--owner table=column …]
-  haystash import mongodb <uri> --db <name> [--collections a,b] [--owner collection=field …]
-  haystash import users --from <postgres-url|mongodb-uri> --source <table> --id <f> --email <f> --hash <f> [--name <f>]
+  haystash import postgres [<source-url>] [--tables a,b] [--owner table=column …]
+  haystash import mongodb [<uri>] --db <name> [--collections a,b] [--owner collection=field …]
+  haystash import users [--from <postgres-url|mongodb-uri>] --source <table> --id <f> --email <f> --hash <f> [--name <f>]
   haystash lock <table>.<column> [--dry-run] [--yes] [--no-wait]
   haystash access <table> <private|owner|public_read>
 
 Connection (every command):
   HAYSTASH_URL, HAYSTASH_ADMIN_TOKEN    or --url <url>, --admin-token <token> (the flag lands in shell history)
 
+Source database (imports):
+  HAYSTASH_SOURCE_URL       or --source-url-file <path> (a file holding the URL), or the URL as an
+                            argument (a password in it lands in shell history and the process list)
+
 Imports:
   --dry-run                 show what would be created and how each field maps; change nothing
   --append                  add rows to tables that already exist (rows already there are left as they are)
   --owner t=col             write col's value, as text, to the table's "owner" column (repeatable)
   --skip-unknown-owners     leave out rows whose owner is not a user or imported user in the Key Gate
+                            (without it or --allow-unknown-owners, such a row stops the import)
+  --allow-unknown-owners    import those rows anyway; each one blocks locking its table until fixed
   --access owner            set the access mode of tables with an owner mapping after importing
   --skip-columns t.c,…      leave these columns out (for types Haystash has no column type for)
   --schema <name>           Postgres schema to read (default public)
@@ -46,6 +53,8 @@ const OPTIONS = {
   collections: { type: 'string' },
   owner: { type: 'string', multiple: true },
   'skip-unknown-owners': { type: 'boolean' },
+  'allow-unknown-owners': { type: 'boolean' },
+  'source-url-file': { type: 'string' },
   'skip-columns': { type: 'string' },
   append: { type: 'boolean' },
   'dry-run': { type: 'boolean' },
@@ -69,12 +78,12 @@ const OPTIONS = {
 };
 
 const COMMON = ['url', 'admin-token', 'json', 'help'];
-const ROWS = ['owner', 'skip-unknown-owners', 'skip-columns', 'append', 'dry-run', 'access', 'batch-rows', 'batch-bytes'];
+const ROWS = ['source-url-file', 'owner', 'skip-unknown-owners', 'allow-unknown-owners', 'skip-columns', 'append', 'dry-run', 'access', 'batch-rows', 'batch-bytes'];
 const ALLOWED = {
   status: [],
   'import postgres': [...ROWS, 'tables', 'schema'],
   'import mongodb': [...ROWS, 'collections', 'db'],
-  'import users': ['from', 'source', 'id', 'email', 'hash', 'name', 'where', 'filter', 'db', 'schema', 'dry-run'],
+  'import users': ['from', 'source-url-file', 'source', 'id', 'email', 'hash', 'name', 'where', 'filter', 'db', 'schema', 'dry-run'],
   lock: ['dry-run', 'yes', 'no-wait'],
   access: [],
 };
@@ -100,6 +109,39 @@ function positiveInt(v, flag, max) {
   const n = Number(v);
   if (!Number.isInteger(n) || n < 1 || n > max) throw new UsageError(`${flag} must be a whole number from 1 to ${max}`);
   return n;
+}
+
+const SOURCE_ONCE = 'give the source once: as an argument, with --source-url-file, or in HAYSTASH_SOURCE_URL';
+
+/**
+ * The source database URL of an import: the argument (`--from` for users), else the file named by
+ * --source-url-file, else HAYSTASH_SOURCE_URL. `inArgv` when it came from the command line.
+ */
+function sourceOf(command, o, pos) {
+  if (!command.startsWith('import ')) return {};
+  const arg = command === 'import users' ? o.from : pos[2];
+  const file = o['source-url-file'];
+  if (arg !== undefined && file !== undefined) throw new UsageError(SOURCE_ONCE);
+  if (arg !== undefined) return { url: arg, inArgv: true };
+  if (file !== undefined) {
+    let text;
+    try {
+      text = readFileSync(file, 'utf8');
+    } catch (e) {
+      throw new UsageError(`could not read --source-url-file ${file}: ${e.code ?? 'unreadable'}`);
+    }
+    const url = text.trim();
+    if (!url || /\s/.test(url)) throw new UsageError(`--source-url-file ${file} must hold one URL and nothing else`);
+    return { url };
+  }
+  if (process.env.HAYSTASH_SOURCE_URL) return { url: process.env.HAYSTASH_SOURCE_URL.trim() };
+  throw new UsageError(`no source database: ${SOURCE_ONCE.replace('give the source once: ', 'give it ')}`);
+}
+
+/** Whether a source URL carries a password (in its user info, or as a `password` parameter). */
+function hasPassword(url) {
+  const m = /^[a-z+]+:\/\/([^@/]*)@/i.exec(url);
+  return (!!m && m[1].includes(':') && m[1].indexOf(':') < m[1].length - 1) || /[?&]password=[^&]/i.test(url);
 }
 
 async function typedConfirmation(expected) {
@@ -134,9 +176,14 @@ async function main(argv) {
 
   const token = o['admin-token'] ?? process.env.HAYSTASH_ADMIN_TOKEN;
   const url = o.url ?? process.env.HAYSTASH_URL;
-  const sourceUrl = command === 'import users' ? o.from : command.startsWith('import ') ? pos[2] : undefined;
+  const source = sourceOf(command, o, pos);
+  const sourceUrl = source.url;
+  errIo.secrets.push(...urlSecrets(sourceUrl));
   const io = createIo({ secrets: [token, ...urlSecrets(sourceUrl)].filter(Boolean) });
   if (o['admin-token']) io.warn('--admin-token puts the token in your shell history; prefer HAYSTASH_ADMIN_TOKEN');
+  if (source.inArgv && hasPassword(sourceUrl)) {
+    io.warn('the source URL on the command line puts its password in your shell history and the process list; prefer HAYSTASH_SOURCE_URL or --source-url-file');
+  }
   const client = new AdminClient({ url, token, onRetry: msg => io.progress(msg) });
   if (client.insecure) io.warn(`${client.host} is reached over plain http: the admin token crosses the network unencrypted`);
 
@@ -153,7 +200,7 @@ async function main(argv) {
       break;
     case 'import postgres':
     case 'import mongodb': {
-      if (pos.length !== 3) throw new UsageError(`usage: haystash ${command} <${command === 'import postgres' ? 'source-url' : 'uri'}> …`);
+      if (pos.length !== (source.inArgv ? 3 : 2)) throw new UsageError(`usage: haystash ${command} [<${command === 'import postgres' ? 'source-url' : 'uri'}>] …`);
       const kind = command.split(' ')[1];
       if (kind === 'postgres' && !/^postgres(ql)?:\/\//i.test(sourceUrl)) throw new UsageError('the source must be a postgres:// URL');
       if (kind === 'mongodb' && !/^mongodb(\+srv)?:\/\//i.test(sourceUrl)) throw new UsageError('the source must be a mongodb:// URI');
@@ -163,13 +210,20 @@ async function main(argv) {
         owners: owners(o.owner),
         skipColumns: new Set(list(o['skip-columns'])),
         skipUnknownOwners: !!o['skip-unknown-owners'],
+        allowUnknownOwners: !!o['allow-unknown-owners'],
         append: !!o.append,
         dryRun: !!o['dry-run'],
         access: o.access,
         schema: o.schema ?? 'public',
         db: o.db,
       };
+      if (opts.skipUnknownOwners && opts.allowUnknownOwners) throw new UsageError('--allow-unknown-owners and --skip-unknown-owners cannot be used together');
       if (opts.skipUnknownOwners && !opts.owners.size) throw new UsageError('--skip-unknown-owners needs --owner');
+      if (opts.allowUnknownOwners && !opts.owners.size) throw new UsageError('--allow-unknown-owners needs --owner');
+      if (opts.allowUnknownOwners) {
+        io.warn('--allow-unknown-owners: rows whose owner is not a user or imported user in the Key Gate are imported anyway; ' +
+          'each such row will block locking any column of its table until that user is imported or the row is deleted');
+      }
       if (opts.access && !opts.owners.size) throw new UsageError('--access needs --owner: a table without an owner column can only be private');
       const rows = positiveInt(o['batch-rows'], '--batch-rows', 5000);
       const bytes = positiveInt(o['batch-bytes'], '--batch-bytes', 7 * 1024 * 1024);
@@ -181,11 +235,11 @@ async function main(argv) {
     }
     case 'import users': {
       if (pos.length !== 2) throw new UsageError('haystash import users takes its source as --from <url>');
-      for (const f of ['from', 'source', 'id', 'email', 'hash']) if (!o[f]) throw new UsageError(`haystash import users needs --${f}`);
+      for (const f of ['source', 'id', 'email', 'hash']) if (!o[f]) throw new UsageError(`haystash import users needs --${f}`);
       result = await importUsersCommand({
         client,
         opts: {
-          from: o.from, table: o.source, id: o.id, email: o.email, hash: o.hash, name: o.name,
+          from: sourceUrl, table: o.source, id: o.id, email: o.email, hash: o.hash, name: o.name,
           where: o.where, filter: o.filter, db: o.db, schema: o.schema ?? 'public', dryRun: !!o['dry-run'],
         },
         io,
@@ -214,7 +268,7 @@ async function main(argv) {
 }
 
 const errIo = createIo({
-  secrets: [process.env.HAYSTASH_ADMIN_TOKEN, ...process.argv.flatMap(a => urlSecrets(a))].filter(Boolean),
+  secrets: [process.env.HAYSTASH_ADMIN_TOKEN, ...urlSecrets(process.env.HAYSTASH_SOURCE_URL), ...process.argv.flatMap(a => urlSecrets(a))].filter(Boolean),
 });
 // The value after --admin-token is a secret too.
 const flagAt = process.argv.findIndex(a => a === '--admin-token' || a.startsWith('--admin-token='));

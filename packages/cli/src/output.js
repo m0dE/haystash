@@ -1,9 +1,10 @@
 // The only place that prints. Results go to stdout, progress and warnings to stderr. Every
 // line passes through `redact`, which removes the admin token and any source password, so a
-// secret cannot reach the terminal even through an error message we did not foresee.
+// secret cannot reach the terminal even through an error message we did not foresee, and then
+// through `escapeControls`, so a name or value from a source database cannot drive the terminal.
 
 export function createIo({ stdout = process.stdout, stderr = process.stderr, secrets = [] } = {}) {
-  const clean = text => redact(String(text), secrets);
+  const clean = text => escapeControls(redact(String(text), secrets));
   return {
     secrets,
     progress: msg => stderr.write(`  … ${clean(msg)}\n`),
@@ -21,6 +22,19 @@ export function redact(text, secrets) {
     for (const form of new Set([s, encodeURIComponent(s)])) out = out.split(form).join('***');
   }
   return out;
+}
+
+// C0 controls but the newline, DEL, C1 controls, and the bidirectional overrides and isolates.
+// eslint-disable-next-line no-control-regex
+const CONTROLS = /[\x00-\x09\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g;
+
+/**
+ * Write every control character as `\uXXXX` (escape sequences, carriage returns, bells and the
+ * like reach the terminal as text). The same spelling is a valid JSON escape, so `--json` output
+ * still parses to the same value.
+ */
+export function escapeControls(text) {
+  return text.replace(CONTROLS, ch => `\\u${ch.charCodeAt(0).toString(16).padStart(4, '0')}`);
 }
 
 /** The password (and the whole userinfo) of a source URL, to redact. */
@@ -125,12 +139,25 @@ function renderImport(r) {
       out.push(...lines.map(l => `  - ${l}`));
     }
   }
+  if (r.stopped) out.push('', renderStopped(r.stopped));
   if (r.next?.length) {
     out.push('');
     out.push('Next:');
     out.push(...r.next.map(n => `  ${n}`));
   }
   return out.join('\n');
+}
+
+/** The import stopped at rows whose owner the Key Gate does not know: why, and the ways forward. */
+function renderStopped(s) {
+  const examples = s.examples.map(e => (e === null || e === undefined ? '(no owner)' : typeof e === 'string' ? JSON.stringify(e) : String(e)));
+  return [
+    `Stopped at ${s.table}: rows ${s.rows[0]}–${s.rows[1]} (in read order) include ${s.count ?? 'some'} whose owner is not a user or imported user in the Key Gate${examples.length ? `, for example ${examples.join(', ')}` : ''}.`,
+    `Such rows would block every lock on the table, so the server refused them and nothing more was imported or changed${s.last_batch ? '' : '; the rows after these were not checked yet'}.`,
+    'Two ways forward:',
+    '  - import those users first (haystash import users …), then run the same command with --append;',
+    '  - or leave such rows out: run the same command with --skip-unknown-owners --append.',
+  ].join('\n');
 }
 
 function renderUsers(r) {
@@ -169,7 +196,21 @@ const BLOCKER_FIX = {
   column_name_too_long: 'The name is too long for the lock constraint; import the table again with a shorter column name.',
 };
 
-export function renderReport(rep) {
+/** `sealed, waiting` counts of a lock state; a count the server did not finish is "not counted". */
+function lockCounts(lock) {
+  const sealed = lock.sealed_rows === null || lock.device_rows === null ? 'not counted' : lock.sealed_rows + lock.device_rows;
+  return `${sealed} sealed, ${lock.waiting_rows ?? 'not counted'} waiting`;
+}
+
+/** What to do about a blocker; `current` is the column's lock state when it has one. */
+function blockerFix(b, rep, current) {
+  if (b.code === 'already_locked' && current?.state === 'locking') {
+    return `nothing; ${rep.table}.${rep.column} is still locking (${lockCounts(current)}): it becomes locked when the last waiting owner signs in. Follow it with haystash status.`;
+  }
+  return (BLOCKER_FIX[b.code] ?? 'see the console').replace('<table>', rep.table);
+}
+
+export function renderReport(rep, current = null) {
   const out = [];
   out.push(`Locking ${rep.table}.${rep.column} (${rep.type})`);
   const values = rep.rows_total - rep.rows_null;
@@ -189,7 +230,7 @@ export function renderReport(rep) {
     out.push(`The lock cannot start: ${plural(rep.blockers.length, 'blocker')}.`);
     for (const b of rep.blockers) {
       out.push(`  - ${b.detail}${b.count ? ` (${b.count})` : ''}`);
-      out.push(`    What to do: ${(BLOCKER_FIX[b.code] ?? 'see the console').replace('<table>', rep.table)} [${b.code}]`);
+      out.push(`    What to do: ${blockerFix(b, rep, current)} [${b.code}]`);
     }
   } else {
     out.push('');
@@ -207,7 +248,7 @@ function progressText(p) {
 }
 
 function renderLock(r) {
-  const out = [renderReport(r.report)];
+  const out = [renderReport(r.report, r.current)];
   const target = `${r.table}.${r.column}`;
   if (r.dry_run) {
     if (!r.blocked) out.push(`To lock it: haystash lock ${target}`);
@@ -232,6 +273,9 @@ function renderLock(r) {
     out.push(`${target} is ${r.state}: ${progressText(p)}. Follow it in the console or with haystash status.`);
   } else {
     out.push(`${target} is ${r.state}.`);
+  }
+  if (r.state === 'locking' && r.report.rows_waiting > 0) {
+    out.push('The waiting values stay readable in the database until each owner next signs in; see progress with haystash status.');
   }
   out.push(...r.notes);
   return out.join('\n');

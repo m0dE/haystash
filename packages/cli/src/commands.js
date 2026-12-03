@@ -54,7 +54,7 @@ export async function importRows({ client, kind, url, opts, io }) {
         throw new Error(`--owner ${key}=…: ${JSON.stringify(key)} is not one of the ${kind === 'postgres' ? 'tables' : 'collections'} being imported`);
       }
     }
-    const tables = await importTables({
+    const { tables, stopped } = await importTables({
       client,
       adapter: source,
       selected,
@@ -66,7 +66,8 @@ export async function importRows({ client, kind, url, opts, io }) {
       dry_run: !!opts.dryRun,
       source: label,
       tables,
-      next: opts.dryRun ? [] : nextSteps(tables, opts),
+      stopped,
+      next: opts.dryRun || stopped ? [] : nextSteps(tables, opts),
     };
   } finally {
     await source.close();

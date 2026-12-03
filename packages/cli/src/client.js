@@ -72,7 +72,7 @@ export class AdminClient {
       try {
         return await this.once(method, path, payload);
       } catch (e) {
-        const idempotentNetwork = e.status === 0 && method === 'GET' && attempt < 3;
+        const idempotentNetwork = e.status === 0 && e.code === 'network' && method === 'GET' && attempt < 3;
         if (!retry || attempt >= this.attempts || !(retryable(e) || idempotentNetwork)) throw e;
         const wait = Math.min(8000, 250 * 2 ** (attempt - 1));
         this.onRetry(`${method} ${path.split('?')[0]}: ${e.readable}; trying again in ${(wait / 1000).toFixed(1)} s`);
@@ -89,8 +89,14 @@ export class AdminClient {
         headers: { 'x-admin-token': this.token, ...(payload !== undefined ? { 'content-type': 'application/json' } : {}) },
         body: payload,
         signal: AbortSignal.timeout(this.timeoutMs),
+        // Never follow a redirect: on a cross-origin redirect fetch keeps custom headers such as
+        // x-admin-token, so the token would go to whatever host the answer names.
+        redirect: 'error',
       });
     } catch (e) {
+      if (e?.cause?.message === 'unexpected redirect') {
+        throw new ApiError(0, 'redirect', `Haystash DB at ${this.host} answered with a redirect; the tool does not follow redirects, so the admin token is not sent elsewhere. Use the server's final URL in HAYSTASH_URL or --url (for example https:// instead of http://)`);
+      }
       const why = e?.name === 'TimeoutError' ? `no answer within ${this.timeoutMs / 1000} s` : (e?.cause?.code ?? e?.cause?.errors?.[0]?.code ?? 'the connection failed');
       throw new ApiError(0, 'network', `could not reach Haystash DB at ${this.host}: ${why}`);
     }
@@ -129,14 +135,15 @@ export class AdminClient {
 
   /**
    * Bulk insert; `rowsJson` is the JSON array as a string (at most 5000 rows). With
-   * `skipExisting`, rows whose primary key exists are left as they are; with
-   * `skipUnknownOwners`, rows whose owner the Key Gate does not know are left out.
-   * Answers `{inserted, existing, unknown_owner}`.
+   * `skipExisting`, rows whose primary key exists are left as they are. `unknownOwners`:
+   * unset, the server refuses a batch with a row whose owner the Key Gate does not know
+   * (`400 unknown_owner` with `{count, examples}`); `'skip'` leaves such rows out; `'allow'`
+   * inserts them. Answers `{inserted, existing, unknown_owner}`.
    */
-  insertRows(table, rowsJson, { skipExisting = false, skipUnknownOwners = false } = {}) {
+  insertRows(table, rowsJson, { skipExisting = false, unknownOwners } = {}) {
     const q = new URLSearchParams();
     if (skipExisting) q.set('on_conflict', 'skip');
-    if (skipUnknownOwners) q.set('unknown_owners', 'skip');
+    if (unknownOwners) q.set('unknown_owners', unknownOwners);
     const query = q.size ? `?${q}` : '';
     return this.request('POST', `/admin/tables/${encodeURIComponent(table)}/rows${query}`, rowsJson);
   }

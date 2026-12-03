@@ -48,6 +48,7 @@ export async function connectPostgres(url) {
 function sourceMessage(e) {
   if (e.code === '28P01' || e.code === '28000') return 'the user name or password was refused';
   if (e.code === '3D000') return 'that database does not exist';
+  if (e.code === '42601') return 'a syntax error, or more than one statement (Postgres error 42601)';
   if (e.code === 'ECONNREFUSED') return 'nothing is listening there';
   if (e.code === 'ENOTFOUND') return 'the host name was not found';
   return e.code && /^[0-9A-Z]{5}$/.test(e.code) ? `Postgres error ${e.code}` : (e.message ?? 'unknown error').split('\n')[0].slice(0, 200);
@@ -237,11 +238,13 @@ export function postgresSource(client, { schema = 'public', skipColumns = new Se
       }
       const cols = [id, email, hash, name].map(c => (c ? `${q(c)}::text` : 'NULL'));
       const sqlText = `SELECT ${cols.join(', ')} FROM ${q(schema)}.${q(table)}${where ? ` WHERE (${where})` : ''}`;
-      // READ ONLY: a --where clause can read, never change, the source.
+      // A --where clause can read, never change, the source: the transaction is READ ONLY, and
+      // the query goes through the extended protocol, which refuses a second statement (with the
+      // simple protocol `true); COMMIT; DELETE …` would end the transaction and then write).
       await client.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
       try {
         try {
-          await client.query(`DECLARE hs_users NO SCROLL CURSOR FOR ${sqlText}`);
+          await client.query({ text: `DECLARE hs_users NO SCROLL CURSOR FOR ${sqlText}`, queryMode: 'extended' });
         } catch (e) {
           throw new Error(`the source refused the query${where ? ' (check --where)' : ''}: ${sourceMessage(e)}`);
         }

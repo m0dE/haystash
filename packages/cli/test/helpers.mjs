@@ -10,6 +10,7 @@
 import { spawn, spawnSync } from 'node:child_process';
 import { mkdtempSync, rmSync, readFileSync, existsSync } from 'node:fs';
 import { createServer } from 'node:net';
+import { createServer as createHttpServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomBytes } from 'node:crypto';
@@ -169,6 +170,30 @@ export async function startServer() {
     sql: (text, params) => sql(db.url, text, params),
     env: { HAYSTASH_URL: url, HAYSTASH_ADMIN_TOKEN: token },
   };
+}
+
+// ---- A canned HTTP server ----------------------------------------------------------------------
+
+/**
+ * A local HTTP server that answers from `handler({ method, path, headers, body })`, which returns
+ * `{ status, body?, headers? }` (`body` is sent as JSON) or nothing for `404 not_found`. Records
+ * every request in `requests`. For answers a real server cannot be made to give.
+ */
+export async function fakeServer(handler) {
+  const requests = [];
+  const s = createHttpServer(async (req, res) => {
+    let body = '';
+    for await (const chunk of req) body += chunk;
+    const r = { method: req.method, path: req.url, headers: req.headers, body: body ? JSON.parse(body) : undefined };
+    requests.push(r);
+    const out = (await handler(r)) ?? { status: 404, body: { error: 'not_found', message: 'no such admin route' } };
+    res.writeHead(out.status, { ...(out.body !== undefined ? { 'content-type': 'application/json' } : {}), ...(out.headers ?? {}) });
+    res.end(out.body === undefined ? '' : JSON.stringify(out.body));
+  });
+  await new Promise(resolve => s.listen(0, '127.0.0.1', resolve));
+  const close = () => { s.closeAllConnections(); s.close(); };
+  onCleanup(async () => close(), close);
+  return { url: `http://127.0.0.1:${s.address().port}`, requests };
 }
 
 // ---- MongoDB (a private mongod) ------------------------------------------------------------------

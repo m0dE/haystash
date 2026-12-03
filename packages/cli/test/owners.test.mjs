@@ -4,7 +4,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import mongodb from 'mongodb';
 import bcrypt from 'bcryptjs';
-import { startServer, startMongo, mongoDbName, createDatabase, sql, cli, secrets } from './helpers.mjs';
+import { startServer, startMongo, mongoDbName, createDatabase, sql, cli, runCli, secrets } from './helpers.mjs';
 
 const { ObjectId } = mongodb;
 
@@ -19,7 +19,9 @@ test('owner_mapping_fills_owner', async () => {
     CREATE TABLE drafts (id int PRIMARY KEY, writer text NOT NULL, body text);
     INSERT INTO drafts VALUES (1, 'u1', 'x');
   `);
-  const r = await cli(['import', 'postgres', src.url, '--owner', 'posts=author_id', '--json'], { env: server.env });
+  // Nobody here is a user: --allow-unknown-owners imports the rows anyway, with a warning.
+  const r = await cli(['import', 'postgres', src.url, '--owner', 'posts=author_id', '--allow-unknown-owners', '--json'], { env: server.env });
+  assert.match(r.stderr, /warning: --allow-unknown-owners: .*block locking/);
   const posts = r.json.tables.find(t => t.target === 'posts');
   assert.equal(posts.status, 'created');
   const owner = posts.columns.find(c => c.name === 'owner');
@@ -50,12 +52,18 @@ test('owner_mapping_fills_owner', async () => {
     { _id: new ObjectId(), userId: '6571C0A2E4B19F3D2A8C1001', text: 'b' },
     { _id: new ObjectId(), userId: 'not-an-object-id', text: 'c' },
   ]);
-  const m = await cli(['import', 'mongodb', uri, '--db', dbName, '--owner', 'notes=userId', '--access', 'owner', '--json'], { env: server.env });
+  const m = await cli(['import', 'mongodb', uri, '--db', dbName, '--owner', 'notes=userId', '--allow-unknown-owners', '--access', 'owner', '--json'], { env: server.env });
   assert.equal(m.json.tables[0].access, 'owner');
   assert.deepEqual((await server.sql('SELECT text, owner FROM notes ORDER BY text')).map(x => x.owner), [
     '6571c0a2e4b19f3d2a8c1001', '6571c0a2e4b19f3d2a8c1001', 'not-an-object-id',
   ]);
   assert.equal((await server.get('/admin/tables/notes')).access, 'owner');
+
+  // Appending to a table that already has access owner does not suggest setting it again.
+  await client.db(dbName).collection('notes').insertOne({ _id: new ObjectId(), userId: u1, text: 'd' });
+  const more = await cli(['import', 'mongodb', uri, '--db', dbName, '--owner', 'notes=userId', '--allow-unknown-owners', '--append'], { env: server.env });
+  assert.doesNotMatch(more.stdout, /haystash access notes owner/);
+  assert.match(more.stdout, /haystash lock notes\.<column> --dry-run/);
 });
 
 test('--skip-unknown-owners leaves out rows of people the Key Gate does not know', async () => {
@@ -68,13 +76,35 @@ test('--skip-unknown-owners leaves out rows of people the Key Gate does not know
     INSERT INTO accounts VALUES ('u1', 'one@example.com', '${hash}'), ('u2', 'two@example.com', '${hash}');
     CREATE TABLE posts (id int PRIMARY KEY, author text, body text);
     INSERT INTO posts VALUES (1, 'u1', 'a'), (2, 'u2', 'b'), (3, 'stranger', 'c'), (4, NULL, 'd'), (5, 'u1', 'e');
+    CREATE TABLE zettel (id int PRIMARY KEY, author text, body text);
+    INSERT INTO zettel VALUES (1, 'u1', 'z');
   `);
   await cli(['import', 'users', '--from', src.url, '--source', 'accounts', '--id', 'id', '--email', 'email', '--hash', 'pw'], { env: server.env });
 
-  // Without the flag every row is imported, the owner column is nullable (one row has none),
+  // Without a flag the server refuses the batch: the tool stops there and says what to do.
+  const args = ['import', 'postgres', src.url, '--tables', 'posts,zettel', '--owner', 'posts=author', '--owner', 'zettel=author', '--access', 'owner'];
+  const stopped = await runCli(args, { env: server.env });
+  assert.equal(stopped.code, 1);
+  assert.match(stopped.stdout, /Stopped at posts: rows 1–5 \(in read order\) include 2 whose owner is not a user or imported user in the Key Gate, for example "stranger", \(no owner\)\./);
+  assert.match(stopped.stdout, /import those users first \(haystash import users …\), then run the same command with --append/);
+  assert.match(stopped.stdout, /or leave such rows out: run the same command with --skip-unknown-owners --append/);
+  assert.deepEqual((await server.get('/admin/tables/posts')).row_count, 0);
+  assert.equal((await server.get('/admin/tables/posts')).access, 'private', 'access was not set');
+  assert.equal((await server.api('GET', '/admin/tables/zettel')).status, 404, 'the next table was not started');
+  const json = await runCli([...args, '--append', '--json'], { env: server.env });
+  assert.deepEqual(json.json.stopped, { table: 'posts', count: 2, examples: ['stranger', null], rows: [1, 5], last_batch: true });
+  assert.deepEqual(json.json.tables.map(t => [t.target, t.status]), [['posts', 'failed']]);
+
+  // --allow-unknown-owners imports every row, the owner column is nullable (one row has none),
   // and the lock dry run counts the rows nobody can hold keys for.
-  await cli(['import', 'postgres', src.url, '--tables', 'posts', '--owner', 'posts=author'], { env: server.env });
+  const allowed = await cli(['import', 'postgres', src.url, '--tables', 'posts', '--owner', 'posts=author', '--allow-unknown-owners', '--append'], { env: server.env });
+  assert.match(allowed.stderr, /warning: --allow-unknown-owners/);
+  assert.match(allowed.stdout, /2 rows have owners the Key Gate does not know \(--allow-unknown-owners\): no column of posts can be locked/);
   assert.equal((await server.get('/admin/tables/posts')).row_count, 5);
+  // The two flags together make no sense.
+  const both = await runCli(['import', 'postgres', src.url, '--owner', 'posts=author', '--allow-unknown-owners', '--skip-unknown-owners'], { env: server.env });
+  assert.equal(both.code, 1);
+  assert.match(both.stderr, /--allow-unknown-owners and --skip-unknown-owners/);
   const report = await server.api('POST', '/admin/tables/posts/columns/body/lock', { dry_run: true });
   assert.ok(report.body.blockers.some(b => b.code === 'rows_without_owner' && b.count === 2));
   await server.api('DELETE', '/admin/tables/posts', { confirm: 'posts' });

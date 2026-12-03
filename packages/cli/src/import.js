@@ -1,5 +1,6 @@
 // What every import shares, whatever the source: naming rules, the owner column, creating the
-// table, sending rows in batches, re-runs (`--append`) and `--skip-unknown-owners`.
+// table, sending rows in batches, re-runs (`--append`) and owners the Key Gate does not know
+// (refused by the server unless `--skip-unknown-owners` or `--allow-unknown-owners`).
 //
 // A source adapter (postgres.js, mongodb.js) provides:
 //   tables()          → [{ source, name }] every table or collection, cheap (no row reads)
@@ -145,13 +146,25 @@ function rowJson(keys, plan, rec) {
   return `{${parts.join(',')}}`;
 }
 
+/**
+ * The server refused a batch because of rows whose owner the Key Gate does not know: the import
+ * stops here, before it changes anything further.
+ */
+class UnknownOwners extends Error {
+  constructor(info) {
+    super('unknown owners');
+    this.info = info;
+  }
+}
+
 class Batcher {
-  constructor({ client, table, append, skipUnknown, maxRows, maxBytes, io, result }) {
-    Object.assign(this, { client, table, append, skipUnknown, maxRows, maxBytes, io, result });
+  constructor({ client, table, append, unknownOwners, maxRows, maxBytes, io, result }) {
+    Object.assign(this, { client, table, append, unknownOwners, maxRows, maxBytes, io, result });
     this.rows = [];
     this.bytes = 2;
     this.first = 1; // 1-based number of the first row in the batch, in read order
     this.sent = 0;
+    this.allowed = 0; // rows inserted with an owner the Key Gate does not know (--allow-unknown-owners)
   }
 
   async add(json, n) {
@@ -166,24 +179,35 @@ class Batcher {
     this.bytes += size;
   }
 
-  async flush() {
+  /** `last`: no rows follow this batch. */
+  async flush(last = false) {
     if (!this.rows.length) return;
     const rows = this.rows;
     const first = this.first;
     this.rows = [];
     this.bytes = 2;
-    await this.send(rows, first);
+    await this.send(rows, first, last);
     this.result.batches++;
     this.io.progress(`${this.table}: ${this.result.written} rows written${this.result.already_present ? `, ${this.result.already_present} already present` : ''}`);
   }
 
-  async send(rows, first) {
+  async send(rows, first, last) {
     try {
-      const r = await this.client.insertRows(this.table, `[${rows.join(',')}]`, { skipExisting: this.append, skipUnknownOwners: this.skipUnknown });
+      const r = await this.client.insertRows(this.table, `[${rows.join(',')}]`, { skipExisting: this.append, unknownOwners: this.unknownOwners });
       this.result.written += r.inserted;
       this.result.already_present += r.existing ?? 0;
-      if (r.unknown_owner) skip(this.result, UNKNOWN_OWNER, r.unknown_owner);
+      if (r.unknown_owner && this.unknownOwners === 'skip') skip(this.result, UNKNOWN_OWNER, r.unknown_owner);
+      if (r.unknown_owner && this.unknownOwners === 'allow') this.allowed += r.unknown_owner;
     } catch (e) {
+      if (e.status === 400 && e.code === 'unknown_owner') {
+        throw new UnknownOwners({
+          table: this.table,
+          count: e.body?.count ?? null,
+          examples: e.body?.examples ?? [],
+          rows: [first, first + rows.length - 1],
+          last_batch: last,
+        });
+      }
       const err = new Error(`rows ${first}–${first + rows.length - 1} (in read order) were refused: ${e.readable ?? e.message}`);
       err.cause = e;
       throw err;
@@ -209,11 +233,15 @@ function appendable(plan, table) {
 
 /**
  * Import every planned table. Never throws for one table's problem: each table's outcome is in
- * its result (`created`, `appended`, `exists`, `planned`, `refused`, `failed`).
+ * its result (`created`, `appended`, `exists`, `planned`, `refused`, `failed`). Returns
+ * `{ tables, stopped }`: `stopped` is set when the server refused rows whose owner the Key Gate
+ * does not know; the tables after that one are not started.
  */
 export async function importTables({ client, adapter, selected, opts, io }) {
   const results = [];
+  let stopped = null;
   for (const t of selected) {
+    if (stopped) break;
     const result = {
       source: t.source,
       target: t.name,
@@ -227,6 +255,7 @@ export async function importTables({ client, adapter, selected, opts, io }) {
       notes: [...(t.notes ?? [])],
       error: null,
       access: null,
+      existing_access: null,
     };
     results.push(result);
     try {
@@ -236,6 +265,7 @@ export async function importTables({ client, adapter, selected, opts, io }) {
         continue;
       }
       const existing = await client.table(t.name);
+      result.existing_access = existing?.access ?? null;
       if (existing && !opts.append) {
         result.status = 'exists';
         result.notes.push(`${t.name} already exists in Haystash DB: skipped (re-run with --append to add the rows it is missing)`);
@@ -287,7 +317,10 @@ export async function importTables({ client, adapter, selected, opts, io }) {
       result.status = existing ? 'appended' : 'created';
       const keys = plan.columns.map(c => JSON.stringify(c.name));
       const batcher = new Batcher({
-        client, table: t.name, append: !!existing, skipUnknown: !!(ownerField && opts.skipUnknownOwners),
+        client,
+        table: t.name,
+        append: !!existing,
+        unknownOwners: !ownerField ? undefined : opts.skipUnknownOwners ? 'skip' : opts.allowUnknownOwners ? 'allow' : undefined,
         maxRows: opts.batchRows, maxBytes: opts.batchBytes, io, result,
       });
       for await (const rec of adapter.rows(plan)) {
@@ -304,7 +337,10 @@ export async function importTables({ client, adapter, selected, opts, io }) {
         }
         await batcher.add(rowJson(keys, plan, rec), result.read);
       }
-      await batcher.flush();
+      await batcher.flush(true);
+      if (batcher.allowed) {
+        result.notes.push(`${batcher.allowed} row${batcher.allowed === 1 ? ' has an owner' : 's have owners'} the Key Gate does not know (--allow-unknown-owners): no column of ${t.name} can be locked until those users are imported or the rows are deleted`);
+      }
       if (plan.jsonNulls) {
         result.notes.push(`${plan.jsonNulls} JSON null value${plan.jsonNulls === 1 ? ' in jsonb columns is' : 's in jsonb columns are'} stored as SQL NULL, as Haystash stores every JSON null`);
       }
@@ -322,6 +358,12 @@ export async function importTables({ client, adapter, selected, opts, io }) {
         }
       }
     } catch (e) {
+      if (e instanceof UnknownOwners) {
+        stopped = e.info;
+        result.status = 'failed';
+        result.error = `stopped: rows whose owner the Key Gate does not know (${result.written} rows written before them are in ${t.name})`;
+        continue;
+      }
       const started = result.status === 'created' || result.status === 'appended';
       result.status = 'failed';
       result.error = e.readable ?? e.message;
@@ -330,7 +372,7 @@ export async function importTables({ client, adapter, selected, opts, io }) {
       }
     }
   }
-  return results;
+  return { tables: results, stopped };
 }
 
 /** The commands to run next, from what was imported. */
@@ -340,7 +382,7 @@ export function nextSteps(results, opts) {
     if (!['created', 'appended'].includes(r.status)) continue;
     const owner = r.columns.some(c => c.name === 'owner');
     if (!owner) continue;
-    if (r.access !== 'owner') next.push(`haystash access ${r.target} owner`);
+    if ((r.access ?? r.existing_access) !== 'owner') next.push(`haystash access ${r.target} owner`);
     const lockable = r.columns.find(c => !c.primary_key && c.name !== 'owner' && !c.added);
     if (lockable) next.push(`haystash lock ${r.target}.<column> --dry-run`);
   }

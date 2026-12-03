@@ -19,7 +19,7 @@ test('lock_dry_run_prints_report', async () => {
     INSERT INTO notes VALUES (1, 'u1', 'a', 1), (2, 'u1', 'b', 2), (3, 'u2', NULL, 3), (4, 'u2', 'd', 'NaN'), (5, 'nobody', 'e', 5);
   `);
   await cli(['import', 'users', '--from', src.url, '--source', 'accounts', '--id', 'id', '--email', 'email', '--hash', 'pw'], { env: server.env });
-  await cli(['import', 'postgres', src.url, '--tables', 'notes', '--owner', 'notes=author', '--access', 'owner'], { env: server.env });
+  await cli(['import', 'postgres', src.url, '--tables', 'notes', '--owner', 'notes=author', '--access', 'owner', '--allow-unknown-owners'], { env: server.env });
 
   // Blockers: exit code 2, each blocker in words with what to do, and nothing changes.
   const blocked = await cli(['lock', 'notes.score', '--dry-run'], { env: server.env }, 2);
@@ -61,12 +61,17 @@ test('lock_dry_run_prints_report', async () => {
   assert.equal(body.lock.waiting_rows, 3);
   const stored = await server.sql('SELECT body FROM notes ORDER BY id');
   assert.deepEqual(stored.map(r => r.body && r.body.slice(0, 4)), ['hs0.', 'hs0.', null, 'hs0.']);
+  // Asking again while it is still locking: in progress, with the counts, not "locked already".
+  const still = await cli(['lock', 'notes.body', '--dry-run'], { env: server.env }, 2);
+  assert.doesNotMatch(still.stdout, /locked already/);
+  assert.match(still.stdout, /notes\.body is still locking \(0 sealed, 3 waiting\): it becomes locked when the last waiting owner signs in\./);
 
   // Human output of a lock that waits for users.
   await server.sql("UPDATE notes SET author = 'u1' WHERE id = 4");
   const human = await cli(['lock', 'notes.author', '--yes'], { env: server.env });
   assert.match(human.stdout, /notes\.author is locking: 0 values sealed, 4 waiting for their owners' first sign-in\./);
   assert.match(human.stdout, /becomes locked when the last of those users signs in/);
+  assert.match(human.stdout, /The waiting values stay readable in the database until each owner next signs in; see progress with haystash status\./);
 
   // An empty column locks at once.
   await server.api('POST', '/admin/tables/notes/columns', { name: 'empty', type: 'text' });
@@ -74,7 +79,7 @@ test('lock_dry_run_prints_report', async () => {
   assert.equal(empty.json.state, 'locked');
   // Locking it again: the server reports it as a blocker.
   const again = await cli(['lock', 'notes.empty', '--dry-run'], { env: server.env }, 2);
-  assert.match(again.stdout, /\[already_locked\]/);
+  assert.match(again.stdout, /Nothing to do: it is locked already\. \[already_locked\]/);
   // An unknown column is an error, exit 1.
   const missing = await runCli(['lock', 'notes.nope', '--dry-run'], { env: server.env });
   assert.equal(missing.code, 1);

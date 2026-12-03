@@ -33,8 +33,30 @@ export HAYSTASH_ADMIN_TOKEN=…        # from <data dir>/admin.token on the serv
 history, so the tool warns about it. It also warns when the URL is plain `http` to a machine
 other than your own, because the token would cross the network unencrypted.
 
+The tool never follows a redirect: a server that answers with one gets an error naming the
+problem, and the token is not sent on to wherever the redirect points. Use the server's final
+URL (for example `https://` rather than `http://`).
+
 The admin token can do everything, so keep it out of scripts you share. The tool never prints
-it, never prints a source password, and never prints a password hash.
+it, never prints a source password, and never prints a password hash. Names and values read
+from a source database are printed with control characters written as `\uXXXX`, so a hostile
+table or field name cannot send escape sequences to your terminal.
+
+### The source database
+
+An import reads its source URL from, in this order: the argument (`import postgres <url>`,
+`import mongodb <uri>`, `import users --from <url>`), the file named by `--source-url-file
+<path>` (one line holding the URL), or `HAYSTASH_SOURCE_URL`. A password in an argument ends up
+in your shell history and in the process list (`ps`), so the tool warns about it; prefer the
+other two:
+
+```sh
+export HAYSTASH_SOURCE_URL='postgres://app:secret@db.internal:5432/app'
+haystash import users --source accounts --id id --email email --hash password_hash
+haystash import postgres --tables notes --owner notes=user_id
+```
+
+Giving both an argument and `--source-url-file` is refused.
 
 ## The six commands
 
@@ -75,10 +97,13 @@ Users from postgres://db.internal:5432/app (accounts)
 ```
 
 - `--from` is a `postgres://` URL or a `mongodb://` URI (with `--db` or the database in the
-  URI path). `--source` is the table or collection.
+  URI path), or leave it out and use `HAYSTASH_SOURCE_URL` or `--source-url-file` (see
+  [The source database](#the-source-database)). `--source` is the table or collection.
 - `--where <sql>` (Postgres) or `--filter <json>` (MongoDB, Extended JSON) limits which
   accounts are read, e.g. to leave out erased accounts or accounts with a second factor the
-  Key Gate cannot check. The `--where` query runs in a read-only transaction.
+  Key Gate cannot check. The `--where` query runs in a read-only transaction and is sent as
+  one statement (Postgres's extended protocol), so a condition such as
+  `true); COMMIT; DELETE FROM accounts; --` is refused rather than run.
 - Accepted hashes: bcrypt (`$2a$`, `$2b$`, `$2y$`, cost up to 12) and Argon2 (up to 64 MiB and
   4 passes). The Key Gate checks this, not the tool.
 - Skipped, with the reason, grouped and counted: an empty hash (an account that signs in with
@@ -133,8 +158,9 @@ Next:
 ```
 
 Options: `--tables a,b` (default: every table in the schema), `--schema <name>` (default
-`public`), `--owner table=column` (repeatable), `--skip-unknown-owners`, `--access owner`,
-`--skip-columns table.column,…`, `--append`, `--dry-run`.
+`public`), `--owner table=column` (repeatable), `--skip-unknown-owners`,
+`--allow-unknown-owners`, `--access owner`, `--skip-columns table.column,…`, `--append`,
+`--dry-run`, `--source-url-file <path>`.
 
 ### `haystash import mongodb`
 
@@ -158,7 +184,7 @@ notes   notes   created     2        2              0        0
 ```
 
 Options: `--db <name>` (or the database in the URI path), `--collections a,b` (default:
-every collection except `system.*`), and the same `--owner`, `--skip-unknown-owners`,
+every collection except `system.*`), and the same `--owner`, `--skip-unknown-owners`, `--allow-unknown-owners`,
 `--access owner`, `--skip-columns`, `--append`, `--dry-run` as for Postgres.
 
 Every document is read twice: once to decide each field's column type (all documents, not a
@@ -187,6 +213,15 @@ $ haystash lock notes.body
 Locking cannot be undone. Type notes.body to lock it: notes.body
 notes.body is locking: 0 values sealed, 2 waiting for their owners' first sign-in.
 The column becomes locked when the last of those users signs in. To finish sooner, purge the waiting values in the console (they are deleted).
+The waiting values stay readable in the database until each owner next signs in; see progress with haystash status.
+```
+
+Asking to lock a column that is still `locking` says so, with its counts, rather than calling
+it locked:
+
+```
+  - the column is already locking; a locked column is never converted twice
+    What to do: nothing; notes.body is still locking (0 sealed, 2 waiting): it becomes locked when the last waiting owner signs in. Follow it with haystash status. [already_locked]
 ```
 
 When every owner already has keys, it waits until the column is `locked`. `--no-wait` returns
@@ -290,14 +325,34 @@ If the source already has a column called `owner`, map that one (`--owner table=
 mapping to another column is refused rather than overwrite it.
 
 `owner` is `NOT NULL` unless some rows have no owner value. Access stays `private` unless you
-pass `--access owner`; the summary prints the `haystash access` command to run.
+pass `--access owner`; the summary prints the `haystash access` command to run (not when you
+`--append` to a table whose access is already `owner`).
+
+A row whose owner is not a user or an imported user in the Key Gate (or that has no owner
+value) would block every lock on its table, so by default the server refuses the batch that
+holds it. The tool then stops before changing anything further (no more batches, no later
+tables, no access change) and says what to do:
+
+```
+Stopped at posts: rows 1–5 (in read order) include 2 whose owner is not a user or imported user in the Key Gate, for example "stranger", (no owner).
+Such rows would block every lock on the table, so the server refused them and nothing more was imported or changed.
+Two ways forward:
+  - import those users first (haystash import users …), then run the same command with --append;
+  - or leave such rows out: run the same command with --skip-unknown-owners --append.
+```
+
+The count is for the refused batch (up to 5000 rows); later rows have not been checked yet.
+The table itself was created, so run again with `--append`.
 
 `--skip-unknown-owners` leaves out rows whose owner is not a user or an imported user in the
 Key Gate, and counts them. The server checks each batch's owners against the Key Gate
 (`unknown_owners=skip`), so it works however many users there are; rows with no owner value
-at all are left out by the tool before sending. Without it they are imported, and the lock dry run reports them as a
-blocker. Use it to move only the rows of users who can hold keys, and keep serving the others
-from your old database.
+at all are left out by the tool before sending. Use it to move only the rows of users who can
+hold keys, and keep serving the others from your old database.
+
+`--allow-unknown-owners` imports such rows anyway (`unknown_owners=allow`), with a warning:
+each of them blocks locking any column of the table (the lock dry run reports them as
+`rows_without_owner`) until the user is imported or the row is deleted.
 
 ## What is skipped, and why
 
