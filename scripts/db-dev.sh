@@ -10,6 +10,9 @@
 # (HAYSTASH_DATA_DIR). The example app is on (HAYSTASH_EXAMPLES=1): http://127.0.0.1:7400/journal/.
 # The admin token is printed at every start; the service key only at the first start, by the
 # server itself (only its hash is kept; rotate it in the console to get a new one).
+# With HAYSTASH_OWN_SIGNIN_DEMO=1 the own-sign-in demo (scripts/own-signin-demo.sh) is started too,
+# on http://127.0.0.1:${DEMO_PORT:-7410}/, and stopped with the server. Its first start ROTATES
+# this dev server's service key (see that script); leave it off if you use that key elsewhere.
 set -euo pipefail
 export PATH="$HOME/.cargo/bin:$PATH"
 cd "$(dirname "$0")/.."
@@ -49,8 +52,13 @@ bin="target/debug/haystash-db"
 
 DATABASE_URL="$DATABASE_URL" PORT="$port" HAYSTASH_DATA_DIR="$data_dir" HAYSTASH_EXAMPLES=1 "$bin" &
 pid=$!
+demo_pid=
 stop() {
   trap - EXIT INT TERM
+  if [[ -n "$demo_pid" ]] && kill -0 "$demo_pid" 2>/dev/null; then
+    kill -TERM "$demo_pid" 2>/dev/null || true
+    wait "$demo_pid" 2>/dev/null || true
+  fi
   if kill -0 "$pid" 2>/dev/null; then
     kill -TERM "$pid" 2>/dev/null || true
     wait "$pid" 2>/dev/null || true
@@ -78,5 +86,11 @@ echo "  Example app: $url/journal/"
 echo "  API:         $url  (data API /v1, Key Gate /gate)"
 echo "  Admin token: $(cat "$data_dir/admin.token")"
 echo "  Data:        $data_dir"
+if [[ "${HAYSTASH_OWN_SIGNIN_DEMO:-}" == 1 ]]; then
+  demo_port="${DEMO_PORT:-7410}"
+  HAYSTASH_DATA_DIR="$data_dir" HAYSTASH_URL="$url" PORT="$demo_port" scripts/own-signin-demo.sh &
+  demo_pid=$!
+  echo "  Own-sign-in demo: http://127.0.0.1:$demo_port/  (starting; it says so below if it cannot)"
+fi
 echo "Ctrl-C stops the server."
 wait "$pid"
