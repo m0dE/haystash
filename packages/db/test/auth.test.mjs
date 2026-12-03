@@ -3,7 +3,7 @@
 
 import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
-import { createClient, memoryStorage } from '../db.js';
+import { createClient, createServiceClient, memoryStorage } from '../db.js';
 import { cannedFetch, startGate } from './support.mjs';
 
 const PW = 'a long enough password';
@@ -463,4 +463,118 @@ test('stored: true only when the write was stored', async () => {
   const r = await db.from('notes').select();
   assert.equal(r.error.code, 'bad_cell');
   assert.equal('stored' in r.error, false);
+});
+
+/**
+ * Deliver every gate request to `path` and then lose its answer: held past the client's
+ * timeout (`delay` ms), or failed at once (`delay` undefined), as a dropped connection would.
+ * Returns how many were delivered.
+ */
+function loseAnswers(f, path, delay) {
+  const delivered = { count: 0 };
+  f.intercept = async req => {
+    if (req.path !== path) return undefined;
+    const body = req.body === undefined ? undefined : JSON.stringify(req.body);
+    const r = await fetch(req.url, { method: req.method, headers: req.headers, body });
+    delivered.count += 1;
+    await r.arrayBuffer();
+    if (delay === undefined) return { throw: true };
+    await sleep(delay);
+    return { status: r.status, raw: '{}' };
+  };
+  return delivered;
+}
+
+test('a signUp whose last answer is lost returns the code as unconfirmed; signIn then unlocks this device', { timeout: 20000 }, async () => {
+  const s = server();
+  const storage = memoryStorage();
+  const x = await createClient(gate.url, { fetch: s.fetch, storage, timeoutMs: 300 });
+  const seen = watch(x);
+  const mail = email();
+  const lost = loseAnswers(s.fetch, '/gate/v1/signup/complete', 600);
+  const up = await x.auth.signUp({ email: mail, password: PW });
+  s.fetch.intercept = null;
+
+  assert.equal(up.error?.code, 'unconfirmed');
+  assert.match(up.error.message, /recovery code/);
+  assert.match(up.error.message, /sign in/);
+  assert.equal(typeof up.data?.recoveryCode, 'string', 'the code must be shown');
+  assert.deepEqual(Object.keys(up.data), ['recoveryCode']);
+  assert.ok(lost.count >= 2, 'the last step was sent again');
+  assert.equal(x.auth.user, null, 'nobody is signed in');
+  assert.deepEqual(seen, []);
+  const kept = await record(storage);
+  assert.ok(kept.devices[mail], 'the device factors were kept');
+  assert.equal(kept.session, null);
+
+  const inAgain = data(await x.auth.signIn({ email: mail, password: PW }));
+  assert.equal(inAgain.status, 'signed_in', 'this device is enrolled: not new_device');
+  assert.equal(inAgain.recoveryCode, undefined);
+  s.owner = inAgain.user.id;
+  const [written] = data(await x.from('notes').insert({ body: 'only I can read this' }));
+  assert.equal(written.body, 'only I can read this');
+  s.rows = [].concat(s.fetch.data().filter(c => c.method === 'POST').at(-1).body).map(r => ({ id: 'r1', owner: s.owner, ...r }));
+  assert.notEqual(s.rows[0].body, 'only I can read this', 'the server got a cell');
+  const [row] = data(await x.from('notes').select());
+  assert.equal(row.body, 'only I can read this');
+});
+
+test('a claiming signIn whose last answer is lost returns the code as unconfirmed', { timeout: 20000 }, async () => {
+  const s = server();
+  const storage = memoryStorage();
+  const x = await createClient(gate.url, { fetch: s.fetch, storage, timeoutMs: 300 });
+  const mail = email();
+  await gate.importUser(`u_lost_${Date.now()}`, mail);
+  loseAnswers(s.fetch, '/gate/v1/signup/complete');
+  const claim = await x.auth.signIn({ email: mail, password: 'an imported password' });
+  s.fetch.intercept = null;
+  assert.equal(claim.error?.code, 'unconfirmed');
+  assert.deepEqual(Object.keys(claim.data), ['recoveryCode']);
+  assert.equal(x.auth.user, null);
+  assert.ok((await record(storage)).devices[mail]);
+  const r = data(await x.auth.signIn({ email: mail, password: 'an imported password' }));
+  assert.equal(r.status, 'signed_in');
+  assert.equal(r.recoveryCode, undefined, 'the claim was finished the first time');
+});
+
+test('a signUp whose first answer is lost can be made again with the same password', async () => {
+  const s = server();
+  const x = await createClient(gate.url, { fetch: s.fetch });
+  const mail = email();
+  const lost = loseAnswers(s.fetch, '/gate/v1/signup');
+  const first = await x.auth.signUp({ email: mail, password: PW });
+  s.fetch.intercept = null;
+  assert.equal(lost.count, 1);
+  assert.equal(first.error?.code, 'network');
+  assert.equal(first.data, null);
+
+  assert.equal((await x.auth.signUp({ email: mail, password: 'some other long password' })).error?.code, 'conflict');
+  const again = data(await x.auth.signUp({ email: mail, password: PW }));
+  assert.equal(typeof again.recoveryCode, 'string');
+  assert.deepEqual(x.auth.user, again.user);
+});
+
+test('timeoutMs must be a whole number of milliseconds up to ten minutes', async () => {
+  const s = server();
+  for (const timeoutMs of [0, -1, 1.5, 600001, '300', NaN, Infinity, null]) {
+    await assert.rejects(createClient(gate.url, { fetch: s.fetch, timeoutMs }), TypeError, String(timeoutMs));
+    assert.throws(() => createServiceClient(gate.url, 'key', { fetch: s.fetch, timeoutMs }), TypeError);
+  }
+  await createClient(gate.url, { fetch: s.fetch, timeoutMs: 600000 });
+});
+
+test('a stored session that cannot be deleted before another sign-in is still ended at the gate', async () => {
+  const s = server();
+  const inner = memoryStorage();
+  let broken = false;
+  const storage = { get: k => inner.get(k), set: (k, v) => (broken ? Promise.reject(new Error('quota')) : inner.set(k, v)), delete: k => inner.delete(k) };
+  const a = await createClient(gate.url, { fetch: s.fetch, storage, persistSession: true });
+  data(await a.auth.signUp({ email: email(), password: PW }));
+  const stored = `Bearer ${(await record(storage)).session.token}`;
+  assert.equal(await accepted(stored), true);
+  const b = await offlineStart(s, storage); // the stored session is not resumed here
+  broken = true;
+  const r = await b.auth.signUp({ email: email(), password: PW });
+  assert.equal(r.error?.code, 'storage_failed');
+  assert.equal(await accepted(stored), false, 'the stored session was ended at the gate');
 });

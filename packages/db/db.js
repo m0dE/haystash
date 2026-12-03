@@ -266,7 +266,8 @@ class Auth {
     } catch (e) {
       if (!r.cancelled) return e;
     }
-    return r.cancelled ? cancelled() : null;
+    if (r.cancelled) return cancelled();
+    return r.unconfirmed ? new HaystashError(r.unconfirmed) : null;
   }
 
   /** Delete the stored session, if there is one; with `token`, only if it is still that one. */
@@ -290,17 +291,38 @@ class Auth {
   async signOutFirst() {
     const ending = this.signOutNow(false);
     this.changed();
-    await this.forget();
+    try {
+      await this.forget();
+    } catch (e) {
+      // The stored session could not be deleted: end it at the gate instead (best effort),
+      // so that it opens nothing.
+      await this.endStored();
+      await ending;
+      throw e;
+    }
     await ending;
   }
 
-  /** Data comes back with a storage or cancellation error too: the recovery code must be shown. */
+  /** End the stored session at the gate, best effort. */
+  async endStored() {
+    try {
+      const { session } = await this.store.account();
+      if (session) await this.wasm.endSession(session.token);
+    } catch { /* best effort */ }
+  }
+
+  /**
+   * Data comes back with a storage or cancellation error too: the recovery code must be shown.
+   * An `unconfirmed` sign-up (§7 item 10) signs nobody in and returns only the code.
+   */
   async signUp(args) {
     need(args, 'email', 'password');
     return this.turn(async g => {
       await this.signOutFirst();
       const r = await call(this.wasm, 'signUp', args.email, args.password, args.name ?? args.email.split('@')[0], g);
-      return result({ user: r.user, recoveryCode: r.recoveryCode }, await this.enrolled(r));
+      const error = await this.enrolled(r);
+      if (r.unconfirmed) return result({ recoveryCode: r.recoveryCode }, error);
+      return result({ user: r.user, recoveryCode: r.recoveryCode }, error);
     });
   }
 
@@ -319,6 +341,7 @@ class Auth {
         });
       }
       const error = await this.enrolled(r);
+      if (r.status === 'unconfirmed') return result({ recoveryCode: r.recoveryCode }, error);
       if (r.recoveryCode) return result({ status: 'signed_in', user: r.user, recoveryCode: r.recoveryCode }, error);
       return error ? fail(error) : ok({ status: 'signed_in', user: r.user });
     });

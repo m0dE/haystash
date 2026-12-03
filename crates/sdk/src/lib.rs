@@ -14,6 +14,7 @@ pub use account::Account;
 pub use net::{wait_converged, Audit, Network, Node, PullOutcome, PushOutcome};
 pub use session::{
     DeviceCreds, Escaped, KeyEntry, NewRecoveryCode, Pending, Platform, Session, SignIn,
+    Unconfirmed,
 };
 pub use transport::{Http, Response, Transport};
 pub use vault::Vault;
@@ -28,6 +29,10 @@ pub enum Error {
     Protocol(String),
     #[error(transparent)]
     Core(#[from] haystash_core::Error),
+    /// A sign-up or claim whose last step could not be confirmed (SPEC §7 item 10). The
+    /// device keeps what it carries; the person then signs in, or signs up again.
+    #[error("the sign-up could not be confirmed: sign in to finish it, or sign up again")]
+    Unconfirmed(Box<Unconfirmed>),
 }
 
 impl Error {

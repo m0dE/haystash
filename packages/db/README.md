@@ -49,11 +49,22 @@ that starts over still refuses a server that claims they are not locked.
 
 If an error says `error.stored === true`, the write itself was stored and only what came
 after failed: do not write it again. Any error on a write can carry it; reads never do.
+After a `network` error on a write (a timeout included) the app cannot know whether it was
+stored. Insert with a primary key the app chooses (a UUID, say), so that sending the same row
+again is safe.
 
 A recovery code is created only once. If `signUp` (or an imported user's first `signIn`)
 succeeded on the server but this device then failed to save (`storage_failed`) or signed out
 meanwhile (`cancelled`), the result has both `data` and `error`: show `data.recoveryCode` to
 the user anyway, as the quick start does.
+
+If the server never confirmed the last step of a sign-up (the connection dropped, even after
+retrying), the error is `unconfirmed` and `data` is only `{ recoveryCode }`. Nobody is signed
+in, and this device kept what it needs. Show the code, then call `signIn` with the same email
+and password: if the account was finished, that signs in on this device. If it is refused,
+the account was not finished: call `signUp` again with the same password. An unfinished
+sign-up can be started again with its password at once, or with any password after 15
+minutes.
 
 `signUp`, `signIn`, `recover`, `requestApproval`, `resume` and `newRecoveryCode` run one at a
 time, in the order called. `signOut` takes effect at once: it clears the user and the stored
@@ -118,7 +129,8 @@ does nothing while a user is signed in). Only a refusal by the server deletes it
 `signOut()` deletes the stored session (the device stays enrolled). With
 `persistSession: false`, `createClient` deletes a session an earlier run stored.
 
-Each request gives up after 30 seconds as a `network` error (option `timeoutMs`).
+Each request gives up after 30 seconds as a `network` error (option `timeoutMs`, a whole
+number of milliseconds up to 600000).
 
 Outside a browser nothing is kept unless you pass `storage` (`{ get, set, delete }`, async,
 string values; `get` returns null only for a key never set). That storage receives the

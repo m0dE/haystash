@@ -75,6 +75,10 @@ impl Platform {
     pub(crate) fn now(&self) -> u64 {
         self.http.now()
     }
+    /// Wait on the transport's timer.
+    pub(crate) async fn sleep(&self, ms: u64) {
+        self.http.sleep(ms).await
+    }
 }
 
 pub(crate) fn s(v: &Value, k: &str) -> Result<String, Error> {
@@ -150,6 +154,31 @@ pub struct KeyEntry {
 
 // ---- the custody protocol with the gate, shared by `Session` and `Account` ---------------------
 
+/// A sign-up or claim whose `/signup/complete` could not be confirmed, even after retrying
+/// (SPEC §7 item 10). The account may or may not be active. Keep `creds` as this device's
+/// factors and show `code` once; then sign in (it was finished) or sign up again (it was not).
+pub struct Unconfirmed {
+    pub user_id: String,
+    pub creds: DeviceCreds,
+    pub code: RecoveryCode,
+    /// The failure of the last attempt: what `Session::signup` reports.
+    pub(crate) cause: Error,
+}
+
+/// Never shows the factors or the code.
+impl std::fmt::Debug for Unconfirmed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Unconfirmed")
+            .field("user_id", &self.user_id)
+            .finish_non_exhaustive()
+    }
+}
+
+/// How many times `/signup/complete` is sent before the sign-up is reported unconfirmed, and
+/// the wait before each repeat (times the attempt number).
+const COMPLETE_ATTEMPTS: u64 = 3;
+const COMPLETE_BACKOFF_MS: u64 = 250;
+
 /// What signing up leaves a device with. Show `code` to the user once.
 pub(crate) struct NewAccount {
     pub(crate) user_id: String,
@@ -161,6 +190,11 @@ pub(crate) struct NewAccount {
 
 /// Sign up (or claim an imported account) at the gate, enrolling this device. `email` is
 /// already trimmed and lower-cased.
+///
+/// Once `/signup` has answered, a `/signup/complete` whose answer is lost (or a 5xx) is sent
+/// again, identically: the gate gives an identical repeat the same answer. If none is heard,
+/// the result is [`Error::Unconfirmed`], carrying the device's factors and the recovery code.
+/// A refusal (4xx) is returned as it is, unless an earlier attempt may have got through.
 pub(crate) async fn gate_signup(
     p: &Platform,
     email: &str,
@@ -202,13 +236,43 @@ pub(crate) async fn gate_signup(
         user: &user,
     }
     .seal(&keys);
-    p.gate("POST", "/signup/complete", Some(&session), Some(json!({ "device_id": device, "device_wrap": device_wrap, "recovery_wrap": recovery_wrap }))).await?;
+    let complete =
+        json!({ "device_id": device, "device_wrap": device_wrap, "recovery_wrap": recovery_wrap });
     let creds = DeviceCreds {
         user_id: user.clone(),
         device_id: device,
         device_secret: device_secret.export_factor(),
         device_seed: seed.export_factor(),
     };
+    let mut attempt = 1;
+    loop {
+        let e = match p
+            .gate(
+                "POST",
+                "/signup/complete",
+                Some(&session),
+                Some(complete.clone()),
+            )
+            .await
+        {
+            Ok(_) => break,
+            Err(e) => e,
+        };
+        let unheard = matches!(e, Error::Network(_) | Error::Api(500..=599, _));
+        if !unheard && attempt == 1 {
+            return Err(e);
+        }
+        if !unheard || attempt == COMPLETE_ATTEMPTS {
+            return Err(Error::Unconfirmed(Box::new(Unconfirmed {
+                user_id: user,
+                creds,
+                code,
+                cause: e,
+            })));
+        }
+        p.sleep(COMPLETE_BACKOFF_MS * attempt).await;
+        attempt += 1;
+    }
     Ok(NewAccount {
         user_id: user,
         session,
@@ -485,13 +549,20 @@ impl Session {
         device_name: &str,
     ) -> Result<(Session, RecoveryCode), Error> {
         let email = email.trim().to_lowercase();
+        // This API has no unconfirmed outcome: it reports the last attempt's failure, as it
+        // did before sign-up retried.
         let NewAccount {
             user_id: user,
             session,
             keys,
             creds,
             code,
-        } = gate_signup(p, &email, name, password, device_name).await?;
+        } = gate_signup(p, &email, name, password, device_name)
+            .await
+            .map_err(|e| match e {
+                Error::Unconfirmed(u) => u.cause,
+                e => e,
+            })?;
         let escape = if escape_allowed(p).await? {
             Some(store_escape(net, &keys, &code, password, &email).await?)
         } else {

@@ -143,11 +143,11 @@ function takeFromExternrefTable0(idx) {
     return value;
 }
 function __wbg_adapter_28(arg0, arg1, arg2) {
-    wasm.closure89_externref_shim(arg0, arg1, arg2);
+    wasm.closure94_externref_shim(arg0, arg1, arg2);
 }
 
-function __wbg_adapter_84(arg0, arg1, arg2, arg3) {
-    wasm.closure178_externref_shim(arg0, arg1, arg2, arg3);
+function __wbg_adapter_85(arg0, arg1, arg2, arg3) {
+    wasm.closure183_externref_shim(arg0, arg1, arg2, arg3);
 }
 
 const DbClientFinalization = (typeof FinalizationRegistry === 'undefined')
@@ -177,6 +177,17 @@ export class DbClient {
     generation() {
         const ret = wasm.dbclient_generation(this.__wbg_ptr);
         return ret >>> 0;
+    }
+    /**
+     * End a stored session at the gate that could not be deleted here, best effort.
+     * @param {string} session
+     * @returns {Promise<any>}
+     */
+    endSession(session) {
+        const ptr0 = passStringToWasm0(session, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.dbclient_endSession(this.__wbg_ptr, ptr0, len0);
+        return ret;
     }
     /**
      * Throws `locked_column` if any of `columns` (JSON array) is locked in `table`.
@@ -566,7 +577,7 @@ function __wbg_get_imports() {
                 const a = state0.a;
                 state0.a = 0;
                 try {
-                    return __wbg_adapter_84(a, state0.b, arg0, arg1);
+                    return __wbg_adapter_85(a, state0.b, arg0, arg1);
                 } finally {
                     state0.a = a;
                 }
@@ -679,8 +690,8 @@ function __wbg_get_imports() {
         const ret = false;
         return ret;
     };
-    imports.wbg.__wbindgen_closure_wrapper373 = function(arg0, arg1, arg2) {
-        const ret = makeMutClosure(arg0, arg1, 90, __wbg_adapter_28);
+    imports.wbg.__wbindgen_closure_wrapper382 = function(arg0, arg1, arg2) {
+        const ret = makeMutClosure(arg0, arg1, 95, __wbg_adapter_28);
         return ret;
     };
     imports.wbg.__wbindgen_init_externref_table = function() {

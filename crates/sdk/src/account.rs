@@ -66,6 +66,8 @@ impl Account {
         }
     }
 
+    /// If the last step could not be confirmed the result is [`Error::Unconfirmed`]: keep its
+    /// `creds` and show its `code`, then sign in (SPEC §7 item 10).
     pub async fn sign_up(
         p: &Platform,
         email: &str,
@@ -84,7 +86,8 @@ impl Account {
         Ok((Self::from_parts(p, email, session, keys, creds), code))
     }
 
-    /// Handles `claim_required` by enrolling; then `recovery_code` is Some.
+    /// Handles `claim_required` by enrolling; then `recovery_code` is Some. A claim whose last
+    /// step could not be confirmed is [`Error::Unconfirmed`], as for `sign_up`.
     pub async fn sign_in(
         p: &Platform,
         email: &str,

@@ -8,7 +8,10 @@ export interface ErrorInfo {
   /**
    * Present (and true) on an error returned for a write that the server had already stored
    * when the error happened (whatever its code), so the app must not send it again. Absent on
-   * reads, and on writes that were not stored.
+   * reads, on writes that were not stored, and on writes whose outcome is unknown: after a
+   * `network` error on a write (a timeout included) the app cannot know whether it was
+   * stored. Insert with a primary key the app chooses (a UUID, say) so that sending the same
+   * row again is safe.
    */
   stored?: true;
 }
@@ -31,6 +34,15 @@ export type Result<T> = { data: T; error: null } | { data: null; error: ErrorInf
  * the user even then: it cannot be shown again.
  */
 export type ResultWithCode<T> = Result<T> | { data: T; error: ErrorInfo };
+
+/**
+ * A sign-up (or an imported user's first sign-in) whose last step the server never confirmed,
+ * even after retrying: `error.code` is `'unconfirmed'`. Nobody is signed in, and this device
+ * kept its factors. Show `data.recoveryCode` (it cannot be shown again), then call `signIn`
+ * with the same email and password: it signs in if the account was finished. If that sign-in
+ * is refused, the account was not finished: call `signUp` again with the same password.
+ */
+export type Unconfirmed = { data: { recoveryCode: string }; error: ErrorInfo };
 
 export type Row = Record<string, unknown>;
 
@@ -55,7 +67,10 @@ export interface ClientOptions {
   storage?: Storage;
   /** Default: the global `fetch`. */
   fetch?: typeof fetch;
-  /** Each request to the server gives up after this long, as a `network` error. Default 30000. */
+  /**
+   * Each request to the server gives up after this long, as a `network` error. A whole number
+   * of milliseconds from 1 to 600000 (ten minutes); anything else throws. Default 30000.
+   */
   timeoutMs?: number;
   /**
    * Keep the session (never the user's keys) in storage and resume it on the next
@@ -110,11 +125,11 @@ export type SignInResult =
  */
 export interface Auth {
   /** Creates the account and its keys on this device. Show `recoveryCode` to the user once,
-   * even when `error` is set. */
-  signUp(credentials: { email: string; password: string; name?: string }): Promise<ResultWithCode<{ user: User; recoveryCode: string }>>;
+   * even when `error` is set (see ResultWithCode and Unconfirmed). */
+  signUp(credentials: { email: string; password: string; name?: string }): Promise<ResultWithCode<{ user: User; recoveryCode: string }> | Unconfirmed>;
   /** Show `data.recoveryCode` when present (an imported user's first sign-in), even when
-   * `error` is set (see ResultWithCode). */
-  signIn(credentials: { email: string; password: string }): Promise<ResultWithCode<SignInResult>>;
+   * `error` is set (see ResultWithCode and Unconfirmed). */
+  signIn(credentials: { email: string; password: string }): Promise<ResultWithCode<SignInResult> | Unconfirmed>;
   /**
    * With `persistSession`: sign in again with the stored session, no password. `createClient`
    * already does this; call it to retry (`network`, `resume_failed`). While a user is signed

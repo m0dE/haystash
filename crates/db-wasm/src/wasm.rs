@@ -95,7 +95,10 @@ fn parse(text: &str, what: &str) -> Result<Value, JsValue> {
 }
 
 fn enrolled(e: Enrolled) -> Value {
-    json!({ "user": e.user, "creds": e.creds, "recoveryCode": e.recovery_code, "cancelled": e.cancelled })
+    let unconfirmed = e
+        .unconfirmed
+        .map(|u| json!({ "code": u.code, "message": u.message, "status": u.status }));
+    json!({ "user": e.user, "creds": e.creds, "recoveryCode": e.recovery_code, "cancelled": e.cancelled, "unconfirmed": unconfirmed })
 }
 
 /// The device client for one server. Every method that talks to the Key Gate returns a
@@ -275,6 +278,11 @@ impl DbClient {
                     v
                 }
                 SignInOutcome::NewDevice(user) => json!({ "status": "new_device", "user": user }),
+                SignInOutcome::Unconfirmed(e) => {
+                    let mut v = enrolled(e);
+                    v["status"] = json!("unconfirmed");
+                    v
+                }
             }
         })
     }
@@ -350,6 +358,16 @@ impl DbClient {
             .new_recovery_code(&password)
             .await
             .map_err(err)?))
+    }
+
+    /// End a stored session at the gate that could not be deleted here, best effort.
+    #[wasm_bindgen(js_name = endSession)]
+    pub fn end_session(&self, session: String) -> Promise {
+        let ending = self.c.end_stored_session(session);
+        future_to_promise(async move {
+            ending.await;
+            Ok(JsValue::TRUE)
+        })
     }
 
     /// Signs out before returning (see `Client::sign_out`); the Promise ends the gate sessions.

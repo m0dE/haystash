@@ -5,7 +5,9 @@ use haystash_core::encoding::b64;
 use haystash_gate::{AccountState, Gate, GateConfig, ImportUser};
 use haystash_sdk::account::SignIn;
 use haystash_sdk::transport::native::Native;
-use haystash_sdk::{Account, Platform};
+use haystash_sdk::transport::{Fut, Response, Transport};
+use haystash_sdk::{Account, Error, Http, Platform};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 const PW: &str = "a long enough password";
@@ -393,4 +395,192 @@ async fn resume_unlocks_without_a_password() {
     let refused = Account::resume(&t.p, "alice@x.com", &b.session, b.creds.clone()).await;
     let status = refused.err().and_then(|e| e.status());
     assert!(matches!(status, Some(401 | 403)), "refused, got {status:?}");
+}
+
+/// What [`Flaky`] does with the n-th `/signup/complete` (counting from 1).
+#[derive(Clone, Copy)]
+enum Fate {
+    /// Delivered and answered.
+    Pass,
+    /// Delivered, but the answer is lost on the way back.
+    LoseAnswer,
+    /// Never delivered: this status comes back instead.
+    Answer(u16),
+}
+
+/// A transport that loses or replaces answers to `/signup/complete`, as a bad network or a
+/// struggling proxy would. Every other request goes through.
+struct Flaky {
+    inner: Http,
+    fate: fn(usize) -> Fate,
+    completes: Arc<AtomicUsize>,
+}
+
+impl Transport for Flaky {
+    fn request(
+        &self,
+        method: &str,
+        url: &str,
+        headers: Vec<(String, String)>,
+        body: Option<Vec<u8>>,
+    ) -> Fut<Result<Response, String>> {
+        let sent = self.inner.request(method, url, headers, body);
+        if !url.ends_with("/signup/complete") {
+            return sent;
+        }
+        let n = self.completes.fetch_add(1, Ordering::SeqCst) + 1;
+        let fate = (self.fate)(n);
+        Box::pin(async move {
+            match fate {
+                Fate::Pass => sent.await,
+                Fate::LoseAnswer => {
+                    sent.await?;
+                    Err("connection reset".into())
+                }
+                Fate::Answer(status) => Ok(Response {
+                    status,
+                    body: br#"{"error":"busy"}"#.to_vec(),
+                }),
+            }
+        })
+    }
+    fn sleep(&self, ms: u64) -> Fut<()> {
+        self.inner.sleep(ms)
+    }
+    fn now(&self) -> u64 {
+        self.inner.now()
+    }
+}
+
+impl TestGate {
+    /// A platform on the same gate whose `/signup/complete` answers meet `fate`; and how many
+    /// `/signup/complete` requests it has sent.
+    fn flaky(&self, fate: fn(usize) -> Fate) -> (Platform, Arc<AtomicUsize>) {
+        let completes = Arc::new(AtomicUsize::new(0));
+        let http: Http = Arc::new(Flaky {
+            inner: Native::new(std::time::Duration::from_secs(10)),
+            fate,
+            completes: completes.clone(),
+        });
+        (Platform::new(&self.p.base, http), completes)
+    }
+}
+
+#[tokio::test]
+async fn a_lost_signup_complete_answer_is_retried() {
+    let t = start().await;
+    let (p, completes) = t.flaky(|n| if n == 1 { Fate::LoseAnswer } else { Fate::Pass });
+    let (a, _code) = Account::sign_up(&p, "alice@x.com", "Alice", PW, "laptop")
+        .await
+        .unwrap();
+    assert_eq!(completes.load(Ordering::SeqCst), 2, "sent once more");
+    assert_eq!(t.gate.account_state(&a.user_id), AccountState::Active);
+    let (again, _) = signed_in(
+        Account::sign_in(&t.p, "alice@x.com", PW, Some(a.creds.clone()), "laptop")
+            .await
+            .unwrap(),
+    );
+    assert!(same_keys(&a, &again));
+
+    // A 5xx (never delivered) is retried the same way.
+    let (p, completes) = t.flaky(|n| {
+        if n == 1 {
+            Fate::Answer(503)
+        } else {
+            Fate::Pass
+        }
+    });
+    let (b, _) = Account::sign_up(&p, "bob@x.com", "Bob", PW, "laptop")
+        .await
+        .unwrap();
+    assert_eq!(completes.load(Ordering::SeqCst), 2);
+    assert_eq!(t.gate.account_state(&b.user_id), AccountState::Active);
+}
+
+#[tokio::test]
+async fn an_unconfirmed_signup_keeps_the_device_factors_and_the_code() {
+    let t = start().await;
+    let (p, completes) = t.flaky(|_| Fate::LoseAnswer);
+    let err = Account::sign_up(&p, "alice@x.com", "Alice", PW, "laptop")
+        .await
+        .err()
+        .expect("no answer was ever heard");
+    assert_eq!(completes.load(Ordering::SeqCst), 3, "three attempts");
+    let shown = format!("{err} {err:?}");
+    let Error::Unconfirmed(u) = err else {
+        panic!("expected Unconfirmed, got {err}");
+    };
+    let code = u.code.display();
+    for secret in [&code, &u.creds.device_secret, &u.creds.device_seed] {
+        assert!(
+            !shown.contains(secret.as_str()),
+            "no secret in the error text"
+        );
+    }
+    // The gate did finish it: the kept factors unlock, and the kept code recovers.
+    assert_eq!(u.creds.user_id, u.user_id);
+    assert_eq!(t.gate.account_state(&u.user_id), AccountState::Active);
+    let (a, none) = signed_in(
+        Account::sign_in(&t.p, "alice@x.com", PW, Some(u.creds.clone()), "laptop")
+            .await
+            .unwrap(),
+    );
+    assert!(none.is_none());
+    assert_eq!(a.user_id, u.user_id);
+    let (user, session) = new_device(
+        Account::sign_in(&t.p, "alice@x.com", PW, None, "phone")
+            .await
+            .unwrap(),
+    );
+    let phone = Account::recover(&t.p, &session, &user, &code, "phone")
+        .await
+        .unwrap();
+    assert!(same_keys(&a, &phone));
+}
+
+#[tokio::test]
+async fn a_refused_signup_complete_is_not_retried() {
+    let t = start().await;
+    let (p, completes) = t.flaky(|_| Fate::Answer(409));
+    let err = Account::sign_up(&p, "alice@x.com", "Alice", PW, "laptop")
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(err.status(), Some(409), "{err}");
+    assert_eq!(completes.load(Ordering::SeqCst), 1);
+
+    // After an answer was lost, a refusal no longer proves the account was not finished.
+    let (p, completes) = t.flaky(|n| {
+        if n == 1 {
+            Fate::LoseAnswer
+        } else {
+            Fate::Answer(429)
+        }
+    });
+    let err = Account::sign_up(&p, "bob@x.com", "Bob", PW, "laptop")
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(completes.load(Ordering::SeqCst), 2);
+    let Error::Unconfirmed(u) = err else {
+        panic!("expected Unconfirmed, got {err}");
+    };
+    assert_eq!(t.gate.account_state(&u.user_id), AccountState::Active);
+}
+
+#[tokio::test]
+async fn session_signup_reports_an_unconfirmed_signup_as_before() {
+    let t = start().await;
+    let net = haystash_sdk::Network::from_registry(
+        &serde_json::json!({ "nodes": [] }),
+        Native::new(std::time::Duration::from_secs(10)),
+    )
+    .unwrap();
+    let (p, completes) = t.flaky(|_| Fate::LoseAnswer);
+    let err = haystash_sdk::Session::signup(&p, &net, "alice@x.com", "Alice", PW, "laptop")
+        .await
+        .err()
+        .expect("no answer was ever heard");
+    assert_eq!(completes.load(Ordering::SeqCst), 3);
+    assert!(matches!(err, Error::Network(_)), "{err}");
 }

@@ -116,7 +116,7 @@ fn cols(changes: &[(&str, &str, &str, &str)]) -> Vec<ManifestColumn> {
 fn signed_in(o: SignInOutcome) -> haystash_db_wasm::Enrolled {
     match o {
         SignInOutcome::SignedIn(e) => e,
-        SignInOutcome::NewDevice(_) => panic!("expected to be signed in"),
+        _ => panic!("expected to be signed in"),
     }
 }
 
@@ -460,7 +460,7 @@ async fn new_device_by_recovery_code_and_by_approval() {
         .unwrap()
     {
         SignInOutcome::NewDevice(u) => assert_eq!(u, up.user),
-        SignInOutcome::SignedIn(_) => panic!("expected a new device"),
+        _ => panic!("expected a new device"),
     }
     assert!(
         b.user().is_none(),
@@ -833,6 +833,86 @@ async fn resume_refuses_only_on_401_or_403() {
         code(lost.resume("ada@x.com", &session, up.creds, 0).await),
         "resume_failed"
     );
+}
+
+/// Delivers every `/signup/complete` and loses its answer; everything else goes through.
+struct LosesCompletion(haystash_sdk::Http);
+
+impl haystash_sdk::Transport for LosesCompletion {
+    fn request(
+        &self,
+        method: &str,
+        url: &str,
+        headers: Vec<(String, String)>,
+        body: Option<Vec<u8>>,
+    ) -> haystash_sdk::transport::Fut<Result<haystash_sdk::Response, String>> {
+        let sent = self.0.request(method, url, headers, body);
+        if !url.ends_with("/signup/complete") {
+            return sent;
+        }
+        Box::pin(async move {
+            sent.await?;
+            Err("connection reset".into())
+        })
+    }
+    fn sleep(&self, ms: u64) -> haystash_sdk::transport::Fut<()> {
+        self.0.sleep(ms)
+    }
+    fn now(&self) -> u64 {
+        self.0.now()
+    }
+}
+
+#[tokio::test]
+async fn an_unconfirmed_sign_up_signs_nobody_in() {
+    let t = start().await;
+    let flaky = Client::new(
+        Platform::new(
+            &t.base,
+            Arc::new(LosesCompletion(Native::new(
+                std::time::Duration::from_secs(5),
+            ))),
+        ),
+        ManifestState::default(),
+        Options::default(),
+    );
+    let e = flaky.sign_up(" Ada@X.com", PW, "Ada", 0).await.unwrap();
+    assert_eq!(e.unconfirmed.as_ref().map(|u| u.code), Some("unconfirmed"));
+    assert!(!e.cancelled);
+    assert_eq!(e.user.email, "ada@x.com");
+    let code = e.recovery_code.clone().expect("the code is returned");
+    assert!(!e.unconfirmed.unwrap().message.contains(&code));
+    assert!(flaky.user().is_none() && flaky.session().is_none());
+
+    // The kept factors sign in on a working connection, as an enrolled device.
+    let c = t.client();
+    let back = signed_in(
+        c.sign_in("ada@x.com", PW, Some(e.creds), c.generation())
+            .await
+            .unwrap(),
+    );
+    assert_eq!(back.user, e.user);
+    assert!(back.unconfirmed.is_none());
+
+    // A claim: the same outcome from sign_in.
+    t.gate.import_users(vec![ImportUser {
+        id: "legacy-1".into(),
+        email: "old@x.com".into(),
+        name: None,
+        password_hash: "$2b$04$29K3EsX8yZLgC9y8j57vJ.tG8GIC5EwnNiYwwx3Dp4OTnAMcg6LVW".into(),
+    }]);
+    match flaky
+        .sign_in("old@x.com", "an imported password", None, 0)
+        .await
+        .unwrap()
+    {
+        SignInOutcome::Unconfirmed(e) => {
+            assert_eq!(e.user.id, "legacy-1");
+            assert!(e.recovery_code.is_some());
+        }
+        _ => panic!("expected an unconfirmed claim"),
+    }
+    assert!(flaky.user().is_none());
 }
 
 #[test]

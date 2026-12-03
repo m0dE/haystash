@@ -291,6 +291,7 @@ class ServiceConnection extends Connection {
 }
 
 export const DEFAULT_TIMEOUT_MS = 30_000;
+export const MAX_TIMEOUT_MS = 600_000;
 
 /**
  * `fetch` with a time limit (default 30 s) on each request: the request is aborted and the
@@ -298,7 +299,9 @@ export const DEFAULT_TIMEOUT_MS = 30_000;
  * abort, so a hung request cannot hold anything up.
  */
 export function timed(fetch, ms = DEFAULT_TIMEOUT_MS) {
-  if (!(Number.isFinite(ms) && ms > 0)) throw new TypeError('timeoutMs must be a positive number');
+  if (!(Number.isInteger(ms) && ms > 0 && ms <= MAX_TIMEOUT_MS)) {
+    throw new TypeError(`timeoutMs must be a whole number of milliseconds from 1 to ${MAX_TIMEOUT_MS}`);
+  }
   return (url, init = {}) => {
     const signal = AbortSignal.timeout(ms);
     return new Promise((resolve, reject) => {

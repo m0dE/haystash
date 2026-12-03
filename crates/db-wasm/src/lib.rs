@@ -11,7 +11,7 @@
 use haystash_core::claim::Claim;
 use haystash_core::locked::{self, ManifestBody, ManifestError, ManifestState};
 use haystash_sdk::account::{Account, SignIn};
-use haystash_sdk::{DeviceCreds, Error, Pending, Platform};
+use haystash_sdk::{DeviceCreds, Error, Pending, Platform, Unconfirmed};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::cell::RefCell;
@@ -39,6 +39,14 @@ fn cancelled() -> DbError {
     local(
         "cancelled",
         "another sign-in, sign-up or sign-out on this device started meanwhile",
+    )
+}
+
+/// A sign-up or claim whose last step could not be confirmed (SPEC §7 item 10).
+fn unconfirmed() -> DbError {
+    local(
+        "unconfirmed",
+        "the server did not confirm the new account: show the recovery code now (it cannot be shown again), then sign in with the same email and password; if that sign-in is refused, sign up again",
     )
 }
 
@@ -86,6 +94,7 @@ fn gate_error(e: Error, other: &'static str) -> DbError {
         Error::Network(_) => local("network", "could not reach the server"),
         Error::Protocol(m) => local(other, m),
         Error::Core(e) => local(other, e.to_string()),
+        Error::Unconfirmed(_) => unconfirmed(),
     }
 }
 
@@ -102,17 +111,23 @@ pub struct User {
 /// `cancelled`: a sign-out came while this call was on its way (or someone was signed in by
 /// then), so its account was not installed. The device is still enrolled (keep `creds`), and a
 /// recovery code must still be shown.
+///
+/// `unconfirmed`: a sign-up or claim whose last step could not be confirmed (SPEC §7 item 10).
+/// Nobody was signed in. Keep `creds` and show the recovery code; the person then signs in.
 pub struct Enrolled {
     pub user: User,
     pub creds: DeviceCreds,
     pub recovery_code: Option<String>,
     pub cancelled: bool,
+    pub unconfirmed: Option<DbError>,
 }
 
 pub enum SignInOutcome {
     SignedIn(Enrolled),
     /// The password was right but this device is not enrolled: recover or request approval.
     NewDevice(User),
+    /// A claim whose last step could not be confirmed: nobody is signed in (see [`Enrolled`]).
+    Unconfirmed(Enrolled),
 }
 
 /// Rows as the app sees them, and for each row (by index) the cells to settle (§2.5).
@@ -545,6 +560,7 @@ impl Client {
             creds: account.creds.clone(),
             recovery_code,
             cancelled: false,
+            unconfirmed: None,
         };
         let (p, refused, dropped) = {
             let mut i = self.inner.borrow_mut();
@@ -572,6 +588,23 @@ impl Client {
         e
     }
 
+    /// A sign-up or claim, from a call made in `generation`, that could not be confirmed:
+    /// nothing is installed, and the sign-up's session is left alone, since a repeat of its
+    /// last step may still be on its way to the gate. `cancelled` after a sign-out, as for
+    /// [`finish`](Client::finish).
+    fn unconfirmed(&self, u: Unconfirmed, email: &str, generation: u32) -> Enrolled {
+        Enrolled {
+            user: User {
+                id: u.user_id,
+                email: email.trim().to_lowercase(),
+            },
+            creds: u.creds,
+            recovery_code: Some(u.code.display()),
+            cancelled: self.generation() != generation,
+            unconfirmed: Some(unconfirmed()),
+        }
+    }
+
     /// Each auth call takes the [`generation`](Client::generation) it was made in.
     pub async fn sign_up(
         &self,
@@ -581,12 +614,13 @@ impl Client {
         generation: u32,
     ) -> Result<Enrolled, DbError> {
         let (p, device) = self.start(generation)?;
-        let (account, code) = Account::sign_up(&p, email, name, password, &device)
-            .await
-            .map_err(|e| self.failed(generation, gate_error(e, "sign_up_failed")))?;
-        Ok(self
-            .finish(account, Some(code.display()), generation, Source::Created)
-            .await)
+        match Account::sign_up(&p, email, name, password, &device).await {
+            Ok((account, code)) => Ok(self
+                .finish(account, Some(code.display()), generation, Source::Created)
+                .await),
+            Err(Error::Unconfirmed(u)) => Ok(self.unconfirmed(*u, email, generation)),
+            Err(e) => Err(self.failed(generation, gate_error(e, "sign_up_failed"))),
+        }
     }
 
     /// Stay signed in: unlock with a stored session and this device's factors (SPEC §8,
@@ -626,9 +660,15 @@ impl Client {
         generation: u32,
     ) -> Result<SignInOutcome, DbError> {
         let (p, device) = self.start(generation)?;
-        let r = Account::sign_in(&p, email, password, creds, &device)
-            .await
-            .map_err(|e| self.failed(generation, gate_error(e, "unlock_failed")))?;
+        let r = match Account::sign_in(&p, email, password, creds, &device).await {
+            Ok(r) => r,
+            Err(Error::Unconfirmed(u)) => {
+                return Ok(SignInOutcome::Unconfirmed(
+                    self.unconfirmed(*u, email, generation),
+                ))
+            }
+            Err(e) => return Err(self.failed(generation, gate_error(e, "unlock_failed"))),
+        };
         match r {
             SignIn::SignedIn {
                 account,
@@ -770,6 +810,12 @@ impl Client {
             .await
             .map_err(|e| gate_error(e, "gate_error"))?;
         Ok(code.display())
+    }
+
+    /// End a gate session this device stored but could not delete, best effort.
+    pub fn end_stored_session(&self, session: String) -> impl std::future::Future<Output = ()> {
+        let p = self.inner.borrow().platform.clone();
+        async move { end_session(&p, &session).await }
     }
 
     /// Sign out at once: forget the keys and any new-device sign-in on this device. With
