@@ -1,1 +1,556 @@
-//! WebAssembly bindings for the Haystash DB client. See `docs/db/SPEC.md` §8.
+//! The device side of Haystash DB (`docs/db/SPEC.md` §3, §8): the account, the manifest the
+//! device has accepted, and the locking and opening of rows. JavaScript supplies `fetch`,
+//! storage and the query builder; every protocol decision is made here.
+//!
+//! [`Client`] is plain Rust so it can be tested natively against a real Key Gate. The
+//! `#[wasm_bindgen]` class in `wasm.rs` is a thin wrapper around it.
+//!
+//! Errors never carry a value, a password, a recovery code, a session or a key: only codes,
+//! table and column names, and the Key Gate's own error sentences.
+
+use haystash_core::claim::Claim;
+use haystash_core::locked::{self, ManifestBody, ManifestError, ManifestState};
+use haystash_sdk::account::{Account, SignIn};
+use haystash_sdk::{DeviceCreds, Error, Pending, Platform};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+use std::cell::RefCell;
+use std::rc::Rc;
+
+#[cfg(target_arch = "wasm32")]
+mod wasm;
+
+/// An error with a stable `code` the app can branch on. `status` is the HTTP status that caused
+/// it, or 0 when it was found on this device.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DbError {
+    pub code: &'static str,
+    pub message: String,
+    pub status: u16,
+}
+
+impl std::fmt::Display for DbError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} ({})", self.message, self.code)
+    }
+}
+
+fn local(code: &'static str, message: impl Into<String>) -> DbError {
+    DbError {
+        code,
+        message: message.into(),
+        status: 0,
+    }
+}
+
+/// One code per device rule (§3.1, L5).
+fn manifest_error(e: ManifestError) -> DbError {
+    let code = match e {
+        ManifestError::BadSignature => "manifest_bad_signature",
+        ManifestError::GateKeyChanged => "manifest_gate_key_changed",
+        ManifestError::WrongProject => "manifest_wrong_project",
+        ManifestError::Rollback => "manifest_rollback",
+        ManifestError::Downgrade { .. } => "manifest_downgrade",
+        ManifestError::PinMissing { .. } => "manifest_pin_missing",
+        ManifestError::Malformed => "manifest_malformed",
+    };
+    local(
+        code,
+        format!("Refusing the server's list of locked columns: {e}. Nothing more is sent or read until the app is reloaded with a valid one."),
+    )
+}
+
+/// A Key Gate failure. `other` names a failure found on this device.
+fn gate_error(e: Error, other: &'static str) -> DbError {
+    match e {
+        Error::Api(status, message) => DbError {
+            code: match status {
+                400 => "bad_request",
+                401 => "invalid_credentials",
+                403 => "forbidden",
+                404 => "not_found",
+                409 => "conflict",
+                429 => "too_many_attempts",
+                _ => "gate_error",
+            },
+            message,
+            status,
+        },
+        Error::Network(_) => local("network", "could not reach the server"),
+        Error::Protocol(m) => local(other, m),
+        Error::Core(e) => local(other, e.to_string()),
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct User {
+    pub id: String,
+    pub email: String,
+}
+
+/// This device holds the user's keys. `creds` are the device's own factors, for the app's
+/// encrypted storage; `recovery_code` is shown to the user once (sign-up, or the first sign-in
+/// of an imported user).
+pub struct Enrolled {
+    pub user: User,
+    pub creds: DeviceCreds,
+    pub recovery_code: Option<String>,
+}
+
+pub enum SignInOutcome {
+    SignedIn(Enrolled),
+    /// The password was right but this device is not enrolled: recover or request approval.
+    NewDevice(User),
+}
+
+/// Rows as the app sees them, and for each row (by index) the cells to settle (§2.5).
+pub struct Opened {
+    pub rows: Vec<Value>,
+    pub settle: Vec<(usize, Map<String, Value>)>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Options {
+    /// The app's `gateKey` option: trusted over any key the server offers.
+    pub gate_key: Option<String>,
+    /// The app's `pinned` option: `"table.column"` that must be listed and not dropped.
+    pub pins: Vec<String>,
+    pub device_name: String,
+}
+
+/// `GET /v1/manifest` (§6.2).
+#[derive(Deserialize)]
+struct ManifestResponse {
+    gate_key: String,
+    claim: Option<Claim>,
+}
+
+/// A sign-in that found this device not enrolled.
+#[derive(Clone)]
+struct NewDevice {
+    user_id: String,
+    email: String,
+    session: String,
+    pending: Option<Rc<Pending>>,
+}
+
+struct Inner {
+    platform: Platform,
+    opts: Options,
+    state: ManifestState,
+    /// The accepted manifest; version 0 with no columns until the first column is locked.
+    manifest: ManifestBody,
+    account: Option<Rc<Account>>,
+    new_device: Option<NewDevice>,
+    /// Set by the first refused manifest; returned by every call after (§3.1).
+    poisoned: Option<DbError>,
+}
+
+impl Inner {
+    fn check(&self) -> Result<(), DbError> {
+        match &self.poisoned {
+            Some(e) => Err(e.clone()),
+            None => Ok(()),
+        }
+    }
+
+    fn refuse(&mut self, e: ManifestError) -> Result<u64, DbError> {
+        let e = manifest_error(e);
+        self.poisoned = Some(e.clone());
+        Err(e)
+    }
+
+    /// The server has no manifest yet (`claim: null`). The same rules apply, as far as they can
+    /// without a signed body: a device that has seen a manifest calls this a rollback.
+    fn accept_empty(&mut self, offered: &str) -> Result<(), ManifestError> {
+        let trusted = self
+            .opts
+            .gate_key
+            .as_deref()
+            .or(self.state.gate_key.as_deref())
+            .unwrap_or(offered);
+        if trusted != offered {
+            return Err(ManifestError::GateKeyChanged);
+        }
+        if self.state.version > 0 || !self.state.seen.is_empty() {
+            return Err(ManifestError::Rollback);
+        }
+        if let Some(pin) = self.opts.pins.first() {
+            return Err(ManifestError::PinMissing { pin: pin.clone() });
+        }
+        if self.state.gate_key.is_none() {
+            self.state.gate_key = Some(offered.to_string());
+        }
+        Ok(())
+    }
+
+    fn columns<'a>(&'a self, table: &'a str) -> impl Iterator<Item = &'a locked::ManifestColumn> {
+        self.manifest
+            .columns
+            .iter()
+            .filter(move |c| c.table == table)
+    }
+
+    /// The keys, if any row touches a manifest column of `table` with a value.
+    fn keys_for(
+        &self,
+        table: &str,
+        rows: &[Map<String, Value>],
+        what: &str,
+    ) -> Result<Option<Rc<Account>>, DbError> {
+        if let Some(a) = &self.account {
+            return Ok(Some(a.clone()));
+        }
+        let touched = self.columns(table).find(|c| {
+            rows.iter().any(|r| {
+                r.get(&c.column)
+                    .is_some_and(|v| !v.is_null() || c.state == "dropped")
+            })
+        });
+        match touched {
+            Some(c) => Err(local(
+                "not_signed_in",
+                format!("{table}.{} is locked: sign in to {what} it", c.column),
+            )),
+            None => Ok(None),
+        }
+    }
+}
+
+fn rows_of(rows: &Value) -> Result<Vec<Map<String, Value>>, DbError> {
+    rows.as_array()
+        .and_then(|a| a.iter().map(|r| r.as_object().cloned()).collect())
+        .ok_or_else(|| local("invalid_rows", "rows must be an array of objects"))
+}
+
+/// The device client. Cheap to clone; clones share one state.
+#[derive(Clone)]
+pub struct Client {
+    inner: Rc<RefCell<Inner>>,
+}
+
+impl Client {
+    /// `state`: the manifest state this device stored for this server (§3.1), or the default.
+    pub fn new(platform: Platform, state: ManifestState, opts: Options) -> Client {
+        Client {
+            inner: Rc::new(RefCell::new(Inner {
+                platform,
+                opts,
+                state,
+                manifest: ManifestBody {
+                    project: String::new(),
+                    version: 0,
+                    at: 0,
+                    columns: vec![],
+                },
+                account: None,
+                new_device: None,
+                poisoned: None,
+            })),
+        }
+    }
+
+    /// The error every call returns once a manifest was refused.
+    pub fn check(&self) -> Result<(), DbError> {
+        self.inner.borrow().check()
+    }
+
+    /// Check a `GET /v1/manifest` response against the device rules (§3.1) and use it. Returns
+    /// the accepted version. A refusal stops this client for good.
+    pub fn apply_manifest(&self, response: &str) -> Result<u64, DbError> {
+        let mut i = self.inner.borrow_mut();
+        i.check()?;
+        let Ok(r) = serde_json::from_str::<ManifestResponse>(response) else {
+            return i.refuse(ManifestError::Malformed);
+        };
+        let Some(claim) = r.claim else {
+            return match i.accept_empty(&r.gate_key) {
+                Ok(()) => Ok(0),
+                Err(e) => i.refuse(e),
+            };
+        };
+        let Inner { state, opts, .. } = &mut *i;
+        match state.accept(&claim, &r.gate_key, opts.gate_key.as_deref(), &opts.pins) {
+            Ok(body) => {
+                i.manifest = body;
+                Ok(i.manifest.version)
+            }
+            Err(e) => i.refuse(e),
+        }
+    }
+
+    /// What to store so the rules hold across reloads.
+    pub fn manifest_state(&self) -> ManifestState {
+        self.inner.borrow().state.clone()
+    }
+
+    pub fn manifest_version(&self) -> u64 {
+        self.inner.borrow().manifest.version
+    }
+
+    /// Does an `x-haystash-manifest` response header name a newer manifest than this one?
+    pub fn is_stale(&self, header: &str) -> bool {
+        header
+            .trim()
+            .parse::<u64>()
+            .is_ok_and(|v| v > self.inner.borrow().manifest.version)
+    }
+
+    /// Refuse a filter or ordering on a locked column before any request is made.
+    pub fn check_columns(&self, table: &str, columns: &[String]) -> Result<(), DbError> {
+        let i = self.inner.borrow();
+        i.check()?;
+        let hit = i.columns(table).find(|c| {
+            matches!(c.state.as_str(), "locking" | "locked") && columns.contains(&c.column)
+        });
+        match hit {
+            Some(c) => Err(local(
+                "locked_column",
+                format!(
+                    "{table}.{} is locked: the server cannot filter or order on it",
+                    c.column
+                ),
+            )),
+            None => Ok(()),
+        }
+    }
+
+    /// Replace every locked value in `rows` (a JSON array of objects) with a Device cell (§3.2).
+    /// A row's `owner`, if given, must be the signed-in user: the cell is bound to it.
+    pub fn lock_rows(&self, table: &str, rows: &Value) -> Result<Value, DbError> {
+        let i = self.inner.borrow();
+        i.check()?;
+        let mut rows = rows_of(rows)?;
+        let Some(account) = i.keys_for(table, &rows, "write")? else {
+            return Ok(Value::Array(rows.into_iter().map(Value::Object).collect()));
+        };
+        for row in &mut rows {
+            let locks = i.columns(table).any(|c| row.contains_key(&c.column));
+            match row.get("owner") {
+                Some(Value::String(o)) if *o != account.user_id && locks => {
+                    return Err(local(
+                        "owner_mismatch",
+                        "a row with locked values must belong to the signed-in user",
+                    ))
+                }
+                Some(o) if !o.is_string() && locks => {
+                    return Err(local("owner_mismatch", "a row's owner must be a string"))
+                }
+                _ => {}
+            }
+            locked::lock_row(account.keys(), &i.manifest, table, &account.user_id, row)
+                .map_err(|e| local("invalid_value", e.to_string()))?;
+        }
+        Ok(Value::Array(rows.into_iter().map(Value::Object).collect()))
+    }
+
+    /// Open every locked value in `rows` as returned by the server. A value that is not a cell,
+    /// or does not open, fails the whole read: it is never returned as data (§3.2).
+    pub fn open_rows(&self, table: &str, rows: &Value) -> Result<Opened, DbError> {
+        let i = self.inner.borrow();
+        i.check()?;
+        let mut rows = rows_of(rows)?;
+        let mut settle = Vec::new();
+        if let Some(account) = i.keys_for(table, &rows, "read")? {
+            for (n, row) in rows.iter_mut().enumerate() {
+                // The row's own owner; a row selected without it is the caller's own (§4.3).
+                let owner = match row.get("owner") {
+                    Some(Value::String(o)) => o.clone(),
+                    _ => account.user_id.clone(),
+                };
+                let set = locked::open_row(account.keys(), &i.manifest, table, &owner, row)
+                    .map_err(|e| local("bad_cell", e.to_string()))?;
+                if !set.is_empty() {
+                    settle.push((n, set));
+                }
+            }
+        }
+        Ok(Opened {
+            rows: rows.into_iter().map(Value::Object).collect(),
+            settle,
+        })
+    }
+
+    pub fn user(&self) -> Option<User> {
+        self.inner.borrow().account.as_ref().map(|a| User {
+            id: a.user_id.clone(),
+            email: a.email.clone(),
+        })
+    }
+
+    /// The bearer token for `/v1` requests.
+    pub fn session(&self) -> Option<String> {
+        self.inner
+            .borrow()
+            .account
+            .as_ref()
+            .map(|a| a.session.clone())
+    }
+
+    /// Ready to talk to the gate: not refused, and the platform to use.
+    fn platform(&self) -> Result<(Platform, String), DbError> {
+        let i = self.inner.borrow();
+        i.check()?;
+        Ok((i.platform.clone(), i.opts.device_name.clone()))
+    }
+
+    fn signed_in(&self) -> Result<Rc<Account>, DbError> {
+        let i = self.inner.borrow();
+        i.check()?;
+        i.account
+            .clone()
+            .ok_or_else(|| local("not_signed_in", "sign in first"))
+    }
+
+    fn enrolled(&self, account: Account, recovery_code: Option<String>) -> Enrolled {
+        let e = Enrolled {
+            user: User {
+                id: account.user_id.clone(),
+                email: account.email.clone(),
+            },
+            creds: account.creds.clone(),
+            recovery_code,
+        };
+        let mut i = self.inner.borrow_mut();
+        i.account = Some(Rc::new(account));
+        i.new_device = None;
+        e
+    }
+
+    pub async fn sign_up(
+        &self,
+        email: &str,
+        password: &str,
+        name: &str,
+    ) -> Result<Enrolled, DbError> {
+        let (p, device) = self.platform()?;
+        let (account, code) = Account::sign_up(&p, email, name, password, &device)
+            .await
+            .map_err(|e| gate_error(e, "sign_up_failed"))?;
+        Ok(self.enrolled(account, Some(code.display())))
+    }
+
+    /// `creds`: this device's stored factors for this email, if any.
+    pub async fn sign_in(
+        &self,
+        email: &str,
+        password: &str,
+        creds: Option<DeviceCreds>,
+    ) -> Result<SignInOutcome, DbError> {
+        let (p, device) = self.platform()?;
+        let r = Account::sign_in(&p, email, password, creds, &device)
+            .await
+            .map_err(|e| gate_error(e, "unlock_failed"))?;
+        match r {
+            SignIn::SignedIn {
+                account,
+                recovery_code,
+            } => Ok(SignInOutcome::SignedIn(
+                self.enrolled(*account, recovery_code.map(|c| c.display())),
+            )),
+            SignIn::NewDevice { user_id, session } => {
+                let user = User {
+                    id: user_id.clone(),
+                    email: email.trim().to_lowercase(),
+                };
+                let mut i = self.inner.borrow_mut();
+                i.account = None;
+                i.new_device = Some(NewDevice {
+                    user_id,
+                    email: user.email.clone(),
+                    session,
+                    pending: None,
+                });
+                Ok(SignInOutcome::NewDevice(user))
+            }
+        }
+    }
+
+    /// The platform, this device's name and the sign-in that found this device not enrolled.
+    fn new_device(&self) -> Result<(Platform, String, NewDevice), DbError> {
+        let (p, device) = self.platform()?;
+        let n = self.inner.borrow().new_device.clone();
+        let n = n.ok_or_else(|| local("not_signing_in", "sign in on this device first"))?;
+        Ok((p, device, n))
+    }
+
+    /// New device: enroll with the recovery code.
+    pub async fn recover(&self, code: &str) -> Result<Enrolled, DbError> {
+        let (p, device, n) = self.new_device()?;
+        let account = Account::recover(&p, &n.session, &n.user_id, code, &device)
+            .await
+            .map_err(|e| gate_error(e, "recovery_failed"))?;
+        Ok(self.enrolled(account, None))
+    }
+
+    /// New device: ask a signed-in device to approve this one. Returns the code to show.
+    pub async fn request_approval(&self) -> Result<String, DbError> {
+        let (p, device, n) = self.new_device()?;
+        let pending = Account::request_approval(&p, &n.session, &device)
+            .await
+            .map_err(|e| gate_error(e, "approval_failed"))?;
+        let code = pending.code.clone();
+        if let Some(n) = self.inner.borrow_mut().new_device.as_mut() {
+            n.pending = Some(Rc::new(pending));
+        }
+        Ok(code)
+    }
+
+    /// New device: `None` until approved; then this device is enrolled.
+    pub async fn poll_approval(&self) -> Result<Option<Enrolled>, DbError> {
+        let (p, _, n) = self.new_device()?;
+        let pending = n
+            .pending
+            .ok_or_else(|| local("not_signing_in", "request approval first"))?;
+        let account = Account::complete_approval(&p, &n.session, &n.user_id, &n.email, &pending)
+            .await
+            .map_err(|e| gate_error(e, "approval_failed"))?;
+        Ok(account.map(|a| self.enrolled(a, None)))
+    }
+
+    /// Approve a waiting device with the code it shows.
+    pub async fn approve_device(&self, id: &str, code: &str) -> Result<(), DbError> {
+        self.signed_in()?
+            .approve_device(id, code)
+            .await
+            .map_err(|e| gate_error(e, "approval_failed"))
+    }
+
+    /// Devices waiting for approval: `{id, name, created}`. Their codes are not listed: the
+    /// user reads the code on the new device and types it here.
+    pub async fn pending_devices(&self) -> Result<Vec<Value>, DbError> {
+        let list = self
+            .signed_in()?
+            .pending_devices()
+            .await
+            .map_err(|e| gate_error(e, "gate_error"))?;
+        Ok(list
+            .iter()
+            .map(|d| json!({ "id": d["id"], "name": d["name"], "created": d["created"] }))
+            .collect())
+    }
+
+    /// A new recovery code (needs the password); the old one stops working.
+    pub async fn new_recovery_code(&self, password: &str) -> Result<String, DbError> {
+        let code = self
+            .signed_in()?
+            .new_recovery_code(password)
+            .await
+            .map_err(|e| gate_error(e, "gate_error"))?;
+        Ok(code.display())
+    }
+
+    /// Forget the keys on this device and end the session at the gate. The keys are forgotten
+    /// even if the gate cannot be reached, and even after a refused manifest.
+    pub async fn sign_out(&self) -> Result<(), DbError> {
+        let account = {
+            let mut i = self.inner.borrow_mut();
+            i.new_device = None;
+            i.account.take()
+        };
+        match account {
+            Some(a) => a.sign_out().await.map_err(|e| gate_error(e, "gate_error")),
+            None => Ok(()),
+        }
+    }
+}

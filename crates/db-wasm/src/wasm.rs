@@ -1,0 +1,295 @@
+//! The `#[wasm_bindgen]` face of [`crate::Client`]. JavaScript supplies `fetch` and a timer;
+//! values cross as JSON strings. Errors are JavaScript `Error`s carrying `code` and `status`.
+
+use crate::{Client, DbError, Enrolled, Options, SignInOutcome};
+use futures::FutureExt;
+use haystash_core::locked::ManifestState;
+use haystash_sdk::transport::{Fut, Response, Transport};
+use haystash_sdk::{DeviceCreds, Platform};
+use js_sys::{Function, Promise, Reflect, Uint8Array};
+use serde_json::{json, Value};
+use std::rc::Rc;
+use wasm_bindgen::prelude::*;
+use wasm_bindgen_futures::{future_to_promise, JsFuture};
+
+#[wasm_bindgen(start)]
+pub fn start() {
+    haystash_core::hlc::TIME_SOURCE.with(|t| {
+        let _ = t.set(|| js_sys::Date::now() as u64);
+    });
+}
+
+/// `fetch(method, url, headersJson, body)` resolves to `{status, body: Uint8Array}`.
+struct JsTransport {
+    fetch: Function,
+    sleep: Function,
+}
+
+impl Transport for JsTransport {
+    fn request(
+        &self,
+        method: &str,
+        url: &str,
+        headers: Vec<(String, String)>,
+        body: Option<Vec<u8>>,
+    ) -> Fut<Result<Response, String>> {
+        let body = body
+            .map(|b| JsValue::from(Uint8Array::from(&b[..])))
+            .unwrap_or(JsValue::NULL);
+        let h = serde_json::to_string(
+            &headers
+                .into_iter()
+                .collect::<std::collections::BTreeMap<_, _>>(),
+        )
+        .expect("headers serialize");
+        let args = js_sys::Array::of4(&method.into(), &url.into(), &h.into(), &body);
+        let call = self.fetch.apply(&JsValue::NULL, &args);
+        async move {
+            let v = JsFuture::from(Promise::from(call.map_err(|_| "fetch failed")?))
+                .await
+                .map_err(|_| "fetch failed")?;
+            let status = Reflect::get(&v, &"status".into())
+                .ok()
+                .and_then(|s| s.as_f64())
+                .unwrap_or(0.0) as u16;
+            let body = Reflect::get(&v, &"body".into())
+                .map(|b| Uint8Array::new(&b).to_vec())
+                .unwrap_or_default();
+            Ok(Response { status, body })
+        }
+        .boxed_local()
+    }
+    fn sleep(&self, ms: u64) -> Fut<()> {
+        let p = self
+            .sleep
+            .call1(&JsValue::NULL, &JsValue::from_f64(ms as f64));
+        async move {
+            if let Ok(p) = p {
+                let _ = JsFuture::from(Promise::from(p)).await;
+            }
+        }
+        .boxed_local()
+    }
+    fn now(&self) -> u64 {
+        js_sys::Date::now() as u64
+    }
+}
+
+fn err(e: DbError) -> JsValue {
+    let x = js_sys::Error::new(&e.message);
+    let _ = Reflect::set(&x, &"code".into(), &e.code.into());
+    let _ = Reflect::set(&x, &"status".into(), &JsValue::from(e.status));
+    x.into()
+}
+
+fn bad_input(what: &str) -> JsValue {
+    err(DbError {
+        code: "invalid_rows",
+        message: format!("{what} must be JSON"),
+        status: 0,
+    })
+}
+
+fn parse(text: &str, what: &str) -> Result<Value, JsValue> {
+    serde_json::from_str(text).map_err(|_| bad_input(what))
+}
+
+fn enrolled(e: Enrolled) -> Value {
+    json!({ "user": e.user, "creds": e.creds, "recoveryCode": e.recovery_code })
+}
+
+/// The device client for one server. Every method that talks to the Key Gate returns a
+/// Promise of a JSON string.
+#[wasm_bindgen]
+pub struct DbClient {
+    c: Client,
+}
+
+macro_rules! promise {
+    ($self:ident, |$c:ident| $body:expr) => {{
+        let $c = $self.c.clone();
+        future_to_promise(async move {
+            let v: Value = $body;
+            Ok(JsValue::from_str(&v.to_string()))
+        })
+    }};
+}
+
+#[wasm_bindgen]
+impl DbClient {
+    /// `state`: the stored manifest state JSON, or "". `pins`: JSON array of "table.column".
+    #[wasm_bindgen(constructor)]
+    pub fn new(
+        base: &str,
+        fetch: Function,
+        sleep: Function,
+        state: &str,
+        gate_key: Option<String>,
+        pins: &str,
+        device_name: String,
+    ) -> Result<DbClient, JsValue> {
+        let state: ManifestState = if state.is_empty() {
+            ManifestState::default()
+        } else {
+            serde_json::from_str(state).map_err(|_| {
+                err(DbError {
+                    code: "invalid_state",
+                    message: "the stored manifest state is unreadable".into(),
+                    status: 0,
+                })
+            })?
+        };
+        let pins: Vec<String> = serde_json::from_str(pins).map_err(|_| bad_input("pinned"))?;
+        let http: haystash_sdk::Http = Rc::new(JsTransport { fetch, sleep });
+        Ok(DbClient {
+            c: Client::new(
+                Platform::new(base, http),
+                state,
+                Options {
+                    gate_key,
+                    pins,
+                    device_name,
+                },
+            ),
+        })
+    }
+
+    /// Throws the error that stopped this client, if one did.
+    pub fn check(&self) -> Result<(), JsValue> {
+        self.c.check().map_err(err)
+    }
+
+    /// Check and use a `GET /v1/manifest` response. Returns the accepted version.
+    #[wasm_bindgen(js_name = applyManifest)]
+    pub fn apply_manifest(&self, json: &str) -> Result<f64, JsValue> {
+        self.c.apply_manifest(json).map(|v| v as f64).map_err(err)
+    }
+
+    /// JSON to store, so the device rules hold after a reload.
+    #[wasm_bindgen(js_name = manifestState)]
+    pub fn manifest_state(&self) -> String {
+        serde_json::to_string(&self.c.manifest_state()).expect("state serializes")
+    }
+
+    #[wasm_bindgen(js_name = manifestVersion)]
+    pub fn manifest_version(&self) -> f64 {
+        self.c.manifest_version() as f64
+    }
+
+    /// Does this `x-haystash-manifest` header name a newer manifest?
+    #[wasm_bindgen(js_name = isStale)]
+    pub fn is_stale(&self, header: &str) -> bool {
+        self.c.is_stale(header)
+    }
+
+    /// Throws `locked_column` if any of `columns` (JSON array) is locked in `table`.
+    #[wasm_bindgen(js_name = checkColumns)]
+    pub fn check_columns(&self, table: &str, columns: &str) -> Result<(), JsValue> {
+        self.c.check().map_err(err)?;
+        let cols: Vec<String> = serde_json::from_str(columns).map_err(|_| bad_input("columns"))?;
+        self.c.check_columns(table, &cols).map_err(err)
+    }
+
+    /// Rows (JSON array) with every locked value replaced by a Device cell.
+    #[wasm_bindgen(js_name = lockRows)]
+    pub fn lock_rows(&self, table: &str, rows: &str) -> Result<String, JsValue> {
+        self.c.check().map_err(err)?;
+        let rows = parse(rows, "rows")?;
+        Ok(self.c.lock_rows(table, &rows).map_err(err)?.to_string())
+    }
+
+    /// `{rows, settle: [{row, set}]}`: the rows opened, and the cells to settle by row index.
+    #[wasm_bindgen(js_name = openRows)]
+    pub fn open_rows(&self, table: &str, rows: &str) -> Result<String, JsValue> {
+        self.c.check().map_err(err)?;
+        let rows = parse(rows, "rows")?;
+        let o = self.c.open_rows(table, &rows).map_err(err)?;
+        let settle: Vec<Value> = o
+            .settle
+            .into_iter()
+            .map(|(row, set)| json!({ "row": row, "set": set }))
+            .collect();
+        Ok(json!({ "rows": o.rows, "settle": settle }).to_string())
+    }
+
+    /// `{id, email}` or null, as JSON.
+    pub fn user(&self) -> String {
+        json!(self.c.user()).to_string()
+    }
+
+    /// The bearer token for `/v1` requests, if signed in.
+    pub fn session(&self) -> Option<String> {
+        self.c.session()
+    }
+
+    #[wasm_bindgen(js_name = signUp)]
+    pub fn sign_up(&self, email: String, password: String, name: String) -> Promise {
+        promise!(self, |c| enrolled(
+            c.sign_up(&email, &password, &name).await.map_err(err)?
+        ))
+    }
+
+    /// `creds`: the stored device factors for this email (JSON), or "".
+    #[wasm_bindgen(js_name = signIn)]
+    pub fn sign_in(&self, email: String, password: String, creds: String) -> Promise {
+        promise!(self, |c| {
+            let creds: Option<DeviceCreds> = serde_json::from_str(&creds).ok();
+            match c.sign_in(&email, &password, creds).await.map_err(err)? {
+                SignInOutcome::SignedIn(e) => {
+                    let mut v = enrolled(e);
+                    v["status"] = json!("signed_in");
+                    v
+                }
+                SignInOutcome::NewDevice(user) => json!({ "status": "new_device", "user": user }),
+            }
+        })
+    }
+
+    pub fn recover(&self, code: String) -> Promise {
+        promise!(self, |c| enrolled(c.recover(&code).await.map_err(err)?))
+    }
+
+    /// The code to show on this device.
+    #[wasm_bindgen(js_name = requestApproval)]
+    pub fn request_approval(&self) -> Promise {
+        promise!(self, |c| json!(c.request_approval().await.map_err(err)?))
+    }
+
+    /// null until approved, then `{user, creds}`.
+    #[wasm_bindgen(js_name = pollApproval)]
+    pub fn poll_approval(&self) -> Promise {
+        promise!(self, |c| match c.poll_approval().await.map_err(err)? {
+            Some(e) => enrolled(e),
+            None => Value::Null,
+        })
+    }
+
+    #[wasm_bindgen(js_name = approveDevice)]
+    pub fn approve_device(&self, id: String, code: String) -> Promise {
+        promise!(self, |c| {
+            c.approve_device(&id, &code).await.map_err(err)?;
+            json!(true)
+        })
+    }
+
+    #[wasm_bindgen(js_name = pendingDevices)]
+    pub fn pending_devices(&self) -> Promise {
+        promise!(self, |c| json!(c.pending_devices().await.map_err(err)?))
+    }
+
+    #[wasm_bindgen(js_name = newRecoveryCode)]
+    pub fn new_recovery_code(&self, password: String) -> Promise {
+        promise!(self, |c| json!(c
+            .new_recovery_code(&password)
+            .await
+            .map_err(err)?))
+    }
+
+    #[wasm_bindgen(js_name = signOut)]
+    pub fn sign_out(&self) -> Promise {
+        promise!(self, |c| {
+            c.sign_out().await.map_err(err)?;
+            json!(true)
+        })
+    }
+}

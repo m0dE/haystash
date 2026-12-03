@@ -1,0 +1,123 @@
+// Test support: a canned `fetch` that records requests, and a real Key Gate
+// (crates/db-wasm/examples/test-gate.rs) in a child process.
+
+import { spawn, spawnSync } from 'node:child_process';
+import { homedir } from 'node:os';
+import { fileURLToPath } from 'node:url';
+
+const td = new TextDecoder();
+const repo = fileURLToPath(new URL('../../..', import.meta.url));
+
+function bodyOf(body) {
+  if (body === undefined || body === null) return undefined;
+  return JSON.parse(typeof body === 'string' ? body : td.decode(body));
+}
+
+function headersOf(h = {}) {
+  return Object.fromEntries(Object.entries(h).map(([k, v]) => [k.toLowerCase(), v]));
+}
+
+/**
+ * A `fetch` that records every request as `{ method, url, path, search, headers, body }` and
+ * answers with `handler(request)` → `{ status?, body?, headers? }`. With `gateUrl`, requests
+ * to the Key Gate and `/v1/manifest` go to the real test gate instead.
+ */
+export function cannedFetch(handler, gateUrl) {
+  const calls = [];
+  const f = async (url, init = {}) => {
+    const u = new URL(url);
+    const req = {
+      method: init.method ?? 'GET',
+      url,
+      path: u.pathname,
+      search: u.search,
+      headers: headersOf(init.headers),
+      body: bodyOf(init.body),
+    };
+    calls.push(req);
+    if (gateUrl && url.startsWith(gateUrl) && (u.pathname.startsWith('/gate/') || u.pathname === '/v1/manifest')) {
+      return fetch(url, init);
+    }
+    const r = (await handler(req)) ?? {};
+    if (r.throw) throw new TypeError('fetch failed');
+    return new Response(JSON.stringify(r.body ?? {}), {
+      status: r.status ?? 200,
+      headers: { 'content-type': 'application/json', ...(r.headers ?? {}) },
+    });
+  };
+  f.calls = calls;
+  /** Requests other than to the Key Gate. */
+  f.data = () => calls.filter(c => !c.path.startsWith('/gate/'));
+  return f;
+}
+
+/** `GET /v1/manifest` with nothing locked yet. */
+export const emptyManifest = {
+  status: 200,
+  body: { project: 'p_CANNED0000000000', gate_key: 'canned-gate-key', claim: null },
+  headers: { 'x-haystash-manifest': '0' },
+};
+
+/** Wait until `pred()` holds, or fail after `ms`. */
+export async function until(pred, ms = 5000) {
+  const end = Date.now() + ms;
+  while (!pred()) {
+    if (Date.now() > end) throw new Error('timed out waiting');
+    await new Promise(r => setTimeout(r, 20));
+  }
+}
+
+let built;
+function gateBinary() {
+  if (process.env.HAYSTASH_TEST_GATE) return process.env.HAYSTASH_TEST_GATE;
+  if (built) return built;
+  const r = spawnSync('cargo', ['build', '-q', '-p', 'haystash-db-wasm', '--example', 'test-gate', '--message-format=json'], {
+    cwd: repo,
+    env: { ...process.env, PATH: `${homedir()}/.cargo/bin:${process.env.PATH}` },
+    encoding: 'utf8',
+    maxBuffer: 64 << 20,
+  });
+  if (r.status !== 0) throw new Error(`building the test gate failed:\n${r.stderr}`);
+  for (const line of r.stdout.split('\n')) {
+    if (!line.startsWith('{')) continue;
+    const m = JSON.parse(line);
+    if (m.reason === 'compiler-artifact' && m.target?.name === 'test-gate' && m.executable) built = m.executable;
+  }
+  if (!built) throw new Error('cargo did not report the test gate binary');
+  return built;
+}
+
+/** Start a real Key Gate. Call `stop()` when done. */
+export async function startGate() {
+  const child = spawn(gateBinary(), [], { stdio: ['pipe', 'pipe', 'inherit'] });
+  const url = await new Promise((resolve, reject) => {
+    let out = '';
+    child.stdout.on('data', d => {
+      out += d;
+      const nl = out.indexOf('\n');
+      if (nl >= 0) resolve(out.slice(0, nl).trim());
+    });
+    child.on('exit', code => reject(new Error(`test gate exited (${code})`)));
+  });
+  const control = async (path, body) => {
+    const r = await fetch(url + path, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+    if (!r.ok) throw new Error(`${path}: ${r.status} ${await r.text()}`);
+    return r.json();
+  };
+  return {
+    url,
+    /** Sign a new manifest version: `[[table, column, type, state], …]`. Returns the version. */
+    advance: async changes => (await control('/test/advance', {
+      changes: changes.map(([table, column, type, state]) => ({ table, column, type, state })),
+    })).version,
+    /** What `/v1/manifest` answers: 'good' or a deliberately bad manifest. */
+    serve: mode => control('/test/serve', { mode }),
+    /** An imported user whose password is "an imported password". */
+    importUser: (id, email) => control('/test/import', { id, email }),
+    stop: () => new Promise(resolve => {
+      if (child.exitCode !== null) return resolve();
+      child.once('exit', resolve);
+      child.kill('SIGTERM');
+    }),
+  };
+}

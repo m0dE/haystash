@@ -1017,6 +1017,7 @@ dependencies = [
  "haystash-core",
  "haystash-gate",
  "haystash-sdk",
+ "regex",
  "reqwest",
  "serde",
  "serde_json",
@@ -1032,11 +1033,15 @@ dependencies = [
 name = "haystash-db-wasm"
 version = "0.1.0"
 dependencies = [
+ "axum",
  "futures",
  "haystash-core",
+ "haystash-gate",
  "haystash-sdk",
  "js-sys",
+ "serde",
  "serde_json",
+ "tokio",
  "wasm-bindgen",
  "wasm-bindgen-futures",
 ]

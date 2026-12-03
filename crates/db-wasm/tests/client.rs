@@ -1,0 +1,572 @@
+//! The plain-Rust client behind the WebAssembly bindings, against an in-process Key Gate on a
+//! random port: manifests the gate really signs, accounts the gate really holds.
+
+use haystash_core::claim::Claim;
+use haystash_core::crypto::{self, SigningKey};
+use haystash_core::encoding::b64;
+use haystash_core::locked::{
+    form, seal_for, waiting, CellCtx, ManifestBody, ManifestColumn, ManifestState, Origin,
+    KIND_MANIFEST,
+};
+use haystash_db_wasm::{Client, DbError, Options, SignInOutcome};
+use haystash_gate::{Gate, GateConfig, ImportUser};
+use haystash_sdk::transport::native::Native;
+use haystash_sdk::Platform;
+use serde_json::{json, Value};
+use std::sync::Arc;
+
+const PW: &str = "a long enough password";
+const P: &str = "p_TESTPROJECT0000";
+
+struct TestGate {
+    gate: Arc<Gate>,
+    /// The gate's own signing key, re-derived from its master key: what a compromised gate
+    /// could sign. Only used to make manifests the real gate never would.
+    sign: SigningKey,
+    base: String,
+    dir: std::path::PathBuf,
+    server: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for TestGate {
+    fn drop(&mut self) {
+        self.server.abort();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+async fn start() -> TestGate {
+    let dir = std::env::temp_dir().join(format!("db-wasm-client-{}", b64(&crypto::random::<9>())));
+    std::fs::create_dir_all(&dir).unwrap();
+    let master = crypto::random::<32>();
+    let gate = Gate::open(GateConfig {
+        db_path: dir.join("gate.db"),
+        master_key: master,
+        admin_token: "admin".into(),
+        services: vec![],
+        witnesses: vec![],
+        rate_per_sec: 0.0,
+        trust_forwarded: false,
+        max_deletes_ceiling: 20,
+    })
+    .unwrap();
+    gate.set_failure_floor_ms(0);
+    let sign = SigningKey::from_seed(&crypto::hkdf32(&master, "gate-sign"));
+    assert_eq!(b64(sign.public()), gate.public_key(), "gate key derivation");
+    let app = axum::Router::new().nest("/gate/v1", gate.clone().router());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    TestGate {
+        gate,
+        sign,
+        base,
+        dir,
+        server,
+    }
+}
+
+impl TestGate {
+    fn client_with(&self, state: ManifestState, gate_key: Option<&str>, pins: &[&str]) -> Client {
+        Client::new(
+            Platform::new(&self.base, Native::new(std::time::Duration::from_secs(10))),
+            state,
+            Options {
+                gate_key: gate_key.map(String::from),
+                pins: pins.iter().map(|p| p.to_string()).collect(),
+                device_name: "test device".into(),
+            },
+        )
+    }
+    fn client(&self) -> Client {
+        self.client_with(ManifestState::default(), None, &[])
+    }
+    /// `GET /v1/manifest` as the server answers it (§6.2).
+    fn response(&self, claim: Option<&Claim>) -> String {
+        json!({ "project": P, "gate_key": self.gate.public_key(), "claim": claim }).to_string()
+    }
+    fn advance(&self, changes: &[(&str, &str, &str, &str)]) -> Claim {
+        self.gate.manifest_advance(P, &cols(changes)).unwrap()
+    }
+    fn current(&self) -> ManifestBody {
+        let key = crypto::VerifyKey::from_bytes(self.sign.public()).unwrap();
+        self.gate
+            .manifest()
+            .unwrap()
+            .open(KIND_MANIFEST, &key)
+            .unwrap()
+    }
+}
+
+fn cols(changes: &[(&str, &str, &str, &str)]) -> Vec<ManifestColumn> {
+    changes
+        .iter()
+        .map(|(t, c, ty, st)| ManifestColumn {
+            table: t.to_string(),
+            column: c.to_string(),
+            logical_type: ty.to_string(),
+            state: st.to_string(),
+            since: 0,
+        })
+        .collect()
+}
+
+fn signed_in(o: SignInOutcome) -> haystash_db_wasm::Enrolled {
+    match o {
+        SignInOutcome::SignedIn(e) => e,
+        SignInOutcome::NewDevice(_) => panic!("expected to be signed in"),
+    }
+}
+
+fn code<T>(r: Result<T, DbError>) -> &'static str {
+    r.err().expect("expected an error").code
+}
+
+#[tokio::test]
+async fn lock_rows_then_open_rows_with_a_gate_signed_manifest() {
+    let t = start().await;
+    let c = t.client();
+    let up = c.sign_up("ada@x.com", PW, "Ada").await.unwrap();
+    let me = up.user.id.clone();
+    let v1 = t.advance(&[
+        ("notes", "body", "text", "locked"),
+        ("notes", "score", "integer", "locking"),
+    ]);
+    assert_eq!(c.apply_manifest(&t.response(Some(&v1))).unwrap(), 1);
+    assert_eq!(c.manifest_version(), 1);
+
+    let plain = json!([{ "title": "Monday", "body": "only I can read this", "score": 7 }]);
+    let locked = c.lock_rows("notes", &plain).unwrap();
+    let row = &locked[0];
+    assert_eq!(row["title"], "Monday", "unlocked columns are untouched");
+    for col in ["body", "score"] {
+        assert_eq!(form(row[col].as_str().unwrap()), Some(Origin::Device));
+    }
+    assert!(!locked.to_string().contains("only I can read this"));
+
+    // As the server returns it: with its id and owner.
+    let mut stored = row.clone();
+    stored["id"] = json!("r1");
+    stored["owner"] = json!(me);
+    let opened = c.open_rows("notes", &json!([stored])).unwrap();
+    assert_eq!(
+        opened.rows,
+        vec![
+            json!({ "id": "r1", "owner": me, "title": "Monday", "body": "only I can read this", "score": 7 })
+        ]
+    );
+    assert!(opened.settle.is_empty());
+
+    // Sealed and Waiting cells open and come back re-encrypted for settling (§2.5).
+    let boxp = t.gate.box_public(&me).unwrap();
+    let ctx = CellCtx {
+        project: P,
+        table: "notes",
+        column: "body",
+        owner: &me,
+    };
+    let rows = json!([
+        { "id": "r1", "owner": me, "body": null },
+        { "id": "r2", "owner": me, "body": seal_for(&boxp, &ctx, &json!("sealed")).unwrap(), "score": waiting(&json!(3)).unwrap() },
+    ]);
+    let opened = c.open_rows("notes", &rows).unwrap();
+    assert_eq!(opened.rows[1]["body"], "sealed");
+    assert_eq!(opened.rows[1]["score"], 3);
+    assert_eq!(opened.settle.len(), 1);
+    let (i, set) = &opened.settle[0];
+    assert_eq!(*i, 1);
+    for col in ["body", "score"] {
+        assert_eq!(form(set[col].as_str().unwrap()), Some(Origin::Device));
+    }
+    let back = c
+        .open_rows(
+            "notes",
+            &json!([{ "owner": me, "body": set["body"], "score": set["score"] }]),
+        )
+        .unwrap();
+    assert_eq!(
+        back.rows[0],
+        json!({ "owner": me, "body": "sealed", "score": 3 })
+    );
+
+    // A value that is not a cell is an error, never data.
+    let err = c
+        .open_rows("notes", &json!([{ "owner": me, "body": "plaintext" }]))
+        .err()
+        .unwrap();
+    assert_eq!(err.code, "bad_cell");
+    assert!(!err.message.contains("plaintext"));
+    // A value that does not fit the column's type is refused before any request.
+    assert_eq!(
+        code(c.lock_rows("notes", &json!([{ "score": "7" }]))),
+        "invalid_value"
+    );
+}
+
+#[tokio::test]
+async fn owner_is_the_rows_own_owner() {
+    let t = start().await;
+    let c = t.client();
+    let me = c.sign_up("ada@x.com", PW, "Ada").await.unwrap().user.id;
+    c.apply_manifest(&t.response(Some(&t.advance(&[("notes", "body", "text", "locked")]))))
+        .unwrap();
+
+    // Writing a row for someone else would make a cell its owner can never open.
+    for owner in [json!("someone-else"), json!(7)] {
+        assert_eq!(
+            code(c.lock_rows("notes", &json!([{ "owner": owner, "body": null }]))),
+            "owner_mismatch"
+        );
+    }
+    // Rows with no locked column are the server's business.
+    let other = json!([{ "owner": "someone-else", "title": "x" }]);
+    assert_eq!(c.lock_rows("notes", &other).unwrap(), other);
+    assert_eq!(c.lock_rows("other", &other).unwrap(), other);
+    let cell = c
+        .lock_rows("notes", &json!([{ "owner": me, "body": "x" }]))
+        .unwrap()[0]["body"]
+        .clone();
+    // Read with the row's own owner: a cell moved to another owner's row does not open.
+    assert_eq!(
+        code(c.open_rows("notes", &json!([{ "owner": "someone-else", "body": cell }]))),
+        "bad_cell"
+    );
+    // A row selected without its owner column is one of the caller's own (§4.3).
+    let opened = c.open_rows("notes", &json!([{ "body": cell }])).unwrap();
+    assert_eq!(opened.rows[0]["body"], "x");
+}
+
+#[tokio::test]
+async fn nothing_locked_yet_and_not_signed_in() {
+    let t = start().await;
+    let c = t.client();
+    assert_eq!(c.apply_manifest(&t.response(None)).unwrap(), 0);
+    let rows = json!([{ "body": "anything" }]);
+    assert_eq!(c.lock_rows("notes", &rows).unwrap(), rows);
+    assert_eq!(
+        c.open_rows("notes", &rows).unwrap().rows,
+        vec![rows[0].clone()]
+    );
+
+    let v1 = t.advance(&[("notes", "body", "text", "locked")]);
+    c.apply_manifest(&t.response(Some(&v1))).unwrap();
+    // No keys: a locked value cannot be written or read, but other tables and nulls can.
+    assert_eq!(code(c.lock_rows("notes", &rows)), "not_signed_in");
+    assert_eq!(
+        code(c.open_rows("notes", &json!([{ "body": "hs1.k.1.AAAA" }]))),
+        "not_signed_in"
+    );
+    assert!(c
+        .lock_rows("notes", &json!([{ "title": "t", "body": null }]))
+        .is_ok());
+    assert!(c.lock_rows("other", &rows).is_ok());
+
+    // A server that once had a manifest and now has none is rolling back.
+    assert_eq!(
+        code(c.apply_manifest(&t.response(None))),
+        "manifest_rollback"
+    );
+    // A pinned column with no manifest at all is missing.
+    let pinned = t.client_with(ManifestState::default(), None, &["notes.body"]);
+    assert_eq!(
+        code(pinned.apply_manifest(&t.response(None))),
+        "manifest_pin_missing"
+    );
+}
+
+#[tokio::test]
+async fn locked_columns_cannot_be_filtered_or_ordered() {
+    let t = start().await;
+    let c = t.client();
+    c.apply_manifest(&t.response(Some(&t.advance(&[
+        ("notes", "body", "text", "locked"),
+        ("notes", "mood", "text", "locking"),
+    ]))))
+    .unwrap();
+    let cols = |c: &[&str]| c.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    assert!(c
+        .check_columns("notes", &cols(&["id", "created_at"]))
+        .is_ok());
+    assert!(c.check_columns("other", &cols(&["body"])).is_ok());
+    for col in ["body", "mood"] {
+        let e = c.check_columns("notes", &cols(&["id", col])).err().unwrap();
+        assert_eq!(e.code, "locked_column");
+        assert!(e.message.contains(&format!("notes.{col}")));
+    }
+}
+
+#[tokio::test]
+async fn freshness_header() {
+    let t = start().await;
+    let c = t.client();
+    c.apply_manifest(&t.response(Some(&t.advance(&[("notes", "body", "text", "locked")]))))
+        .unwrap();
+    assert!(!c.is_stale("1"));
+    assert!(!c.is_stale("0"));
+    assert!(!c.is_stale("not a number"));
+    assert!(c.is_stale("2"));
+    assert!(c.is_stale(" 2 "));
+}
+
+/// L5: each device rule is a distinct error, and a refused client refuses everything after.
+#[tokio::test]
+async fn l5_refusals_are_distinct_and_final() {
+    let t = start().await;
+    let v1 = t.advance(&[
+        ("notes", "body", "text", "locked"),
+        ("notes", "title", "text", "locking"),
+    ]);
+    let v2 = t.advance(&[("notes", "title", "text", "locked")]);
+    let body = t.current();
+    let sign = |b: &ManifestBody| Claim::sign(&t.sign, KIND_MANIFEST, b);
+    let next = |f: &dyn Fn(&mut ManifestBody)| {
+        let mut b = body.clone();
+        b.version += 1;
+        f(&mut b);
+        sign(&b)
+    };
+    let other = SigningKey::generate();
+    let other_key = b64(other.public());
+    let good = t.response(Some(&v2));
+
+    let cases: Vec<(&str, String, &[&str])> = vec![
+        (
+            "manifest_bad_signature",
+            t.response(Some(&Claim::sign(&other, KIND_MANIFEST, &body))),
+            &[],
+        ),
+        (
+            "manifest_gate_key_changed",
+            json!({ "project": P, "gate_key": other_key, "claim": Claim::sign(&other, KIND_MANIFEST, &body) }).to_string(),
+            &[],
+        ),
+        (
+            "manifest_wrong_project",
+            t.response(Some(&next(&|b| b.project = "p_SOMEONEELSE0000".into()))),
+            &[],
+        ),
+        ("manifest_rollback", t.response(Some(&v1)), &[]),
+        (
+            "manifest_downgrade",
+            t.response(Some(&next(&|b| b.columns.retain(|c| c.column != "title")))),
+            &[],
+        ),
+        ("manifest_pin_missing", good.clone(), &["notes.body", "notes.secret"]),
+        (
+            "manifest_malformed",
+            t.response(Some(&next(&|b| {
+                let dup = b.columns[0].clone();
+                b.columns.push(dup)
+            }))),
+            &[],
+        ),
+        ("manifest_malformed", "not json".into(), &[]),
+        ("manifest_malformed", json!({ "gate_key": 1, "claim": {} }).to_string(), &[]),
+    ];
+    for (want, bad, pins) in cases {
+        // A device that has already accepted v2, as a reload would find it in storage.
+        let mut state = ManifestState::default();
+        state.accept(&v2, &t.gate.public_key(), None, &[]).unwrap();
+        let c = t.client_with(state.clone(), None, pins);
+        let e = c.apply_manifest(&bad).err().unwrap();
+        assert_eq!(e.code, want, "{}", e.message);
+        assert_eq!(
+            c.manifest_state(),
+            state,
+            "a refusal changes nothing stored"
+        );
+        // Every later call returns the same error, even with a good manifest.
+        assert_eq!(c.check().err(), Some(e.clone()));
+        assert_eq!(c.apply_manifest(&good).err(), Some(e.clone()));
+        assert_eq!(c.lock_rows("x", &json!([])).err(), Some(e.clone()));
+        assert_eq!(c.open_rows("x", &json!([])).err(), Some(e.clone()));
+        assert_eq!(c.check_columns("x", &[]).err(), Some(e.clone()));
+        assert_eq!(
+            c.sign_in("ada@x.com", PW, None).await.err(),
+            Some(e.clone())
+        );
+    }
+
+    // A pinned gate key is used over the one the server offers.
+    let c = t.client_with(ManifestState::default(), Some(&other_key), &[]);
+    assert_eq!(code(c.apply_manifest(&good)), "manifest_gate_key_changed");
+}
+
+#[tokio::test]
+async fn manifest_state_survives_a_reload() {
+    let t = start().await;
+    let v1 = t.advance(&[("notes", "body", "text", "locked")]);
+    let v2 = t.advance(&[("notes", "title", "text", "locked")]);
+    let a = t.client();
+    a.apply_manifest(&t.response(Some(&v2))).unwrap();
+    let saved = serde_json::to_string(&a.manifest_state()).unwrap();
+
+    let b = t.client_with(serde_json::from_str(&saved).unwrap(), None, &[]);
+    assert_eq!(
+        code(b.apply_manifest(&t.response(Some(&v1)))),
+        "manifest_rollback"
+    );
+    let c = t.client_with(serde_json::from_str(&saved).unwrap(), None, &[]);
+    assert_eq!(c.apply_manifest(&t.response(Some(&v2))).unwrap(), 2);
+}
+
+#[tokio::test]
+async fn new_device_by_recovery_code_and_by_approval() {
+    let t = start().await;
+    let a = t.client();
+    let up = a.sign_up("Ada@X.com", PW, "Ada").await.unwrap();
+    assert_eq!(up.user.email, "ada@x.com");
+    let code_a = up.recovery_code.clone().unwrap();
+    assert_eq!(a.user().unwrap(), up.user);
+    let v1 = t.advance(&[("notes", "body", "text", "locked")]);
+    a.apply_manifest(&t.response(Some(&v1))).unwrap();
+    let row = a
+        .lock_rows("notes", &json!([{ "body": "from A" }]))
+        .unwrap();
+
+    // The same device signs in again with its stored factors.
+    let again = t.client();
+    let e = signed_in(
+        again
+            .sign_in("ada@x.com", PW, Some(up.creds.clone()))
+            .await
+            .unwrap(),
+    );
+    assert!(e.recovery_code.is_none());
+    again.apply_manifest(&t.response(Some(&v1))).unwrap();
+    assert_eq!(
+        again.open_rows("notes", &row).unwrap().rows[0]["body"],
+        "from A"
+    );
+
+    // A new device with the recovery code.
+    let b = t.client();
+    match b.sign_in("ada@x.com", PW, None).await.unwrap() {
+        SignInOutcome::NewDevice(u) => assert_eq!(u, up.user),
+        SignInOutcome::SignedIn(_) => panic!("expected a new device"),
+    }
+    assert!(
+        b.user().is_none(),
+        "not signed in until the device is enrolled"
+    );
+    assert_eq!(
+        code(b.recover("AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA").await),
+        "recovery_failed"
+    );
+    let enrolled = b.recover(&code_a).await.unwrap();
+    assert_eq!(enrolled.user, up.user);
+    b.apply_manifest(&t.response(Some(&v1))).unwrap();
+    assert_eq!(
+        b.open_rows("notes", &row).unwrap().rows[0]["body"],
+        "from A"
+    );
+
+    // A new device approved by a signed-in one.
+    let c = t.client();
+    assert!(matches!(
+        c.sign_in("ada@x.com", PW, None).await.unwrap(),
+        SignInOutcome::NewDevice(_)
+    ));
+    let shown = c.request_approval().await.unwrap();
+    assert!(c.poll_approval().await.unwrap().is_none());
+    let pending = a.pending_devices().await.unwrap();
+    assert_eq!(pending.len(), 1);
+    assert!(
+        pending[0].get("code").is_none(),
+        "the code is typed, never listed"
+    );
+    let id = pending[0]["id"].as_str().unwrap().to_string();
+    a.approve_device(&id, &shown).await.unwrap();
+    let enrolled = c.poll_approval().await.unwrap().expect("approved");
+    assert_eq!(enrolled.user, up.user);
+    c.apply_manifest(&t.response(Some(&v1))).unwrap();
+    assert_eq!(
+        c.open_rows("notes", &row).unwrap().rows[0]["body"],
+        "from A"
+    );
+
+    // A new recovery code needs the password; the old one stops working.
+    assert_eq!(
+        code(a.new_recovery_code("wrong password").await),
+        "invalid_credentials"
+    );
+    let fresh = a.new_recovery_code(PW).await.unwrap();
+    assert!(fresh != code_a, "a different code"); // assert_ne! would print both codes
+    let d = t.client();
+    d.sign_in("ada@x.com", PW, None).await.unwrap();
+    assert_eq!(code(d.recover(&code_a).await), "recovery_failed");
+    assert!(d.recover(&fresh).await.is_ok());
+
+    // Sign out forgets the keys.
+    a.sign_out().await.unwrap();
+    assert!(a.user().is_none() && a.session().is_none());
+    assert_eq!(
+        code(a.lock_rows("notes", &json!([{ "body": "x" }]))),
+        "not_signed_in"
+    );
+}
+
+#[tokio::test]
+async fn imported_user_gets_a_recovery_code_on_first_sign_in() {
+    let t = start().await;
+    // bcrypt (cost 4) of "an imported password", as another system would have stored it.
+    let hash = "$2b$04$29K3EsX8yZLgC9y8j57vJ.tG8GIC5EwnNiYwwx3Dp4OTnAMcg6LVW";
+    let report = t.gate.import_users(vec![ImportUser {
+        id: "u_old_1".into(),
+        email: "old@x.com".into(),
+        name: Some("Old".into()),
+        password_hash: hash.into(),
+    }]);
+    assert_eq!(report.imported, 1);
+    let c = t.client();
+    let e = signed_in(
+        c.sign_in("old@x.com", "an imported password", None)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(e.user.id, "u_old_1");
+    assert!(e.recovery_code.is_some());
+}
+
+#[tokio::test]
+async fn auth_errors_carry_codes_and_no_secrets() {
+    let t = start().await;
+    let c = t.client();
+    c.sign_up("ada@x.com", PW, "Ada").await.unwrap();
+    let e = t
+        .client()
+        .sign_in("ada@x.com", "the wrong password", None)
+        .await
+        .err()
+        .unwrap();
+    assert_eq!((e.code, e.status), ("invalid_credentials", 401));
+    let shown = format!("{e} {e:?}");
+    assert!(!shown.contains("the wrong password") && !shown.contains(PW));
+    assert_eq!(code(t.client().recover("x").await), "not_signing_in");
+    assert_eq!(code(t.client().pending_devices().await), "not_signed_in");
+    let dup = t
+        .client()
+        .sign_up("ada@x.com", PW, "Ada")
+        .await
+        .err()
+        .unwrap();
+    assert_eq!((dup.code, dup.status), ("conflict", 409));
+}
+
+#[test]
+fn rows_must_be_an_array_of_objects() {
+    let c = Client::new(
+        Platform::new(
+            "http://127.0.0.1:9",
+            Native::new(std::time::Duration::from_secs(1)),
+        ),
+        ManifestState::default(),
+        Options::default(),
+    );
+    for bad in [json!({}), json!([1]), json!("x"), Value::Null] {
+        assert_eq!(code(c.lock_rows("t", &bad)), "invalid_rows");
+        assert_eq!(code(c.open_rows("t", &bad)), "invalid_rows");
+    }
+}
