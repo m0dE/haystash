@@ -657,6 +657,24 @@ async fn l1_dump_contains_no_plaintext() {
         String::from_utf8_lossy(&dump.stderr)
     );
     let mut haystack = dump.stdout;
+    // Planner statistics are a copy of sampled values that pg_dump leaves out (M2).
+    let pg = s.pg().await;
+    pg.batch_execute("ANALYZE").await.unwrap();
+    let stats: String = pg
+        .query_one(
+            "SELECT coalesce(string_agg(concat_ws(' ', tablename, attname, most_common_vals::text,
+                    histogram_bounds::text), ' '), '')
+             FROM pg_stats WHERE schemaname = 'public'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert!(
+        visible.iter().any(|m| stats.contains(m.as_str())),
+        "the statistics were sampled: {stats}"
+    );
+    haystack.extend(stats.into_bytes());
     for entry in std::fs::read_dir(&s.dir).unwrap() {
         let path = entry.unwrap().path();
         if path

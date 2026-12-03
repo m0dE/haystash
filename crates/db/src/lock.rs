@@ -550,8 +550,11 @@ pub async fn begin_locked(
         LockState::Locking
     };
     let qc = quote_ident(column);
+    // Statistics target 0 in the same ALTER: Postgres keeps no sample of the Waiting cells
+    // (M2). The type change has already removed the samples of the old values.
     tx.batch_execute(&format!(
-        "ALTER TABLE {} ALTER COLUMN {qc} DROP NOT NULL, ALTER COLUMN {qc} TYPE text USING ({})",
+        "ALTER TABLE {} ALTER COLUMN {qc} DROP NOT NULL, ALTER COLUMN {qc} TYPE text USING ({}), \
+         ALTER COLUMN {qc} SET STATISTICS 0",
         t.sql_name(),
         waiting_expr(&logical, &qc)
     ))
@@ -728,8 +731,9 @@ pub async fn finish_locked(
     Ok(Finish::Locked { purged, version })
 }
 
-/// `POST /admin/tables/{t}/scrub` (§5): `VACUUM FULL` the table, so old row versions that still
-/// hold plaintext leave the table file. `VACUUM` cannot run in a transaction, so it runs on a
+/// `POST /admin/tables/{t}/scrub` (§5): `VACUUM (FULL, ANALYZE)` the table, so old row versions
+/// that still hold plaintext leave the table file and the planner statistics are taken afresh
+/// (a locked column has none). `VACUUM` cannot run in a transaction, so it runs on a
 /// connection of its own with a session lock timeout, which is reset afterwards; a connection
 /// that fails on the way is closed rather than returned to the pool.
 pub async fn scrub(st: &AppState, table: &str) -> Result<(), ApiError> {
@@ -740,8 +744,11 @@ pub async fn scrub(st: &AppState, table: &str) -> Result<(), ApiError> {
     }
     let result = async {
         conn.batch_execute("SET lock_timeout = '5s'").await?;
-        conn.batch_execute(&format!("VACUUM FULL public.{}", quote_ident(table)))
-            .await?;
+        conn.batch_execute(&format!(
+            "VACUUM (FULL, ANALYZE) public.{}",
+            quote_ident(table)
+        ))
+        .await?;
         conn.batch_execute("RESET lock_timeout").await?;
         Ok::<_, ApiError>(())
     }

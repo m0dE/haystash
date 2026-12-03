@@ -571,7 +571,8 @@ pub async fn rebuild_policies(
 
 /// Give `column` its `hs_lock_<column>` constraint for `state` (§4.4), replacing any it has,
 /// and record `logical_type` (the column's type before locking) as the constraint's comment, so
-/// startup can complete an interrupted lock (§5). The column must already be `text`. Adding the
+/// startup can complete an interrupted lock (§5). The column's statistics target becomes 0, so
+/// Postgres keeps no sample of its values. The column must already be `text`. Adding the
 /// constraint checks every existing row. Call `rebuild_policies` afterwards in the same
 /// transaction.
 ///
@@ -602,9 +603,11 @@ pub async fn put_lock_constraint(
         LockState::Locking => CHECK_LOCKING,
         LockState::Locked => CHECK_LOCKED,
     };
+    // Statistics target 0: Postgres keeps no sample values of a locked column (§5, M2).
     tx.batch_execute(&format!(
         "ALTER TABLE {t} DROP CONSTRAINT IF EXISTS {k};\n\
-         ALTER TABLE {t} ADD CONSTRAINT {k} CHECK ({c} IS NULL OR {c} ~ {});\n\
+         ALTER TABLE {t} ADD CONSTRAINT {k} CHECK ({c} IS NULL OR {c} ~ {}), \
+           ALTER COLUMN {c} SET STATISTICS 0;\n\
          COMMENT ON CONSTRAINT {k} ON {t} IS {};",
         dollar(regex),
         dollar(logical_type)

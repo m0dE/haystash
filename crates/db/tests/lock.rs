@@ -801,6 +801,98 @@ async fn purge_requires_confirmation_and_completes_the_lock() {
     assert_eq!(again.code(), "not_locking");
 }
 
+/// The `pg_stats` row of `table.column` as text (`None` when Postgres keeps no statistics).
+async fn stats_of(s: &Server, table: &str, column: &str) -> Option<String> {
+    s.pg()
+        .await
+        .query_opt(
+            "SELECT concat_ws(' ', most_common_vals::text, histogram_bounds::text)
+             FROM pg_stats WHERE schemaname = 'public' AND tablename = $1 AND attname = $2",
+            &[&table, &column],
+        )
+        .await
+        .unwrap()
+        .map(|r| r.get(0))
+}
+
+/// M2 (§5): planner statistics are a copy too. A lock sets the column's statistics target to 0
+/// in its first `ALTER`, so an `ANALYZE` while cells are Waiting keeps no sample of them, and
+/// scrub is `VACUUM (FULL, ANALYZE)`.
+#[tokio::test]
+async fn planner_statistics_keep_no_sample_of_a_locked_column() {
+    let s = start().await;
+    s.import_user("imp_bob", "bob@example.com").await;
+    diary(&s).await;
+    let pg = s.pg().await;
+    pg.batch_execute(
+        "INSERT INTO diary(owner, entry)
+           SELECT 'imp_bob', CASE WHEN i % 3 = 0 THEN 'M2-bob-' || i ELSE 'M2-COMMON-VALUE' END
+           FROM generate_series(1, 300) AS i;
+         ANALYZE diary;",
+    )
+    .await
+    .unwrap();
+    assert!(
+        stats_of(&s, "diary", "entry")
+            .await
+            .is_some_and(|t| t.contains("M2-COMMON-VALUE")),
+        "the search finds samples before the lock"
+    );
+    assert_eq!(lock(&s, "diary", "entry").await.body["state"], "locking");
+    pg.batch_execute("ANALYZE diary").await.unwrap();
+    let stats = stats_of(&s, "diary", "entry").await.unwrap_or_default();
+    assert!(!stats.contains("M2-"), "Waiting cells sampled: {stats}");
+    let target: i32 = pg
+        .query_one(
+            "SELECT coalesce(attstattarget::int, -1) FROM pg_attribute WHERE attrelid = 'diary'::regclass AND attname = 'entry'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(target, 0);
+
+    let r = s
+        .admin(
+            "POST",
+            "/admin/tables/diary/columns/entry/purge",
+            Some(json!({ "confirm": "diary.entry" })),
+        )
+        .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    // Rows added after the last ANALYZE show whether scrub analyzes.
+    pg.batch_execute("INSERT INTO diary(owner) SELECT 'imp_zed' FROM generate_series(1, 900)")
+        .await
+        .unwrap();
+    let r = s
+        .admin("POST", "/admin/tables/diary/scrub", Some(json!({})))
+        .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let all: String = pg
+        .query_one(
+            "SELECT coalesce(string_agg(concat_ws(' ', attname, most_common_vals::text, histogram_bounds::text), ' '), '')
+             FROM pg_stats WHERE schemaname = 'public' AND tablename = 'diary'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert!(all.contains("imp_zed"), "scrub analyzes the table: {all}");
+    assert!(!all.contains("M2-"), "a sample survived: {all}");
+
+    // A column created locked keeps no statistics either.
+    s.notes().await;
+    let target: i32 = pg
+        .query_one(
+            "SELECT coalesce(attstattarget::int, -1) FROM pg_attribute WHERE attrelid = 'notes'::regclass AND attname = 'body'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(target, 0);
+}
+
 #[tokio::test]
 async fn rename_and_unlock_are_refused() {
     let mut s = start().await;
