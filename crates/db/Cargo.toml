@@ -35,7 +35,13 @@ tokio-rustls.workspace = true
 rustls-pemfile.workspace = true
 webpki-roots = "1"
 
+[features]
+# Pause points for tests of races. Never on in a normal build: only the dev-dependency on this
+# crate below turns it on, for `cargo test`.
+test-hooks = []
+
 [dev-dependencies]
+haystash-db = { path = ".", features = ["test-hooks"] }
 haystash-sdk = { workspace = true, features = ["native"] }
 reqwest.workspace = true
 # Tests that make a Key Gate anomaly (an active account without a key) edit gate.db directly.

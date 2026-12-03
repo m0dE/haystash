@@ -74,6 +74,34 @@ pub struct Sealer {
     /// Times the sealer tried to finish a lock, which takes `ACCESS EXCLUSIVE` on the table, for
     /// tests.
     pub finish_attempts: AtomicU64,
+    /// Where a purge has looked its owners up and not yet removed anything, for tests of a claim
+    /// completing in between.
+    #[cfg(feature = "test-hooks")]
+    pub purge_pause: Pause,
+}
+
+/// A pause point for tests of races (feature `test-hooks`): once armed, the next code to reach
+/// it signals `reached` and waits for `resume`.
+#[cfg(feature = "test-hooks")]
+#[derive(Default)]
+pub struct Pause {
+    armed: AtomicBool,
+    pub reached: Notify,
+    pub resume: Notify,
+}
+
+#[cfg(feature = "test-hooks")]
+impl Pause {
+    pub fn arm(&self) {
+        self.armed.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) async fn point(&self) {
+        if self.armed.swap(false, Ordering::SeqCst) {
+            self.reached.notify_one();
+            self.resume.notified().await;
+        }
+    }
 }
 
 /// What one pass did.
@@ -117,6 +145,8 @@ impl Sealer {
             anomalies: Mutex::new(HashSet::new()),
             hook_scans: AtomicU64::new(0),
             finish_attempts: AtomicU64::new(0),
+            #[cfg(feature = "test-hooks")]
+            purge_pause: Pause::default(),
         }
     }
 

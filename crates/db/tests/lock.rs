@@ -801,6 +801,61 @@ async fn purge_requires_confirmation_and_completes_the_lock() {
     assert_eq!(again.code(), "not_locking");
 }
 
+/// L1 (§5): a purge removes only the cells of owners it looked up and decided to remove. A user
+/// who completes a claim after the purge looked owners up, and before it removes anything,
+/// keeps their values: they are sealed on the purge's next round, not set to NULL.
+#[tokio::test]
+async fn a_purge_never_removes_the_values_of_a_user_who_claims_during_it() {
+    let s = start().await;
+    s.import_user("imp_bob", "bob@example.com").await;
+    s.import_user("imp_carol", "carol@example.com").await;
+    diary(&s).await;
+    diary_rows(
+        &s,
+        &[
+            ("imp_bob", Some("b1")),
+            ("imp_bob", Some("b2")),
+            ("imp_carol", Some("c1")),
+        ],
+    )
+    .await;
+    assert_eq!(lock(&s, "diary", "entry").await.body["state"], "locking");
+    sealer::pass(s.st()).await.unwrap();
+
+    let pause = &s.st().sealer.purge_pause;
+    pause.arm();
+    let purge = tokio::spawn(
+        s.http
+            .post(format!("{}/admin/tables/diary/columns/entry/purge", s.base))
+            .header("x-admin-token", &s.admin_token)
+            .json(&json!({ "confirm": "diary.entry" }))
+            .send(),
+    );
+    tokio::time::timeout(Duration::from_secs(10), pause.reached.notified())
+        .await
+        .expect("the purge looks its owners up");
+    // Bob claims while the purge holds the owners it looked up (imp_bob: no keys yet).
+    let bob = s.claim("bob@example.com").await;
+    pause.resume.notify_one();
+    let r = purge.await.unwrap().unwrap();
+    assert_eq!(r.status(), 200);
+    let body: Value = r.json().await.unwrap();
+    assert_eq!(
+        (body["sealed"].clone(), body["purged"].clone()),
+        (json!(2), json!(1)),
+        "{body}"
+    );
+    for (owner, c) in s.cells("diary", "entry").await {
+        if owner == "imp_bob" {
+            let (v, origin) = open_cell(&s, &bob, "diary", "entry", &c.expect("bob keeps it"));
+            assert_eq!(origin, Origin::Sealed);
+            assert!(v == json!("b1") || v == json!("b2"), "{v}");
+        } else {
+            assert_eq!(c, None, "carol never claimed");
+        }
+    }
+}
+
 /// The `pg_stats` row of `table.column` as text (`None` when Postgres keeps no statistics).
 async fn stats_of(s: &Server, table: &str, column: &str) -> Option<String> {
     s.pg()

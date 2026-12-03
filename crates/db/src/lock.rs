@@ -613,7 +613,9 @@ pub enum Finish {
 ///
 /// With `purge` (after a full sealer pass), the Waiting cells left are first set to `NULL` in the
 /// same transaction, but only when none of their owners has keys (else [`Finish::Waiting`]: seal
-/// again) or is an active account without a key (else [`Finish::OwnersWithoutKeys`]).
+/// again) or is an active account without a key (else [`Finish::OwnersWithoutKeys`]). Only the
+/// cells of the owners looked up are removed, and if one of them has keys by the time they are,
+/// the transaction is rolled back and the answer is [`Finish::Waiting`] (L1).
 pub async fn finish_locked(
     st: &AppState,
     _guard: &SchemaGuard<'_>,
@@ -678,6 +680,8 @@ pub async fn finish_locked(
             crate::sealer::fates(st, counts.iter().filter_map(|(o, _)| o.clone()).collect())
                 .await?;
         let (mut no_keys, mut no_keys_rows) = (Vec::new(), 0);
+        // The owners this purge decides to remove (L1): never signed in, deleted, or unknown.
+        let mut removable: Vec<String> = Vec::new();
         for (owner, n) in &counts {
             match owner.as_ref().and_then(|o| fate_of.get(o)) {
                 Some(OwnerFate::Seal(_)) => return Ok(Finish::Waiting),
@@ -685,7 +689,7 @@ pub async fn finish_locked(
                     no_keys.push(owner.clone().unwrap_or_default());
                     no_keys_rows += *n as u64;
                 }
-                _ => {}
+                _ => removable.extend(owner.clone()),
             }
         }
         if !no_keys.is_empty() {
@@ -694,15 +698,24 @@ pub async fn finish_locked(
                 owners: no_keys,
             });
         }
+        #[cfg(feature = "test-hooks")]
+        st.sealer.purge_pause.point().await;
         purged = tx
             .execute(
                 &format!(
-                    "UPDATE {} SET {qc} = NULL WHERE left({qc}, 4) = 'hs0.'",
+                    "UPDATE {} SET {qc} = NULL WHERE left({qc}, 4) = 'hs0.'
+                       AND (\"owner\" IS NULL OR \"owner\" = ANY ($1::text[]))",
                     t.sql_name()
                 ),
-                &[],
+                &[&removable],
             )
             .await?;
+        // An owner who got keys since the lookup (a claim completing now) keeps their values:
+        // nothing is removed, and the purge seals again.
+        let now = crate::sealer::fates(st, removable).await?;
+        if now.values().any(|f| matches!(f, OwnerFate::Seal(_))) {
+            return Ok(Finish::Waiting);
+        }
     }
     let waiting: bool = tx
         .query_one(
