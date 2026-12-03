@@ -331,6 +331,52 @@ pub async fn set_access_locked(
     Ok(())
 }
 
+/// The sequences (`oid`) that the column defaults and identity columns of table `$1`
+/// (`public."name"`) draw from.
+const TABLE_SEQUENCES: &str = "SELECT s.oid FROM pg_class s
+    JOIN pg_depend d ON d.refclassid = 'pg_class'::regclass AND d.refobjid = s.oid
+    JOIN pg_attrdef ad ON d.classid = 'pg_attrdef'::regclass AND d.objid = ad.oid
+    WHERE s.relkind = 'S' AND ad.adrelid = to_regclass($1)
+    UNION
+    SELECT s.oid FROM pg_class s
+    JOIN pg_depend d ON d.classid = 'pg_class'::regclass AND d.objid = s.oid AND d.deptype = 'i'
+    WHERE s.relkind = 'S' AND d.refobjid = to_regclass($1)";
+
+/// Take back the API roles' grants on every sequence in `public` that no `owner` or
+/// `public_read` table needs (a column default or identity column drawing from it): left by an
+/// access change to `private`, a dropped default, or a grant by hand.
+async fn revoke_unneeded_sequences(tx: &Transaction<'_>, roles: &ApiRoles) -> Result<(), ApiError> {
+    let needed = TABLE_SEQUENCES.replace(
+        "to_regclass($1)",
+        "ANY (SELECT to_regclass(format('public.%I', h.name)) FROM haystash.tables h
+              WHERE h.access <> 'private')",
+    );
+    let stale = tx
+        .query(
+            &format!(
+                "SELECT DISTINCT s.oid::regclass::text FROM pg_class s
+                 JOIN pg_namespace n ON n.oid = s.relnamespace, aclexplode(s.relacl) a
+                 WHERE n.nspname = 'public' AND s.relkind = 'S'
+                   AND a.grantee IN (to_regrole($1), to_regrole($2))
+                   AND s.oid NOT IN ({needed})"
+            ),
+            &[&roles.user, &roles.anon],
+        )
+        .await?;
+    let mut sql = String::new();
+    for s in stale {
+        let s: String = s.get(0);
+        sql.push_str(&format!(
+            "REVOKE ALL ON SEQUENCE {s} FROM {}, {};\n",
+            roles.user, roles.anon
+        ));
+    }
+    if !sql.is_empty() {
+        tx.batch_execute(&sql).await?;
+    }
+    Ok(())
+}
+
 /// The name of table `table`'s index on `owner`: `hs_owner_<table>`, or, when that exceeds
 /// Postgres's 63 bytes, as much of it as fits followed by `_` and a hash of the table name, so
 /// two long names with a common start do not collide.
@@ -502,12 +548,11 @@ pub async fn rebuild_policies(
         }
     }
     if t.access != Access::Private {
-        // Sequences behind serial and identity columns, so a user's insert can draw from them.
+        // Sequences the table's column defaults and identity columns draw from, so a user's
+        // insert can use them.
         let seqs = tx
             .query(
-                "SELECT s.oid::regclass::text FROM pg_class s
-                 JOIN pg_depend d ON d.classid = 'pg_class'::regclass AND d.objid = s.oid
-                 WHERE s.relkind = 'S' AND d.refobjid = to_regclass($1) AND d.deptype IN ('a', 'i')",
+                &format!("SELECT s.oid::regclass::text FROM ({TABLE_SEQUENCES}) s"),
                 &[&name],
             )
             .await?;
@@ -517,6 +562,7 @@ pub async fn rebuild_policies(
         }
     }
     tx.batch_execute(&sql).await?;
+    revoke_unneeded_sequences(tx, roles).await?;
     // What the restrictive policies look like now, so a later hand edit is noticed (§4.3).
     tx.execute(catalog::RECORD_POLICIES_SQL, &[&table, &name])
         .await?;
@@ -598,6 +644,13 @@ pub(crate) async fn rebuild_all(st: &AppState) -> anyhow::Result<()> {
             Err(e) => tracing::error!("table {name:?}: cannot rebuild its policies: {}", e.message),
         }
     }
+    // Also when no table is managed: grants on sequences no table needs are taken back.
+    let tx = conn.transaction().await?;
+    tx.batch_execute(pg::LOCK_TIMEOUT).await?;
+    revoke_unneeded_sequences(&tx, &st.roles)
+        .await
+        .map_err(|e| anyhow::anyhow!("cannot check the API roles' sequences: {}", e.message))?;
+    tx.commit().await?;
     Ok(())
 }
 

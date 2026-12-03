@@ -1976,6 +1976,70 @@ async fn the_server_lock_is_taken_again_or_the_server_stops() {
     );
 }
 
+/// Whether the user API role may use sequence `seq`.
+async fn usable(s: &Server, seq: &str) -> bool {
+    s.pg()
+        .await
+        .query_one(
+            "SELECT has_sequence_privilege($1, $2, 'USAGE')",
+            &[&s.st().roles.user, &seq],
+        )
+        .await
+        .unwrap()
+        .get(0)
+}
+
+/// The API roles may use a sequence in `public` only while an owner or public_read table's
+/// column default draws from it; any other grant is taken back (at an access change, and at
+/// startup).
+#[tokio::test]
+async fn api_roles_use_only_the_sequences_their_tables_need() {
+    let mut s = start().await;
+    create_table(s.st(), "tally", Access::Private, &[], false)
+        .await
+        .unwrap();
+    s.pg()
+        .await
+        .batch_execute(
+            "ALTER TABLE tally ADD COLUMN n serial;
+             CREATE SEQUENCE public.stray;
+             CREATE TABLE public.loose (n serial);",
+        )
+        .await
+        .unwrap();
+    assert!(!usable(&s, "public.tally_n_seq").await);
+    set_access(s.st(), "tally", Access::Owner).await.unwrap();
+    assert!(
+        usable(&s, "public.tally_n_seq").await,
+        "an owner table's default needs it"
+    );
+    set_access(s.st(), "tally", Access::Private).await.unwrap();
+    assert!(
+        !usable(&s, "public.tally_n_seq").await,
+        "a private table's does not"
+    );
+
+    set_access(s.st(), "tally", Access::Owner).await.unwrap();
+    s.pg()
+        .await
+        .batch_execute(&format!(
+            "GRANT USAGE ON SEQUENCE public.stray, public.loose_n_seq TO {}",
+            s.st().roles.user
+        ))
+        .await
+        .unwrap();
+    s.restart().await;
+    assert!(usable(&s, "public.tally_n_seq").await);
+    assert!(
+        !usable(&s, "public.stray").await,
+        "a grant by hand is taken back at startup"
+    );
+    assert!(
+        !usable(&s, "public.loose_n_seq").await,
+        "an unmanaged table's sequence too"
+    );
+}
+
 #[tokio::test]
 async fn reconcile_racing_create_table_never_retires_a_live_column() {
     let s = start().await;
