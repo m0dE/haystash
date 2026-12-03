@@ -182,17 +182,26 @@ class DeviceConnection extends Connection {
   }
 }
 
-const cancelled = () => new HaystashError({ code: 'cancelled', message: 'another sign-in, sign-up or sign-out on this device started meanwhile' });
+const cancelled = () => new HaystashError({ code: 'cancelled', message: 'this device signed out while the call was waiting or on its way' });
 
 /** `{ data, error }` where `error` may come with data the app must still see (a recovery code). */
 const result = (data, error) => ({ data, error: error ? errorOf(error) : null });
 
+/**
+ * `db.auth`. Order of auth calls (§8): `signUp`, `signIn`, `recover`, `requestApproval`,
+ * `resume` and `newRecoveryCode` run one at a time, in the order called, and everything one
+ * does (storage included) happens in its turn. `signOut` is not queued: it takes effect at
+ * once and cancels every call made before it. The Rust client checks the same generation
+ * again before it installs an account.
+ */
 class Auth {
   constructor(wasm, store, persist) {
     this.wasm = wasm;
     this.store = store;
     this.persist = persist;
     this.listeners = new Set();
+    this.queue = Promise.resolve();
+    this.told = 'null';
   }
 
   /** The signed-in user, `{ id, email }`, or null. */
@@ -204,25 +213,49 @@ class Auth {
     return () => this.listeners.delete(fn);
   }
 
-  emit() {
-    const user = this.user;
+  /** Tell listeners if the user changed since they were last told: once per change. */
+  changed() {
+    const now = this.wasm.user();
+    if (now === this.told) return;
+    this.told = now;
+    const user = JSON.parse(now);
     for (const fn of this.listeners) {
       try { fn(user); } catch { /* a listener's error is its own */ }
     }
   }
 
   /**
-   * This device was enrolled. Its factors are always kept. Unless the call was superseded
-   * (`cancelled`: Rust installed nothing), tell listeners and keep the session with
-   * persistSession. Resolves to the error to report, if any.
+   * Run `fn(generation)` in this call's turn and resolve to its `{ data, error }`. A sign-out
+   * since `generation` (by default: now, when the call is made) cancels it before it starts.
+   * Callers are `async` and call this before their first `await`, so "now" is call time.
+   */
+  turn(fn, generation = this.wasm.generation()) {
+    const run = this.queue.then(async () => {
+      try {
+        if (this.wasm.generation() !== generation) throw cancelled();
+        this.wasm.check();
+        return await fn(generation);
+      } catch (e) {
+        return fail(e);
+      } finally {
+        this.changed();
+      }
+    });
+    this.queue = run;
+    return run;
+  }
+
+  /**
+   * This device was enrolled: keep its factors, and store this client's session (with
+   * persistSession; whatever Rust holds now, so a cancelled call stores none). Resolves to the
+   * error to report, if any.
    */
   async enrolled(r) {
-    const token = this.wasm.session();
-    if (!r.cancelled) this.emit();
     try {
       await this.store.updateAccount(a => {
         a.devices[r.user.email] = r.creds;
-        if (!r.cancelled) a.session = this.persist ? { email: r.user.email, token } : null;
+        const token = this.wasm.session();
+        a.session = this.persist && token ? { email: this.user.email, token } : null;
       });
     } catch (e) {
       if (!r.cancelled) return e;
@@ -230,119 +263,124 @@ class Auth {
     return r.cancelled ? cancelled() : null;
   }
 
-  forget() { return this.store.updateAccount(a => { a.session = null; }); }
+  /** Delete the stored session; with `token`, only if it is still that one. */
+  forget(token) {
+    return this.store.updateAccount(a => {
+      if (token === undefined || a.session?.token === token) a.session = null;
+    });
+  }
+
+  /** Signing in as another user signs the previous one out first (in this call's turn). */
+  async signOutFirst() {
+    const was = this.user;
+    const ending = this.wasm.signOut(false);
+    this.changed();
+    if (was) await this.forget();
+    await ending.catch(() => {});
+  }
 
   /** Data comes back with a storage or cancellation error too: the recovery code must be shown. */
   async signUp(args) {
     need(args, 'email', 'password');
-    let r;
-    try {
-      r = await call(this.wasm, 'signUp', args.email, args.password, args.name ?? args.email.split('@')[0]);
-    } catch (e) {
-      return fail(e);
-    }
-    return result({ user: r.user, recoveryCode: r.recoveryCode }, await this.enrolled(r));
+    return this.turn(async g => {
+      await this.signOutFirst();
+      const r = await call(this.wasm, 'signUp', args.email, args.password, args.name ?? args.email.split('@')[0], g);
+      return result({ user: r.user, recoveryCode: r.recoveryCode }, await this.enrolled(r));
+    });
   }
 
   async signIn(args) {
     need(args, 'email', 'password');
-    let r;
-    try {
+    return this.turn(async g => {
+      await this.signOutFirst();
       const creds = (await this.store.account()).devices[args.email.trim().toLowerCase()];
-      r = await call(this.wasm, 'signIn', args.email, args.password, creds ? JSON.stringify(creds) : '');
-    } catch (e) {
-      return fail(e);
-    }
-    if (r.status === 'signed_in') {
+      const r = await call(this.wasm, 'signIn', args.email, args.password, creds ? JSON.stringify(creds) : '', g);
+      if (r.status === 'new_device') {
+        return ok({
+          status: 'new_device',
+          user: r.user,
+          recover: recoveryCode => this.recover(recoveryCode),
+          requestApproval: () => this.requestApproval(),
+        });
+      }
       const error = await this.enrolled(r);
       if (r.recoveryCode) return result({ status: 'signed_in', user: r.user, recoveryCode: r.recoveryCode }, error);
       return error ? fail(error) : ok({ status: 'signed_in', user: r.user });
-    }
-    this.emit();
-    return ok({
-      status: 'new_device',
-      user: r.user,
-      recover: async recoveryCode => {
-        if (typeof recoveryCode !== 'string') throw new TypeError('recoveryCode is required');
-        try {
-          const e = await call(this.wasm, 'recover', recoveryCode);
-          const error = await this.enrolled(e);
-          return error ? fail(error) : ok({ user: e.user });
-        } catch (e) {
-          return fail(e);
-        }
-      },
-      requestApproval: async () => {
-        let code;
-        try {
-          code = await call(this.wasm, 'requestApproval');
-        } catch (e) {
-          return fail(e);
-        }
-        const done = (async () => {
-          try {
-            for (;;) {
-              await sleep(APPROVAL_POLL_MS);
-              const e = await call(this.wasm, 'pollApproval');
-              if (e) {
-                const error = await this.enrolled(e);
-                return error ? fail(error) : ok({ user: e.user });
-              }
-            }
-          } catch (e) {
-            return fail(e); // includes a sign-in or sign-out that started meanwhile
-          }
-        })();
-        return ok({ code, done });
-      },
     });
+  }
+
+  async recover(recoveryCode) {
+    if (typeof recoveryCode !== 'string') throw new TypeError('recoveryCode is required');
+    return this.turn(async g => {
+      const r = await call(this.wasm, 'recover', recoveryCode, g);
+      const error = await this.enrolled(r);
+      return error ? fail(error) : ok({ user: r.user });
+    });
+  }
+
+  async requestApproval() {
+    return this.turn(async g => ok({ code: await call(this.wasm, 'requestApproval', g), done: this.approval(g) }));
+  }
+
+  /** Wait for approval outside the queue; each check takes a turn, so it installs in order. */
+  async approval(g) {
+    for (;;) {
+      await sleep(APPROVAL_POLL_MS);
+      const r = await this.turn(async () => {
+        const e = await call(this.wasm, 'pollApproval', g);
+        if (!e) return null;
+        const error = await this.enrolled(e);
+        return error ? fail(error) : ok({ user: e.user });
+      }, g);
+      if (r) return r;
+    }
   }
 
   /**
    * With persistSession: sign in again with the stored session, no password. `createClient`
-   * does this itself; call it again if that failed for a network reason. Only a refusal by the
-   * gate deletes the stored session, and if it was the session this client is signed in
-   * with, this client is signed out too. `data` is `{ user }`, or null when none is stored.
+   * does this itself; call it again if that failed for a network reason. Does nothing while a
+   * user is signed in. Only a refusal by the gate deletes the stored session. `data` is
+   * `{ user }`, or null when none is stored.
    */
   async resume() {
-    const before = this.user;
-    try {
-      this.wasm.check();
+    return this.turn(async g => {
+      if (this.user) return ok({ user: this.user });
       if (!this.persist) return ok(null);
       const { devices, session } = await this.store.account();
       if (!session) return ok(null);
       const creds = devices[session.email];
       if (!creds) {
-        await this.forget();
+        await this.forget(session.token);
         return ok(null);
       }
-      const r = await call(this.wasm, 'resume', session.email, session.token, JSON.stringify(creds));
-      if (r.cancelled) return fail(cancelled());
-      this.emit();
-      return ok({ user: r.user });
-    } catch (e) {
-      if (e?.code === 'session_refused') {
-        await this.forget().catch(() => {});
-        if (before && !this.user) this.emit();
+      try {
+        const r = await call(this.wasm, 'resume', session.email, session.token, JSON.stringify(creds), g);
+        return r.cancelled ? fail(cancelled()) : ok({ user: r.user });
+      } catch (e) {
+        if (e?.code === 'session_refused') await this.forget(session.token).catch(() => {});
+        throw e;
       }
-      return fail(e);
-    }
+    });
   }
 
-  /** Forget the keys on this device and end the session. The device stays enrolled. */
+  /**
+   * Forget the keys on this device and the stored session, at once: auth calls made before
+   * this end as `cancelled`. Then end the session at the gate. The device stays enrolled.
+   */
   async signOut() {
+    const ending = this.wasm.signOut(true);
+    this.changed();
     let error = null;
     try {
-      await call(this.wasm, 'signOut');
+      await this.forget();
     } catch (e) {
       error = e;
     }
     try {
-      await this.forget();
+      await ending;
     } catch (e) {
       error ??= e;
     }
-    this.emit();
     return error ? fail(error) : ok(null);
   }
 
@@ -369,11 +407,7 @@ class Auth {
   /** A new recovery code; the old one stops working. Show it to the user once. */
   async newRecoveryCode(password) {
     if (typeof password !== 'string') throw new TypeError('password is required');
-    try {
-      return ok({ recoveryCode: await call(this.wasm, 'newRecoveryCode', password) });
-    } catch (e) {
-      return fail(e);
-    }
+    return this.turn(async () => ok({ recoveryCode: await call(this.wasm, 'newRecoveryCode', password) }));
   }
 }
 
@@ -392,7 +426,8 @@ export async function createClient(url, options = {}) {
   try {
     const state = await store.manifest();
     // Refuse to start on an unreadable record, as for the manifest state.
-    if (!persist && (await store.account()).session) await store.updateAccount(a => { a.session = null; });
+    const { session } = await store.account();
+    if (session && !persist) await store.updateAccount(a => { a.session = null; });
     wasm = new DbClient(
       base, transport(fetch), sleep, state ?? undefined, options.gateKey ?? undefined,
       JSON.stringify(options.pinned ?? []), options.deviceName ?? (isBrowser ? 'Web browser' : 'Node.js'),

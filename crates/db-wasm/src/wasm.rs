@@ -233,19 +233,42 @@ impl DbClient {
         self.c.session()
     }
 
+    /// The generation to pass to an auth call made now; a `signOut` changes it.
+    pub fn generation(&self) -> u32 {
+        self.c.generation()
+    }
+
     #[wasm_bindgen(js_name = signUp)]
-    pub fn sign_up(&self, email: String, password: String, name: String) -> Promise {
+    pub fn sign_up(
+        &self,
+        email: String,
+        password: String,
+        name: String,
+        generation: u32,
+    ) -> Promise {
         promise!(self, |c| enrolled(
-            c.sign_up(&email, &password, &name).await.map_err(err)?
+            c.sign_up(&email, &password, &name, generation)
+                .await
+                .map_err(err)?
         ))
     }
 
     /// `creds`: the stored device factors for this email (JSON), or "".
     #[wasm_bindgen(js_name = signIn)]
-    pub fn sign_in(&self, email: String, password: String, creds: String) -> Promise {
+    pub fn sign_in(
+        &self,
+        email: String,
+        password: String,
+        creds: String,
+        generation: u32,
+    ) -> Promise {
         promise!(self, |c| {
             let creds: Option<DeviceCreds> = serde_json::from_str(&creds).ok();
-            match c.sign_in(&email, &password, creds).await.map_err(err)? {
+            match c
+                .sign_in(&email, &password, creds, generation)
+                .await
+                .map_err(err)?
+            {
                 SignInOutcome::SignedIn(e) => {
                     let mut v = enrolled(e);
                     v["status"] = json!("signed_in");
@@ -257,7 +280,13 @@ impl DbClient {
     }
 
     /// Stay signed in: `creds` are this device's stored factors (JSON).
-    pub fn resume(&self, email: String, session: String, creds: String) -> Promise {
+    pub fn resume(
+        &self,
+        email: String,
+        session: String,
+        creds: String,
+        generation: u32,
+    ) -> Promise {
         promise!(self, |c| {
             let creds: DeviceCreds = serde_json::from_str(&creds).map_err(|_| {
                 err(DbError {
@@ -266,27 +295,39 @@ impl DbClient {
                     status: 0,
                 })
             })?;
-            enrolled(c.resume(&email, &session, creds).await.map_err(err)?)
+            enrolled(
+                c.resume(&email, &session, creds, generation)
+                    .await
+                    .map_err(err)?,
+            )
         })
     }
 
-    pub fn recover(&self, code: String) -> Promise {
-        promise!(self, |c| enrolled(c.recover(&code).await.map_err(err)?))
+    pub fn recover(&self, code: String, generation: u32) -> Promise {
+        promise!(self, |c| enrolled(
+            c.recover(&code, generation).await.map_err(err)?
+        ))
     }
 
     /// The code to show on this device.
     #[wasm_bindgen(js_name = requestApproval)]
-    pub fn request_approval(&self) -> Promise {
-        promise!(self, |c| json!(c.request_approval().await.map_err(err)?))
+    pub fn request_approval(&self, generation: u32) -> Promise {
+        promise!(self, |c| json!(c
+            .request_approval(generation)
+            .await
+            .map_err(err)?))
     }
 
-    /// null until approved, then `{user, creds}`.
+    /// null until approved, then `{user, creds}`. `generation`: that of `requestApproval`.
     #[wasm_bindgen(js_name = pollApproval)]
-    pub fn poll_approval(&self) -> Promise {
-        promise!(self, |c| match c.poll_approval().await.map_err(err)? {
-            Some(e) => enrolled(e),
-            None => Value::Null,
-        })
+    pub fn poll_approval(&self, generation: u32) -> Promise {
+        promise!(
+            self,
+            |c| match c.poll_approval(generation).await.map_err(err)? {
+                Some(e) => enrolled(e),
+                None => Value::Null,
+            }
+        )
     }
 
     #[wasm_bindgen(js_name = approveDevice)]
@@ -310,11 +351,13 @@ impl DbClient {
             .map_err(err)?))
     }
 
+    /// Signs out before returning (see `Client::sign_out`); the Promise ends the gate sessions.
     #[wasm_bindgen(js_name = signOut)]
-    pub fn sign_out(&self) -> Promise {
-        promise!(self, |c| {
-            c.sign_out().await.map_err(err)?;
-            json!(true)
+    pub fn sign_out(&self, cancel: bool) -> Promise {
+        let ending = self.c.sign_out(cancel);
+        future_to_promise(async move {
+            ending.await.map_err(err)?;
+            Ok(JsValue::TRUE)
         })
     }
 }

@@ -128,7 +128,10 @@ fn code<T>(r: Result<T, DbError>) -> &'static str {
 async fn lock_rows_then_open_rows_with_a_gate_signed_manifest() {
     let t = start().await;
     let c = t.client();
-    let up = c.sign_up("ada@x.com", PW, "Ada").await.unwrap();
+    let up = c
+        .sign_up("ada@x.com", PW, "Ada", c.generation())
+        .await
+        .unwrap();
     let me = up.user.id.clone();
     let v1 = t.advance(&[
         ("notes", "body", "text", "locked"),
@@ -209,7 +212,12 @@ async fn lock_rows_then_open_rows_with_a_gate_signed_manifest() {
 async fn owner_is_the_rows_own_owner() {
     let t = start().await;
     let c = t.client();
-    let me = c.sign_up("ada@x.com", PW, "Ada").await.unwrap().user.id;
+    let me = c
+        .sign_up("ada@x.com", PW, "Ada", c.generation())
+        .await
+        .unwrap()
+        .user
+        .id;
     c.apply_manifest(&t.response(Some(&t.advance(&[("notes", "body", "text", "locked")]))))
         .unwrap();
 
@@ -384,7 +392,7 @@ async fn l5_refusals_are_distinct_and_final() {
         assert_eq!(c.open_rows("x", &json!([])).err(), Some(e.clone()));
         assert_eq!(c.check_columns("x", &[]).err(), Some(e.clone()));
         assert_eq!(
-            c.sign_in("ada@x.com", PW, None).await.err(),
+            c.sign_in("ada@x.com", PW, None, c.generation()).await.err(),
             Some(e.clone())
         );
     }
@@ -416,7 +424,10 @@ async fn manifest_state_survives_a_reload() {
 async fn new_device_by_recovery_code_and_by_approval() {
     let t = start().await;
     let a = t.client();
-    let up = a.sign_up("Ada@X.com", PW, "Ada").await.unwrap();
+    let up = a
+        .sign_up("Ada@X.com", PW, "Ada", a.generation())
+        .await
+        .unwrap();
     assert_eq!(up.user.email, "ada@x.com");
     let code_a = up.recovery_code.clone().unwrap();
     assert_eq!(a.user().unwrap(), up.user);
@@ -430,7 +441,7 @@ async fn new_device_by_recovery_code_and_by_approval() {
     let again = t.client();
     let e = signed_in(
         again
-            .sign_in("ada@x.com", PW, Some(up.creds.clone()))
+            .sign_in("ada@x.com", PW, Some(up.creds.clone()), again.generation())
             .await
             .unwrap(),
     );
@@ -443,7 +454,11 @@ async fn new_device_by_recovery_code_and_by_approval() {
 
     // A new device with the recovery code.
     let b = t.client();
-    match b.sign_in("ada@x.com", PW, None).await.unwrap() {
+    match b
+        .sign_in("ada@x.com", PW, None, b.generation())
+        .await
+        .unwrap()
+    {
         SignInOutcome::NewDevice(u) => assert_eq!(u, up.user),
         SignInOutcome::SignedIn(_) => panic!("expected a new device"),
     }
@@ -452,10 +467,13 @@ async fn new_device_by_recovery_code_and_by_approval() {
         "not signed in until the device is enrolled"
     );
     assert_eq!(
-        code(b.recover("AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA").await),
+        code(
+            b.recover("AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA", b.generation())
+                .await
+        ),
         "recovery_failed"
     );
-    let enrolled = b.recover(&code_a).await.unwrap();
+    let enrolled = b.recover(&code_a, b.generation()).await.unwrap();
     assert_eq!(enrolled.user, up.user);
     b.apply_manifest(&t.response(Some(&v1))).unwrap();
     assert_eq!(
@@ -466,11 +484,13 @@ async fn new_device_by_recovery_code_and_by_approval() {
     // A new device approved by a signed-in one.
     let c = t.client();
     assert!(matches!(
-        c.sign_in("ada@x.com", PW, None).await.unwrap(),
+        c.sign_in("ada@x.com", PW, None, c.generation())
+            .await
+            .unwrap(),
         SignInOutcome::NewDevice(_)
     ));
-    let shown = c.request_approval().await.unwrap();
-    assert!(c.poll_approval().await.unwrap().is_none());
+    let shown = c.request_approval(c.generation()).await.unwrap();
+    assert!(c.poll_approval(c.generation()).await.unwrap().is_none());
     let pending = a.pending_devices().await.unwrap();
     assert_eq!(pending.len(), 1);
     assert!(
@@ -479,7 +499,11 @@ async fn new_device_by_recovery_code_and_by_approval() {
     );
     let id = pending[0]["id"].as_str().unwrap().to_string();
     a.approve_device(&id, &shown).await.unwrap();
-    let enrolled = c.poll_approval().await.unwrap().expect("approved");
+    let enrolled = c
+        .poll_approval(c.generation())
+        .await
+        .unwrap()
+        .expect("approved");
     assert_eq!(enrolled.user, up.user);
     c.apply_manifest(&t.response(Some(&v1))).unwrap();
     assert_eq!(
@@ -495,12 +519,17 @@ async fn new_device_by_recovery_code_and_by_approval() {
     let fresh = a.new_recovery_code(PW).await.unwrap();
     assert!(fresh != code_a, "a different code"); // assert_ne! would print both codes
     let d = t.client();
-    d.sign_in("ada@x.com", PW, None).await.unwrap();
-    assert_eq!(code(d.recover(&code_a).await), "recovery_failed");
-    assert!(d.recover(&fresh).await.is_ok());
+    d.sign_in("ada@x.com", PW, None, d.generation())
+        .await
+        .unwrap();
+    assert_eq!(
+        code(d.recover(&code_a, d.generation()).await),
+        "recovery_failed"
+    );
+    assert!(d.recover(&fresh, d.generation()).await.is_ok());
 
     // Sign out forgets the keys.
-    a.sign_out().await.unwrap();
+    a.sign_out(true).await.unwrap();
     assert!(a.user().is_none() && a.session().is_none());
     assert_eq!(
         code(a.lock_rows("notes", &json!([{ "body": "x" }]))),
@@ -522,7 +551,7 @@ async fn imported_user_gets_a_recovery_code_on_first_sign_in() {
     assert_eq!(report.imported, 1);
     let c = t.client();
     let e = signed_in(
-        c.sign_in("old@x.com", "an imported password", None)
+        c.sign_in("old@x.com", "an imported password", None, c.generation())
             .await
             .unwrap(),
     );
@@ -534,21 +563,23 @@ async fn imported_user_gets_a_recovery_code_on_first_sign_in() {
 async fn auth_errors_carry_codes_and_no_secrets() {
     let t = start().await;
     let c = t.client();
-    c.sign_up("ada@x.com", PW, "Ada").await.unwrap();
+    c.sign_up("ada@x.com", PW, "Ada", c.generation())
+        .await
+        .unwrap();
     let e = t
         .client()
-        .sign_in("ada@x.com", "the wrong password", None)
+        .sign_in("ada@x.com", "the wrong password", None, 0)
         .await
         .err()
         .unwrap();
     assert_eq!((e.code, e.status), ("invalid_credentials", 401));
     let shown = format!("{e} {e:?}");
     assert!(!shown.contains("the wrong password") && !shown.contains(PW));
-    assert_eq!(code(t.client().recover("x").await), "not_signing_in");
+    assert_eq!(code(t.client().recover("x", 0).await), "not_signing_in");
     assert_eq!(code(t.client().pending_devices().await), "not_signed_in");
     let dup = t
         .client()
-        .sign_up("ada@x.com", PW, "Ada")
+        .sign_up("ada@x.com", PW, "Ada", 0)
         .await
         .err()
         .unwrap();
@@ -598,7 +629,9 @@ async fn names_differing_only_in_case_are_refused() {
         code(c.lock_rows("notes", &json!([{ "Body": "plaintext" }]))),
         "invalid_rows"
     );
-    c.sign_up("ada@x.com", PW, "Ada").await.unwrap();
+    c.sign_up("ada@x.com", PW, "Ada", c.generation())
+        .await
+        .unwrap();
     assert_eq!(
         code(c.lock_rows("notes", &json!([{ "title": "t", "BODY": "plaintext" }]))),
         "invalid_rows"
@@ -651,7 +684,10 @@ async fn empty_manifest_with_another_gate_key_is_refused() {
 async fn resume_with_a_stored_session() {
     let t = start().await;
     let a = t.client();
-    let up = a.sign_up("ada@x.com", PW, "Ada").await.unwrap();
+    let up = a
+        .sign_up("ada@x.com", PW, "Ada", a.generation())
+        .await
+        .unwrap();
     let v1 = t.advance(&[("notes", "body", "text", "locked")]);
     a.apply_manifest(&t.response(Some(&v1))).unwrap();
     let row = a.lock_rows("notes", &json!([{ "body": "kept" }])).unwrap();
@@ -661,7 +697,7 @@ async fn resume_with_a_stored_session() {
     let b = t.client();
     b.apply_manifest(&t.response(Some(&v1))).unwrap();
     let e = b
-        .resume("ada@x.com", &session, up.creds.clone())
+        .resume("ada@x.com", &session, up.creds.clone(), b.generation())
         .await
         .unwrap();
     assert_eq!(e.user, up.user);
@@ -669,10 +705,10 @@ async fn resume_with_a_stored_session() {
     assert_eq!(b.open_rows("notes", &row).unwrap().rows[0]["body"], "kept");
 
     // Signed out: the stored session is refused.
-    a.sign_out().await.unwrap();
+    a.sign_out(true).await.unwrap();
     let c = t.client();
     let e = c
-        .resume("ada@x.com", &session, up.creds.clone())
+        .resume("ada@x.com", &session, up.creds.clone(), c.generation())
         .await
         .err()
         .unwrap();
@@ -688,73 +724,78 @@ async fn resume_with_a_stored_session() {
         Options::default(),
     );
     assert_eq!(
-        code(gone.resume("ada@x.com", &session, up.creds).await),
+        code(
+            gone.resume("ada@x.com", &session, up.creds, gone.generation())
+                .await
+        ),
         "network"
     );
 }
 
-/// A call that would install an account installs nothing if another auth call started after it.
+/// A sign-out cancels every auth call made before it (§8, "Order of auth calls"): they install
+/// nothing, and end a gate session only if they created it.
 #[tokio::test]
-async fn superseded_auth_calls_install_nothing() {
+async fn calls_made_before_a_sign_out_are_cancelled() {
     let t = start().await;
     let a = t.client();
-    let up = a.sign_up("ada@x.com", PW, "Ada").await.unwrap();
+    let up = a.sign_up("ada@x.com", PW, "Ada", 0).await.unwrap();
     let session = a.session().unwrap();
-    let other = t.client().sign_up("bob@x.com", PW, "Bob").await.unwrap();
+    let other = t.client().sign_up("bob@x.com", PW, "Bob", 0).await.unwrap();
 
-    // Sign-out while a resume is on its way.
+    // Sign-out while a resume is on its way: nothing installed, the given session left alone.
     let b = t.client();
-    let mut resuming = Box::pin(b.resume("ada@x.com", &session, up.creds.clone()));
+    let mut resuming = Box::pin(b.resume("ada@x.com", &session, up.creds.clone(), 0));
     assert!(futures::poll!(resuming.as_mut()).is_pending());
-    b.sign_out().await.unwrap();
-    let e = resuming.await.unwrap();
-    assert!(e.cancelled);
-    assert!(b.user().is_none() && b.session().is_none());
-    // Its session was ended on the gate.
-    assert_eq!(
-        code(
-            t.client()
-                .resume("ada@x.com", &session, up.creds.clone())
-                .await
-        ),
-        "session_refused"
-    );
-
-    // Another user signs in while a resume is on its way.
-    let ada = a
-        .sign_in("ada@x.com", PW, Some(up.creds.clone()))
-        .await
-        .unwrap();
-    let ada_session = a.session().unwrap();
-    drop(ada);
-    let c = t.client();
-    let mut resuming = Box::pin(c.resume("ada@x.com", &ada_session, up.creds.clone()));
-    assert!(futures::poll!(resuming.as_mut()).is_pending());
-    signed_in(
-        c.sign_in("bob@x.com", PW, Some(other.creds.clone()))
-            .await
-            .unwrap(),
-    );
+    b.sign_out(true).await.unwrap();
     assert!(resuming.await.unwrap().cancelled);
-    assert_eq!(c.user().unwrap(), other.user);
+    assert!(b.user().is_none() && b.session().is_none());
+    assert!(
+        a.pending_devices().await.is_ok(),
+        "the shared session still works"
+    );
 
-    // A sign-up overtaken by a sign-out still hands back what must not be lost.
+    // A call made before a sign-out, started after it, does not start.
+    let g = b.generation();
+    b.sign_out(true).await.unwrap();
+    assert_eq!(
+        code(b.sign_in("ada@x.com", PW, Some(up.creds.clone()), g).await),
+        "cancelled"
+    );
+    assert!(b.user().is_none());
+
+    // A sign-up overtaken by a sign-out still hands back what must not be lost, and ends the
+    // session it created.
     let d = t.client();
-    let mut signing_up = Box::pin(d.sign_up("cy@x.com", PW, "Cy"));
+    let mut signing_up = Box::pin(d.sign_up("cy@x.com", PW, "Cy", 0));
     assert!(futures::poll!(signing_up.as_mut()).is_pending());
-    d.sign_out().await.unwrap();
+    d.sign_out(true).await.unwrap();
     let e = signing_up.await.unwrap();
     assert!(e.cancelled && e.recovery_code.is_some());
     assert!(d.user().is_none());
+
+    // Nothing is installed over a signed-in user.
+    let c = t.client();
+    signed_in(
+        c.sign_in("bob@x.com", PW, Some(other.creds.clone()), 0)
+            .await
+            .unwrap(),
+    );
+    let e = c
+        .resume("ada@x.com", &session, up.creds.clone(), 0)
+        .await
+        .unwrap();
+    assert!(e.cancelled);
+    assert_eq!(c.user().unwrap(), other.user);
+    assert!(a.pending_devices().await.is_ok());
 }
 
+/// Only a 401 or 403 is a refusal; a 404 (here: no gate at that path) can be retried.
 #[tokio::test]
 async fn resume_refuses_only_on_401_or_403() {
     let t = start().await;
     let a = t.client();
-    let up = a.sign_up("ada@x.com", PW, "Ada").await.unwrap();
+    let up = a.sign_up("ada@x.com", PW, "Ada", 0).await.unwrap();
     let session = a.session().unwrap();
-    // A 404 (here: no gate at that path) can be retried; it is not a refusal.
     let lost = Client::new(
         Platform::new(
             &format!("{}/elsewhere", t.base),
@@ -764,22 +805,9 @@ async fn resume_refuses_only_on_401_or_403() {
         Options::default(),
     );
     assert_eq!(
-        code(lost.resume("ada@x.com", &session, up.creds.clone()).await),
+        code(lost.resume("ada@x.com", &session, up.creds, 0).await),
         "resume_failed"
     );
-
-    // Refusing the session this client is signed in with signs it out here.
-    let b = t.client();
-    b.resume("ada@x.com", &session, up.creds.clone())
-        .await
-        .unwrap();
-    assert!(b.user().is_some());
-    a.sign_out().await.unwrap();
-    assert_eq!(
-        code(b.resume("ada@x.com", &session, up.creds.clone()).await),
-        "session_refused"
-    );
-    assert!(b.user().is_none() && b.session().is_none());
 }
 
 #[test]

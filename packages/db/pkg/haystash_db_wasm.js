@@ -143,11 +143,11 @@ function takeFromExternrefTable0(idx) {
     return value;
 }
 function __wbg_adapter_28(arg0, arg1, arg2) {
-    wasm.closure88_externref_shim(arg0, arg1, arg2);
+    wasm.closure89_externref_shim(arg0, arg1, arg2);
 }
 
-function __wbg_adapter_83(arg0, arg1, arg2, arg3) {
-    wasm.closure177_externref_shim(arg0, arg1, arg2, arg3);
+function __wbg_adapter_84(arg0, arg1, arg2, arg3) {
+    wasm.closure178_externref_shim(arg0, arg1, arg2, arg3);
 }
 
 const DbClientFinalization = (typeof FinalizationRegistry === 'undefined')
@@ -171,6 +171,14 @@ export class DbClient {
         wasm.__wbg_dbclient_free(ptr, 0);
     }
     /**
+     * The generation to pass to an auth call made now; a `signOut` changes it.
+     * @returns {number}
+     */
+    generation() {
+        const ret = wasm.dbclient_generation(this.__wbg_ptr);
+        return ret >>> 0;
+    }
+    /**
      * Throws `locked_column` if any of `columns` (JSON array) is locked in `table`.
      * @param {string} table
      * @param {string} columns
@@ -186,11 +194,12 @@ export class DbClient {
         }
     }
     /**
-     * null until approved, then `{user, creds}`.
+     * null until approved, then `{user, creds}`. `generation`: that of `requestApproval`.
+     * @param {number} generation
      * @returns {Promise<any>}
      */
-    pollApproval() {
-        const ret = wasm.dbclient_pollApproval(this.__wbg_ptr);
+    pollApproval(generation) {
+        const ret = wasm.dbclient_pollApproval(this.__wbg_ptr, generation);
         return ret;
     }
     /**
@@ -252,10 +261,11 @@ export class DbClient {
     }
     /**
      * The code to show on this device.
+     * @param {number} generation
      * @returns {Promise<any>}
      */
-    requestApproval() {
-        const ret = wasm.dbclient_requestApproval(this.__wbg_ptr);
+    requestApproval(generation) {
+        const ret = wasm.dbclient_requestApproval(this.__wbg_ptr, generation);
         return ret;
     }
     /**
@@ -328,26 +338,28 @@ export class DbClient {
      * @param {string} email
      * @param {string} session
      * @param {string} creds
+     * @param {number} generation
      * @returns {Promise<any>}
      */
-    resume(email, session, creds) {
+    resume(email, session, creds, generation) {
         const ptr0 = passStringToWasm0(email, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
         const len0 = WASM_VECTOR_LEN;
         const ptr1 = passStringToWasm0(session, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
         const len1 = WASM_VECTOR_LEN;
         const ptr2 = passStringToWasm0(creds, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
         const len2 = WASM_VECTOR_LEN;
-        const ret = wasm.dbclient_resume(this.__wbg_ptr, ptr0, len0, ptr1, len1, ptr2, len2);
+        const ret = wasm.dbclient_resume(this.__wbg_ptr, ptr0, len0, ptr1, len1, ptr2, len2, generation);
         return ret;
     }
     /**
      * @param {string} code
+     * @param {number} generation
      * @returns {Promise<any>}
      */
-    recover(code) {
+    recover(code, generation) {
         const ptr0 = passStringToWasm0(code, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
         const len0 = WASM_VECTOR_LEN;
-        const ret = wasm.dbclient_recover(this.__wbg_ptr, ptr0, len0);
+        const ret = wasm.dbclient_recover(this.__wbg_ptr, ptr0, len0, generation);
         return ret;
     }
     /**
@@ -368,32 +380,34 @@ export class DbClient {
      * @param {string} email
      * @param {string} password
      * @param {string} creds
+     * @param {number} generation
      * @returns {Promise<any>}
      */
-    signIn(email, password, creds) {
+    signIn(email, password, creds, generation) {
         const ptr0 = passStringToWasm0(email, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
         const len0 = WASM_VECTOR_LEN;
         const ptr1 = passStringToWasm0(password, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
         const len1 = WASM_VECTOR_LEN;
         const ptr2 = passStringToWasm0(creds, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
         const len2 = WASM_VECTOR_LEN;
-        const ret = wasm.dbclient_signIn(this.__wbg_ptr, ptr0, len0, ptr1, len1, ptr2, len2);
+        const ret = wasm.dbclient_signIn(this.__wbg_ptr, ptr0, len0, ptr1, len1, ptr2, len2, generation);
         return ret;
     }
     /**
      * @param {string} email
      * @param {string} password
      * @param {string} name
+     * @param {number} generation
      * @returns {Promise<any>}
      */
-    signUp(email, password, name) {
+    signUp(email, password, name, generation) {
         const ptr0 = passStringToWasm0(email, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
         const len0 = WASM_VECTOR_LEN;
         const ptr1 = passStringToWasm0(password, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
         const len1 = WASM_VECTOR_LEN;
         const ptr2 = passStringToWasm0(name, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
         const len2 = WASM_VECTOR_LEN;
-        const ret = wasm.dbclient_signUp(this.__wbg_ptr, ptr0, len0, ptr1, len1, ptr2, len2);
+        const ret = wasm.dbclient_signUp(this.__wbg_ptr, ptr0, len0, ptr1, len1, ptr2, len2, generation);
         return ret;
     }
     /**
@@ -408,10 +422,12 @@ export class DbClient {
         return ret !== 0;
     }
     /**
+     * Signs out before returning (see `Client::sign_out`); the Promise ends the gate sessions.
+     * @param {boolean} cancel
      * @returns {Promise<any>}
      */
-    signOut() {
-        const ret = wasm.dbclient_signOut(this.__wbg_ptr);
+    signOut(cancel) {
+        const ret = wasm.dbclient_signOut(this.__wbg_ptr, cancel);
         return ret;
     }
     /**
@@ -548,7 +564,7 @@ function __wbg_get_imports() {
                 const a = state0.a;
                 state0.a = 0;
                 try {
-                    return __wbg_adapter_83(a, state0.b, arg0, arg1);
+                    return __wbg_adapter_84(a, state0.b, arg0, arg1);
                 } finally {
                     state0.a = a;
                 }
@@ -661,8 +677,8 @@ function __wbg_get_imports() {
         const ret = false;
         return ret;
     };
-    imports.wbg.__wbindgen_closure_wrapper364 = function(arg0, arg1, arg2) {
-        const ret = makeMutClosure(arg0, arg1, 89, __wbg_adapter_28);
+    imports.wbg.__wbindgen_closure_wrapper371 = function(arg0, arg1, arg2) {
+        const ret = makeMutClosure(arg0, arg1, 90, __wbg_adapter_28);
         return ret;
     };
     imports.wbg.__wbindgen_init_externref_table = function() {

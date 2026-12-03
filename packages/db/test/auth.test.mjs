@@ -33,21 +33,53 @@ function data(r) {
 /** The account record this device keeps for the test gate. */
 const record = async storage => JSON.parse(await storage.get(`haystash-db/v1/${gate.url}/account`));
 
-/** Hold the next `/gate/v1/unlock`: `arrived` resolves when it is held, `release()` lets it go. */
-function holdUnlock(f) {
+/**
+ * Hold the next gate request to `path`: `reached` resolves once it is held; `release(answer)`
+ * lets it through, or answers it with `answer` instead.
+ */
+function hold(f, path) {
   let release, arrived;
   const go = new Promise(r => { release = r; });
   const reached = new Promise(r => { arrived = r; });
   let used = false;
   f.intercept = async req => {
-    if (req.path === '/gate/v1/unlock' && !used) {
-      used = true;
-      arrived();
-      await go;
-    }
+    if (req.path !== path || used) return undefined;
+    used = true;
+    arrived();
+    return go;
   };
   return { reached, release };
 }
+
+/** A storage whose `hold()` makes the next read of the account record slow: it reads the
+ * value at once but hands it back only on `release()`. */
+function slowStorage(inner) {
+  let held = null;
+  return {
+    get: async k => {
+      const v = await inner.get(k);
+      if (held && k.endsWith('/account')) {
+        const h = held;
+        held = null;
+        h.arrived();
+        await h.go;
+      }
+      return v;
+    },
+    set: (k, v) => inner.set(k, v),
+    delete: k => inner.delete(k),
+    hold() {
+      let release, arrived;
+      const go = new Promise(r => { release = r; });
+      const reached = new Promise(r => { arrived = r; });
+      held = { go, arrived };
+      return { reached, release };
+    },
+  };
+}
+
+const unlocks = f => f.calls.filter(c => c.path === '/gate/v1/unlock').length;
+const sleep = ms => new Promise(r => setTimeout(r, ms));
 
 /** A client over `storage` whose start-up resume could not reach the gate. */
 async function offlineStart(s, storage) {
@@ -58,20 +90,49 @@ async function offlineStart(s, storage) {
   return db;
 }
 
-test('signOut during a pending resume wins', async () => {
+/** `db.auth.user` as onChange reports it, in order. */
+function watch(db) {
+  const seen = [];
+  db.auth.onChange(u => seen.push(u?.id ?? null));
+  return seen;
+}
+
+test('signOut while a resume reads storage: the resume is cancelled and nothing is sent', async () => {
+  const s = server();
+  const storage = slowStorage(memoryStorage());
+  const a = await createClient(gate.url, { fetch: s.fetch, storage, persistSession: true });
+  const { user } = data(await a.auth.signUp({ email: email(), password: PW }));
+  const b = await offlineStart(s, storage);
+  const seen = watch(b);
+
+  const slow = storage.hold();
+  const resuming = b.auth.resume();
+  await slow.reached;
+  const before = unlocks(s.fetch);
+  data(await b.auth.signOut());
+  slow.release();
+  const r = await resuming;
+
+  assert.equal(r.error?.code, 'cancelled');
+  assert.equal(b.auth.user, null);
+  assert.ok(!seen.includes(user.id), 'no onChange with the user');
+  assert.equal(unlocks(s.fetch), before, 'the stored session was not used');
+  assert.ok((await record(storage)).session === null, 'the stored session is gone');
+});
+
+test('signOut while a resume is at the gate: cancelled, and the shared session is left alone', async () => {
   const s = server();
   const storage = memoryStorage();
   const a = await createClient(gate.url, { fetch: s.fetch, storage, persistSession: true });
   const { user } = data(await a.auth.signUp({ email: email(), password: PW }));
   const b = await offlineStart(s, storage);
-  const seen = [];
-  b.auth.onChange(u => seen.push(u?.id ?? null));
+  const seen = watch(b);
 
-  const hold = holdUnlock(s.fetch);
+  const held = hold(s.fetch, '/gate/v1/unlock');
   const resuming = b.auth.resume();
-  await hold.reached;
+  await held.reached;
   data(await b.auth.signOut());
-  hold.release();
+  held.release();
   const r = await resuming;
 
   assert.equal(r.data, null);
@@ -81,71 +142,137 @@ test('signOut during a pending resume wins', async () => {
   assert.ok((await record(storage)).session === null, 'the stored session is gone');
   assert.equal((await b.from('notes').select().limit(1)).error, null);
   assert.ok(!s.fetch.calls.at(-1).headers.authorization, 'nothing is sent as the user');
-  // The session the cancelled resume opened was ended on the gate too.
-  assert.equal((await a.auth.pendingDevices()).error?.status, 401);
+  // The cancelled resume did not end the session it was given, which `a` still uses.
+  assert.equal((await a.auth.pendingDevices()).error, null);
 });
 
-test('signIn as another user during a pending resume wins', async () => {
+test('resume() while signIn as another user is in flight: that user ends signed in', async () => {
   const s = server();
   const storage = memoryStorage();
   const two = await createClient(gate.url, { fetch: s.fetch, storage }); // enrolls user 2 here
   const u2 = data(await two.auth.signUp({ email: email(), password: PW })).user;
   const one = await createClient(gate.url, { fetch: s.fetch, storage, persistSession: true });
-  const u1 = data(await one.auth.signUp({ email: email(), password: PW })).user;
+  data(await one.auth.signUp({ email: email(), password: PW }));
   const b = await offlineStart(s, storage);
-  const seen = [];
-  b.auth.onChange(u => seen.push(u?.id ?? null));
+  const seen = watch(b);
 
-  const hold = holdUnlock(s.fetch);
+  const before = unlocks(s.fetch);
+  const held = hold(s.fetch, '/gate/v1/unlock');
+  const signingIn = b.auth.signIn({ email: u2.email, password: PW });
+  await held.reached;
   const resuming = b.auth.resume();
-  await hold.reached;
-  assert.equal(data(await b.auth.signIn({ email: u2.email, password: PW })).status, 'signed_in');
-  hold.release();
-  assert.equal((await resuming).error.code, 'cancelled');
+  held.release();
+  assert.equal(data(await signingIn).status, 'signed_in');
+  assert.deepEqual(data(await resuming), { user: u2 }, 'resume finds user 2 signed in and does nothing');
 
   assert.deepEqual(b.auth.user, u2);
   assert.deepEqual(seen, [u2.id]);
-  assert.equal((await record(storage)).session.email, u2.email, 'the stored session is the new user\'s');
+  assert.equal(unlocks(s.fetch), before + 1, 'no unlock with user 1\'s stored session');
+  assert.equal((await record(storage)).session.email, u2.email, 'the stored session is user 2\'s');
+  assert.equal((await b.auth.pendingDevices()).error, null);
 });
 
-test('resume keeps the session unless the gate refuses it (401 or 403)', async () => {
-  const s = server();
-  const storage = memoryStorage();
-  const a = await createClient(gate.url, { fetch: s.fetch, storage, persistSession: true });
-  data(await a.auth.signUp({ email: email(), password: PW }));
-  const b = await offlineStart(s, storage);
-
-  for (const answer of [{ status: 404, body: { error: 'not here' } }, { status: 200, raw: 'not json' }, { status: 200, body: { wrap: 1 } }, { status: 502, raw: '<html>' }]) {
-    s.fetch.intercept = async req => (req.path === '/gate/v1/unlock' ? answer : undefined);
-    const r = await b.auth.resume();
-    assert.equal(r.data, null);
-    assert.notEqual(r.error.code, 'session_refused', JSON.stringify(answer));
-    assert.ok((await record(storage)).session, 'kept, to retry');
-    assert.equal(b.auth.user, null);
-  }
-  s.fetch.intercept = async req => (req.path === '/gate/v1/unlock' ? { status: 403, body: { error: 'device revoked' } } : undefined);
-  assert.equal((await b.auth.resume()).error.code, 'session_refused');
-  assert.ok((await record(storage)).session === null);
-});
-
-test('a refused resume of the current session signs out locally; persistSession: false drops a stored session', async () => {
+test('two overlapping resume() calls: one unlock, the same user, a session that still works', async () => {
   const s = server();
   const storage = memoryStorage();
   const a = await createClient(gate.url, { fetch: s.fetch, storage, persistSession: true });
   const { user } = data(await a.auth.signUp({ email: email(), password: PW }));
-  const b = await createClient(gate.url, { fetch: s.fetch, storage, persistSession: true });
-  assert.deepEqual(b.auth.user, user);
-  const seen = [];
-  b.auth.onChange(u => seen.push(u?.id ?? null));
+  const b = await offlineStart(s, storage);
+  const seen = watch(b);
+  const before = unlocks(s.fetch);
 
-  await gate.admin(`/admin/users/${user.id}/signout`);
-  assert.equal((await b.auth.resume()).error.code, 'session_refused');
-  assert.equal(b.auth.user, null, 'no account left in memory without its stored session');
+  const [r1, r2] = await Promise.all([b.auth.resume(), b.auth.resume()]);
+  assert.deepEqual(data(r1), { user });
+  assert.deepEqual(data(r2), { user });
+  assert.equal(unlocks(s.fetch), before + 1);
+  assert.deepEqual(seen, [user.id]);
+  assert.equal((await b.auth.pendingDevices()).error, null);
+  assert.equal((await a.auth.pendingDevices()).error, null);
+});
+
+test('approval completing while a recover is in flight: one enrolment, one onChange', async () => {
+  const s = server();
+  const a = await createClient(gate.url, { fetch: s.fetch });
+  const { user, recoveryCode } = data(await a.auth.signUp({ email: email(), password: PW }));
+  const storage = memoryStorage();
+  const n = await createClient(gate.url, { fetch: s.fetch, storage });
+  const seen = watch(n);
+  const nd = data(await n.auth.signIn({ email: user.email, password: PW }));
+  assert.equal(nd.status, 'new_device');
+  const { code, done } = data(await nd.requestApproval());
+  const [pending] = data(await a.auth.pendingDevices());
+  data(await a.auth.approveDevice(pending.id, code));
+
+  const held = hold(s.fetch, '/gate/v1/recover');
+  const recovering = nd.recover(recoveryCode);
+  await held.reached;
+  await sleep(2000); // the approval is checked meanwhile
+  held.release();
+
+  assert.deepEqual(data(await recovering), { user });
+  assert.equal((await done).error?.code, 'cancelled');
+  assert.deepEqual(n.auth.user, user);
+  assert.deepEqual(seen, [user.id]);
+  assert.equal((await n.auth.pendingDevices()).error, null, 'the session still works');
+});
+
+test('signIn as another user that reaches new_device signs the previous user out first', async () => {
+  const s = server();
+  const elsewhere = await createClient(gate.url, { fetch: s.fetch });
+  const b = data(await elsewhere.auth.signUp({ email: email(), password: PW })).user;
+  const storage = memoryStorage();
+  const x = await createClient(gate.url, { fetch: s.fetch, storage, persistSession: true });
+  data(await x.auth.signUp({ email: email(), password: PW }));
+  const sharing = await createClient(gate.url, { fetch: s.fetch, storage, persistSession: true });
+  assert.ok(sharing.auth.user);
+  const seen = watch(x);
+
+  assert.equal(data(await x.auth.signIn({ email: b.email, password: PW })).status, 'new_device');
+  assert.equal(x.auth.user, null);
   assert.deepEqual(seen, [null]);
-  assert.ok((await record(storage)).session === null);
+  assert.ok((await record(storage)).session === null, 'the previous user\'s stored session is gone');
+  assert.equal((await sharing.auth.pendingDevices()).error?.status, 401, 'and their gate session ended');
+  const reloaded = await createClient(gate.url, { fetch: s.fetch, storage, persistSession: true });
+  assert.equal(reloaded.auth.user, null, 'a reload does not resume the previous user');
+});
 
-  // A session stored by an earlier run with persistSession is deleted by a run without it.
-  data(await b.auth.signIn({ email: user.email, password: PW }));
+test('resume does nothing while a user is signed in', async () => {
+  const s = server();
+  const storage = memoryStorage();
+  const a = await createClient(gate.url, { fetch: s.fetch, storage, persistSession: true });
+  const { user } = data(await a.auth.signUp({ email: email(), password: PW }));
+  const before = unlocks(s.fetch);
+  const seen = watch(a);
+  assert.deepEqual(data(await a.auth.resume()), { user });
+  assert.equal(unlocks(s.fetch), before);
+  assert.deepEqual(seen, []);
+});
+
+test('a refused resume deletes the stored session only if it is still the one refused', async () => {
+  const s = server();
+  const storage = memoryStorage();
+  const a = await createClient(gate.url, { fetch: s.fetch, storage, persistSession: true });
+  const { user } = data(await a.auth.signUp({ email: email(), password: PW }));
+  // Another client on this device stores a new session while this resume is at the gate.
+  const b = await offlineStart(s, storage);
+  const old = (await record(storage)).session.token;
+  const held = hold(s.fetch, '/gate/v1/unlock');
+  const resuming = b.auth.resume();
+  await held.reached;
+  const c = await createClient(gate.url, { fetch: s.fetch, storage, persistSession: true });
+  data(await c.auth.signIn({ email: user.email, password: PW }));
+  const fresh = (await record(storage)).session.token;
+  assert.ok(fresh !== old); // tokens are compared, never printed
+  held.release({ status: 401, body: { error: 'session ended' } });
+  assert.equal((await resuming).error.code, 'session_refused');
+  assert.ok((await record(storage)).session?.token === fresh, 'the newer session is kept');
+});
+
+test('persistSession: false drops a stored session', async () => {
+  const s = server();
+  const storage = memoryStorage();
+  const a = await createClient(gate.url, { fetch: s.fetch, storage, persistSession: true });
+  data(await a.auth.signUp({ email: email(), password: PW }));
   assert.ok((await record(storage)).session);
   const plain = await createClient(gate.url, { fetch: s.fetch, storage, persistSession: false });
   assert.equal(plain.auth.user, null);
@@ -158,6 +285,7 @@ test('a recovery code is returned even if this device could not save', async () 
   let broken = false;
   const storage = { get: k => inner.get(k), set: (k, v) => (broken ? Promise.reject(new Error('quota')) : inner.set(k, v)), delete: k => inner.delete(k) };
   const db = await createClient(gate.url, { fetch: s.fetch, storage });
+  const other = await createClient(gate.url, { fetch: s.fetch, storage });
   broken = true;
   const up = await db.auth.signUp({ email: email(), password: PW });
   assert.equal(up.error.code, 'storage_failed');
@@ -166,7 +294,7 @@ test('a recovery code is returned even if this device could not save', async () 
 
   const oldMail = email();
   await gate.importUser(`u_old_${Date.now()}`, oldMail);
-  const claim = await db.auth.signIn({ email: oldMail, password: 'an imported password' });
+  const claim = await other.auth.signIn({ email: oldMail, password: 'an imported password' });
   assert.equal(claim.error.code, 'storage_failed');
   assert.equal(claim.data.status, 'signed_in');
   assert.equal(typeof claim.data.recoveryCode, 'string');

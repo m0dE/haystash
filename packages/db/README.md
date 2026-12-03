@@ -24,6 +24,7 @@ if (up.error) return showError(up.error)
 
 // Or a returning user.
 const r = await db.auth.signIn({ email, password })
+if (r.data?.recoveryCode) showOnce(r.data.recoveryCode)     // an imported user's first sign-in; even if r.error is set
 if (r.error) return showError(r.error)
 if (r.data.status === 'new_device') { /* see "A new device" below */ }
 
@@ -47,12 +48,18 @@ server (the user then signs in again, as on a new device). Pin your locked colum
 that starts over still refuses a server that claims they are not locked.
 
 If an error says `error.stored === true`, the write itself was stored and only what came
-after failed (`manifest_refresh_failed`, `bad_response` or `bad_cell`): do not write it again.
+after failed: do not write it again. Any error on a write can carry it; reads never do.
 
 A recovery code is created only once. If `signUp` (or an imported user's first `signIn`)
-succeeded on the server but this device then failed to save (`storage_failed`) or was
-overtaken by another sign-in or sign-out (`cancelled`), the result has both `data` and
-`error`: show `data.recoveryCode` to the user anyway.
+succeeded on the server but this device then failed to save (`storage_failed`) or signed out
+meanwhile (`cancelled`), the result has both `data` and `error`: show `data.recoveryCode` to
+the user anyway, as the quick start does.
+
+`signUp`, `signIn`, `recover`, `requestApproval`, `resume` and `newRecoveryCode` run one at a
+time, in the order called. `signOut` takes effect at once: it clears the user and the stored
+session, and any auth call made before it ends as `cancelled` and signs nobody in. `signIn`
+and `signUp` first sign out whoever is signed in. `onChange` fires once each time
+`db.auth.user` changes.
 
 ## What "locked" means
 
@@ -105,10 +112,10 @@ after a reload with no password (`persistSession`, on by default in browsers, of
 The user's keys are never stored: resuming asks the server again, so signing the user out,
 suspending them or revoking the device from the server ends it, and the stored session is
 deleted. If the server could not be reached while resuming, `db.auth.user` is `null` and the
-session is kept; call `db.auth.resume()` to try again (`onChange` fires when it works). Only
-a refusal by the server deletes it. `signOut()` deletes the stored session (the device stays
-enrolled), and wins over a resume or sign-in still on its way. With `persistSession: false`,
-`createClient` deletes a session an earlier run stored.
+session is kept; call `db.auth.resume()` to try again (`onChange` fires when it works; it
+does nothing while a user is signed in). Only a refusal by the server deletes it.
+`signOut()` deletes the stored session (the device stays enrolled). With
+`persistSession: false`, `createClient` deletes a session an earlier run stored.
 
 Outside a browser nothing is kept unless you pass `storage` (`{ get, set, delete }`, async,
 string values; `get` returns null only for a key never set). That storage receives the

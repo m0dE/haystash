@@ -6,11 +6,9 @@ export interface ErrorInfo {
   message: string;
   status: number;
   /**
-   * Present (and true) only when a write was stored before the error happened, so the app
-   * must not send it again. Only these codes can carry it, and only on writes:
-   * `manifest_refresh_failed` (the newer list of locked columns could not be fetched after
-   * the write), `bad_response` (the server answered the stored write without rows) and
-   * `bad_cell` (the server's answer to the stored write holds a value this device cannot open).
+   * Present (and true) on an error returned for a write that the server had already stored
+   * when the error happened (whatever its code), so the app must not send it again. Absent on
+   * reads, and on writes that were not stored.
    */
   stored?: true;
 }
@@ -28,8 +26,8 @@ export type Result<T> = { data: T; error: null } | { data: null; error: ErrorInf
 
 /**
  * Like `Result`, except that when the server created a recovery code but this device then
- * failed (`storage_failed` saving its factors, or `cancelled` because another sign-in or
- * sign-out started meanwhile), `data` is set together with `error`. Show the recovery code to
+ * failed (`storage_failed` saving its factors, or `cancelled` because `signOut` was called
+ * meanwhile), `data` is set together with `error`. Show the recovery code to
  * the user even then: it cannot be shown again.
  */
 export type ResultWithCode<T> = Result<T> | { data: T; error: ErrorInfo };
@@ -88,38 +86,47 @@ export type SignInResult =
       /** The password was right, but this device has not been used with the account before. */
       status: 'new_device';
       user: User;
+      /** Never set here; listed so that `data?.recoveryCode` can be read on any result. */
+      recoveryCode?: never;
       /**
        * Ask a signed-in device to approve this one. Show `code` here; the user types it on the
-       * other device. `done` resolves once approved (or with the error that stopped it).
+       * other device. `done` resolves once approved, or with the error that stopped it
+       * (`cancelled` if this device signed out, or a user was signed in here meanwhile).
        */
       requestApproval(): Promise<Result<{ code: string; done: Promise<Result<{ user: User }>> }>>;
       /** Enroll this device with the recovery code. */
       recover(recoveryCode: string): Promise<Result<{ user: User }>>;
     };
 
-/** Every method resolves to `{ data, error }`; only a missing argument throws. */
+/**
+ * Every method resolves to `{ data, error }`; only a missing argument throws (rejects).
+ *
+ * Order of auth calls: `signUp`, `signIn`, `recover`, `requestApproval`, `resume` and
+ * `newRecoveryCode` run one at a time, in the order called. `signOut` takes effect at once: it
+ * clears the user and the stored session, and every auth call made before it ends with error
+ * `cancelled` and signs nobody in. `signIn` and `signUp` first sign out whoever is signed in.
+ */
 export interface Auth {
-  /** Creates the account and its keys on this device. Show `recoveryCode` to the user once. */
+  /** Creates the account and its keys on this device. Show `recoveryCode` to the user once,
+   * even when `error` is set. */
   signUp(credentials: { email: string; password: string; name?: string }): Promise<ResultWithCode<{ user: User; recoveryCode: string }>>;
-  /** `data` comes with an error only for an imported user's first sign-in (see ResultWithCode). */
+  /** Show `data.recoveryCode` when present (an imported user's first sign-in), even when
+   * `error` is set (see ResultWithCode). */
   signIn(credentials: { email: string; password: string }): Promise<ResultWithCode<SignInResult>>;
   /**
    * With `persistSession`: sign in again with the stored session, no password. `createClient`
-   * already does this; call it to retry (`network`, `resume_failed`). Only a refusal by the
-   * server (`session_refused`) deletes the stored session; if it was the session this client
-   * is signed in with, the client is signed out too (`onChange(null)`). `data` is null when no
-   * session is stored.
-   *
-   * Every auth call that signs in (this one, signIn, signUp, recover, an approval) gives way
-   * to one started after it: it then installs nothing and returns `cancelled`.
+   * already does this; call it to retry (`network`, `resume_failed`). While a user is signed
+   * in it does nothing and returns that user. Only a refusal by the server (`session_refused`)
+   * deletes the stored session, and only if it is still the one refused. `data` is null when
+   * no session is stored.
    */
   resume(): Promise<Result<{ user: User } | null>>;
-  /** Forgets the keys on this device, the stored session, and ends the session at the server.
-   * The device stays enrolled. */
+  /** At once: forgets the keys on this device and the stored session, and cancels auth calls
+   * made before it. Then ends the session at the server. The device stays enrolled. */
   signOut(): Promise<Result<null>>;
   /** The signed-in user, or null. */
   readonly user: User | null;
-  /** Called with the user (or null) on every sign-in and sign-out. Returns an unsubscribe. */
+  /** Called with the user (or null) once each time `user` changes. Returns an unsubscribe. */
   onChange(fn: (user: User | null) => void): () => void;
   /** Devices waiting for approval. Their codes are not listed: the user types them. */
   pendingDevices(): Promise<Result<PendingDevice[]>>;

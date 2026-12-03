@@ -149,7 +149,9 @@ test('stored state that cannot be read stops the client; storage failures are co
   }
   const garbledAccount = memoryStorage();
   await garbledAccount.set('haystash-db/v1/https://db.test/account', '{');
-  await assert.rejects(createClient(URL_, { fetch: f, storage: garbledAccount }), e => e.code === 'storage_unreadable');
+  for (const persistSession of [false, true]) {
+    await assert.rejects(createClient(URL_, { fetch: f, storage: garbledAccount, persistSession }), e => e.code === 'storage_unreadable', `persistSession: ${persistSession}`);
+  }
   const broken = { get: async () => { throw new Error('disk full: /secret/path'); }, set: async () => {}, delete: async () => {} };
   await assert.rejects(createClient(URL_, { fetch: f, storage: broken }), e => e.code === 'storage_failed' && !e.message.includes('/secret/path'));
 
