@@ -562,12 +562,21 @@ async fn the_floor_counts_from_the_start_of_the_check() {
         (st, at.elapsed())
     });
     tokio::time::sleep(Duration::from_millis(400)).await;
+    // The check can start only once a slot is free, so the floor is measured from here. (The
+    // request's own clock starts whenever its task first runs, which under load is a little
+    // after the 400 ms wait began.)
+    let freed = Instant::now();
     drop(running);
     let (st, took) = queued.await.unwrap();
+    let since_freed = freed.elapsed();
     assert_eq!(st, 401);
     assert!(
-        took >= Duration::from_millis(400 + floor),
-        "answered {took:?} after arriving; it waited 400 ms for a slot"
+        since_freed >= Duration::from_millis(floor),
+        "answered {since_freed:?} after a slot came free; the floor is {floor} ms"
+    );
+    assert!(
+        took >= Duration::from_millis(300 + floor),
+        "answered {took:?} after arriving; it waited about 400 ms for a slot"
     );
 }
 
