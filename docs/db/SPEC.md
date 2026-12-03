@@ -210,7 +210,9 @@ manifest from the server it MUST refuse (L5), with a distinct error for each:
 7. **Two lists at one version:** a manifest whose version equals one the device has already
    accepted but whose contents differ. Like the other rules this refuses that manifest and
    stops the client until the app is reloaded; it leaves no lasting mark, so a later, higher
-   version that covers everything the device has seen is accepted as usual.
+   version that covers everything the device has seen is accepted as usual. The refused list
+   is signed by the gate, so the device still adds its columns and their states to what it
+   has seen.
 
 A response with `claim: null` (nothing locked yet) is not signed, so it is accepted only by a
 device that has never accepted a manifest and whose app pins no columns: otherwise it is a
