@@ -273,6 +273,14 @@ What to know before using it:
 - Moving existing users: `haystash import users --external` imports them without password
   hashes ([Migrating](MIGRATING.md#apps-with-their-own-sign-in)).
 
+**Try it.** `apps/own-signin` is a small app that does exactly this, for a developer machine.
+With `scripts/db-dev.sh` running, run `scripts/own-signin-demo.sh` in a second terminal and open
+http://127.0.0.1:7410/. The app's sign-in is pretend (pick one of three people, no password);
+its server then gets a ticket, and the page keeps notes whose text is locked, showing under each
+note what the server stores. The script creates the `entries` table if it is missing, and the
+first time it rotates the dev server's service key and keeps the new one in
+`.haystash-db/dev/demo-service.key`. `node scripts/e2e-own-signin.mjs` checks it in a browser.
+
 ## How it compares
 
 | | Postgres with row-level security (for example Supabase) | Encrypting in your app yourself | Haystash DB |
