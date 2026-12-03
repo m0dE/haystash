@@ -10,6 +10,7 @@ use crate::stream::StreamKeys;
 use serde::{Deserialize, Serialize};
 
 /// A user's identity, derived from the root: signing key, sealing key, home (keyring) stream.
+/// Dropping it wipes the root and both seeds (each field wipes itself: see `crypto::wipe`).
 #[derive(Clone)]
 pub struct UserKeys {
     root: Secret,
@@ -204,6 +205,12 @@ const APPROVAL_KEYS_BYTES: usize = 10;
 /// The secret part of an approval code. No `Debug`: it is shown on the new device only.
 #[derive(Clone)]
 pub struct ApprovalSecret([u8; APPROVAL_SECRET_BYTES]);
+
+impl Drop for ApprovalSecret {
+    fn drop(&mut self) {
+        crate::crypto::wipe(&mut self.0);
+    }
+}
 
 impl ApprovalSecret {
     pub fn random() -> Self {

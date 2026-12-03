@@ -27,6 +27,7 @@ pub fn random<const N: usize>() -> [u8; N] {
 /// (`stream::Replica::write_secret`), and the one named exception for a device's own
 /// storage (`export_for_device`).
 #[derive(Clone, PartialEq, Eq)]
+#[repr(transparent)]
 pub struct Secret([u8; 32]);
 
 impl Secret {
@@ -53,6 +54,20 @@ impl Secret {
     /// Importing is always safe; only exporting is restricted.
     pub fn from_b64(s: &str) -> Result<Self> {
         Ok(Secret(crate::encoding::unb64_fixed(s)?))
+    }
+}
+
+/// Overwrite key bytes with zeros (review L4). `black_box` keeps the compiler from removing the
+/// writes as dead stores; there is no stronger guarantee in safe Rust, and copies made earlier
+/// (by `seed()`, `derive()`, or a move) are not reached.
+pub(crate) fn wipe(bytes: &mut [u8]) {
+    bytes.fill(0);
+    std::hint::black_box(bytes);
+}
+
+impl Drop for Secret {
+    fn drop(&mut self) {
+        wipe(&mut self.0);
     }
 }
 
@@ -162,6 +177,14 @@ impl SigningKey {
             ml_dsa_65::sign(&self.pq, msg, MLDSA_CONTEXT, [0u8; 32]).expect("context is short");
         out.extend_from_slice(pq.as_slice());
         out
+    }
+}
+
+/// The seed is wiped; the Ed25519 half wipes itself (ed25519-dalek's `zeroize` feature). The
+/// ML-DSA signing key is not wiped (libcrux offers no way to).
+impl Drop for SigningKey {
+    fn drop(&mut self) {
+        wipe(&mut self.seed);
     }
 }
 
@@ -279,6 +302,7 @@ impl BoxKey {
         kem_seed[..32].copy_from_slice(&hkdf32(seed, "box/ml-kem-768/d"));
         kem_seed[32..].copy_from_slice(&hkdf32(seed, "box/ml-kem-768/z"));
         let kp = mlkem768::generate_key_pair(kem_seed);
+        wipe(&mut kem_seed);
         let mut public = Vec::with_capacity(BOX_PUB_LEN);
         public.extend_from_slice(x25519_dalek::PublicKey::from(&x).as_bytes());
         public.extend_from_slice(kp.public_key().as_slice());
@@ -297,6 +321,14 @@ impl BoxKey {
     }
     pub fn seed(&self) -> [u8; 32] {
         self.seed
+    }
+}
+
+/// The seed is wiped; the X25519 half wipes itself (x25519-dalek's `zeroize` feature). The
+/// ML-KEM private key is not wiped (libcrux offers no way to).
+impl Drop for BoxKey {
+    fn drop(&mut self) {
+        wipe(&mut self.seed);
     }
 }
 
@@ -410,6 +442,29 @@ pub fn unpad(padded: &[u8]) -> Result<&[u8]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::mem::{offset_of, MaybeUninit};
+
+    /// Drop `value` in place and read back the 32 bytes at `offset` of what it leaves behind.
+    fn left_after_drop<T>(value: T, offset: usize) -> [u8; 32] {
+        let mut slot = MaybeUninit::new(value);
+        // SAFETY: the slot holds an initialised T, dropped exactly once and never used as a T
+        // again; the 32 bytes read are plain bytes inside the slot, written by the drop.
+        unsafe {
+            std::ptr::drop_in_place(slot.as_mut_ptr());
+            std::ptr::read(slot.as_ptr().cast::<u8>().add(offset).cast::<[u8; 32]>())
+        }
+    }
+
+    /// Review L4: key material is overwritten when it is dropped.
+    #[test]
+    fn key_material_is_wiped_on_drop() {
+        assert_eq!(left_after_drop(Secret::from_bytes([7; 32]), 0), [0; 32]);
+        let seed = [9u8; 32];
+        let at = offset_of!(SigningKey, seed);
+        assert_eq!(left_after_drop(SigningKey::from_seed(&seed), at), [0; 32]);
+        let at = offset_of!(BoxKey, seed);
+        assert_eq!(left_after_drop(BoxKey::from_seed(&seed), at), [0; 32]);
+    }
 
     #[test]
     fn aead_detects_tampering_and_wrong_aad() {
