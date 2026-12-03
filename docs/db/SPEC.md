@@ -430,7 +430,9 @@ Response shapes (the console relies on these names):
 
 - `GET /admin/overview` → `{project, postgres, tables, locked_columns, locking_columns, waiting_cells, users, imported_unclaimed, manifest_version}`
 - `GET /admin/tables` → `{tables: [Table]}`; `GET /admin/tables/{t}` → `Table`, where
-  `Table = {name, access, pk, row_count, columns: [{name, type, nullable, default, lock}]}`.
+  `Table = {name, access, pk, row_count, policies_intact, columns: [{name, type, nullable, default, lock}]}`.
+  `policies_intact` is `false` when the table's access policies no longer match what the server
+  installed (the table is then unreachable for users until its access mode is set again).
   `pk` is `null` when there is no single-column primary key; `type` is the logical type, or
   the Postgres spelling when there is none; `default` is the SQL text or `null`.
 - Lock report blockers are `{code, count, detail}` with `code` one of `no_primary_key`,
