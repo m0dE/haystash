@@ -110,6 +110,54 @@ pub async fn advance_manifest(st: &AppState, changes: &[ManifestColumn]) -> Resu
     Ok(version)
 }
 
+/// The steps `skip` accepts (§3, `core::locked::skip`).
+pub const SKIP_RANGE: std::ops::RangeInclusive<u64> = 1..=1_000_000;
+
+/// After restoring a backup (§3): ask the Key Gate to sign the same list, unchanged, at the
+/// current version plus `by`, and refresh the in-memory copy, for a caller holding the
+/// schema-change lock. Returns the new version. `400 invalid_skip` outside 1 to 1,000,000,
+/// `409 no_manifest` before the first lock.
+pub async fn skip_manifest(
+    st: &AppState,
+    _held: &SchemaGuard<'_>,
+    by: u64,
+) -> Result<u64, ApiError> {
+    if !SKIP_RANGE.contains(&by) {
+        return Err(ApiError::bad(
+            "invalid_skip",
+            "by must be a whole number from 1 to 1000000",
+        ));
+    }
+    let from = st.manifest_version();
+    if from == 0 {
+        return Err(ApiError::conflict(
+            "no_manifest",
+            "nothing has been locked yet, so there is no manifest to skip",
+        ));
+    }
+    let (gate, project) = (st.gate.clone(), st.project.clone());
+    let claim = tokio::task::spawn_blocking(move || gate.manifest_skip(&project, by))
+        .await
+        .map_err(ApiError::internal)?
+        .map_err(|e| ApiError::conflict("manifest_refused", e))?;
+    let body = open(&st.gate, &claim).map_err(ApiError::internal)?;
+    let version = body.version;
+    {
+        let mut cached = st.manifest.write().unwrap();
+        if version > cached.version() {
+            *cached = Manifest {
+                claim: Some(claim),
+                body: Some(body),
+            };
+        }
+    }
+    tracing::warn!(
+        "the manifest was skipped from version {from} to {version} (after restoring a backup); \
+         the list of locked columns is unchanged"
+    );
+    Ok(version)
+}
+
 /// Proof that the schema-change lock is held; only [`schema_guard`] makes one. Drop it to
 /// release the lock.
 pub struct SchemaGuard<'a>(#[allow(dead_code)] tokio::sync::MutexGuard<'a, ()>);

@@ -11,7 +11,7 @@ use crate::catalog::{self, quote_ident, LockState, Table};
 use crate::data::{read_json, MAX_RESPONSE};
 use crate::error::ApiError;
 use crate::lock::{self, Begin};
-use crate::manifest::{advance_manifest, schema_guard};
+use crate::manifest::{advance_manifest, schema_guard, skip_manifest};
 use crate::schema::{
     check_new_name, complete_pending, create_table_locked, put_lock_constraint, rebuild_policies,
     rebuild_policies_without, repair_locked, require_lock_constraints, set_access_locked,
@@ -142,6 +142,8 @@ pub fn router(st: Arc<AppState>) -> Router {
         .route("/keys", get(get_keys))
         .route("/keys/rotate", post(rotate_key))
         .route("/manifest", get(manifest))
+        .route("/manifest/skip", post(skip))
+        .route("/whoami", get(whoami))
         .fallback(|| async { ApiError::not_found("no such admin route").into_response() })
         .layer(middleware::from_fn_with_state(st.clone(), admin_auth))
         .with_state(st)
@@ -464,6 +466,32 @@ async fn manifest(State(st): St) -> Response {
     // is that body, already verified, for display.
     let m = st.manifest();
     Json(json!({ "version": m.version(), "claim": m.claim, "manifest": m.body })).into_response()
+}
+
+/// `POST /admin/manifest/skip` (§3, §6.3): `{"by": n, "confirm": "skip"}` → `{manifest_version}`.
+async fn skip(State(st): St, req: Request) -> Response {
+    done(
+        async {
+            let body = body_or_empty(req.into_body()).await?;
+            confirmed(&body, "skip")?;
+            let by = body.get("by").and_then(Value::as_u64).ok_or_else(|| {
+                ApiError::bad(
+                    "invalid_skip",
+                    "by must be a whole number from 1 to 1000000",
+                )
+            })?;
+            let guard = schema_guard(&st).await?;
+            let version = skip_manifest(&st, &guard, by).await?;
+            Ok(Json(json!({ "manifest_version": version })).into_response())
+        }
+        .await,
+    )
+}
+
+/// `GET /admin/whoami` (§6.3): the project. Counts nothing, so it is the cheap way to check a
+/// token.
+async fn whoami(State(st): St) -> Response {
+    Json(json!({ "project": st.project })).into_response()
 }
 
 // ---- Creating and changing tables ------------------------------------------------------------

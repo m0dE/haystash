@@ -1144,6 +1144,143 @@ async fn manifest_route() {
     assert_eq!(body["columns"][0]["column"], "body");
 }
 
+/// The device side of §3.1: accept the server's current manifest into `state`.
+async fn device_accepts(
+    s: &Server,
+    state: &mut haystash_core::locked::ManifestState,
+) -> Result<u64, haystash_core::locked::ManifestError> {
+    let r = s.get("/v1/manifest", As::Anon).await;
+    let claim: haystash_core::claim::Claim =
+        serde_json::from_value(r.body["claim"].clone()).unwrap();
+    state
+        .accept(&claim, r.body["gate_key"].as_str().unwrap(), None, &[])
+        .map(|b| b.version)
+}
+
+/// The Key Gate's database files, `gate.db` and its companions.
+fn gate_files(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| {
+            p.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("gate.db")
+        })
+        .collect()
+}
+
+/// §3 "After restoring a backup": a restored Key Gate signs an older version than devices have
+/// seen, and they refuse it; `POST /admin/manifest/skip` signs the same list further on, devices
+/// accept it, and a write made against an older version is stale.
+#[tokio::test]
+async fn manifest_skip_recovers_from_a_restored_backup() {
+    let mut s = start().await;
+    let skip = |body: Value| {
+        let s = &s;
+        async move { s.admin("POST", "/admin/manifest/skip", Some(body)).await }
+    };
+    let r = skip(json!({ "by": 1, "confirm": "skip" })).await;
+    assert_eq!((r.status, r.code()), (409, "no_manifest"), "{}", r.body);
+    s.notes().await;
+    assert_eq!(s.st().manifest_version(), 1);
+
+    // Back up the data directory at version 1.
+    let cfg = s.stop().await;
+    let backup = temp_dir();
+    for f in gate_files(&s.dir) {
+        std::fs::copy(&f, backup.join(f.file_name().unwrap())).unwrap();
+    }
+    s.resume(cfg).await;
+    let mut device = haystash_core::locked::ManifestState::default();
+    assert_eq!(device_accepts(&s, &mut device).await, Ok(1));
+    let skip = |body: Value| {
+        let s = &s;
+        async move { s.admin("POST", "/admin/manifest/skip", Some(body)).await }
+    };
+    for (body, code) in [
+        (json!({ "by": 1 }), "confirm_required"),
+        (json!({ "by": 1, "confirm": "yes" }), "confirm_required"),
+        (json!({ "by": 0, "confirm": "skip" }), "invalid_skip"),
+        (
+            json!({ "by": 1_000_001, "confirm": "skip" }),
+            "invalid_skip",
+        ),
+        (json!({ "by": -1, "confirm": "skip" }), "invalid_skip"),
+        (json!({ "by": "2", "confirm": "skip" }), "invalid_skip"),
+        (json!({ "confirm": "skip" }), "invalid_skip"),
+    ] {
+        let r = skip(body.clone()).await;
+        assert_eq!((r.status, r.code()), (400, code), "{body}: {}", r.body);
+    }
+    assert_eq!(s.st().manifest_version(), 1);
+    let r = skip(json!({ "by": 1, "confirm": "skip" })).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(r.body, json!({ "manifest_version": 2 }));
+    assert_eq!(device_accepts(&s, &mut device).await, Ok(2));
+
+    // Restore the backup: version 1 again, which the device refuses.
+    let cfg = s.stop().await;
+    for f in gate_files(&s.dir) {
+        std::fs::remove_file(f).unwrap();
+    }
+    for f in gate_files(&backup) {
+        std::fs::copy(&f, s.dir.join(f.file_name().unwrap())).unwrap();
+    }
+    let _ = std::fs::remove_dir_all(&backup);
+    s.resume(cfg).await;
+    assert_eq!(s.st().manifest_version(), 1);
+    assert_eq!(
+        device_accepts(&s, &mut device).await,
+        Err(haystash_core::locked::ManifestError::Rollback)
+    );
+
+    // The operator skips past every version devices may have seen.
+    let r = s
+        .admin(
+            "POST",
+            "/admin/manifest/skip",
+            Some(json!({ "by": 5, "confirm": "skip" })),
+        )
+        .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(r.body, json!({ "manifest_version": 6 }));
+    assert_eq!(
+        s.admin("GET", "/admin/manifest", None).await.body["version"],
+        6
+    );
+    assert_eq!(device_accepts(&s, &mut device).await, Ok(6));
+    assert_eq!(s.manifest().columns.len(), 1, "the same list");
+
+    // A write made against an older version is stale; one at the new version goes through.
+    let (alice, _) = s.sign_up("alice@example.com").await;
+    let row = s.lock(&alice, "notes", json!({ "title": "t", "body": "b" }));
+    let r = send(
+        s.req("POST", "/v1/rows/notes", As::User(&alice))
+            .header("x-haystash-manifest", "2")
+            .json(&row),
+    )
+    .await;
+    assert_eq!((r.status, r.code()), (409, "manifest_stale"), "{}", r.body);
+    let r = s
+        .write("POST", "/v1/rows/notes", As::User(&alice), Some(row))
+        .await;
+    assert_eq!(r.status, 201, "{}", r.body);
+    assert_eq!(r.header("x-haystash-manifest"), Some("6"));
+}
+
+/// `GET /admin/whoami` (§6.3): the project, for checking a token cheaply.
+#[tokio::test]
+async fn whoami_names_the_project() {
+    let s = start().await;
+    let r = s.admin("GET", "/admin/whoami", None).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(r.body, json!({ "project": s.st().project }));
+    let r = send(with_token(&s, "GET", "/admin/whoami", "wrong")).await;
+    assert_eq!(r.status, 401);
+}
+
 /// A web directory of our own: what is served, and what is not.
 #[tokio::test]
 async fn static_files_are_served_safely() {
