@@ -37,7 +37,7 @@ async function call(method, path, body, tok = token.get()) {
   if (body !== undefined) headers['content-type'] = 'application/json';
   let r;
   try {
-    r = await fetch(new URL(path.replace(/^\//, ''), ROOT), { method, headers, body: body === undefined ? undefined : JSON.stringify(body), credentials: 'omit', cache: 'no-store' });
+    r = await fetch(new URL(path.replace(/^\//, ''), ROOT), { method, headers, body: body === undefined ? undefined : JSON.stringify(body), credentials: 'same-origin', cache: 'no-store' });
   } catch {
     throw new ApiError(0, 'network', 'The server did not answer. Check that it is running.');
   }
