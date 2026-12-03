@@ -61,14 +61,14 @@ impl ApiError {
             "this write was made against an older list of locked columns; refresh the manifest and retry",
         )
     }
-    /// What a signed-in or anonymous caller is told (§6). A unique, primary-key or foreign-key
-    /// check sees every user's rows, so naming the constraint, or answering differently for
-    /// each, would tell one user about another's data: all three become one generic
-    /// `409 conflict`. The service key and the admin API keep the detailed form.
+    /// What a signed-in or anonymous caller is told (§6). A unique, primary-key, foreign-key or
+    /// exclusion check sees every user's rows, so naming the constraint, or answering
+    /// differently for each, would tell one user about another's data: all of them become one
+    /// generic `409 conflict`. The service key and the admin API keep the detailed form.
     pub fn for_caller(self, who: &crate::auth::Caller) -> Self {
         let leaky = matches!(
             self.code.as_str(),
-            "unique_violation" | "foreign_key_violation"
+            "unique_violation" | "foreign_key_violation" | "exclusion_violation"
         );
         if leaky && *who != crate::auth::Caller::Service {
             Self::conflict(
@@ -125,6 +125,13 @@ impl From<tokio_postgres::Error> for ApiError {
             return ApiError::conflict(
                 "foreign_key_violation",
                 format!("this change breaks a reference ({what})"),
+            );
+        }
+        if *code == SqlState::EXCLUSION_VIOLATION {
+            let what = db.constraint().unwrap_or("an exclusion constraint");
+            return ApiError::conflict(
+                "exclusion_violation",
+                format!("this row conflicts with a row already stored ({what})"),
             );
         }
         if *code == SqlState::NOT_NULL_VIOLATION {

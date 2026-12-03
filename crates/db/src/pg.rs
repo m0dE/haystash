@@ -185,12 +185,14 @@ fn already_running() -> anyhow::Error {
     )
 }
 
-/// A connection of its own, outside the pools (whose resets would release an advisory lock).
-async fn connect_alone(
+/// A connection of its own, outside the pools (whose resets would release an advisory lock, and
+/// whose connections are too few to hold one for long), named `application_name` for operators.
+pub(crate) async fn connect_alone(
     database_url: &str,
+    application_name: &str,
 ) -> anyhow::Result<(tokio_postgres::Client, tokio::task::JoinHandle<()>)> {
     let (mode, mut cfg) = parsed(database_url)?;
-    cfg.application_name(SERVER_LOCK_APP);
+    cfg.application_name(application_name);
     cfg.connect_timeout(Duration::from_secs(10));
     let (client, task) = match mode {
         crate::tls::Mode::Plain => {
@@ -228,7 +230,7 @@ pub enum LockEnd {
 impl ServerLock {
     /// Take the lock, or fail at once when another server holds it.
     pub async fn acquire(database_url: &str) -> anyhow::Result<ServerLock> {
-        let (client, connection) = connect_alone(database_url)
+        let (client, connection) = connect_alone(database_url, SERVER_LOCK_APP)
             .await
             .context("cannot open the connection that holds the server lock")?;
         if !Self::try_lock(&client).await? {
@@ -258,10 +260,12 @@ impl ServerLock {
             .await;
     }
 
-    /// Hold the lock until `stop` turns true (then release it). If its connection drops, open
-    /// another and take the lock again; when another session holds it by then, return
-    /// [`LockEnd::Lost`]: this server must stop serving.
-    pub async fn hold(mut self, mut stop: tokio::sync::watch::Receiver<bool>) -> LockEnd {
+    /// Hold the lock until `release` turns true (then release it). The server sends that only
+    /// once it has stopped serving and its work in flight and the sealer have ended, so the next
+    /// server never overlaps with this one. If the lock's connection drops, open another and take
+    /// the lock again; when another session holds it by then, return [`LockEnd::Lost`]: this
+    /// server must stop serving.
+    pub async fn hold(mut self, mut release: tokio::sync::watch::Receiver<bool>) -> LockEnd {
         enum Event {
             Stop,
             Dropped,
@@ -269,7 +273,7 @@ impl ServerLock {
         }
         loop {
             let event = tokio::select! {
-                _ = stop.wait_for(|s| *s) => Event::Stop,
+                _ = release.wait_for(|s| *s) => Event::Stop,
                 _ = &mut self.connection => Event::Dropped,
                 _ = tokio::time::sleep(SERVER_LOCK_CHECK) => Event::Check,
             };
@@ -282,7 +286,7 @@ impl ServerLock {
                     tracing::warn!(
                         "the connection holding the server lock dropped; taking the lock again"
                     );
-                    match self.retake(&mut stop).await {
+                    match self.retake(&mut release).await {
                         Some(end) => return end,
                         None => tracing::info!("server lock taken again"),
                     }
@@ -302,16 +306,20 @@ impl ServerLock {
     }
 
     /// After the connection dropped: `None` once the lock is held again on a new connection,
-    /// `Some(end)` when the server stops or another session holds the lock.
-    async fn retake(&mut self, stop: &mut tokio::sync::watch::Receiver<bool>) -> Option<LockEnd> {
+    /// `Some(end)` when the server is done (`release`) or another session holds the lock.
+    async fn retake(
+        &mut self,
+        release: &mut tokio::sync::watch::Receiver<bool>,
+    ) -> Option<LockEnd> {
         let mut failures = 0u32;
         loop {
             tokio::select! {
-                _ = stop.wait_for(|s| *s) => return Some(LockEnd::Released),
+                _ = release.wait_for(|s| *s) => return Some(LockEnd::Released),
                 _ = tokio::time::sleep(SERVER_LOCK_RETRY) => {}
             }
             let attempt = async {
-                let (client, connection) = connect_alone(&self.database_url).await?;
+                let (client, connection) =
+                    connect_alone(&self.database_url, SERVER_LOCK_APP).await?;
                 let held = Self::try_lock(&client).await?;
                 anyhow::Ok((held, client, connection))
             };
@@ -488,7 +496,8 @@ impl ApiRoles {
             .filter(|id| id.len() == 16 && id.chars().all(|c| c.is_ascii_alphanumeric()))
             .with_context(|| {
                 format!(
-                    "haystash.meta holds a project id {project:?} that is not p_ and 16 letters                      or digits; restore it from a backup"
+                    "haystash.meta holds a project id {project:?} that is not p_ and 16 letters \
+                     or digits; restore it from a backup"
                 )
             })?
             .to_ascii_lowercase();
@@ -664,6 +673,53 @@ async fn refuse_other_members(client: &Object, roles: &ApiRoles) -> anyhow::Resu
              start again"
         );
     }
+    refuse_unsafe_roles(client, roles).await
+}
+
+/// §4.1: an API role is only what the server made it: `NOLOGIN`, not a superuser, without
+/// `BYPASSRLS`, and a member of no role (membership in a table's owner would bypass row-level
+/// security). A role found otherwise (made or changed by hand) stops startup, named.
+async fn refuse_unsafe_roles(client: &Object, roles: &ApiRoles) -> anyhow::Result<()> {
+    let rows = client
+        .query(
+            "SELECT r.rolname::text, r.rolcanlogin, r.rolsuper, r.rolbypassrls,
+                    (SELECT m.roleid::regrole::text FROM pg_auth_members m
+                     WHERE m.member = r.oid ORDER BY 1 LIMIT 1)
+             FROM pg_roles r WHERE r.rolname IN ($1, $2) ORDER BY 1",
+            &[&roles.user, &roles.anon],
+        )
+        .await?;
+    for row in rows {
+        let role: String = row.get(0);
+        let (login, superuser, bypass): (bool, bool, bool) = (row.get(1), row.get(2), row.get(3));
+        if let Some(granted) = row.get::<_, Option<String>>(4) {
+            bail!(
+                "role {role} is a member of role {granted}, so a request running as {role} \
+                 has {granted}'s privileges (a table owner's would bypass row-level security). \
+                 Remove it (REVOKE {granted} FROM {role}) and start again"
+            );
+        }
+        let mut wrong = Vec::new();
+        if login {
+            wrong.push(("can log in", "NOLOGIN"));
+        }
+        if superuser {
+            wrong.push(("is a superuser", "NOSUPERUSER"));
+        }
+        if bypass {
+            wrong.push(("bypasses row-level security", "NOBYPASSRLS"));
+        }
+        if !wrong.is_empty() {
+            let what: Vec<&str> = wrong.iter().map(|w| w.0).collect();
+            let fix: Vec<&str> = wrong.iter().map(|w| w.1).collect();
+            bail!(
+                "role {role} {}; an API role must not. Fix it (ALTER ROLE {role} {}) and start \
+                 again",
+                what.join(" and "),
+                fix.join(" ")
+            );
+        }
+    }
     Ok(())
 }
 
@@ -768,7 +824,8 @@ mod tests {
             "p_ABCDEFGH2345671;",
             "p_ABCDEFGH234567123",
         ] {
-            assert!(ApiRoles::for_project(bad).is_err(), "{bad}");
+            let e = ApiRoles::for_project(bad).unwrap_err().to_string();
+            assert!(!e.contains("  "), "one space between words: {e}");
         }
     }
 

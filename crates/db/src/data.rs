@@ -33,6 +33,9 @@ pub const MAX_ROWS: usize = 1000;
 pub const MANIFEST_HEADER: &str = "x-haystash-manifest";
 /// How long cancelling an over-size query may take; the connection is closed either way.
 const CANCEL_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+/// How long a connection whose client went away may take to finish what it was running after
+/// the cancel (longer than the service key's 60 s statement timeout); then it is closed anyway.
+const ABANDON_WAIT: std::time::Duration = std::time::Duration::from_secs(65);
 
 type St = State<Arc<AppState>>;
 
@@ -255,6 +258,78 @@ async fn run(
         .map_err(|e| e.for_caller(who))
 }
 
+/// A `/v1` request's connection, while the request uses it. If the request is dropped meanwhile
+/// (its client went away), the query running is cancelled in the background, the connection is
+/// waited for and closed, and only then is the request's in-flight place (§6) freed: a client
+/// cannot free its places early by hanging up (H1).
+struct RequestConn {
+    conn: Option<deadpool_postgres::Object>,
+    token: tokio_postgres::CancelToken,
+    database_url: String,
+    place: Option<Arc<crate::InFlightSlot>>,
+}
+
+impl RequestConn {
+    async fn get(st: &AppState) -> Result<RequestConn, ApiError> {
+        let conn = pg::conn(&st.pool).await?;
+        Ok(RequestConn {
+            token: conn.cancel_token(),
+            conn: Some(conn),
+            database_url: st.cfg.database_url.clone(),
+            place: crate::current_place(),
+        })
+    }
+
+    fn conn(&mut self) -> &mut deadpool_postgres::Object {
+        self.conn.as_mut().expect("a connection until done")
+    }
+
+    /// The work has ended: the connection, as any other (back to the pool when dropped).
+    fn done(mut self) -> deadpool_postgres::Object {
+        self.conn.take().expect("a connection until done")
+    }
+}
+
+impl Drop for RequestConn {
+    fn drop(&mut self) {
+        let Some(conn) = self.conn.take() else {
+            return;
+        };
+        let (token, url, place) = (
+            self.token.clone(),
+            std::mem::take(&mut self.database_url),
+            self.place.take(),
+        );
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn(async move {
+                abandon(&url, conn, &token).await;
+                drop(place);
+            });
+        }
+    }
+}
+
+/// The client went away mid-request: cancel what the connection runs, wait until Postgres has
+/// finished with it, and close it (a late cancel could hit whatever it ran next, so it is not
+/// returned to the pool).
+async fn abandon(
+    database_url: &str,
+    conn: deadpool_postgres::Object,
+    token: &tokio_postgres::CancelToken,
+) {
+    if let Ok(Err(e)) = tokio::time::timeout(CANCEL_WAIT, pg::cancel(database_url, token)).await {
+        tracing::warn!("cannot cancel the query of a request whose client went away: {e:#}");
+    }
+    // Answered once everything sent before it (the query, the rollback) is done.
+    if tokio::time::timeout(ABANDON_WAIT, conn.simple_query("SELECT 1"))
+        .await
+        .is_err()
+    {
+        tracing::warn!("a connection of a request whose client went away is still busy; closed");
+    }
+    drop(deadpool_postgres::Object::take(conn));
+}
+
 async fn run_unfiltered(
     st: &AppState,
     who: &Caller,
@@ -262,39 +337,10 @@ async fn run_unfiltered(
     write: bool,
     build: impl FnOnce(&Table) -> Result<Sql, ApiError>,
 ) -> Result<Vec<String>, ApiError> {
-    let mut conn = pg::conn(&st.pool).await?;
-    let rows = {
-        let tx = conn.transaction().await?;
-        let t = reachable(st, &tx, who, name, write).await?;
-        let sql = build(&t)?;
-        act_as(&tx, &st.roles, who).await?;
-        let stream = tx.query_raw(&sql.text, sql.refs()).await?;
-        futures::pin_mut!(stream);
-        let (mut rows, mut size) = (Vec::new(), 0usize);
-        let mut over = false;
-        while let Some(row) = stream.next().await {
-            let text: String = row?.get(0);
-            size += text.len() + 1;
-            if size > MAX_RESPONSE {
-                over = true;
-                break;
-            }
-            rows.push(text);
-        }
-        if over {
-            // Stop Postgres producing the rest, rather than only stop reading it.
-            let token = tx.cancel_token();
-            let cancel = pg::cancel(&st.cfg.database_url, &token);
-            if let Ok(Err(e)) = tokio::time::timeout(CANCEL_WAIT, cancel).await {
-                tracing::warn!("cannot cancel an over-size query: {e:#}");
-            }
-            None
-        } else {
-            tx.commit().await?;
-            Some(rows)
-        }
-    };
-    match rows {
+    let mut guard = RequestConn::get(st).await?;
+    let rows = rows_in(st, guard.conn(), who, name, write, build).await;
+    let conn = guard.done();
+    match rows? {
         Some(rows) => Ok(rows),
         None => {
             // The cancel signal may arrive after the query ended and hit whatever the connection
@@ -308,6 +354,41 @@ async fn run_unfiltered(
     }
 }
 
+/// [`run_unfiltered`]'s transaction: the rows, or `None` when they would exceed `MAX_RESPONSE`
+/// (the query is then cancelled).
+async fn rows_in(
+    st: &AppState,
+    conn: &mut deadpool_postgres::Object,
+    who: &Caller,
+    name: &str,
+    write: bool,
+    build: impl FnOnce(&Table) -> Result<Sql, ApiError>,
+) -> Result<Option<Vec<String>>, ApiError> {
+    let tx = conn.transaction().await?;
+    let t = reachable(st, &tx, who, name, write).await?;
+    let sql = build(&t)?;
+    act_as(&tx, &st.roles, who).await?;
+    let stream = tx.query_raw(&sql.text, sql.refs()).await?;
+    futures::pin_mut!(stream);
+    let (mut rows, mut size) = (Vec::new(), 0usize);
+    while let Some(row) = stream.next().await {
+        let text: String = row?.get(0);
+        size += text.len() + 1;
+        if size > MAX_RESPONSE {
+            // Stop Postgres producing the rest, rather than only stop reading it.
+            let token = tx.cancel_token();
+            let cancel = pg::cancel(&st.cfg.database_url, &token);
+            if let Ok(Err(e)) = tokio::time::timeout(CANCEL_WAIT, cancel).await {
+                tracing::warn!("cannot cancel an over-size query: {e:#}");
+            }
+            return Ok(None);
+        }
+        rows.push(text);
+    }
+    tx.commit().await?;
+    Ok(Some(rows))
+}
+
 async fn manifest(State(st): St) -> Json<Value> {
     let m = st.manifest();
     Json(json!({ "project": st.project, "gate_key": st.gate.public_key(), "claim": m.claim }))
@@ -319,13 +400,19 @@ async fn schema(State(st): St, headers: HeaderMap) -> Response {
 
 async fn schema_inner(st: &AppState, headers: &HeaderMap) -> Result<Response, ApiError> {
     let who = caller(st, headers)?;
-    let mut conn = pg::conn(&st.pool).await?;
+    let mut guard = RequestConn::get(st).await?;
     // Reading a table's definitions waits on a schema change holding it: 5 s at most.
-    let tx = conn.transaction().await?;
-    tx.batch_execute(pg::LOCK_TIMEOUT).await?;
-    let m = st.manifest_body();
-    let tables = catalog::tables(&*tx, m.as_ref()).await?;
-    tx.commit().await?;
+    let conn = guard.conn();
+    let read = async {
+        let tx = conn.transaction().await?;
+        tx.batch_execute(pg::LOCK_TIMEOUT).await?;
+        let tables = catalog::tables(&*tx, st.manifest_body().as_ref()).await?;
+        tx.commit().await?;
+        Ok::<_, ApiError>(tables)
+    };
+    let tables = read.await;
+    drop(guard.done());
+    let tables = tables?;
     let mut out = Map::new();
     for t in tables {
         if !visible(&t, &who, false) {
@@ -593,9 +680,24 @@ async fn settle_inner(st: &AppState, name: &str, req: Request) -> Result<Respons
             ))
         }
     };
-    let mut conn = pg::conn(&st.pool).await?;
+    let mut guard = RequestConn::get(st).await?;
+    let settled = settle_in(st, guard.conn(), &who, name, &entries).await;
+    drop(guard.done());
+    // Errors as the caller may see them, the commit's too (a deferred constraint).
+    let settled = settled.map_err(|e| e.for_caller(&who))?;
+    Ok(Json(json!({ "settled": settled })).into_response())
+}
+
+/// [`settle_inner`]'s transaction: how many rows were settled.
+async fn settle_in(
+    st: &AppState,
+    conn: &mut deadpool_postgres::Object,
+    who: &Caller,
+    name: &str,
+    entries: &[Value],
+) -> Result<u64, ApiError> {
     let tx = conn.transaction().await?;
-    let t = reachable(st, &tx, &who, name, true).await?;
+    let t = reachable(st, &tx, who, name, true).await?;
     if t.access != Access::Owner {
         return Err(ApiError::bad(
             "not_locked",
@@ -615,7 +717,7 @@ async fn settle_inner(st: &AppState, name: &str, req: Request) -> Result<Respons
         )
     })?;
     let mut statements = Vec::new();
-    for e in &entries {
+    for e in entries {
         let (Some(pk_value), Some(Value::Object(set))) = (e.get("pk"), e.get("set")) else {
             return Err(ApiError::bad(
                 "invalid_body",
@@ -662,14 +764,11 @@ async fn settle_inner(st: &AppState, name: &str, req: Request) -> Result<Respons
         );
         statements.push(sql);
     }
-    act_as(&tx, &st.roles, &who).await?;
+    act_as(&tx, &st.roles, who).await?;
     let mut settled = 0u64;
     for sql in &statements {
-        settled += tx
-            .execute(&sql.text, &sql.refs())
-            .await
-            .map_err(|e| ApiError::from(e).for_caller(&who))?;
+        settled += tx.execute(&sql.text, &sql.refs()).await?;
     }
     tx.commit().await?;
-    Ok(Json(json!({ "settled": settled })).into_response())
+    Ok(settled)
 }

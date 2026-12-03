@@ -80,6 +80,8 @@ pub struct AppState {
     pub(crate) admin_guard: admin::AdminGuard,
     /// Tables already warned about for altered policies, so the log says it once per table.
     pub(crate) policy_warned: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// Wakes the background builder of owner indexes (§6) when one could not be built inline.
+    pub(crate) owner_index_wanted: tokio::sync::Notify,
 }
 
 /// A started server.
@@ -93,27 +95,44 @@ pub struct Running {
     pub state: Arc<AppState>,
     /// Set to stop serving: by [`Running::stop`], or when the server lock is lost.
     stop: tokio::sync::watch::Sender<bool>,
+    /// Set by [`Running::stop`] once everything has drained: only then is the server lock
+    /// released (§4.1).
+    release: tokio::sync::watch::Sender<bool>,
     /// Turns true once the listener has stopped serving.
     served: tokio::sync::watch::Receiver<bool>,
     /// Another server took the database's server lock (§4.1).
     lock_lost: Arc<std::sync::atomic::AtomicBool>,
     server: Option<tokio::task::JoinHandle<()>>,
     sealer: Option<tokio::task::JoinHandle<()>>,
+    indexes: Option<tokio::task::JoinHandle<()>>,
     lock: Option<tokio::task::JoinHandle<()>>,
 }
 
+/// How long [`Running::stop`] waits for `/v1` work whose client went away to end in Postgres.
+const DRAIN_WAIT: std::time::Duration = std::time::Duration::from_secs(70);
+
 impl Running {
-    /// Stop accepting connections, let requests in flight finish, stop the sealer after its
-    /// current batch, release the server lock, and wait.
+    /// Stop accepting connections, let requests in flight finish (also `/v1` work whose client
+    /// went away), stop the sealer after its current batch and the owner-index builder, and
+    /// only then release the server lock (§4.1), so the next server never overlaps with this
+    /// one; then close the pools.
     pub async fn stop(mut self) {
         self.stop.send_replace(true);
         self.state.sealer.shutdown();
         if let Some(server) = self.server.take() {
             let _ = server.await;
         }
-        if let Some(sealer) = self.sealer.take() {
-            let _ = sealer.await;
+        let drained = tokio::time::timeout(DRAIN_WAIT, self.state.v1_in_flight.drained()).await;
+        if drained.is_err() {
+            tracing::warn!("stopping with /v1 work still running in Postgres");
         }
+        for task in [self.sealer.take(), self.indexes.take()]
+            .into_iter()
+            .flatten()
+        {
+            let _ = task.await;
+        }
+        self.release.send_replace(true);
         if let Some(lock) = self.lock.take() {
             let _ = lock.await;
         }
@@ -138,9 +157,14 @@ impl Running {
 impl Drop for Running {
     fn drop(&mut self) {
         self.state.sealer.shutdown();
-        for task in [self.server.take(), self.sealer.take(), self.lock.take()]
-            .into_iter()
-            .flatten()
+        for task in [
+            self.server.take(),
+            self.sealer.take(),
+            self.indexes.take(),
+            self.lock.take(),
+        ]
+        .into_iter()
+        .flatten()
         {
             task.abort();
         }
@@ -170,9 +194,9 @@ pub async fn start(cfg: Config) -> anyhow::Result<Running> {
         running.stop.clone(),
         running.lock_lost.clone(),
     );
-    let signal = stop.subscribe();
+    let release = running.release.subscribe();
     running.lock = Some(tokio::spawn(async move {
-        if lock.hold(signal).await == pg::LockEnd::Lost {
+        if lock.hold(release).await == pg::LockEnd::Lost {
             lost.store(true, std::sync::atomic::Ordering::SeqCst);
             st.sealer.shutdown();
             stop.send_replace(true);
@@ -252,6 +276,7 @@ async fn start_locked(
         sealer: sealer::Sealer::new(cfg.sealer_interval),
         admin_guard: admin::AdminGuard::default(),
         policy_warned: Default::default(),
+        owner_index_wanted: tokio::sync::Notify::new(),
     });
     manifest::reconcile(&state)
         .await
@@ -266,7 +291,11 @@ async fn start_locked(
     let sealer = tokio::spawn(sealer::run(state.clone()));
     let app = router(state.clone());
     let (stop, mut signal) = tokio::sync::watch::channel(false);
+    let (release, _) = tokio::sync::watch::channel(false);
     let (served_tx, served) = tokio::sync::watch::channel(false);
+    // Owner indexes missing on tables made before the server indexed `owner`, or whose build
+    // failed: built in the background, never before serving (§6).
+    let indexes = tokio::spawn(schema::owner_indexes(state.clone(), stop.subscribe()));
     let server = tokio::spawn(async move {
         let serve = axum::serve(
             listener,
@@ -287,10 +316,12 @@ async fn start_locked(
         new_admin_token,
         state,
         stop,
+        release,
         served,
         lock_lost: Default::default(),
         server: Some(server),
         sealer: Some(sealer),
+        indexes: Some(indexes),
         lock: None,
     })
 }
@@ -356,37 +387,71 @@ const V1_IN_FLIGHT: usize = 8;
 /// `/v1` requests in flight per client address. An address is listed only while it has some,
 /// so the map holds at most as many entries as there are requests in flight.
 #[derive(Default)]
-pub(crate) struct InFlight(std::sync::Mutex<std::collections::HashMap<IpAddr, usize>>);
+pub(crate) struct InFlight {
+    by_address: std::sync::Mutex<std::collections::HashMap<IpAddr, usize>>,
+    /// Woken whenever a place is freed.
+    freed: tokio::sync::Notify,
+}
 
 impl InFlight {
-    /// A slot for one more request from `key`, or `None` when it has `V1_IN_FLIGHT` already.
-    fn enter(&self, key: IpAddr) -> Option<InFlightSlot<'_>> {
-        let mut m = self.0.lock().unwrap();
+    /// A place for one more request from `key`, or `None` when it has `V1_IN_FLIGHT` already.
+    fn enter(st: &Arc<AppState>, key: IpAddr) -> Option<InFlightSlot> {
+        let mut m = st.v1_in_flight.by_address.lock().unwrap();
         let n = m.entry(key).or_insert(0);
         if *n >= V1_IN_FLIGHT {
             return None;
         }
         *n += 1;
-        Some(InFlightSlot { of: self, key })
+        Some(InFlightSlot {
+            st: st.clone(),
+            key,
+        })
+    }
+
+    /// Resolves once no `/v1` request holds a place.
+    async fn drained(&self) {
+        loop {
+            let freed = self.freed.notified();
+            if self.by_address.lock().unwrap().is_empty() {
+                return;
+            }
+            freed.await;
+        }
     }
 }
 
-/// Held for the life of one request; frees its slot when dropped, also on panic or abort.
-struct InFlightSlot<'a> {
-    of: &'a InFlight,
+/// A request's place: shared by the request and, if its client goes away while a query runs,
+/// by the task that cancels the query and waits for its connection (`data::RequestConn`), so
+/// the place is freed only once Postgres has finished with it. Freed when the last holder drops
+/// it, also on panic or abort.
+pub(crate) struct InFlightSlot {
+    st: Arc<AppState>,
     key: IpAddr,
 }
 
-impl Drop for InFlightSlot<'_> {
+impl Drop for InFlightSlot {
     fn drop(&mut self) {
-        let mut m = self.of.0.lock().unwrap_or_else(|e| e.into_inner());
+        let of = &self.st.v1_in_flight;
+        let mut m = of.by_address.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(n) = m.get_mut(&self.key) {
             *n -= 1;
             if *n == 0 {
                 m.remove(&self.key);
             }
         }
+        drop(m);
+        of.freed.notify_waiters();
     }
+}
+
+tokio::task_local! {
+    /// The place of the `/v1` request being served.
+    static PLACE: Arc<InFlightSlot>;
+}
+
+/// The place of the `/v1` request this code serves, if any.
+pub(crate) fn current_place() -> Option<Arc<InFlightSlot>> {
+    PLACE.try_with(Arc::clone).ok()
 }
 
 fn rate_limited(message: &str) -> Response {
@@ -402,12 +467,14 @@ async fn rate_limit(State(st): State<Arc<AppState>>, req: Request, next: Next) -
     if !st.v1_limiter.allow(ip) {
         return rate_limited("too many requests from this address; slow down");
     }
-    let Some(_slot) = st.v1_in_flight.enter(ratelimit::client_key(ip)) else {
+    let Some(slot) = InFlight::enter(&st, ratelimit::client_key(ip)) else {
         return rate_limited(
             "too many requests from this address at once; wait for some to finish",
         );
     };
-    next.run(req).await
+    // Shared with a request's connection guard (`data::RequestConn`): if the client goes away
+    // mid-query, the place is held until Postgres has finished with the connection (H1).
+    PLACE.scope(Arc::new(slot), next.run(req)).await
 }
 
 /// Freshness (§3.2): every `/v1` response carries the current manifest version.

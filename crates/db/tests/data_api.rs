@@ -1000,7 +1000,9 @@ async fn conflicts_are_generic_for_users_and_detailed_for_the_service_key() {
         .await
         .batch_execute(
             "CREATE UNIQUE INDEX parents_handle_key ON parents (handle);
-             ALTER TABLE kids ADD CONSTRAINT kids_parent_fk FOREIGN KEY (parent) REFERENCES parents (id);",
+             ALTER TABLE kids ADD CONSTRAINT kids_parent_fk FOREIGN KEY (parent) REFERENCES parents (id);
+             ALTER TABLE parents ADD COLUMN span int4range,
+               ADD CONSTRAINT parents_span_excl EXCLUDE USING gist (span WITH &&);",
         )
         .await
         .unwrap();
@@ -1010,7 +1012,7 @@ async fn conflicts_are_generic_for_users_and_detailed_for_the_service_key() {
             "POST",
             "/v1/rows/parents",
             As::User(&a),
-            Some(json!({ "handle": "h1" })),
+            Some(json!({ "handle": "h1", "span": "[1,5)" })),
         )
         .await;
     assert_eq!(r.status, 201, "{}", r.body);
@@ -1034,6 +1036,12 @@ async fn conflicts_are_generic_for_users_and_detailed_for_the_service_key() {
             json!({ "parent": missing }),
             "foreign_key_violation",
             "kids_parent_fk",
+        ),
+        (
+            "parents",
+            json!({ "handle": "h9", "span": "[2,3)" }),
+            "exclusion_violation",
+            "parents_span_excl",
         ),
     ];
     let mut generic = Vec::new();
@@ -1331,6 +1339,15 @@ async fn busy_when_no_connection_frees_up() {
     while held.len() < pool.status().max_size {
         held.push(pool.get().await.unwrap());
     }
+    // The admin API has connections of its own (§6).
+    let started = std::time::Instant::now();
+    let admin = s.admin("GET", "/admin/tables/notes/rows", None).await;
+    assert_eq!(admin.status, 200, "{}", admin.body);
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(1),
+        "the admin API waited {:?} for a connection",
+        started.elapsed()
+    );
     let started = std::time::Instant::now();
     let r = s.get("/v1/rows/notes", As::Service).await;
     assert_eq!((r.status, r.code()), (503, "busy"));
@@ -1470,13 +1487,121 @@ async fn owner_and_public_read_tables_get_an_owner_index() {
         "{found:?}"
     );
 
+    // A relation that already has the index's name is left alone (and said in the log).
+    s.pg()
+        .await
+        .batch_execute("CREATE TABLE public.hs_owner_clash (n int); CREATE TABLE public.hs_owner_later (n int)")
+        .await
+        .unwrap();
+    create_table(s.st(), "clash", Access::Owner, &[], false)
+        .await
+        .unwrap();
+    create_table(s.st(), "later", Access::Private, &[], false)
+        .await
+        .unwrap();
+    set_access(s.st(), "later", Access::Owner).await.unwrap();
+    for t in ["clash", "later"] {
+        let found = indexes(&s, t).await;
+        assert!(!found.iter().any(|i| i.contains("(owner)")), "{found:?}");
+        assert_eq!(
+            s.pg()
+                .await
+                .query_one(&format!("SELECT count(*)::int8 FROM hs_owner_{t}"), &[])
+                .await
+                .unwrap()
+                .get::<_, i64>(0),
+            0
+        );
+    }
+
+    // Startup leaves missing indexes to the background builder, which adds them shortly.
     s.pg()
         .await
         .batch_execute("DROP INDEX hs_owner_notes")
         .await
         .unwrap();
     s.restart().await;
+    wait_for_index(&s, "notes").await;
     assert!(indexes(&s, "notes").await.contains(&owner_index("notes")));
+}
+
+/// Whether `hs_owner_<table>` exists and is valid (a build in progress is listed, invalid).
+async fn owner_index_valid(s: &Server, table: &str) -> bool {
+    s.pg()
+        .await
+        .query_one(
+            "SELECT EXISTS (SELECT 1 FROM pg_index i
+               WHERE i.indexrelid = to_regclass(format('public.%I', 'hs_owner_' || $1::text))
+                 AND i.indisvalid)",
+            &[&table],
+        )
+        .await
+        .unwrap()
+        .get(0)
+}
+
+/// Wait up to 30 s for `table` to have a valid `hs_owner_<table>`.
+async fn wait_for_index(s: &Server, table: &str) {
+    for _ in 0..300 {
+        if owner_index_valid(s, table).await {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    panic!(
+        "no valid index on owner after 30 s: {:?}",
+        indexes(s, table).await
+    );
+}
+
+/// H1 (§6), review Important 1: a missing index on `owner` never holds up startup. An old
+/// transaction idle in a snapshot (here REPEATABLE READ, holding a lock on another table) makes
+/// `CREATE INDEX CONCURRENTLY` wait for it; the server starts and serves at once anyway, and
+/// the index is built in the background once the transaction ends.
+#[tokio::test]
+async fn startup_never_waits_for_an_owner_index() {
+    let mut s = start().await;
+    s.notes().await;
+    s.pg()
+        .await
+        .batch_execute("DROP INDEX hs_owner_notes; CREATE TABLE public.scratch (n int)")
+        .await
+        .unwrap();
+    let cfg = s.stop().await;
+    let mut pg = s.pg().await;
+    let old = pg
+        .build_transaction()
+        .isolation_level(tokio_postgres::IsolationLevel::RepeatableRead)
+        .start()
+        .await
+        .unwrap();
+    old.batch_execute("SELECT count(*) FROM public.scratch")
+        .await
+        .unwrap();
+    let started = std::time::Instant::now();
+    tokio::time::timeout(std::time::Duration::from_secs(20), s.resume(cfg))
+        .await
+        .expect("the server starts while an old transaction is open");
+    let r = s.get("/v1/rows/notes", As::Service).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(10),
+        "start and first answer took {:?}",
+        started.elapsed()
+    );
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    assert!(
+        !owner_index_valid(&s, "notes").await,
+        "not built while the old transaction is open"
+    );
+    // Schema changes do not wait for the builder either.
+    let started = std::time::Instant::now();
+    create_table(s.st(), "other", Access::Owner, &[], false)
+        .await
+        .unwrap();
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    old.rollback().await.unwrap();
+    wait_for_index(&s, "notes").await;
 }
 
 /// Send `n` requests at once; return how many were rate limited.
@@ -2568,4 +2693,250 @@ async fn the_schema_lock_waits_at_most_5_s_and_has_locked_variants() {
     create_table(s.st(), "t2", Access::Owner, &[col("v", "text")], false)
         .await
         .unwrap();
+}
+
+/// H1 (§6), review Important 2: a request's place counts until its database work has ended.
+/// One address sends 8 requests that wait in Postgres (on a table another session holds),
+/// closes them, and sends 8 more, four times over: the server cancels each abandoned query and
+/// frees its place only once its connection is free, so at no time do more than 8 of that
+/// address's queries run, the abandoned ones end at once, and another address is served.
+#[tokio::test]
+async fn a_client_that_goes_away_keeps_its_places_until_postgres_is_done() {
+    use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+    use std::sync::Arc;
+    let s = start_configured(TestDb::create(), |c| c.trust_proxy = true).await;
+    for name in ["posts", "news"] {
+        create_table(
+            s.st(),
+            name,
+            Access::PublicRead,
+            &[col("title", "text")],
+            false,
+        )
+        .await
+        .unwrap();
+    }
+    let mut pg = s.pg().await;
+    let hold = pg.transaction().await.unwrap();
+    hold.batch_execute("LOCK TABLE posts IN ACCESS EXCLUSIVE MODE")
+        .await
+        .unwrap();
+    let probe = Arc::new(s.pg().await);
+    let waiting = {
+        let probe = probe.clone();
+        move || {
+            let probe = probe.clone();
+            async move {
+                probe
+                    .query_one(
+                        "SELECT count(*)::int8 FROM pg_stat_activity
+                         WHERE datname = current_database() AND wait_event_type = 'Lock'
+                           AND query LIKE 'LOCK TABLE public.%posts%'",
+                        &[],
+                    )
+                    .await
+                    .unwrap()
+                    .get::<_, i64>(0)
+            }
+        }
+    };
+    let (most, done) = (
+        Arc::new(AtomicI64::new(0)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let sampler = {
+        let (most, done, waiting) = (most.clone(), done.clone(), waiting.clone());
+        tokio::spawn(async move {
+            while !done.load(Ordering::SeqCst) {
+                most.fetch_max(waiting().await, Ordering::SeqCst);
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+    };
+    let from = |ip: &str, path: &str| {
+        s.req("GET", path, As::Anon)
+            .header("x-forwarded-for", ip.to_string())
+    };
+    for _ in 0..4 {
+        let sent: Vec<_> = (0..8)
+            .map(|_| tokio::spawn(send(from("203.0.113.1", "/v1/rows/posts"))))
+            .collect();
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        for t in sent {
+            t.abort();
+        }
+    }
+    let started = std::time::Instant::now();
+    let other = send(from("203.0.113.2", "/v1/rows/news")).await;
+    assert_eq!(other.status, 200, "{}", other.body);
+    assert!(started.elapsed() < std::time::Duration::from_secs(1));
+    // Well before the 5 s lock timeout: the abandoned queries were cancelled.
+    let mut left = waiting().await;
+    for _ in 0..40 {
+        if left == 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        left = waiting().await;
+    }
+    done.store(true, Ordering::SeqCst);
+    sampler.await.unwrap();
+    assert_eq!(left, 0, "abandoned queries still waiting in Postgres");
+    let most = most.load(Ordering::SeqCst);
+    assert!(
+        (1..=8).contains(&most),
+        "at most 8 of one address's queries at once, saw {most}"
+    );
+    hold.rollback().await.unwrap();
+}
+
+/// L2 (§4.1), review Important 3: stopping releases the server lock only after the work in
+/// flight has drained. While a request still runs on the first server, a second one is refused;
+/// once that request ends and the first has stopped, the second starts.
+#[tokio::test]
+async fn the_server_lock_is_released_only_after_draining() {
+    let mut s = start().await;
+    create_table(
+        s.st(),
+        "posts",
+        Access::PublicRead,
+        &[col("title", "text")],
+        false,
+    )
+    .await
+    .unwrap();
+    let mut pg = s.pg().await;
+    let hold = pg.transaction().await.unwrap();
+    hold.batch_execute("LOCK TABLE posts IN ACCESS EXCLUSIVE MODE")
+        .await
+        .unwrap();
+    let slow = tokio::spawn(send(s.req("GET", "/v1/rows/posts", As::Anon)));
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let run = s.run.take().unwrap();
+    let cfg = run.state.cfg.clone();
+    let stopping = tokio::spawn(run.stop());
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(
+        !stopping.is_finished(),
+        "the first server is still draining"
+    );
+    let err = haystash_db::start(cfg.clone())
+        .await
+        .err()
+        .expect("a second server is refused while the first drains");
+    assert!(
+        format!("{err:#}").contains("another haystash-db server"),
+        "{err:#}"
+    );
+    hold.rollback().await.unwrap();
+    let r = slow.await.unwrap();
+    assert_eq!(
+        r.status, 200,
+        "the request in flight is answered: {}",
+        r.body
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(10), stopping)
+        .await
+        .expect("the first server stops")
+        .unwrap();
+    s.resume(cfg).await;
+    assert_eq!(s.get("/health", As::Anon).await.status, 200);
+}
+
+/// M1 (§6), review Minor 2: a settle's unique violation is the generic `409 conflict` for a
+/// user, also when the constraint is checked at commit (deferred).
+#[tokio::test]
+async fn settle_conflicts_are_generic_for_users() {
+    let s = start().await;
+    s.letters_locking().await;
+    let (a, _) = s.sign_up("a@example.com").await;
+    let (b, _) = s.sign_up("b@example.com").await;
+    let pg = s.pg().await;
+    let insert = "INSERT INTO letters(owner, body) VALUES ($1, $2) RETURNING id::text";
+    let a_row: String = pg
+        .query_one(insert, &[&a.user_id, &waiting(&json!("wa")).unwrap()])
+        .await
+        .unwrap()
+        .get(0);
+    let b_row: String = pg
+        .query_one(insert, &[&b.user_id, &waiting(&json!("wb")).unwrap()])
+        .await
+        .unwrap()
+        .get(0);
+    pg.batch_execute(
+        "ALTER TABLE letters ADD CONSTRAINT letters_body_key UNIQUE (body) DEFERRABLE INITIALLY DEFERRED",
+    )
+    .await
+    .unwrap();
+    let cell = s.lock(&a, "letters", json!({ "body": "same" }))["body"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let settle = |who, pk: &str| {
+        s.write(
+            "POST",
+            "/v1/settle/letters",
+            As::User(who),
+            Some(json!([{ "pk": pk, "set": { "body": cell } }])),
+        )
+    };
+    let r = settle(&a, &a_row).await;
+    assert_eq!(r.body, json!({ "settled": 1 }));
+    let deferred = settle(&b, &b_row).await;
+    assert_eq!(
+        (deferred.status, deferred.code()),
+        (409, "conflict"),
+        "{}",
+        deferred.body
+    );
+    assert!(!deferred.body.to_string().contains("letters_body_key"));
+    pg.batch_execute(
+        "ALTER TABLE letters DROP CONSTRAINT letters_body_key;
+         CREATE UNIQUE INDEX letters_body_now ON letters (body)",
+    )
+    .await
+    .unwrap();
+    let at_once = settle(&b, &b_row).await;
+    assert_eq!(at_once.body, deferred.body, "the same answer either way");
+}
+
+/// §4.1, review Minor 3: an API role that can log in, is a superuser, bypasses row-level
+/// security or is a member of another role stops startup, named.
+#[tokio::test]
+async fn api_roles_with_more_than_they_need_stop_startup() {
+    let mut s = start().await;
+    let roles = s.st().roles.clone();
+    let cfg = s.stop().await;
+    let (user, anon) = (&roles.user, &roles.anon);
+    for (change, undo, said) in [
+        (
+            format!("ALTER ROLE {user} LOGIN"),
+            format!("ALTER ROLE {user} NOLOGIN"),
+            "can log in",
+        ),
+        (
+            format!("ALTER ROLE {anon} SUPERUSER"),
+            format!("ALTER ROLE {anon} NOSUPERUSER"),
+            "is a superuser",
+        ),
+        (
+            format!("ALTER ROLE {user} BYPASSRLS"),
+            format!("ALTER ROLE {user} NOBYPASSRLS"),
+            "bypasses row-level security",
+        ),
+        (
+            format!("GRANT pg_read_all_data TO {anon}"),
+            format!("REVOKE pg_read_all_data FROM {anon}"),
+            "is a member of role pg_read_all_data",
+        ),
+    ] {
+        psql(&change);
+        let err = haystash_db::start(cfg.clone()).await.err();
+        psql(&undo);
+        let err = format!("{:#}", err.expect(&change));
+        assert!(err.contains(said), "{change}: {err}");
+        assert!(err.contains(user) || err.contains(anon), "{err}");
+    }
+    s.resume(cfg).await;
+    assert_eq!(s.get("/health", As::Anon).await.status, 200);
 }

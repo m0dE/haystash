@@ -9,6 +9,7 @@ use crate::pg::{self, ApiRoles};
 use crate::AppState;
 use axum::http::StatusCode;
 use haystash_core::locked::{ManifestBody, ManifestColumn, CHECK_LOCKED, CHECK_LOCKING};
+use std::sync::Arc;
 use tokio_postgres::Transaction;
 
 /// One column of a new table (`POST /admin/tables`).
@@ -142,13 +143,26 @@ pub async fn create_table_locked(
     ))
     .await?;
     if access != Access::Private {
-        // The table is new and empty: built at once, inside its transaction.
-        tx.batch_execute(&format!(
-            "CREATE INDEX IF NOT EXISTS {} ON public.{} (\"owner\")",
-            quote_ident(&owner_index_name(name)),
-            quote_ident(name)
-        ))
-        .await?;
+        // The table is new and empty: built at once, inside its transaction, unless another
+        // relation already has the name (said in the log; the table then has no such index).
+        let index = owner_index_name(name);
+        let taken = tx
+            .query_one(
+                "SELECT to_regclass(format('public.%I', $1::text)) IS NOT NULL",
+                &[&index],
+            )
+            .await?
+            .get(0);
+        if taken {
+            name_taken(name, &index);
+        } else {
+            tx.batch_execute(&format!(
+                "CREATE INDEX {} ON public.{} (\"owner\")",
+                quote_ident(&index),
+                quote_ident(name)
+            ))
+            .await?;
+        }
     }
     for c in columns.iter().filter(|c| c.locked) {
         put_lock_constraint(&tx, name, &c.name, &c.ty, LockState::Locked).await?;
@@ -446,7 +460,26 @@ pub async fn set_access_locked(
     // The policies are the server's again: warn afresh if they are ever altered.
     st.policy_warned.lock().unwrap().remove(table);
     if access != Access::Private {
-        ensure_owner_index(&conn, table).await;
+        // Built now, as the admin asked; bounded, and left to the background builder if the
+        // table or an old transaction keeps it waiting (§6).
+        let built = async {
+            conn.batch_execute(SESSION_LOCK_TIMEOUT).await?;
+            let built = build_owner_index(&conn, table).await;
+            conn.batch_execute("RESET lock_timeout").await?;
+            built
+        };
+        match built.await {
+            Ok(OwnerIndex::NameTaken(index)) => name_taken(table, &index),
+            Ok(_) => {}
+            Err(e) => {
+                tracing::warn!(
+                    "table {table:?}: its index on owner was not built now ({}); it is retried \
+                     in the background",
+                    e.message
+                );
+                st.owner_index_wanted.notify_one();
+            }
+        }
     }
     Ok(())
 }
@@ -523,51 +556,191 @@ const OWNER_INDEXED_SQL: &str = "SELECT EXISTS (SELECT 1 FROM pg_index i
     WHERE i.indrelid = to_regclass($1) AND a.attname = 'owner' AND i.indisvalid
       AND i.indpred IS NULL)";
 
+/// For a session that builds owner indexes: every lock wait, including `CREATE INDEX
+/// CONCURRENTLY`'s waits for older transactions, gives up after 5 s.
+const SESSION_LOCK_TIMEOUT: &str = "SET lock_timeout = '5s'";
+/// How long the background builder waits before trying again an index that failed.
+const OWNER_INDEX_RETRY: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// What [`build_owner_index`] found or did.
+pub(crate) enum OwnerIndex {
+    /// An index already leads with `owner`.
+    Present,
+    Built,
+    /// Another relation already has the index's name (given): nothing was built.
+    NameTaken(String),
+}
+
+/// In the log: the table gets no index on `owner` from the server, because the name is taken.
+fn name_taken(table: &str, index: &str) {
+    tracing::warn!(
+        "table {table:?}: a relation named {index:?} that is not the server's index on owner \
+         already exists, so the server does not index owner on this table (§6). Rename that \
+         relation, or create an index whose first column is owner yourself"
+    );
+}
+
 /// Give an `owner` or `public_read` table its index on `owner` (§6), unless an index already
 /// leads with `owner`. Built `CONCURRENTLY`, so outside any transaction and without blocking the
 /// table's readers and writers; an invalid index left by an earlier failed build is dropped
-/// first. A failure is logged, not returned: the access change it follows is already committed,
-/// and the next start tries again.
-pub(crate) async fn ensure_owner_index(client: &tokio_postgres::Client, table: &str) {
-    if let Err(e) = try_owner_index(client, table).await {
-        tracing::warn!(
-            "table {table:?}: cannot create its index on owner yet: {}",
-            e.message
-        );
-    }
-}
-
-async fn try_owner_index(client: &tokio_postgres::Client, table: &str) -> Result<(), ApiError> {
+/// first. The caller bounds its waits with [`SESSION_LOCK_TIMEOUT`].
+pub(crate) async fn build_owner_index(
+    client: &tokio_postgres::Client,
+    table: &str,
+) -> Result<OwnerIndex, ApiError> {
     let sql_name = format!("public.{}", quote_ident(table));
     let indexed: bool = client
         .query_one(OWNER_INDEXED_SQL, &[&sql_name])
         .await?
         .get(0);
     if indexed {
-        return Ok(());
+        return Ok(OwnerIndex::Present);
     }
     let name = owner_index_name(table);
     let index = format!("public.{}", quote_ident(&name));
-    let invalid = client
+    // What already has the name: an invalid index of this table (an earlier failed build) is
+    // ours to replace; anything else is not ours.
+    let existing: Option<bool> = client
         .query_opt(
-            "SELECT 1 FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
-             WHERE i.indrelid = to_regclass($1) AND c.relname = $2 AND NOT i.indisvalid",
-            &[&sql_name, &name],
+            "SELECT coalesce(i.indrelid = to_regclass($1) AND NOT i.indisvalid, false)
+             FROM pg_class c LEFT JOIN pg_index i ON i.indexrelid = c.oid
+             WHERE c.oid = to_regclass($2)",
+            &[&sql_name, &index],
         )
         .await?
-        .is_some();
-    if invalid {
-        client
-            .batch_execute(&format!("DROP INDEX CONCURRENTLY IF EXISTS {index}"))
-            .await?;
+        .map(|r| r.get(0));
+    match existing {
+        None => {}
+        Some(true) => {
+            client
+                .batch_execute(&format!("DROP INDEX CONCURRENTLY IF EXISTS {index}"))
+                .await?
+        }
+        Some(false) => return Ok(OwnerIndex::NameTaken(name)),
     }
+    tracing::info!("table {table:?}: building its index on owner ({name})");
     client
         .batch_execute(&format!(
-            "CREATE INDEX CONCURRENTLY IF NOT EXISTS {} ON {sql_name} (\"owner\")",
+            "CREATE INDEX CONCURRENTLY {} ON {sql_name} (\"owner\")",
             quote_ident(&name)
         ))
         .await?;
-    Ok(())
+    tracing::info!("table {table:?}: index on owner built");
+    Ok(OwnerIndex::Built)
+}
+
+/// The `owner` and `public_read` tables (with an `owner` column) that no valid index leads with
+/// `owner` on.
+const OWNER_INDEX_MISSING: &str = "SELECT h.name FROM haystash.tables h
+    WHERE h.access <> 'private'
+      AND EXISTS (SELECT 1 FROM pg_attribute a
+                  WHERE a.attrelid = to_regclass(format('public.%I', h.name))
+                    AND a.attname = 'owner' AND NOT a.attisdropped)
+      AND NOT EXISTS (SELECT 1 FROM pg_index i
+                      JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = i.indkey[0]
+                      WHERE i.indrelid = to_regclass(format('public.%I', h.name))
+                        AND a.attname = 'owner' AND i.indisvalid AND i.indpred IS NULL)
+    ORDER BY h.name";
+
+/// The background builder of owner indexes (§6), started once the server listens: every
+/// `owner` or `public_read` table without one gets it, one table at a time, on a connection of
+/// its own (not one of the admin API's four). A build that waits more than 5 s for a lock or an
+/// old transaction gives up and is tried again 10 s later; startup and schema changes never
+/// wait for it. Woken by [`AppState::owner_index_wanted`]; on `stop`, a build in progress is
+/// cancelled (its invalid index is replaced next time).
+pub(crate) async fn owner_indexes(st: Arc<AppState>, mut stop: tokio::sync::watch::Receiver<bool>) {
+    let mut warned = std::collections::HashSet::new();
+    loop {
+        let retry = match owner_index_pass(&st, &mut stop, &mut warned).await {
+            Ok(Pass::Stopped) => return,
+            Ok(Pass::Done) => false,
+            Ok(Pass::Retry) => true,
+            Err(e) => {
+                tracing::warn!("cannot check the tables' indexes on owner: {e:#}");
+                true
+            }
+        };
+        let later = async {
+            if retry {
+                tokio::time::sleep(OWNER_INDEX_RETRY).await
+            } else {
+                std::future::pending().await
+            }
+        };
+        tokio::select! {
+            () = stopped(&mut stop) => return,
+            () = st.owner_index_wanted.notified() => {}
+            () = later => {}
+        }
+    }
+}
+
+/// Resolves once `stop` is true.
+async fn stopped(stop: &mut tokio::sync::watch::Receiver<bool>) {
+    let _ = stop.wait_for(|s| *s).await;
+}
+
+enum Pass {
+    Done,
+    Retry,
+    Stopped,
+}
+
+async fn owner_index_pass(
+    st: &AppState,
+    stop: &mut tokio::sync::watch::Receiver<bool>,
+    warned: &mut std::collections::HashSet<String>,
+) -> anyhow::Result<Pass> {
+    let (client, connection) = pg::connect_alone(&st.cfg.database_url, "haystash-db index").await?;
+    let missing: Vec<String> = client
+        .query(OWNER_INDEX_MISSING, &[])
+        .await?
+        .iter()
+        .map(|r| r.get(0))
+        .collect();
+    client.batch_execute(SESSION_LOCK_TIMEOUT).await?;
+    let mut pass = Pass::Done;
+    for table in missing {
+        if *stop.borrow() {
+            pass = Pass::Stopped;
+            break;
+        }
+        let token = client.cancel_token();
+        let build = build_owner_index(&client, &table);
+        tokio::pin!(build);
+        let built = tokio::select! {
+            built = &mut build => built,
+            () = stopped(stop) => {
+                // Not left running in Postgres after the server stops.
+                if let Err(e) = pg::cancel(&st.cfg.database_url, &token).await {
+                    tracing::warn!("cannot cancel the build of an index on owner: {e:#}");
+                }
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(10), build).await;
+                pass = Pass::Stopped;
+                break;
+            }
+        };
+        match built {
+            Ok(OwnerIndex::NameTaken(index)) => {
+                if warned.insert(table.clone()) {
+                    name_taken(&table, &index);
+                }
+            }
+            Ok(_) => {}
+            Err(e) => {
+                tracing::warn!(
+                    "table {table:?}: cannot build its index on owner yet ({}); trying again in \
+                     {} s",
+                    e.message,
+                    OWNER_INDEX_RETRY.as_secs()
+                );
+                pass = Pass::Retry;
+            }
+        }
+    }
+    drop(client);
+    let _ = connection.await;
+    Ok(pass)
 }
 
 /// Dollar-quoting tag for the server's own constants in SQL, so their meaning never depends
@@ -754,25 +927,20 @@ pub async fn put_lock_constraint(
 /// server's policies (§4.3). No other table is touched. A table locked by someone else for more
 /// than 5 s stops startup with its name rather than hanging.
 pub(crate) async fn rebuild_all(st: &AppState) -> anyhow::Result<()> {
-    let managed: Vec<(String, Access)> = catalog::tables_bounded(&st.admin_pool)
+    let managed: Vec<String> = catalog::tables_bounded(&st.admin_pool)
         .await
         .map_err(|e| anyhow::anyhow!("cannot read the tables of schema public: {}", e.message))?
         .into_iter()
         .filter(|t| t.managed())
-        .map(|t| (t.name, t.access))
+        .map(|t| t.name)
         .collect();
     let mut conn = st.admin_pool.get().await?;
-    for (name, access) in managed {
+    // Missing indexes on `owner` are built in the background once the server listens (§6).
+    for name in managed {
         let tx = conn.transaction().await?;
         tx.batch_execute(pg::LOCK_TIMEOUT).await?;
         match rebuild_policies(&tx, &st.roles, st.manifest_body().as_ref(), &name).await {
-            Ok(()) => {
-                tx.commit().await?;
-                // Tables made before the server indexed `owner` get their index now (§6).
-                if access != Access::Private {
-                    ensure_owner_index(&conn, &name).await;
-                }
-            }
+            Ok(()) => tx.commit().await?,
             Err(e) if e.code == "busy" => anyhow::bail!(
                 "table {name:?} stayed locked by another session for 5 s; the server could not \
                  check its row-level security policies. Retry when it is free"
