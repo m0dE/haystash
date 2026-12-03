@@ -271,13 +271,7 @@ export class Connection {
     } catch (e) {
       throw refreshFailed(e, q.isWrite && success);
     }
-    if (!success) {
-      throw new HaystashError({
-        code: typeof r.json?.error === 'string' ? r.json.error : `http_${r.status}`,
-        message: typeof r.json?.message === 'string' ? r.json.message : `the server answered ${r.status}`,
-        status: r.status,
-      });
-    }
+    if (!success) throw answerError(r);
     // From here on a write was stored: say so on any error, so the app does not write it twice.
     const rows = r.json?.rows;
     if (!Array.isArray(rows)) throw new HaystashError({ code: 'bad_response', message: 'the server sent no rows', stored: q.isWrite });
@@ -300,6 +294,15 @@ export class Connection {
     const rows = this.lockRows(table, many ? body : [body]);
     return many ? rows : rows[0];
   }
+}
+
+/** The coded error for an error answer `{ status, json }` from `Connection.send`. */
+function answerError(r) {
+  return new HaystashError({
+    code: typeof r.json?.error === 'string' ? r.json.error : `http_${r.status}`,
+    message: typeof r.json?.message === 'string' ? r.json.message : `the server answered ${r.status}`,
+    status: r.status,
+  });
 }
 
 /** A refused manifest stays what it is (the client has stopped); anything else is reported
@@ -357,5 +360,30 @@ export function normalizeUrl(url) {
  */
 export function createServiceClient(url, serviceKey, options = {}) {
   const conn = new ServiceConnection(normalizeUrl(url), serviceKey, timed(options.fetch ?? globalThis.fetch.bind(globalThis), options.timeoutMs));
-  return { from: table => new Query(conn, table) };
+  return { from: table => new Query(conn, table), auth: serviceAuth(conn) };
+}
+
+/** Sign-in by the app (SPEC §7 item 17): what the service key does for the app's own sign-in. */
+function serviceAuth(conn) {
+  return {
+    /**
+     * A one-time sign-in ticket for a user your backend has signed in itself: `{ data: { ticket,
+     * expiresIn }, error }`. `id` is your app's user id; `email` and `name` are optional, for
+     * display only. Hand the ticket to that user's browser: it works once, for `expiresIn`
+     * seconds. Never log it.
+     */
+    createTicket({ id, email, name } = {}) {
+      if (typeof id !== 'string' || id === '') throw new TypeError('id is required (your app\'s user id)');
+      return (async () => {
+        try {
+          const r = await conn.send('POST', `${conn.base}/v1/auth/ticket`, conn.headers(), { id, email: email ?? null, name: name ?? null });
+          if (r.status !== 201) throw answerError(r);
+          if (typeof r.json?.ticket !== 'string') throw new HaystashError({ code: 'bad_response', message: 'the server sent no ticket', status: r.status });
+          return ok({ ticket: r.json.ticket, expiresIn: r.json.expires_in });
+        } catch (e) {
+          return fail(e);
+        }
+      })();
+    },
+  };
 }

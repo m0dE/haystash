@@ -250,6 +250,7 @@ async fn start_locked(
         },
         GateOptions {
             signups_per_hour: cfg.signups_per_hour,
+            password_signin: cfg.password_signin,
         },
     )
     .with_context(|| format!("cannot open the Key Gate database {gate_db_name}"))?;
@@ -334,6 +335,7 @@ async fn start_locked(
 pub fn router(st: Arc<AppState>) -> Router {
     let gate = st.gate.clone();
     let v1 = data::router(st.clone())
+        .merge(auth::router(st.clone()))
         .layer(middleware::from_fn_with_state(
             st.clone(),
             seal_on_first_request,

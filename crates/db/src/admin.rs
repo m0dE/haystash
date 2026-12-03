@@ -1305,10 +1305,7 @@ async fn import_users(State(st): St, req: Request) -> Response {
     done(
         async {
             let Value::Array(items) = read_json(req.into_body()).await? else {
-                return Err(ApiError::bad(
-                    "invalid_body",
-                    "send an array of {id, email, name?, password_hash}",
-                ));
+                return Err(ApiError::bad("invalid_body", IMPORT_ROWS));
             };
             if items.len() > MAX_IMPORT_USERS {
                 return Err(ApiError::bad(
@@ -1316,42 +1313,106 @@ async fn import_users(State(st): St, req: Request) -> Response {
                     format!("send at most {MAX_IMPORT_USERS} users per request"),
                 ));
             }
-            let mut users = Vec::with_capacity(items.len());
-            for (i, v) in items.iter().enumerate() {
-                let s = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_string);
-                let name = match v.get("name") {
-                    None | Some(Value::Null) => None,
-                    Some(Value::String(n)) => Some(n.clone()),
-                    Some(_) => None,
-                };
-                match (s("id"), s("email"), s("password_hash")) {
-                    (Some(id), Some(email), Some(password_hash)) => users.push(ImportUser {
-                        id,
-                        email,
-                        name,
-                        password_hash,
-                    }),
-                    _ => {
-                        return Err(ApiError::bad(
-                            "invalid_body",
-                            format!("user {i} needs string fields id, email and password_hash"),
-                        ))
-                    }
-                }
-            }
+            let users = items
+                .iter()
+                .enumerate()
+                .map(|(i, v)| {
+                    import_row(v)
+                        .map_err(|why| ApiError::bad("invalid_body", format!("user {i} {why}")))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let shown: Vec<(String, String)> = users
+                .iter()
+                .map(|u| (shown_in_report(u), u.id.clone()))
+                .collect();
             let gate = st.gate.clone();
             let report = tokio::task::spawn_blocking(move || gate.import_users(users))
                 .await
                 .map_err(ApiError::internal)?;
+            let ids = skipped_ids(&shown, &report.skipped);
             let skipped: Vec<Value> = report
                 .skipped
                 .iter()
-                .map(|(email, reason)| json!({ "email": email, "reason": reason }))
+                .zip(ids)
+                .map(|((email, reason), id)| json!({ "id": id, "email": email, "reason": reason }))
                 .collect();
             Ok(Json(json!({ "imported": report.imported, "skipped": skipped })).into_response())
         }
         .await,
     )
+}
+
+/// What `POST /admin/import/users` takes (§7, §7 item 17).
+const IMPORT_ROWS: &str =
+    "send an array of {id, email, name?, password_hash} or {id, email?, name?, external: true}";
+
+/// One row of `POST /admin/import/users`: `{id, email, name?, password_hash}`, or `{id, email?,
+/// name?, "external": true}` for a user the app signs in itself (§7 item 17). Why not, if not.
+fn import_row(v: &Value) -> Result<ImportUser, &'static str> {
+    let text = |k: &str| match v.get(k) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.clone())),
+        Some(_) => Err(()),
+    };
+    let (Ok(Some(id)), Ok(email), Ok(password_hash)) =
+        (text("id"), text("email"), text("password_hash"))
+    else {
+        return Err("needs a string id; email and password_hash must be strings when given");
+    };
+    let external = match v.get("external") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err("has an external that is not true or false"),
+    };
+    match (external, &password_hash, &email) {
+        (true, Some(_), _) => {
+            return Err("has both a password_hash and external: true; send one or the other")
+        }
+        (false, None, _) => {
+            return Err(
+                "needs a password_hash, or \"external\": true for a user your app signs in itself",
+            )
+        }
+        (false, Some(_), None) => return Err("needs an email with its password_hash"),
+        _ => {}
+    }
+    Ok(ImportUser {
+        id,
+        email,
+        // A name that is not a string is left out, as before.
+        name: v.get("name").and_then(Value::as_str).map(str::to_string),
+        password_hash,
+        external,
+    })
+}
+
+/// How the Key Gate names a row in its report: the email as stored, or the id of a row without
+/// one.
+fn shown_in_report(u: &ImportUser) -> String {
+    match &u.email {
+        Some(e) => e.trim().to_lowercase(),
+        None => u.id.clone(),
+    }
+}
+
+/// The id of each skipped row. The Key Gate reports skips in row order, by [`shown_in_report`];
+/// each is matched to the next row after the last match that it names (any earlier unmatched
+/// one otherwise), so a repeated email still finds its own row.
+fn skipped_ids(rows: &[(String, String)], skipped: &[(String, String)]) -> Vec<Option<String>> {
+    let mut used = vec![false; rows.len()];
+    let mut next = 0;
+    skipped
+        .iter()
+        .map(|(shown, _)| {
+            let fits = |i: &usize| !used[*i] && rows[*i].0 == *shown;
+            let i = (next..rows.len())
+                .find(fits)
+                .or_else(|| (0..next).find(fits))?;
+            used[i] = true;
+            next = i + 1;
+            Some(rows[i].1.clone())
+        })
+        .collect()
 }
 
 async fn get_keys(State(st): St) -> Response {

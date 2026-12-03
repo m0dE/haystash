@@ -30,6 +30,9 @@ pub struct Config {
     /// Sign-ups one client address may start per hour at the Key Gate
     /// (`HAYSTASH_SIGNUPS_PER_HOUR`, 1 to 100000): 100.
     pub signups_per_hour: f64,
+    /// Sign-up and sign-in with a password at the Key Gate (`HAYSTASH_PASSWORD_SIGNIN`, `on` or
+    /// `off`): on. Off when the app has its own sign-in and uses tickets (§7 item 17).
+    pub password_signin: bool,
     /// How often the sealer runs while a column is `locking` (§5): 60 s. Tests shorten it.
     pub sealer_interval: std::time::Duration,
     /// How long startup waits for Postgres to accept connections (§1): 60 s.
@@ -56,6 +59,7 @@ impl std::fmt::Debug for Config {
             .field("trust_proxy", &self.trust_proxy)
             .field("rate_per_sec", &self.rate_per_sec)
             .field("signups_per_hour", &self.signups_per_hour)
+            .field("password_signin", &self.password_signin)
             .field("sealer_interval", &self.sealer_interval)
             .field("startup_wait", &self.startup_wait)
             .field("admin_count_budget", &self.admin_count_budget)
@@ -125,7 +129,7 @@ const RATE_PER_SEC: std::ops::RangeInclusive<f64> = 1.0..=10_000.0;
 const SIGNUPS_PER_HOUR: std::ops::RangeInclusive<f64> = 1.0..=100_000.0;
 
 /// Flags and environment variables, flag first: `--database-url`/`DATABASE_URL` and so on.
-const SETTINGS: [(&str, &str); 10] = [
+const SETTINGS: [(&str, &str); 11] = [
     ("--database-url", "DATABASE_URL"),
     ("--data-dir", "HAYSTASH_DATA_DIR"),
     ("--port", "PORT"),
@@ -136,6 +140,7 @@ const SETTINGS: [(&str, &str); 10] = [
     ("--trust-proxy", "HAYSTASH_TRUST_PROXY"),
     ("--rate-per-sec", "HAYSTASH_RATE_PER_SEC"),
     ("--signups-per-hour", "HAYSTASH_SIGNUPS_PER_HOUR"),
+    ("--password-signin", "HAYSTASH_PASSWORD_SIGNIN"),
 ];
 
 impl Config {
@@ -152,6 +157,7 @@ impl Config {
             trust_proxy: false,
             rate_per_sec: None,
             signups_per_hour: haystash_gate::SIGNUPS_PER_HOUR,
+            password_signin: true,
             sealer_interval: std::time::Duration::from_secs(60),
             startup_wait: std::time::Duration::from_secs(60),
             admin_count_budget: std::time::Duration::from_secs(10),
@@ -242,6 +248,16 @@ impl Config {
                      one client address may start per hour)"
                 )
             })?;
+        }
+        if let Some(p) = get("--password-signin", "HAYSTASH_PASSWORD_SIGNIN") {
+            cfg.password_signin = match p.to_ascii_lowercase().as_str() {
+                "on" => true,
+                "off" => false,
+                _ => bail!(
+                    "HAYSTASH_PASSWORD_SIGNIN {p:?} must be on or off (off when the app signs its \
+                     users in itself and uses tickets)"
+                ),
+            };
         }
         Ok(cfg)
     }
@@ -568,6 +584,35 @@ mod tests {
         for bad in ["0", "-1", "NaN", "inf", "many", "0.5", "100001", "1e9"] {
             let err = Config::from_args_and_env(args(&[]), e(bad)).unwrap_err();
             assert!(format!("{err}").contains("1 to 100000"), "{bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn password_signin_is_on_unless_set_to_off() {
+        let e = |v: &'static str| {
+            env(&[
+                ("DATABASE_URL", "postgres://x/y"),
+                ("HAYSTASH_PASSWORD_SIGNIN", v),
+            ])
+        };
+        let signin = |a: &[&str], v| {
+            Config::from_args_and_env(args(a), e(v))
+                .unwrap()
+                .password_signin
+        };
+        assert!(Config::new("x").password_signin);
+        assert!(signin(&[], ""));
+        assert!(signin(&[], "on"));
+        assert!(!signin(&[], "off"));
+        assert!(!signin(&[], "OFF"));
+        assert!(!signin(&["--password-signin", "off"], "on"));
+        assert!(signin(&["--password-signin=on"], "off"));
+        for bad in ["1", "0", "true", "no", "of", "maybe"] {
+            let err = Config::from_args_and_env(args(&[]), e(bad)).unwrap_err();
+            assert!(
+                format!("{err}").contains("must be on or off"),
+                "{bad}: {err}"
+            );
         }
     }
 }
