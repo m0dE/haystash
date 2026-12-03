@@ -776,7 +776,10 @@ Rules the importer follows:
   match.
 - **`--skip-unknown-owners`** (row imports with an owner mapping): rows whose owner is not a
   user or an imported user in the Key Gate are left out and counted in the summary. Without
-  it they are imported, and the lock dry run later reports them as `rows_without_owner`.
+  it the server refuses the batch (§6.3) and the tool stops and says how many rows, with up to
+  five example owners, and the ways forward: import the users first, pass this flag, or pass
+  `--allow-unknown-owners` to import them anyway (the lock dry run later reports those rows as
+  `rows_without_owner`).
   This is how an app moves only the rows of users who can hold keys, and keeps serving the
   others from its old database.
 - **`import users` skips, and says why:** a row with an empty hash (an account that signs in
@@ -786,6 +789,9 @@ Rules the importer follows:
 - **`import users --where <sql>`** (Postgres source) **or `--filter <json>`** (MongoDB source)
   limits which accounts are read, for example to leave out erased accounts or accounts that
   use a second factor the Key Gate cannot check at claim time.
+- A source database URL may also come from `HAYSTASH_SOURCE_URL` or `--source-url-file`, so a
+  password need not appear in the process list; `--where` runs as a single statement; the tool
+  never follows a redirect; names from a source are printed with control characters escaped.
 - The summary printed at the end names every table or collection with rows read, written and
   skipped, and never prints a password hash.
 
