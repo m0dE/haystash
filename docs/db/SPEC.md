@@ -159,6 +159,8 @@ in Postgres, and is the only thing that signs one. A new version is made by `adv
 - every column of the previous version is still present;
 - a column's state only moves forward: new → `locking` or `locked`; `locking` → `locked` or
   `dropped`; `locked` → `dropped`; `dropped` never changes.
+- `advance` refuses an empty change list and a change that leaves a state as it is, so callers
+  skip no-ops themselves.
 
 So a column, once listed, is listed forever. Dropping a locked column or its table leaves a
 `dropped` entry, and that table and column name can never be used again. Nothing in Postgres
@@ -255,8 +257,13 @@ A user MUST NOT be able to read or change another user's rows through the API or
 
 A locked column has SQL type `text`, is always nullable, and has a constraint named
 `hs_lock_<column>`: `CHECK (<column> IS NULL OR <column> ~ CHECK_LOCKED)`, or `CHECK_LOCKING`
-while `locking`. The original type is kept in the manifest as `type` (the `format_type` text,
-e.g. `integer`, `jsonb`).
+while `locking`. The original type is kept in the manifest as `type`, always one of the ten
+names in §6.3 (`text integer bigint numeric boolean timestamptz date jsonb uuid double
+precision`). The server maps Postgres's own spellings to them: `character varying`,
+`character` and `citext` → `text`; `smallint` → `integer`; `real` → `double precision`;
+`numeric(p,s)` → `numeric`; `json` → `jsonb`; `timestamp with time zone` → `timestamptz`. A
+column of any other type cannot be locked (a §5 blocker: "convert it to a supported type
+first").
 
 The constraint is the last line of defence, not the first: the server checks every value bound
 for a locked column itself and refuses a bad one before any SQL runs, for every caller, so that
@@ -291,7 +298,7 @@ nothing:
 Blockers: no single-column primary key; no `owner` column; access mode is `public_read`; rows
 whose `owner` is null or matches no user or imported user; the column is the primary key, the
 `owner` column, or already locked; the column has an index, default, foreign key or generated
-expression (drop it first).
+expression (drop it first); the column's type has no logical type (§4.4).
 
 Without `dry_run`, and only when there are no blockers:
 
