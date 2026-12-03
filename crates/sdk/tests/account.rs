@@ -352,3 +352,45 @@ async fn session_sign_in_points_imported_users_to_account() {
         other => panic!("expected a protocol error, got {other}"),
     }
 }
+
+/// An admin call to the gate, as the console would make it.
+async fn admin(t: &TestGate, path: &str) {
+    let r = reqwest::Client::new()
+        .post(format!("{}/gate/v1{path}", t.p.base))
+        .header("x-admin-token", "admin")
+        .send()
+        .await
+        .unwrap();
+    assert!(r.status().is_success(), "{path}: {}", r.status());
+}
+
+#[tokio::test]
+async fn resume_unlocks_without_a_password() {
+    let t = start().await;
+    let (a, _) = Account::sign_up(&t.p, "alice@x.com", "Alice", PW, "laptop")
+        .await
+        .unwrap();
+    // A reload: only the session and the device's own factors were kept.
+    let resumed = Account::resume(&t.p, " Alice@X.com", &a.session, a.creds.clone())
+        .await
+        .unwrap();
+    assert_eq!(resumed.user_id, a.user_id);
+    assert_eq!(resumed.email, "alice@x.com");
+    assert!(same_keys(&a, &resumed));
+
+    // Signed out on the server: the stored session no longer unlocks.
+    admin(&t, &format!("/admin/users/{}/signout", a.user_id)).await;
+    let refused = Account::resume(&t.p, "alice@x.com", &a.session, a.creds.clone()).await;
+    assert_eq!(refused.err().and_then(|e| e.status()), Some(401));
+
+    // Suspended: refused too, even with a session made just before.
+    let (b, _) = signed_in(
+        Account::sign_in(&t.p, "alice@x.com", PW, Some(a.creds.clone()), "laptop")
+            .await
+            .unwrap(),
+    );
+    admin(&t, &format!("/admin/users/{}/suspend", a.user_id)).await;
+    let refused = Account::resume(&t.p, "alice@x.com", &b.session, b.creds.clone()).await;
+    let status = refused.err().and_then(|e| e.status());
+    assert!(matches!(status, Some(401 | 403)), "refused, got {status:?}");
+}

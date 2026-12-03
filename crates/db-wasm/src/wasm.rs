@@ -133,13 +133,20 @@ impl DbClient {
         } else {
             serde_json::from_str(state).map_err(|_| {
                 err(DbError {
-                    code: "invalid_state",
+                    code: "storage_unreadable",
                     message: "the stored manifest state is unreadable".into(),
                     status: 0,
                 })
             })?
         };
-        let pins: Vec<String> = serde_json::from_str(pins).map_err(|_| bad_input("pinned"))?;
+        let pins: Vec<String> = serde_json::from_str(pins).map_err(|_| {
+            err(DbError {
+                code: "bad_pin",
+                message: "pinned must be a list of \"table.column\"".into(),
+                status: 0,
+            })
+        })?;
+        crate::check_pins(&pins).map_err(err)?;
         let http: haystash_sdk::Http = Rc::new(JsTransport { fetch, sleep });
         Ok(DbClient {
             c: Client::new(
@@ -242,6 +249,20 @@ impl DbClient {
                 }
                 SignInOutcome::NewDevice(user) => json!({ "status": "new_device", "user": user }),
             }
+        })
+    }
+
+    /// Stay signed in: `creds` are this device's stored factors (JSON).
+    pub fn resume(&self, email: String, session: String, creds: String) -> Promise {
+        promise!(self, |c| {
+            let creds: DeviceCreds = serde_json::from_str(&creds).map_err(|_| {
+                err(DbError {
+                    code: "session_refused",
+                    message: "the stored device factors are unreadable".into(),
+                    status: 0,
+                })
+            })?;
+            enrolled(c.resume(&email, &session, creds).await.map_err(err)?)
         })
     }
 

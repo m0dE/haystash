@@ -118,6 +118,20 @@ pub struct Options {
     pub device_name: String,
 }
 
+/// The app's `pinned` option: each entry `"table.column"`.
+pub fn check_pins(pins: &[String]) -> Result<(), DbError> {
+    match pins.iter().find(|p| {
+        !p.split_once('.')
+            .is_some_and(|(t, c)| !t.is_empty() && !c.is_empty() && !c.contains('.'))
+    }) {
+        Some(p) => Err(local(
+            "bad_pin",
+            format!("pinned: {p:?} is not \"table.column\""),
+        )),
+        None => Ok(()),
+    }
+}
+
 /// `GET /v1/manifest` (§6.2).
 #[derive(Deserialize)]
 struct ManifestResponse {
@@ -189,6 +203,13 @@ impl Inner {
             .columns
             .iter()
             .filter(move |c| c.table == table)
+    }
+
+    /// A manifest column of `table` whose name differs from `name` only in letter case.
+    fn case_twin<'a>(&'a self, table: &'a str, name: &str) -> Option<&'a locked::ManifestColumn> {
+        let lower = name.to_lowercase();
+        self.columns(table)
+            .find(|c| c.column != name && c.column.to_lowercase() == lower)
     }
 
     /// The keys, if any row touches a manifest column of `table` with a value.
@@ -296,23 +317,35 @@ impl Client {
             .is_ok_and(|v| v > self.inner.borrow().manifest.version)
     }
 
-    /// Refuse a filter or ordering on a locked column before any request is made.
+    /// Refuse a filter or ordering on a locked column before any request is made. A name that
+    /// differs from a manifest column only in letter case is refused too, rather than sent.
     pub fn check_columns(&self, table: &str, columns: &[String]) -> Result<(), DbError> {
         let i = self.inner.borrow();
         i.check()?;
-        let hit = i.columns(table).find(|c| {
-            matches!(c.state.as_str(), "locking" | "locked") && columns.contains(&c.column)
-        });
-        match hit {
-            Some(c) => Err(local(
-                "locked_column",
-                format!(
-                    "{table}.{} is locked: the server cannot filter or order on it",
-                    c.column
-                ),
-            )),
-            None => Ok(()),
+        for col in columns {
+            if let Some(c) = i
+                .columns(table)
+                .find(|c| c.column == *col && matches!(c.state.as_str(), "locking" | "locked"))
+            {
+                return Err(local(
+                    "locked_column",
+                    format!(
+                        "{table}.{} is locked: the server cannot filter or order on it",
+                        c.column
+                    ),
+                ));
+            }
+            if let Some(c) = i.case_twin(table, col) {
+                return Err(local(
+                    "locked_column",
+                    format!(
+                        "{col} differs from the locked column {table}.{} only in letter case",
+                        c.column
+                    ),
+                ));
+            }
         }
+        Ok(())
     }
 
     /// Replace every locked value in `rows` (a JSON array of objects) with a Device cell (§3.2).
@@ -321,6 +354,17 @@ impl Client {
         let i = self.inner.borrow();
         i.check()?;
         let mut rows = rows_of(rows)?;
+        for key in rows.iter().flat_map(|r| r.keys()) {
+            if let Some(c) = i.case_twin(table, key) {
+                return Err(local(
+                    "invalid_rows",
+                    format!(
+                        "{key} differs from the locked column {table}.{} only in letter case",
+                        c.column
+                    ),
+                ));
+            }
+        }
         let Some(account) = i.keys_for(table, &rows, "write")? else {
             return Ok(Value::Array(rows.into_iter().map(Value::Object).collect()));
         };
@@ -428,6 +472,29 @@ impl Client {
             .await
             .map_err(|e| gate_error(e, "sign_up_failed"))?;
         Ok(self.enrolled(account, Some(code.display())))
+    }
+
+    /// Stay signed in: unlock with a stored session and this device's factors (SPEC §8,
+    /// `persistSession`). `session_refused` means the stored session is no good any more;
+    /// `network` means try again later.
+    pub async fn resume(
+        &self,
+        email: &str,
+        session: &str,
+        creds: DeviceCreds,
+    ) -> Result<Enrolled, DbError> {
+        let (p, _) = self.platform()?;
+        let account = Account::resume(&p, email, session, creds)
+            .await
+            .map_err(|e| match e {
+                Error::Api(status @ (401 | 403 | 404), message) => DbError {
+                    code: "session_refused",
+                    message,
+                    status,
+                },
+                e => gate_error(e, "session_refused"),
+            })?;
+        Ok(self.enrolled(account, None))
     }
 
     /// `creds`: this device's stored factors for this email, if any.

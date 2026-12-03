@@ -126,6 +126,25 @@ impl Account {
         }
     }
 
+    /// Stay signed in across a reload: unlock with a stored session and this device's stored
+    /// factors, without the password. The Key Gate still has to agree, so a session that was
+    /// signed out, a suspended or deleted account, or a revoked device is refused.
+    pub async fn resume(
+        p: &Platform,
+        email: &str,
+        session: &str,
+        creds: DeviceCreds,
+    ) -> Result<Account, Error> {
+        let keys = gate_unlock(p, session, &creds, p.now()).await?;
+        Ok(Self::from_parts(
+            p,
+            email.trim().to_lowercase(),
+            session.into(),
+            keys,
+            creds,
+        ))
+    }
+
     /// New device: open the keys with the recovery code and enroll this device.
     pub async fn recover(
         p: &Platform,

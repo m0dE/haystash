@@ -18,20 +18,31 @@ const db = await createClient('https://db.example.com', {
 })
 
 // New user: the keys are made on this device. Show the recovery code once.
-const { user, recoveryCode } = await db.auth.signUp({ email, password, name })
+const { data: { user, recoveryCode } } = await db.auth.signUp({ email, password, name })
 
 // Or a returning user.
-const r = await db.auth.signIn({ email, password })
-if (r.status === 'new_device') { /* see "A new device" below */ }
+const { data, error } = await db.auth.signIn({ email, password })
+if (data?.status === 'new_device') { /* see "A new device" below */ }
 
-const { error } = await db.from('notes').insert({ title: 'Monday', body: 'only I can read this' })
-const { data } = await db.from('notes').select('*').order('created_at', { ascending: false }).limit(20)
-// data[0].body === 'only I can read this'
+await db.from('notes').insert({ title: 'Monday', body: 'only I can read this' })
+const { data: notes } = await db.from('notes').select('*').order('created_at', { ascending: false }).limit(20)
+// notes[0].body === 'only I can read this'
 ```
 
-Every query resolves to `{ data, error }` and never throws. `error` is
-`{ code, message, status }`. The builder has `select insert update delete eq neq gt gte lt lte
-like ilike in is order limit range single maybeSingle`. `update` and `delete` need a filter.
+Every query and every `db.auth` call resolves to `{ data, error }` and never throws for an
+error from the server; only a missing argument throws. `error` is `{ code, message, status }`.
+The builder has `select insert update delete eq neq gt gte lt lte like ilike in is not order
+limit range single maybeSingle`. `is(column, null)` and `not(column, 'is', null)` test for
+null. `update` and `delete` need a filter.
+
+`createClient` itself rejects (with a `HaystashError`) when it cannot start safely: the list of
+locked columns breaks a rule (below), or this device's stored state is there but unreadable
+(`storage_unreadable`). For the second, the app's way out is to clear the site's data for this
+server (the user then signs in again, as on a new device). Pin your locked columns so a device
+that starts over still refuses a server that claims they are not locked.
+
+If a write was stored but the newer list of locked columns could not be fetched afterwards,
+the error is `manifest_refresh_failed` with `error.stored === true`: do not write it again.
 
 ## What "locked" means
 
@@ -60,24 +71,34 @@ either:
 
 ```js
 // With the recovery code the user saved at sign-up:
-await r.recover(recoveryCode)
+await data.recover(recoveryCode)
 
 // Or approved from a device that is already signed in:
-const { code, done } = await r.requestApproval()
+const { data: { code, done } } = await data.requestApproval()
 showToUser(code)        // the user types this code on the other device
-await done              // resolves to the user once approved
+await done              // { data: { user } } once approved
 
 // ...and on the signed-in device:
-const [pending] = await db.auth.pendingDevices()
+const { data: [pending] } = await db.auth.pendingDevices()
 await db.auth.approveDevice(pending.id, typedCode)
 ```
 
 `db.auth.newRecoveryCode(password)` replaces a lost or exposed recovery code.
 
-In a browser, this device's own credentials are stored encrypted in IndexedDB, under a key
-the page can use but not read out. Sign in again after a reload; the device stays enrolled.
+## Staying signed in
+
+In a browser the device's own credentials, and the session, are stored encrypted in
+IndexedDB under a key the page can use but not read out. `createClient` resumes the session
+after a reload with no password (`persistSession`, on by default in browsers, off elsewhere).
+The user's keys are never stored: resuming asks the server again, so signing the user out,
+suspending them or revoking the device from the server ends it, and the stored session is
+deleted. If the server could not be reached while resuming, `db.auth.user` is `null` and the
+session is kept; call `db.auth.resume()` to try again (`onChange` fires when it works).
+`signOut()` deletes the stored session; the device stays enrolled.
+
 Outside a browser nothing is kept unless you pass `storage` (`{ get, set, delete }`, async,
-string values). That storage receives the device's credentials as they are, so protect it.
+string values; `get` returns null only for a key never set). That storage receives the
+device's credentials (and with `persistSession`, the session) as they are, so protect it.
 
 ## Backends
 

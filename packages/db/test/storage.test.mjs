@@ -13,6 +13,11 @@ function mapBackend() {
     async get(k) { return m.get(k); },
     async set(k, v) { m.set(k, v); },
     async delete(k) { m.delete(k); },
+    async putIfAbsent(k, v) {
+      await null; // as IndexedDB: the check and the write happen together, after a turn
+      if (!m.has(k)) m.set(k, v);
+      return m.get(k);
+    },
   };
 }
 
@@ -46,13 +51,24 @@ test('encrypted storage round-trips and stores only ciphertext', async () => {
   const again = encryptedStorage(backend);
   assert.equal(await again.get('device/ada'), secret);
 
-  // A box moved to another name, or modified, reads as absent.
+  // A box moved to another name, or modified, is there but unreadable: never "absent".
   backend.m.set('value:device/eve', backend.m.get('value:device/ada'));
-  assert.equal(await again.get('device/eve'), null);
+  await assert.rejects(again.get('device/eve'), e => e.code === 'storage_unreadable');
   const box = backend.m.get('value:manifest');
   box.ct[0] ^= 1;
-  assert.equal(await again.get('manifest'), null);
+  await assert.rejects(again.get('manifest'), e => e.code === 'storage_unreadable' && e.name === 'HaystashError');
+  assert.equal(await again.get('never-set'), null);
 
   await s.delete('device/ada');
   assert.equal(await again.get('device/ada'), null);
+});
+
+test('two tabs on a first run end up with one wrapping key', async () => {
+  const backend = mapBackend();
+  const tabA = encryptedStorage(backend);
+  const tabB = encryptedStorage(backend);
+  await Promise.all([tabA.set('a', 'from A'), tabB.set('b', 'from B')]);
+  assert.equal(await tabB.get('a'), 'from A');
+  assert.equal(await tabA.get('b'), 'from B');
+  assert.equal(await encryptedStorage(backend).get('a'), 'from A');
 });

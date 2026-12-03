@@ -20,7 +20,8 @@ function headersOf(h = {}) {
 /**
  * A `fetch` that records every request as `{ method, url, path, search, headers, body }` and
  * answers with `handler(request)` → `{ status?, body?, headers? }`. With `gateUrl`, requests
- * to the Key Gate and `/v1/manifest` go to the real test gate instead.
+ * to the Key Gate and `/v1/manifest` go to the real test gate instead; set `f.down` to a
+ * predicate on the request to make such a request fail as if the network were down.
  */
 export function cannedFetch(handler, gateUrl) {
   const calls = [];
@@ -36,6 +37,7 @@ export function cannedFetch(handler, gateUrl) {
     };
     calls.push(req);
     if (gateUrl && url.startsWith(gateUrl) && (u.pathname.startsWith('/gate/') || u.pathname === '/v1/manifest')) {
+      if (f.down?.(req)) throw new TypeError('fetch failed');
       return fetch(url, init);
     }
     const r = (await handler(req)) ?? {};
@@ -112,6 +114,11 @@ export async function startGate() {
     })).version,
     /** What `/v1/manifest` answers: 'good' or a deliberately bad manifest. */
     serve: mode => control('/test/serve', { mode }),
+    /** The Key Gate's admin API, as the console would call it. */
+    admin: async path => {
+      const r = await fetch(`${url}/gate/v1${path}`, { method: 'POST', headers: { 'x-admin-token': 'test-admin-token' } });
+      if (!r.ok) throw new Error(`${path}: ${r.status}`);
+    },
     /** An imported user whose password is "an imported password". */
     importUser: (id, email) => control('/test/import', { id, email }),
     stop: () => new Promise(resolve => {
@@ -119,5 +126,16 @@ export async function startGate() {
       child.once('exit', resolve);
       child.kill('SIGTERM');
     }),
+  };
+}
+
+/** A storage that records every key it is asked about, around `inner`. */
+export function spyStorage(inner) {
+  const keys = new Set();
+  return {
+    keys,
+    get: k => (keys.add(k), inner.get(k)),
+    set: (k, v) => (keys.add(k), inner.set(k, v)),
+    delete: k => (keys.add(k), inner.delete(k)),
   };
 }

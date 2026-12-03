@@ -1,10 +1,16 @@
-// Where a device keeps its own factors and the manifest state (SPEC §3.1, §8).
+// Where a device keeps its own factors, its session (with persistSession) and the manifest
+// state (SPEC §3.1, §8).
 //
-// A storage is `{ get(key) -> string | null, set(key, value), delete(key) }`, all async.
+// A storage is `{ get(key) -> string | null, set(key, value), delete(key) }`, all async. `get`
+// returns null only for a key that was never set (or was deleted); a value that is there but
+// cannot be read throws an error with code `storage_unreadable`.
+//
 // In a browser the default is `browserStorage()`: values are encrypted with AES-GCM under a
 // non-extractable WebCrypto key kept in IndexedDB, so page scripts can use the key but never
 // read it out. This at-rest wrapping is the only cryptography in JavaScript; everything else
 // happens in the WebAssembly client.
+
+import { HaystashError } from './server.js';
 
 const te = new TextEncoder();
 const td = new TextDecoder();
@@ -23,29 +29,32 @@ export function memoryStorage() {
 
 /**
  * Encrypts every value under a non-extractable AES-GCM key. `backend` holds structured-clone
- * values (the CryptoKey itself and `{ iv, ct }` boxes): IndexedDB in a browser.
- * A value is bound to its key name, so boxes cannot be swapped between names. A box that does
- * not decrypt reads as absent.
+ * values (the CryptoKey itself and `{ iv, ct }` boxes) and offers
+ * `get(key)`, `set(key, value)`, `delete(key)` and `putIfAbsent(key, value)`, which stores the
+ * value only if the key is free and resolves to whichever value is stored (IndexedDB does this
+ * in one transaction, so two tabs on a first run end up with the same wrapping key).
+ * A value is bound to its key name, so boxes cannot be swapped between names.
  */
 export function encryptedStorage(backend) {
-  let wrapKey;
-  const key = () => (wrapKey ??= (async () => {
-    let k = await backend.get(WRAP_KEY);
-    if (!k) {
-      k = await crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
-      await backend.set(WRAP_KEY, k);
-    }
-    return k;
-  })());
+  let wrapKey = null;
+  const key = () => {
+    wrapKey ??= (async () => {
+      const k = await backend.get(WRAP_KEY);
+      if (k) return k;
+      const fresh = await crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+      return backend.putIfAbsent(WRAP_KEY, fresh);
+    })().catch(e => { wrapKey = null; throw e; });
+    return wrapKey;
+  };
   return {
     async get(name) {
       const box = await backend.get(VALUE + name);
-      if (!box) return null;
+      if (box === undefined || box === null) return null;
       try {
         const pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: box.iv, additionalData: te.encode(name) }, await key(), box.ct);
         return td.decode(pt);
       } catch {
-        return null;
+        throw new HaystashError({ code: 'storage_unreadable', message: 'a value this device stored can no longer be read' });
       }
     },
     async set(name, value) {
@@ -59,26 +68,39 @@ export function encryptedStorage(backend) {
 
 /** An IndexedDB object store as a backend for `encryptedStorage`. */
 export function indexedDbBackend(dbName = 'haystash-db') {
-  let db;
-  const open = () => (db ??= new Promise((resolve, reject) => {
-    const q = indexedDB.open(dbName, 1);
-    q.onupgradeneeded = () => q.result.createObjectStore('kv');
-    q.onsuccess = () => resolve(q.result);
-    q.onerror = () => reject(q.error);
-  }));
+  let db = null;
+  const open = () => {
+    db ??= new Promise((resolve, reject) => {
+      const q = indexedDB.open(dbName, 1);
+      q.onupgradeneeded = () => q.result.createObjectStore('kv');
+      q.onsuccess = () => resolve(q.result);
+      q.onerror = () => reject(q.error);
+      q.onblocked = () => reject(new Error('IndexedDB is blocked by another tab'));
+    }).catch(e => { db = null; throw e; });
+    return db;
+  };
+  /** Runs `fn(store, done)` in one transaction; resolves to what `done` was given. */
   const run = async (mode, fn) => {
     const d = await open();
     return new Promise((resolve, reject) => {
       const t = d.transaction('kv', mode);
-      const q = fn(t.objectStore('kv'));
-      t.oncomplete = () => resolve(q.result);
+      let out;
+      fn(t.objectStore('kv'), v => { out = v; });
+      t.oncomplete = () => resolve(out);
       t.onerror = () => reject(t.error);
+      t.onabort = () => reject(t.error ?? new Error('IndexedDB transaction aborted'));
     });
   };
   return {
-    get: key => run('readonly', s => s.get(key)),
-    set: (key, value) => run('readwrite', s => s.put(value, key)).then(() => {}),
-    delete: key => run('readwrite', s => s.delete(key)).then(() => {}),
+    get: key => run('readonly', (s, done) => { s.get(key).onsuccess = e => done(e.target.result); }),
+    set: (key, value) => run('readwrite', s => { s.put(value, key); }),
+    delete: key => run('readwrite', s => { s.delete(key); }),
+    putIfAbsent: (key, value) => run('readwrite', (s, done) => {
+      s.get(key).onsuccess = e => {
+        const existing = e.target.result;
+        if (existing === undefined) { s.put(value, key); done(value); } else done(existing);
+      };
+    }),
   };
 }
 

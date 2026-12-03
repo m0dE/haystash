@@ -4,19 +4,27 @@
 
 /** An error with a stable `code`. `status` is the HTTP status, or 0 if found on this device. */
 export class HaystashError extends Error {
-  constructor({ code, message, status = 0 }) {
+  constructor({ code, message, status = 0, stored }) {
     super(message);
     this.name = 'HaystashError';
     this.code = code;
     this.status = status;
+    if (stored) this.stored = true;
   }
 }
 
-/** `{ code, message, status }` from anything thrown by this package or the WebAssembly client. */
+/** `{ code, message, status }` (and `stored: true` when it applies) from anything thrown here. */
 export function errorOf(e) {
-  if (e && typeof e.code === 'string') return { code: e.code, message: String(e.message), status: e.status | 0 };
-  return { code: 'unexpected', message: 'something went wrong on this device', status: 0 };
+  if (e && typeof e.code === 'string') {
+    const out = { code: e.code, message: String(e.message), status: e.status | 0 };
+    if (e.stored) out.stored = true;
+    return out;
+  }
+  return { code: 'unexpected', message: `something went wrong on this device (${e?.name ?? 'error'})`, status: 0 };
 }
+
+export const ok = data => ({ data, error: null });
+export const fail = e => ({ data: null, error: errorOf(e) });
 
 const CELL = /^hs1\.[ks]\.[0-9]{1,10}\.[A-Za-z0-9_-]+$|^hs0\./;
 
@@ -28,6 +36,9 @@ export function isLocked(value) {
 const enc = s => encodeURIComponent(s).replace(/%2C/gi, ',');
 const text = v => (v instanceof Date ? v.toISOString() : String(v));
 const local = (code, message) => ({ code, message, status: 0 });
+const count = n => Number.isSafeInteger(n) && n >= 0;
+// eslint-disable-next-line no-control-regex
+const BAD_TABLE = /[/?#\u0000-\u001f\u007f]/;
 
 /**
  * A query on one table. Chain the builder methods, then `await` it for `{ data, error }`.
@@ -46,6 +57,14 @@ export class Query {
     this.skip = undefined;
     this.one = null;     // null | 'single' | 'maybe'
     this.problem = null; // a builder misuse, reported when awaited
+    if (typeof table !== 'string' || table === '' || table === '.' || table === '..' || BAD_TABLE.test(table)) {
+      this.problem = local('bad_table', 'not a table name');
+    }
+  }
+
+  misuse(code, message) {
+    this.problem ??= local(code, message);
+    return this;
   }
 
   select(columns = '*') {
@@ -56,7 +75,7 @@ export class Query {
   update(values) { return this.write('PATCH', values); }
   delete() { return this.write('DELETE', undefined); }
   write(method, body) {
-    if (this.method !== 'GET') this.problem ??= local('bad_query', 'a query can do one of insert, update or delete');
+    if (this.method !== 'GET') this.misuse('bad_query', 'a query can do one of insert, update or delete');
     this.method = method;
     this.body = body;
     return this;
@@ -74,28 +93,43 @@ export class Query {
     this.filters.push([column, `${op}.${text(value)}`]);
     return this;
   }
+  /** Values may not contain `,` `(` `)` or `"`. */
   in(column, values) {
     const items = [...values].map(text);
-    if (items.some(v => /[,()]/.test(v))) {
-      this.problem ??= local('bad_filter', `in(${column}): values cannot contain commas or parentheses`);
+    if (items.some(v => /[,()"]/.test(v))) {
+      return this.misuse('bad_filter', `in(${column}): values cannot contain , ( ) or "`);
     }
     this.filters.push([column, `in.(${items.join(',')})`]);
     return this;
   }
-  /** `is(column, null)` or `is(column, 'not null')`. */
+  /** `is(column, null)`. */
   is(column, value) {
-    if (value === null) this.filters.push([column, 'is.null']);
-    else if (value === 'not null') this.filters.push([column, 'not.is.null']);
-    else this.problem ??= local('bad_filter', `is(${column}): use null or 'not null'`);
+    if (value !== null) return this.misuse('bad_filter', `is(${column}): only null`);
+    this.filters.push([column, 'is.null']);
+    return this;
+  }
+  /** `not(column, 'is', null)`, the only `not` form. */
+  not(column, op, value) {
+    if (op !== 'is' || value !== null) return this.misuse('bad_filter', `not(${column}): only not(column, 'is', null)`);
+    this.filters.push([column, 'not.is.null']);
     return this;
   }
   order(column, { ascending = true } = {}) {
     this.orders.push([column, ascending ? 'asc' : 'desc']);
     return this;
   }
-  limit(n) { this.count = n; return this; }
+  limit(n) {
+    if (!count(n)) return this.misuse('bad_query', 'limit must be a whole number, 0 or more');
+    this.count = n;
+    return this;
+  }
   /** Rows `from` to `to`, both included, counting from 0. */
-  range(from, to) { this.skip = from; this.count = to - from + 1; return this; }
+  range(from, to) {
+    if (!count(from) || !count(to) || to < from) return this.misuse('bad_query', 'range(from, to) needs whole numbers with from <= to');
+    this.skip = from;
+    this.count = to - from + 1;
+    return this;
+  }
   /** Exactly one row as `data`; anything else is an error. */
   single() { this.one = 'single'; return this; }
   /** One row or `null` as `data`; more than one is an error. */
@@ -131,11 +165,11 @@ export class Query {
     try {
       rows = await this.conn.execute(this);
     } catch (e) {
-      return { data: null, error: errorOf(e) };
+      return fail(e);
     }
-    if (!this.one) return { data: rows, error: null };
-    if (rows.length === 1) return { data: rows[0], error: null };
-    if (rows.length === 0 && this.one === 'maybe') return { data: null, error: null };
+    if (!this.one) return ok(rows);
+    if (rows.length === 1) return ok(rows[0]);
+    if (rows.length === 0 && this.one === 'maybe') return ok(null);
     return { data: null, error: local('not_one_row', `expected one row, got ${rows.length}`) };
   }
 
@@ -148,7 +182,7 @@ export class Query {
  */
 export class Connection {
   constructor(base, fetch) {
-    this.base = String(base).replace(/\/+$/, '');
+    this.base = base;
     this.fetch = fetch ?? globalThis.fetch.bind(globalThis);
     this.seen = 0; // the highest x-haystash-manifest this connection has been told
   }
@@ -160,11 +194,13 @@ export class Connection {
   lockRows(table, rows) { return rows; }
   openRows(table, rows) { return rows; }
   version() { return this.seen; }
+  /** Called with each response's x-haystash-manifest before the response is used. */
   async observe(header) {
     const v = Number(header);
-    if (Number.isSafeInteger(v) && v > this.seen) this.seen = v;
+    if (header !== null && Number.isSafeInteger(v) && v > this.seen) this.seen = v;
   }
-  async refresh() {}
+  /** After `409 manifest_stale`: learn the server's current manifest before retrying. */
+  async catchUp(header) { await this.observe(header); }
 
   /** One HTTP request. Throws a coded error when the server cannot be reached. */
   async send(method, url, headers, body) {
@@ -179,8 +215,7 @@ export class Connection {
       throw new HaystashError({ code: 'network', message: 'could not reach the server' });
     }
     const json = await r.json().catch(() => null);
-    await this.observe(r.headers.get('x-haystash-manifest'));
-    return { status: r.status, json };
+    return { status: r.status, json, header: r.headers.get('x-haystash-manifest') };
   }
 
   writeHeaders() {
@@ -200,10 +235,16 @@ export class Connection {
     let r = await attempt();
     if (r.status === 409 && r.json?.error === 'manifest_stale' && q.isWrite) {
       // The server has a newer manifest than this client wrote under: refresh, re-lock, retry once.
-      await this.refresh();
+      await this.catchUp(r.header);
       r = await attempt();
     }
-    if (r.status < 200 || r.status > 299) {
+    const success = r.status >= 200 && r.status <= 299;
+    try {
+      await this.observe(r.header);
+    } catch (e) {
+      throw refreshFailed(e, q.isWrite && success);
+    }
+    if (!success) {
       throw new HaystashError({
         code: typeof r.json?.error === 'string' ? r.json.error : `http_${r.status}`,
         message: typeof r.json?.message === 'string' ? r.json.message : `the server answered ${r.status}`,
@@ -211,7 +252,7 @@ export class Connection {
       });
     }
     const rows = r.json?.rows;
-    if (!Array.isArray(rows)) throw new HaystashError({ code: 'bad_response', message: 'the server sent no rows' });
+    if (!Array.isArray(rows)) throw new HaystashError({ code: 'bad_response', message: 'the server sent no rows', stored: q.isWrite });
     return this.openRows(q.table, rows);
   }
 
@@ -222,6 +263,20 @@ export class Connection {
   }
 }
 
+/** A refused manifest stays what it is (the client has stopped); anything else is reported
+ * as a failed refresh, saying whether the write itself was stored. */
+function refreshFailed(e, stored) {
+  if (typeof e?.code === 'string' && e.code.startsWith('manifest_') && e.code !== 'manifest_refresh_failed') return e;
+  return new HaystashError({
+    code: 'manifest_refresh_failed',
+    message: stored
+      ? 'The write was stored, but the newer list of locked columns could not be fetched. Retry before writing again.'
+      : 'The newer list of locked columns could not be fetched. Nothing was read.',
+    status: 0,
+    stored,
+  });
+}
+
 class ServiceConnection extends Connection {
   constructor(base, key, fetch) {
     super(base, fetch);
@@ -230,11 +285,17 @@ class ServiceConnection extends Connection {
   headers() { return { apikey: this.key }; }
 }
 
+/** `https://DB.example.com/` → `https://db.example.com`. */
+export function normalizeUrl(url) {
+  const u = new URL(String(url));
+  return u.origin + u.pathname.replace(/\/+$/, '');
+}
+
 /**
  * The same query builder for backends, with a service key. Locked values come back as the
  * cells the database holds (see `isLocked`), and can only be written as `null`.
  */
 export function createServiceClient(url, serviceKey, options = {}) {
-  const conn = new ServiceConnection(url, serviceKey, options.fetch);
+  const conn = new ServiceConnection(normalizeUrl(url), serviceKey, options.fetch);
   return { from: table => new Query(conn, table) };
 }

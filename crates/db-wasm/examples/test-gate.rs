@@ -14,6 +14,9 @@
 //! - `POST /test/import` `{"id", "email"}`: an imported user whose password is
 //!   "an imported password".
 //!
+//! The gate's admin token is `test-admin-token`, so tests can use `/gate/v1/admin/*` (for
+//! example to sign a user out everywhere).
+//!
 //! Prints its base URL on the first line of stdout. Stops on SIGTERM, SIGINT or when stdin
 //! closes, and removes its data directory.
 
@@ -32,6 +35,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 const PROJECT: &str = "p_TESTGATE0000000";
+const ADMIN_TOKEN: &str = "test-admin-token";
 /// bcrypt (cost 4) of "an imported password".
 const IMPORTED_HASH: &str = "$2b$04$29K3EsX8yZLgC9y8j57vJ.tG8GIC5EwnNiYwwx3Dp4OTnAMcg6LVW";
 const MODES: [&str; 8] = [
@@ -192,7 +196,7 @@ async fn main() {
     let gate = Gate::open(GateConfig {
         db_path: dir.join("gate.db"),
         master_key: master,
-        admin_token: b64(&crypto::random::<24>()),
+        admin_token: ADMIN_TOKEN.into(),
         services: vec![],
         witnesses: vec![],
         rate_per_sec: 0.0,

@@ -570,3 +570,125 @@ fn rows_must_be_an_array_of_objects() {
         assert_eq!(code(c.open_rows("t", &bad)), "invalid_rows");
     }
 }
+
+#[test]
+fn pins_must_name_a_table_and_a_column() {
+    let pins = |p: &[&str]| p.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    assert!(haystash_db_wasm::check_pins(&pins(&["notes.body", "a.b"])).is_ok());
+    for bad in ["notes", ".body", "notes.", "a.b.c", ""] {
+        assert_eq!(
+            code(haystash_db_wasm::check_pins(&pins(&["notes.body", bad]))),
+            "bad_pin",
+            "{bad}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn names_differing_only_in_case_are_refused() {
+    let t = start().await;
+    let c = t.client();
+    c.apply_manifest(&t.response(Some(&t.advance(&[("notes", "body", "text", "locked")]))))
+        .unwrap();
+    let e = c.check_columns("notes", &["Body".into()]).err().unwrap();
+    assert_eq!(e.code, "locked_column");
+    assert!(e.message.contains("notes.body"));
+    // Signed out or not, a row key that is a case twin of a locked column is never sent.
+    assert_eq!(
+        code(c.lock_rows("notes", &json!([{ "Body": "plaintext" }]))),
+        "invalid_rows"
+    );
+    c.sign_up("ada@x.com", PW, "Ada").await.unwrap();
+    assert_eq!(
+        code(c.lock_rows("notes", &json!([{ "title": "t", "BODY": "plaintext" }]))),
+        "invalid_rows"
+    );
+    assert!(c.check_columns("notes", &["title".into()]).is_ok());
+}
+
+/// SPEC §3.1: the gate-key rule applies to `claim: null` as to any other response.
+#[tokio::test]
+async fn empty_manifest_with_another_gate_key_is_refused() {
+    let t = start().await;
+    let other =
+        json!({ "project": P, "gate_key": b64(SigningKey::generate().public()), "claim": null })
+            .to_string();
+    // A device that only ever saw `claim: null`, with the real key.
+    let c = t.client();
+    assert_eq!(c.apply_manifest(&t.response(None)).unwrap(), 0);
+    let stored = c.manifest_state();
+    assert_eq!(
+        stored.gate_key.as_deref(),
+        Some(t.gate.public_key().as_str())
+    );
+    assert_eq!(
+        stored.project, None,
+        "the project is not stored from an unsigned response"
+    );
+    let again = t.client_with(stored, None, &[]);
+    assert_eq!(
+        code(again.apply_manifest(&other)),
+        "manifest_gate_key_changed"
+    );
+    // A device that accepted a signed manifest: the key rule is checked first.
+    let v1 = t.advance(&[("notes", "body", "text", "locked")]);
+    let mut state = ManifestState::default();
+    state.accept(&v1, &t.gate.public_key(), None, &[]).unwrap();
+    let seen = t.client_with(state, None, &[]);
+    assert_eq!(
+        code(seen.apply_manifest(&other)),
+        "manifest_gate_key_changed"
+    );
+    // A pinned gate key that differs from the offered one.
+    let pinned = t.client_with(ManifestState::default(), Some("pinned-key"), &[]);
+    assert_eq!(
+        code(pinned.apply_manifest(&t.response(None))),
+        "manifest_gate_key_changed"
+    );
+}
+
+#[tokio::test]
+async fn resume_with_a_stored_session() {
+    let t = start().await;
+    let a = t.client();
+    let up = a.sign_up("ada@x.com", PW, "Ada").await.unwrap();
+    let v1 = t.advance(&[("notes", "body", "text", "locked")]);
+    a.apply_manifest(&t.response(Some(&v1))).unwrap();
+    let row = a.lock_rows("notes", &json!([{ "body": "kept" }])).unwrap();
+    let session = a.session().unwrap();
+
+    // A reload: no password, only the stored session and device factors.
+    let b = t.client();
+    b.apply_manifest(&t.response(Some(&v1))).unwrap();
+    let e = b
+        .resume("ada@x.com", &session, up.creds.clone())
+        .await
+        .unwrap();
+    assert_eq!(e.user, up.user);
+    assert!(e.recovery_code.is_none());
+    assert_eq!(b.open_rows("notes", &row).unwrap().rows[0]["body"], "kept");
+
+    // Signed out: the stored session is refused.
+    a.sign_out().await.unwrap();
+    let c = t.client();
+    let e = c
+        .resume("ada@x.com", &session, up.creds.clone())
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(e.code, "session_refused");
+    assert!(c.user().is_none());
+    // Unreachable: a network error, not a refusal.
+    let gone = Client::new(
+        Platform::new(
+            "http://127.0.0.1:9",
+            Native::new(std::time::Duration::from_secs(1)),
+        ),
+        ManifestState::default(),
+        Options::default(),
+    );
+    assert_eq!(
+        code(gone.resume("ada@x.com", &session, up.creds).await),
+        "network"
+    );
+}

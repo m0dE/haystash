@@ -16,8 +16,14 @@ before(async () => {
 });
 after(() => gate?.stop());
 
-/** Every data request is answered with a header naming a newer manifest. */
-const server = () => cannedFetch(() => ({ body: { rows: [] }, headers: { 'x-haystash-manifest': '99' } }), gate.url);
+/** Data requests are answered with no rows; once `ahead` is set, with a header naming a newer
+ * manifest, so the client fetches the one the gate now serves. */
+let ahead = false;
+const server = () => cannedFetch(() => ({ body: { rows: [] }, headers: { 'x-haystash-manifest': ahead ? '99' : '0' } }), gate.url);
+async function serve(mode) {
+  await gate.serve(mode);
+  ahead = mode !== 'good';
+}
 
 /** After a refusal: every call returns the same error, and nothing is sent. */
 async function refusesEverything(db, f, code) {
@@ -36,8 +42,11 @@ async function refusesEverything(db, f, code) {
   for (const call of [
     () => db.auth.signIn({ email: 'a@x.test', password: 'a long enough password' }),
     () => db.auth.signUp({ email: 'a@x.test', password: 'a long enough password' }),
+    () => db.auth.resume(),
   ]) {
-    await assert.rejects(call(), e => e.code === code);
+    const r = await call();
+    assert.equal(r.data, null);
+    assert.equal(r.error.code, code);
   }
   assert.equal(f.calls.length, sent, 'nothing was sent after the refusal');
 }
@@ -54,13 +63,13 @@ test('l5_client_refuses_bad_manifests', async () => {
     ['garbage', 'manifest_malformed'],
   ];
   for (const [mode, code] of modes) {
-    await gate.serve('good');
+    await serve('good');
     const storage = memoryStorage();
     const f = server();
-    const db = await createClient(gate.url, { fetch: f, storage });
+    const db = await createClient(gate.url, { fetch: f, storage, persistSession: true });
     assert.equal((await db.from('notes').select()).error, null, `${mode}: works before`);
 
-    await gate.serve(mode);
+    await serve(mode);
     const r = await db.from('notes').select();
     assert.equal(r.data, null);
     assert.equal(r.error.code, code, `${mode}: ${r.error.message}`);
@@ -69,20 +78,21 @@ test('l5_client_refuses_bad_manifests', async () => {
     await refusesEverything(db, f, code);
 
     // Still refused after the server goes back to a good manifest: the app must reload.
-    await gate.serve('good');
+    await serve('good');
     assert.equal((await db.from('notes').select()).error.code, code);
 
     // A reload with this device's storage refuses the bad manifest at start.
-    await gate.serve(mode);
+    await serve(mode);
     await assert.rejects(createClient(gate.url, { fetch: server(), storage }), e => e.name === 'HaystashError' && e.code === code);
   }
-  await gate.serve('good');
+  await serve('good');
 
   // Pins: refuse to start unless the pinned columns are listed and not dropped.
   const f = server();
   await assert.rejects(createClient(gate.url, { fetch: f, pinned: ['notes.body', 'notes.secret'] }), e => e.code === 'manifest_pin_missing');
   const pinned = await createClient(gate.url, { fetch: f, pinned: ['notes.body', 'notes.title'] });
   await gate.advance([['notes', 'title', 'text', 'dropped']]);
+  ahead = true;
   const r = await pinned.from('notes').select();
   assert.equal(r.error.code, 'manifest_pin_missing');
   codes.add(r.error.code);

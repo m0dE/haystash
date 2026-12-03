@@ -5,13 +5,19 @@ export interface ErrorInfo {
   code: string;
   message: string;
   status: number;
+  /**
+   * Set (to true) on `manifest_refresh_failed` when the write itself was stored: only the
+   * newer list of locked columns could not be fetched afterwards.
+   */
+  stored?: true;
 }
 
-/** Thrown by `createClient` and the `auth` methods. Queries never throw; they return `error`. */
+/** What `createClient` rejects with. Every other call resolves to `{ data, error }`. */
 export class HaystashError extends Error implements ErrorInfo {
   name: 'HaystashError';
   code: string;
   status: number;
+  stored?: true;
 }
 
 /** What every query resolves to. Exactly one of `data` and `error` is set. */
@@ -20,10 +26,12 @@ export type Result<T> = { data: T; error: null } | { data: null; error: ErrorInf
 export type Row = Record<string, unknown>;
 
 /**
- * Where this device keeps its own factors and the list of locked columns it has seen.
- * Values are strings. A storage you supply receives them as they are, so protect it.
+ * Where this device keeps its own factors, its session (with `persistSession`) and the list of
+ * locked columns it has seen. Values are strings. A storage you supply receives them as they
+ * are, so protect it.
  */
 export interface Storage {
+  /** null only if the key was never set. A value that is there but unreadable must throw. */
   get(key: string): Promise<string | null>;
   set(key: string, value: string): Promise<void>;
   delete(key: string): Promise<void>;
@@ -38,6 +46,11 @@ export interface ClientOptions {
   storage?: Storage;
   /** Default: the global `fetch`. */
   fetch?: typeof fetch;
+  /**
+   * Keep the session (never the user's keys) in storage and resume it on the next
+   * `createClient`, with no password. Default: true in browsers, false elsewhere.
+   */
+  persistSession?: boolean;
   /** The name other devices see when this one asks for approval. */
   deviceName?: string;
 }
@@ -66,28 +79,36 @@ export type SignInResult =
       user: User;
       /**
        * Ask a signed-in device to approve this one. Show `code` here; the user types it on the
-       * other device. `done` resolves to the user once approved.
+       * other device. `done` resolves once approved (or with the error that stopped it).
        */
-      requestApproval(): Promise<{ code: string; done: Promise<User> }>;
+      requestApproval(): Promise<Result<{ code: string; done: Promise<Result<{ user: User }>> }>>;
       /** Enroll this device with the recovery code. */
-      recover(recoveryCode: string): Promise<User>;
+      recover(recoveryCode: string): Promise<Result<{ user: User }>>;
     };
 
+/** Every method resolves to `{ data, error }`; only a missing argument throws. */
 export interface Auth {
   /** Creates the account and its keys on this device. Show `recoveryCode` to the user once. */
-  signUp(credentials: { email: string; password: string; name?: string }): Promise<{ user: User; recoveryCode: string }>;
-  signIn(credentials: { email: string; password: string }): Promise<SignInResult>;
-  /** Forgets the keys on this device and ends the session. The device stays enrolled. */
-  signOut(): Promise<void>;
+  signUp(credentials: { email: string; password: string; name?: string }): Promise<Result<{ user: User; recoveryCode: string }>>;
+  signIn(credentials: { email: string; password: string }): Promise<Result<SignInResult>>;
+  /**
+   * With `persistSession`: sign in again with the stored session, no password. `createClient`
+   * already does this; call it to retry after a network failure. A refused session is deleted
+   * (`session_refused`). `data` is null when no session is stored.
+   */
+  resume(): Promise<Result<{ user: User } | null>>;
+  /** Forgets the keys on this device, the stored session, and ends the session at the server.
+   * The device stays enrolled. */
+  signOut(): Promise<Result<null>>;
   /** The signed-in user, or null. */
   readonly user: User | null;
   /** Called with the user (or null) on every sign-in and sign-out. Returns an unsubscribe. */
   onChange(fn: (user: User | null) => void): () => void;
   /** Devices waiting for approval. Their codes are not listed: the user types them. */
-  pendingDevices(): Promise<PendingDevice[]>;
-  approveDevice(id: string, code: string): Promise<void>;
-  /** Needs the password. Returns the new code; the old one stops working. */
-  newRecoveryCode(password: string): Promise<string>;
+  pendingDevices(): Promise<Result<PendingDevice[]>>;
+  approveDevice(id: string, code: string): Promise<Result<null>>;
+  /** Needs the password. The old code stops working; show the new one to the user once. */
+  newRecoveryCode(password: string): Promise<Result<{ recoveryCode: string }>>;
 }
 
 /**
@@ -111,11 +132,13 @@ export interface Query<T = Row[]> extends PromiseLike<Result<T>> {
   lte(column: string, value: unknown): Query<T>;
   like(column: string, pattern: string): Query<T>;
   ilike(column: string, pattern: string): Query<T>;
-  /** Values may not contain commas or parentheses. */
+  /** Values may not contain `,` `(` `)` or `"`. */
   in(column: string, values: readonly unknown[]): Query<T>;
-  is(column: string, value: null | 'not null'): Query<T>;
+  is(column: string, value: null): Query<T>;
+  /** The only `not` form: `not(column, 'is', null)`. */
+  not(column: string, op: 'is', value: null): Query<T>;
   order(column: string, options?: { ascending?: boolean }): Query<T>;
-  /** Default 100, at most 1000. */
+  /** A whole number; default 100, at most 1000. */
   limit(count: number): Query<T>;
   /** Rows `from` to `to`, both included, counting from 0. */
   range(from: number, to: number): Query<T>;
@@ -131,8 +154,9 @@ export interface Client {
 }
 
 /**
- * Connect to a Haystash DB server. Rejects with a HaystashError if the list of locked columns
- * breaks a rule (`manifest_bad_signature`, `manifest_gate_key_changed`, `manifest_wrong_project`,
+ * Connect to a Haystash DB server. Rejects with `storage_unreadable` if this device's stored
+ * state is there but cannot be read, with `bad_pin` for a `pinned` entry that is not
+ * `"table.column"`, and if the list of locked columns breaks a rule (`manifest_bad_signature`, `manifest_gate_key_changed`, `manifest_wrong_project`,
  * `manifest_rollback`, `manifest_downgrade`, `manifest_pin_missing`, `manifest_malformed`).
  * A client that refuses a list later returns that same error for every call until reloaded.
  */

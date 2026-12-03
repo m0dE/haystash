@@ -4,7 +4,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createClient, createServiceClient, isLocked } from '../db.js';
-import { cannedFetch, emptyManifest } from './support.mjs';
+import { memoryStorage } from '../storage.js';
+import { cannedFetch, emptyManifest, spyStorage } from './support.mjs';
 
 const URL_ = 'https://db.test';
 
@@ -31,7 +32,7 @@ test('every filter, ordering and range', async () => {
   const { db, data } = await client();
   await db.from('notes').select('id, title')
     .eq('a', 1).neq('b', 'x').gt('c', 2).gte('d', 3).lt('e', 4).lte('f', 5)
-    .like('g', 'Mon%').ilike('h', '%day').in('i', ['x', 'y', 3]).is('j', null).is('k', 'not null')
+    .like('g', 'Mon%').ilike('h', '%day').in('i', ['x', 'y', 3]).is('j', null).not('k', 'is', null)
     .order('title').order('created_at', { ascending: false })
     .range(10, 19);
   assert.equal(
@@ -83,9 +84,25 @@ test('mistakes are errors before any request', async () => {
     [db.from('notes').update({ title: 'x' }), 'filter_required'],
     [db.from('notes').delete(), 'filter_required'],
     [db.from('notes').in('id', ['a,b']), 'bad_filter'],
+    [db.from('notes').in('id', ['say "hi"']), 'bad_filter'],
+    [db.from('notes').in('id', ['f(x)']), 'bad_filter'],
     [db.from('notes').is('id', false), 'bad_filter'],
+    [db.from('notes').is('id', 'not null'), 'bad_filter'],
+    [db.from('notes').not('id', 'eq', 1), 'bad_filter'],
+    [db.from('notes').not('id', 'is', true), 'bad_filter'],
     [db.from('notes').insert({}).delete(), 'bad_query'],
+    [db.from('notes').limit(-1), 'bad_query'],
+    [db.from('notes').limit(1.5), 'bad_query'],
+    [db.from('notes').limit(2 ** 53), 'bad_query'],
+    [db.from('notes').limit('10'), 'bad_query'],
+    [db.from('notes').range(5, 2), 'bad_query'],
+    [db.from('notes').range(-1, 3), 'bad_query'],
+    [db.from('notes').range(0, 0.5), 'bad_query'],
   ];
+  for (const name of ['', '.', '..', 'a/b', 'a?b', 'a#b', 'a\nb', 'a\u0000b', 'a\u007fb', undefined]) {
+    cases.push([db.from(name).select(), 'bad_table']);
+    cases.push([db.from(name).insert({ a: 1 }), 'bad_table']);
+  }
   for (const [q, code] of cases) {
     const r = await q;
     assert.deepEqual(Object.keys(r).sort(), ['data', 'error']);
@@ -95,6 +112,70 @@ test('mistakes are errors before any request', async () => {
     assert.equal(typeof r.error.message, 'string');
   }
   assert.equal(data().length, 0);
+  // The edges that are allowed.
+  await db.from('notes').limit(0).range(0, 0);
+  assert.equal(data()[0].url, `${URL_}/v1/rows/notes?select=*&limit=1&offset=0`);
+});
+
+test('the server URL is normalised, for requests and for storage', async () => {
+  const storage = spyStorage(memoryStorage());
+  const f = cannedFetch(req => (req.path.endsWith('/v1/manifest') ? emptyManifest : { body: { rows: [] } }));
+  const a = await createClient('https://DB.Test/app/', { fetch: f, storage });
+  await a.from('notes').select();
+  assert.equal(f.calls.at(-1).url, 'https://db.test/app/v1/rows/notes?select=*');
+  const before = new Set(storage.keys);
+  await createClient('https://db.test/app', { fetch: f, storage });
+  assert.deepEqual(storage.keys, before, 'the same records');
+  assert.ok([...storage.keys].every(k => k.startsWith('haystash-db/v1/https://db.test/app/')));
+});
+
+test('a bad pinned option is its own error', async () => {
+  const f = cannedFetch(() => emptyManifest);
+  for (const pinned of [['notes'], ['notes.body', '.x'], ['a.b.c'], 'notes.body', [3]]) {
+    await assert.rejects(createClient(URL_, { fetch: f, pinned }), e => e.code === 'bad_pin');
+  }
+});
+
+test('stored state that cannot be read stops the client; storage failures are coded', async () => {
+  const f = cannedFetch(() => emptyManifest);
+  const unreadable = { get: async () => { throw Object.assign(new Error('x'), { code: 'storage_unreadable' }); }, set: async () => {}, delete: async () => {} };
+  await assert.rejects(createClient(URL_, { fetch: f, storage: unreadable }), e => e.name === 'HaystashError' && e.code === 'storage_unreadable');
+  const garbled = memoryStorage();
+  await garbled.set('haystash-db/v1/https://db.test/manifest', 'not json');
+  await assert.rejects(createClient(URL_, { fetch: f, storage: garbled }), e => e.code === 'storage_unreadable');
+  const garbledAccount = memoryStorage();
+  await garbledAccount.set('haystash-db/v1/https://db.test/account', '{');
+  await assert.rejects(createClient(URL_, { fetch: f, storage: garbledAccount }), e => e.code === 'storage_unreadable');
+  const broken = { get: async () => { throw new Error('disk full: /secret/path'); }, set: async () => {}, delete: async () => {} };
+  await assert.rejects(createClient(URL_, { fetch: f, storage: broken }), e => e.code === 'storage_failed' && !e.message.includes('/secret/path'));
+
+  // After start, a storage failure comes back as { data: null, error }.
+  let fails = false;
+  const flaky = memoryStorage();
+  const wrapped = { get: k => (fails ? Promise.reject(new Error('boom')) : flaky.get(k)), set: (k, v) => flaky.set(k, v), delete: k => flaky.delete(k) };
+  const db = await createClient(URL_, { fetch: f, storage: wrapped });
+  fails = true;
+  const r = await db.auth.signIn({ email: 'a@x.test', password: 'pw' });
+  assert.deepEqual(r, { data: null, error: { code: 'storage_failed', message: 'this device could not use its storage', status: 0 } });
+});
+
+test('auth calls resolve to { data, error }; a missing argument throws', async () => {
+  const f = cannedFetch(req => (req.path === '/v1/manifest' ? emptyManifest : { status: 401, body: { error: 'invalid credentials' } }));
+  const db = await createClient(URL_, { fetch: f });
+  const r = await db.auth.signIn({ email: 'a@x.test', password: 'the password' });
+  assert.equal(r.data, null);
+  assert.equal(r.error.code, 'invalid_credentials');
+  assert.equal(r.error.status, 401);
+  assert.ok(!JSON.stringify(r).includes('the password'));
+  for (const call of [() => db.auth.pendingDevices(), () => db.auth.approveDevice('id', 'code'), () => db.auth.newRecoveryCode('pw')]) {
+    const out = await call();
+    assert.equal(out.data, null);
+    assert.equal(out.error.code, 'not_signed_in');
+  }
+  assert.deepEqual(await db.auth.signOut(), { data: null, error: null });
+  await assert.rejects(db.auth.signIn({ email: 'a@x.test' }), TypeError);
+  await assert.rejects(db.auth.signUp(), TypeError);
+  await assert.rejects(db.auth.newRecoveryCode(), TypeError);
 });
 
 test('single and maybeSingle', async () => {
