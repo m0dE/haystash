@@ -364,6 +364,26 @@ pub fn advance(
     })
 }
 
+/// The largest jump `skip` makes (§3).
+pub const MAX_SKIP: u64 = 1_000_000;
+
+/// §3, after restoring a backup: the same project and the same list, unchanged, at the previous
+/// version plus `by` (1 to [`MAX_SKIP`]). It can neither drop a column nor move a state, so L9
+/// holds. `at` is kept; the signer stamps its own time.
+pub fn skip(prev: &ManifestBody, by: u64) -> Result<ManifestBody> {
+    if !(1..=MAX_SKIP).contains(&by) {
+        return invalid(format!("a skip is 1 to {MAX_SKIP} versions"));
+    }
+    let version = prev
+        .version
+        .checked_add(by)
+        .ok_or_else(|| Error::Invalid("manifest version overflow".into()))?;
+    Ok(ManifestBody {
+        version,
+        ..prev.clone()
+    })
+}
+
 /// An optionally signed run of decimal digits, with an optional fraction if `fraction`.
 fn is_decimal(s: &str, fraction: bool) -> bool {
     let digits = |d: &str| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit());
@@ -908,6 +928,89 @@ mod tests {
                 prop_assert_eq!(next.columns.len(), prev.columns.len() + usize::from(old.is_none()));
             }
         }
+    }
+
+    /// One step of the L9 property below: an `advance` of one column, or a `skip`.
+    #[derive(Clone, Debug)]
+    enum Step {
+        Advance { column: usize, state: usize },
+        Skip { by: u64 },
+    }
+
+    fn step() -> impl Strategy<Value = Step> {
+        prop_oneof![
+            (0usize..5, 0usize..4).prop_map(|(column, state)| Step::Advance { column, state }),
+            prop_oneof![0u64..3, 999_999u64..1_000_002, any::<u64>()]
+                .prop_map(|by| Step::Skip { by }),
+        ]
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(256))]
+
+        /// L9 with `skip` (§3): any mix of `advance` and `skip` never drops a column, moves a
+        /// state backwards or reuses a version; a skip changes nothing but the version.
+        #[test]
+        fn l9_advance_and_skip_only_move_forward(steps in prop::collection::vec(step(), 1..24)) {
+            let p = "p_ONE";
+            let mut cur = advance(None, p, &[col("t", "c0", "text", "locking")], 1).unwrap();
+            let mut versions = BTreeSet::from([cur.version]);
+            for (i, s) in steps.iter().enumerate() {
+                let got = match s {
+                    Step::Advance { column, state } => advance(
+                        Some(&cur),
+                        p,
+                        &[col("t", &format!("c{column}"), "text", STATES[*state])],
+                        10 + i as u64,
+                    ),
+                    Step::Skip { by } => skip(&cur, *by),
+                };
+                if let Step::Skip { by } = s {
+                    prop_assert_eq!(got.is_ok(), (1..=1_000_000).contains(by), "skip by {}", by);
+                }
+                let Ok(next) = got else { continue };
+                if let Step::Skip { by } = s {
+                    prop_assert_eq!(next.version, cur.version + by);
+                    prop_assert_eq!(&next.columns, &cur.columns, "a skip changes no column");
+                }
+                prop_assert!(next.version > cur.version);
+                prop_assert!(versions.insert(next.version), "version {} reused", next.version);
+                prop_assert_eq!(&next.project, p);
+                for o in &cur.columns {
+                    let n = next.columns.iter().find(|c| c.column == o.column);
+                    prop_assert!(n.is_some(), "{} dropped", o.column);
+                    prop_assert!(rank(&n.unwrap().state) >= rank(&o.state));
+                }
+                cur = next;
+            }
+        }
+    }
+
+    #[test]
+    fn skip_keeps_the_list_and_jumps_the_version() {
+        let prev = advance(
+            None,
+            "p_ONE",
+            &[
+                col("a", "b", "jsonb", "locked"),
+                col("z", "a", "integer", "locking"),
+            ],
+            77,
+        )
+        .unwrap();
+        let next = skip(&prev, 1_000).unwrap();
+        assert_eq!(next.version, 1_001);
+        assert_eq!(next.project, prev.project);
+        assert_eq!(next.columns, prev.columns);
+        assert_eq!(skip(&prev, 1_000_000).unwrap().version, 1_000_001);
+        for by in [0, 1_000_001, u64::MAX] {
+            assert!(skip(&prev, by).is_err(), "by {by}");
+        }
+        let top = ManifestBody {
+            version: u64::MAX,
+            ..prev
+        };
+        assert!(skip(&top, 1).is_err(), "version overflow");
     }
 
     #[test]
