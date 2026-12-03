@@ -419,7 +419,10 @@ The Key Gate's own admin routes stay under `/gate/admin/*`.
    `attempts(email_hash, fails, locked_until)`. `/login` and claim attempts at `/signup` share
    it. A locked email answers 429 whether or not it belongs to anyone. Every path that checks
    a password does one hash verification, using a dummy hash when there is nothing to check
-   against, so an unknown email costs the same work as a known one.
+   against. Because an imported hash can cost more to verify than the gate's own, imports are
+   capped (bcrypt cost at most 12; Argon2 at most 64 MiB and 4 passes) and every response that
+   reports a failed or absent password check, including `claim_required`, is held until at
+   least 500 ms after the request began. Successful ordinary sign-ins are not delayed.
 3. **Sign-in for an imported email.** `POST /login` verifies the password against the imported
    hash. Success returns `{"claim_required": true}` and no session. Failure returns the same
    generic 401 as any other failed sign-in.
@@ -440,8 +443,13 @@ The Key Gate's own admin routes stay under `/gate/admin/*`.
    are not deleted), `Gate::account_state(id) -> AccountState` (`Active`, `Suspended`,
    `Pending`, `Imported`, `Deleted`, `Unknown`), and `GET /admin/imports` (count and the first
    200).
-8. **Deletion guard.** A policy value `max_deletes_per_hour` (default 20). Admin user deletion
-   beyond it answers 429 and logs a high-risk event.
+8. **Deletion guard.** A policy value `max_deletes_per_hour` (default 20). Admin deletion of
+   users or imports beyond it answers 429 and logs a high-risk event. The admin API can set it
+   only between 0 and `GateConfig::max_deletes_ceiling`, which the operator fixes at start, so
+   a stolen admin token cannot lift its own limit. Every policy change is logged as high-risk.
+9. **Deleting an import.** `DELETE /admin/imports/:id` wipes the stored hash and marks the
+   import deleted: `account_state` then reports `Deleted`, and the id and email cannot be
+   claimed or imported again.
 
 An imported account MUST NOT be claimable without its password; guesses MUST be limited by the
 same lockout as sign-in; and without the password an imported email MUST look like an unknown
