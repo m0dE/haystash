@@ -242,3 +242,65 @@ test('a forged sign-up reusing the device id leaves the old factors retrievable'
   assert.equal(r.status, 'signed_in', 'the honest server: the old factors sign in');
   assert.equal(c.auth.user.id, user.id);
 });
+
+// A forged sign-up answer that echoes a user id this device already holds factors for is
+// refused before anything is stored; the genuine account still signs in.
+test('a forged sign-up naming a held user id is refused and stores nothing', async () => {
+  const storage = memoryStorage();
+  const key = `haystash-db/v1/${gate.url}/account`;
+  const mail = email('echo');
+  const a = await createClient(gate.url, { fetch: rows(), storage });
+  const { user } = data(await a.auth.signUp({ email: mail, password: PW }));
+  data(await a.auth.signOut());
+  const before = await storage.get(key);
+
+  const b64 = Buffer.alloc(32, 3).toString('base64url');
+  const f = rows();
+  f.intercept = async req => {
+    if (req.path === '/gate/v1/signup') return { body: { user_id: user.id, device_id: 'd_FAKEFAKEFAKE', session: 'fake-session', device_gate_secret: b64, recovery_gate_secret: b64 } };
+    if (req.path === '/gate/v1/signup/complete') return { body: {} };
+    return null;
+  };
+  const b = await createClient(gate.url, { fetch: f, storage });
+  const r = await b.auth.signUp({ email: mail, password: PW });
+  assert.equal(r.error?.code, 'sign_up_refused');
+  assert.equal(b.auth.user, null);
+  assert.ok(!f.calls.some(c => c.path === '/gate/v1/signup/complete'), 'the sign-up was not finished');
+  assert.ok((await storage.get(key)) === before, 'the stored records are byte-identical');
+
+  const c = await createClient(gate.url, { fetch: rows(), storage });
+  assert.equal(data(await c.auth.signIn({ email: mail, password: PW })).status, 'signed_in', 'no recovery needed');
+});
+
+// Two records kept for one user id: the gate refuses the first, so the second is tried, and the
+// refused one is not deleted.
+test('every record kept for the named user is tried until one unlocks', async () => {
+  const storage = memoryStorage();
+  const key = `haystash-db/v1/${gate.url}/account`;
+  const mail = email('two');
+  const a = await createClient(gate.url, { fetch: rows(), storage });
+  const { recoveryCode } = data(await a.auth.signUp({ email: mail, password: PW }));
+  data(await a.auth.signOut());
+  const elsewhere = memoryStorage();
+  const other = await createClient(gate.url, { fetch: rows(), storage: elsewhere });
+  data(await data(await other.auth.signIn({ email: mail, password: PW })).recover(recoveryCode));
+  const second = JSON.parse(await elsewhere.get(key)).devices[mail];
+  const rec = JSON.parse(await storage.get(key));
+  const first = rec.devices[mail];
+  rec.kept = { [mail]: [second] };
+  await storage.set(key, JSON.stringify(rec));
+
+  const f = rows();
+  let refused = 0;
+  f.intercept = async req => {
+    if (req.path === '/gate/v1/unlock' && refused++ === 0) return { status: 403, body: { error: 'unlock refused: device revoked', code: 'device_revoked' } };
+    return null;
+  };
+  const b = await createClient(gate.url, { fetch: f, storage });
+  assert.equal(data(await b.auth.signIn({ email: mail, password: PW })).status, 'signed_in');
+  const unlocks = f.calls.filter(c => c.path === '/gate/v1/unlock').map(c => c.body.device_id);
+  assert.deepEqual(unlocks, [first.device_id, second.device_id], 'current first, then the kept one');
+  const after = JSON.parse(await storage.get(key));
+  assert.ok(same(after.devices[mail], second), 'the one that unlocked is current');
+  assert.ok(after.kept[mail].some(k => same(k, first)), 'the refused one is not deleted');
+});

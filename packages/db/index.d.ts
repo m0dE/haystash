@@ -104,6 +104,8 @@ export type ErrorCode =
   | 'manifest_equivocation'
   /** A sign-in the server answered as a first sign-up, on a device that holds this email's factors: refused, nothing changed. */
   | 'claim_refused'
+  /** A sign-up the server answered with an account this device already holds factors for: refused, nothing stored. */
+  | 'sign_up_refused'
   /** A `pinned` entry is not `"table.column"`. */
   | 'bad_pin'
   /** Something failed on this device that has no code of its own. */

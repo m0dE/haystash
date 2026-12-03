@@ -119,6 +119,10 @@ fn gate_error(e: Error, other: &'static str) -> DbError {
         Error::Protocol(m) => local(other, m),
         Error::Core(e) => local(other, e.to_string()),
         Error::Unconfirmed(_) => unconfirmed(),
+        Error::SignUpRefused => local(
+            "sign_up_refused",
+            "the server answered the sign-up with an account this device already holds factors for: refused, and nothing was stored",
+        ),
         Error::ClaimRefused => local(
             "claim_refused",
             "the server asks to create this account again, but this device holds its factors: refused, and they are kept",
@@ -817,8 +821,22 @@ impl Client {
         name: &str,
         generation: u32,
     ) -> Result<Enrolled, DbError> {
+        self.sign_up_holding(email, password, name, &[], generation)
+            .await
+    }
+
+    /// `held`: every user id this device holds factors for. A sign-up answered with one of them
+    /// is `sign_up_refused`, and nothing is stored (§8).
+    pub async fn sign_up_holding(
+        &self,
+        email: &str,
+        password: &str,
+        name: &str,
+        held: &[String],
+        generation: u32,
+    ) -> Result<Enrolled, DbError> {
         let (p, device) = self.start(generation)?;
-        match Account::sign_up(&p, email, name, password, &device).await {
+        match Account::sign_up_holding(&p, email, name, password, &device, held).await {
             Ok((account, code)) => {
                 let mut e = self
                     .finish(account, Some(code.display()), generation, Source::Created)
@@ -869,23 +887,30 @@ impl Client {
         creds: Option<DeviceCreds>,
         generation: u32,
     ) -> Result<SignInOutcome, DbError> {
-        self.sign_in_kept(email, password, creds.into_iter().collect(), generation)
-            .await
+        self.sign_in_kept(
+            email,
+            password,
+            creds.into_iter().collect(),
+            &[],
+            generation,
+        )
+        .await
     }
 
     /// `kept`: every record of factors this device keeps for this email, current first, then
-    /// the ones a sign-up set aside, newest first. The one whose user id the sign-in names is
-    /// used (§8).
+    /// the ones set aside, newest first. Those whose user id the sign-in names are tried in
+    /// that order until one unlocks (§8). `held`: every user id this device holds factors for.
     pub async fn sign_in_kept(
         &self,
         email: &str,
         password: &str,
         kept: Vec<DeviceCreds>,
+        held: &[String],
         generation: u32,
     ) -> Result<SignInOutcome, DbError> {
         let (p, device) = self.start(generation)?;
         let holding = !kept.is_empty();
-        let r = match Account::sign_in_kept(&p, email, password, kept, &device).await {
+        let r = match Account::sign_in_kept(&p, email, password, kept, held, &device).await {
             // The server says this device was revoked, and that sign-in's session is ended. Sign
             // in again as a new device (§8, "A revoked device"); the factors are reported as
             // refused, not dropped: the server's word alone never deletes them.

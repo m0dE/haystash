@@ -71,6 +71,13 @@ function sameFactors(a, b) {
   return canon(a) === canon(b);
 }
 
+/** Every user id this device holds factors for, under any email (Rust refuses a sign-up that
+ * names one: §8). */
+function heldUsers(a) {
+  const all = [...Object.values(a.devices), ...Object.values(a.kept).flat()];
+  return [...new Set(all.map(c => c?.user_id).filter(u => typeof u === 'string'))];
+}
+
 class Store {
   constructor(storage, base) {
     this.storage = storage;
@@ -463,7 +470,8 @@ class Auth {
     need(args, 'email', 'password');
     return this.turn(async g => {
       await this.signOutFirst();
-      const r = await call(this.wasm, 'signUp', args.email, args.password, args.name ?? args.email.split('@')[0], g);
+      const held = heldUsers(await this.store.account());
+      const r = await call(this.wasm, 'signUp', args.email, args.password, args.name ?? args.email.split('@')[0], JSON.stringify(held), g);
       const error = await this.enrolled(r);
       if (r.unconfirmed) return result({ recoveryCode: r.recoveryCode }, error);
       return result({ user: r.user, recoveryCode: r.recoveryCode }, error);
@@ -479,7 +487,7 @@ class Auth {
       // id the sign-in names (§8).
       const a = await this.store.account();
       const kept = [a.devices[email], ...(a.kept[email] ?? [])].filter(Boolean);
-      const r = await call(this.wasm, 'signIn', args.email, args.password, kept.length ? JSON.stringify(kept) : '', g);
+      const r = await call(this.wasm, 'signIn', args.email, args.password, kept.length ? JSON.stringify(kept) : '', JSON.stringify(heldUsers(a)), g);
       if (r.status === 'new_device') {
         // The server refused the factors kept for this email (said the device is revoked, or
         // named another user). Its word alone never deletes them (§8): they are kept, marked

@@ -75,6 +75,19 @@ impl Account {
         password: &str,
         device_name: &str,
     ) -> Result<(Account, RecoveryCode), Error> {
+        Self::sign_up_holding(p, email, name, password, device_name, &[]).await
+    }
+
+    /// As [`sign_up`](Account::sign_up), on a device that holds factors for the user ids in
+    /// `held`: an answer naming one of them is [`Error::SignUpRefused`], and nothing is stored.
+    pub async fn sign_up_holding(
+        p: &Platform,
+        email: &str,
+        name: &str,
+        password: &str,
+        device_name: &str,
+        held: &[String],
+    ) -> Result<(Account, RecoveryCode), Error> {
         let email = email.trim().to_lowercase();
         let NewAccount {
             session,
@@ -82,7 +95,7 @@ impl Account {
             creds,
             code,
             ..
-        } = gate_signup(p, &email, name, password, device_name).await?;
+        } = gate_signup(p, &email, name, password, device_name, held).await?;
         Ok((Self::from_parts(p, email, session, keys, creds), code))
     }
 
@@ -96,21 +109,31 @@ impl Account {
         creds: Option<DeviceCreds>,
         device_name: &str,
     ) -> Result<SignIn, Error> {
-        Self::sign_in_kept(p, email, password, creds.into_iter().collect(), device_name).await
+        Self::sign_in_kept(
+            p,
+            email,
+            password,
+            creds.into_iter().collect(),
+            &[],
+            device_name,
+        )
+        .await
     }
 
     /// As [`sign_in`](Account::sign_in), with every record of factors this device keeps for
-    /// this email, current first, then the kept ones newest first: it unlocks with the first
-    /// whose user id is the one `/login` names (SPEC §8).
+    /// this email, current first, then the kept ones newest first: it tries, in that order,
+    /// each whose user id is the one `/login` names, until one unlocks (SPEC §8). `held`: every
+    /// user id this device holds factors for (any email); a claim naming one is refused.
     pub async fn sign_in_kept(
         p: &Platform,
         email: &str,
         password: &str,
         kept: Vec<DeviceCreds>,
+        held: &[String],
         device_name: &str,
     ) -> Result<SignIn, Error> {
         let holding = !kept.is_empty();
-        Self::sign_in_inner(p, email, password, kept, holding, device_name).await
+        Self::sign_in_inner(p, email, password, kept, holding, held, device_name).await
     }
 
     /// Sign in without offering factors, on a device that still holds factors for this email
@@ -122,7 +145,7 @@ impl Account {
         password: &str,
         device_name: &str,
     ) -> Result<SignIn, Error> {
-        Self::sign_in_inner(p, email, password, Vec::new(), true, device_name).await
+        Self::sign_in_inner(p, email, password, Vec::new(), true, &[], device_name).await
     }
 
     async fn sign_in_inner(
@@ -131,43 +154,71 @@ impl Account {
         password: &str,
         kept: Vec<DeviceCreds>,
         holding: bool,
+        held: &[String],
         device_name: &str,
     ) -> Result<SignIn, Error> {
         let email = email.trim().to_lowercase();
-        let r = p
-            .gate(
+        let login = || async {
+            p.gate(
                 "POST",
                 "/login",
                 None,
                 Some(json!({ "email": email, "password": password })),
             )
-            .await?;
+            .await
+        };
+        let r = login().await?;
         if r["claim_required"] == json!(true) {
             if holding {
                 return Err(Error::ClaimRefused);
             }
             // First sign-in of an imported user: claiming creates the keys on this device.
             let (account, code) =
-                Self::sign_up(p, &email, &claim_name(&email), password, device_name).await?;
+                Self::sign_up_holding(p, &email, &claim_name(&email), password, device_name, held)
+                    .await?;
             return Ok(SignIn::SignedIn {
                 account: Box::new(account),
                 recovery_code: Some(code),
             });
         }
-        let (user, session) = (s(&r, "user_id")?, s(&r, "session")?);
-        match kept.into_iter().find(|c| c.user_id == user) {
-            Some(c) => {
-                let keys = gate_unlock(p, &session, &c, p.now()).await?;
-                Ok(SignIn::SignedIn {
-                    account: Box::new(Self::from_parts(p, email, session, keys, c)),
-                    recovery_code: None,
-                })
-            }
-            None => Ok(SignIn::NewDevice {
+        let (user, mut session) = (s(&r, "user_id")?, s(&r, "session")?);
+        let mut tries = kept.into_iter().filter(|c| c.user_id == user).peekable();
+        if tries.peek().is_none() {
+            return Ok(SignIn::NewDevice {
                 user_id: user,
                 session,
-            }),
+            });
         }
+        // Each record kept for this user, in order, until one unlocks. A refused unlock may
+        // end the session, so the next record gets a sign-in of its own. A refused record is
+        // left as it is: only the caller ever replaces stored factors.
+        let mut first = true;
+        while let Some(c) = tries.next() {
+            if !first {
+                let r = login().await?;
+                if r["claim_required"] == json!(true) {
+                    return Err(Error::ClaimRefused);
+                }
+                if s(&r, "user_id")? != user {
+                    return Err(Error::Protocol(
+                        "the server named another user on signing in again".into(),
+                    ));
+                }
+                session = s(&r, "session")?;
+            }
+            first = false;
+            match gate_unlock(p, &session, &c, p.now()).await {
+                Ok(keys) => {
+                    return Ok(SignIn::SignedIn {
+                        account: Box::new(Self::from_parts(p, email, session, keys, c)),
+                        recovery_code: None,
+                    })
+                }
+                Err(e @ Error::Api(..)) if tries.peek().is_some() => drop(e),
+                Err(e) => return Err(e),
+            }
+        }
+        unreachable!("the loop returns on the last record")
     }
 
     /// Stay signed in across a reload: unlock with a stored session and this device's stored

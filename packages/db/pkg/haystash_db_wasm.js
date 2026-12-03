@@ -475,38 +475,46 @@ export class DbClient {
     }
     /**
      * `creds`: the device factors kept for this email (JSON): an array, current first, then
-     * the ones set aside, newest first; one record; or "".
+     * the ones set aside, newest first; one record; or "". `held`: JSON array of every user id
+     * this device holds factors for, or "".
      * @param {string} email
      * @param {string} password
      * @param {string} creds
+     * @param {string} held
      * @param {number} generation
      * @returns {Promise<any>}
      */
-    signIn(email, password, creds, generation) {
+    signIn(email, password, creds, held, generation) {
         const ptr0 = passStringToWasm0(email, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
         const len0 = WASM_VECTOR_LEN;
         const ptr1 = passStringToWasm0(password, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
         const len1 = WASM_VECTOR_LEN;
         const ptr2 = passStringToWasm0(creds, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
         const len2 = WASM_VECTOR_LEN;
-        const ret = wasm.dbclient_signIn(this.__wbg_ptr, ptr0, len0, ptr1, len1, ptr2, len2, generation);
+        const ptr3 = passStringToWasm0(held, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len3 = WASM_VECTOR_LEN;
+        const ret = wasm.dbclient_signIn(this.__wbg_ptr, ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3, generation);
         return ret;
     }
     /**
+     * `held`: JSON array of every user id this device holds factors for, or "".
      * @param {string} email
      * @param {string} password
      * @param {string} name
+     * @param {string} held
      * @param {number} generation
      * @returns {Promise<any>}
      */
-    signUp(email, password, name, generation) {
+    signUp(email, password, name, held, generation) {
         const ptr0 = passStringToWasm0(email, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
         const len0 = WASM_VECTOR_LEN;
         const ptr1 = passStringToWasm0(password, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
         const len1 = WASM_VECTOR_LEN;
         const ptr2 = passStringToWasm0(name, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
         const len2 = WASM_VECTOR_LEN;
-        const ret = wasm.dbclient_signUp(this.__wbg_ptr, ptr0, len0, ptr1, len1, ptr2, len2, generation);
+        const ptr3 = passStringToWasm0(held, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len3 = WASM_VECTOR_LEN;
+        const ret = wasm.dbclient_signUp(this.__wbg_ptr, ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3, generation);
         return ret;
     }
     /**
@@ -782,7 +790,7 @@ function __wbg_get_imports() {
         const ret = false;
         return ret;
     };
-    imports.wbg.__wbindgen_closure_wrapper434 = function(arg0, arg1, arg2) {
+    imports.wbg.__wbindgen_closure_wrapper438 = function(arg0, arg1, arg2) {
         const ret = makeMutClosure(arg0, arg1, 94, __wbg_adapter_28);
         return ret;
     };

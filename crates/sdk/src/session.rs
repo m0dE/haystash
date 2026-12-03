@@ -211,12 +211,16 @@ pub(crate) struct NewAccount {
 /// again, identically: the gate gives an identical repeat the same answer. If none is heard,
 /// the result is [`Error::Unconfirmed`], carrying the device's factors and the recovery code.
 /// A refusal (4xx) is returned as it is, unless an earlier attempt may have got through.
+///
+/// `held`: user ids this device already holds factors for. An answer naming one of them is
+/// [`Error::SignUpRefused`], before anything is finished or stored.
 pub(crate) async fn gate_signup(
     p: &Platform,
     email: &str,
     name: &str,
     password: &str,
     device_name: &str,
+    held: &[String],
 ) -> Result<NewAccount, Error> {
     let keys = UserKeys::generate();
     let (seed, device_secret) = (Secret::random(), Secret::random());
@@ -234,6 +238,9 @@ pub(crate) async fn gate_signup(
         .gate("POST", "/signup", None, Some(json!({ "email": email, "name": name, "password": password, "entry": entry, "sign_pub": keys.sign_public_b64(), "box_pub": keys.box_public_b64(), "device": { "name": device_name, "key": b64(dk.sign.public()) } })))
         .await?;
     let (user, device, session) = (s(&r, "user_id")?, s(&r, "device_id")?, s(&r, "session")?);
+    if held.contains(&user) {
+        return Err(Error::SignUpRefused);
+    }
     let (dgs, rgs) = (
         Secret::from_b64(&s(&r, "device_gate_secret")?)?,
         Secret::from_b64(&s(&r, "recovery_gate_secret")?)?,
@@ -589,7 +596,7 @@ impl Session {
             keys,
             creds,
             code,
-        } = gate_signup(p, &email, name, password, device_name)
+        } = gate_signup(p, &email, name, password, device_name, &[])
             .await
             .map_err(|e| match e {
                 Error::Unconfirmed(u) => u.cause,

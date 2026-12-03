@@ -284,37 +284,45 @@ impl DbClient {
         self.c.generation()
     }
 
+    /// `held`: JSON array of every user id this device holds factors for, or "".
     #[wasm_bindgen(js_name = signUp)]
     pub fn sign_up(
         &self,
         email: String,
         password: String,
         name: String,
+        held: String,
         generation: u32,
     ) -> Promise {
-        promise!(self, |c| enrolled(
-            c.sign_up(&email, &password, &name, generation)
-                .await
-                .map_err(err)?
-        ))
+        promise!(self, |c| {
+            let held: Vec<String> = serde_json::from_str(&held).unwrap_or_default();
+            enrolled(
+                c.sign_up_holding(&email, &password, &name, &held, generation)
+                    .await
+                    .map_err(err)?,
+            )
+        })
     }
 
     /// `creds`: the device factors kept for this email (JSON): an array, current first, then
-    /// the ones set aside, newest first; one record; or "".
+    /// the ones set aside, newest first; one record; or "". `held`: JSON array of every user id
+    /// this device holds factors for, or "".
     #[wasm_bindgen(js_name = signIn)]
     pub fn sign_in(
         &self,
         email: String,
         password: String,
         creds: String,
+        held: String,
         generation: u32,
     ) -> Promise {
         promise!(self, |c| {
             let kept: Vec<DeviceCreds> = serde_json::from_str(&creds)
                 .or_else(|_| serde_json::from_str::<DeviceCreds>(&creds).map(|c| vec![c]))
                 .unwrap_or_default();
+            let held: Vec<String> = serde_json::from_str(&held).unwrap_or_default();
             match c
-                .sign_in_kept(&email, &password, kept, generation)
+                .sign_in_kept(&email, &password, kept, &held, generation)
                 .await
                 .map_err(err)?
             {

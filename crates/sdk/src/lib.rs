@@ -40,6 +40,10 @@ pub enum Error {
     /// (SPEC §8).
     #[error("the server asks to create this account again, but this device already holds its factors: refused")]
     ClaimRefused,
+    /// A sign-up (or claim) answered with a user id this device already holds factors for:
+    /// refused before the sign-up is finished, so nothing is stored (SPEC §8).
+    #[error("the server answered the sign-up with an account this device already holds: refused")]
+    SignUpRefused,
 }
 
 impl Error {
