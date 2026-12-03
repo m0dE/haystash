@@ -126,7 +126,7 @@ pub async fn create_table_locked(
         defs.push(format!("PRIMARY KEY ({})", pk.join(", ")));
     }
 
-    let mut conn = pg::conn(&st.pool).await?;
+    let mut conn = pg::admin_conn(st).await?;
     let tx = conn.transaction().await?;
     tx.batch_execute(pg::LOCK_TIMEOUT).await?;
     if catalog::table(&*tx, name, None).await?.is_some() {
@@ -141,6 +141,15 @@ pub async fn create_table_locked(
         defs.join(", ")
     ))
     .await?;
+    if access != Access::Private {
+        // The table is new and empty: built at once, inside its transaction.
+        tx.batch_execute(&format!(
+            "CREATE INDEX IF NOT EXISTS {} ON public.{} (\"owner\")",
+            quote_ident(&owner_index_name(name)),
+            quote_ident(name)
+        ))
+        .await?;
+    }
     for c in columns.iter().filter(|c| c.locked) {
         put_lock_constraint(&tx, name, &c.name, &c.ty, LockState::Locked).await?;
     }
@@ -270,7 +279,7 @@ pub async fn set_access_locked(
     access: Access,
 ) -> Result<(), ApiError> {
     complete_pending(st, guard).await;
-    let mut conn = pg::conn(&st.pool).await?;
+    let mut conn = pg::admin_conn(st).await?;
     let tx = conn.transaction().await?;
     tx.batch_execute(pg::LOCK_TIMEOUT).await?;
     let missing = || ApiError::not_found(format!("no table named {table:?}"));
@@ -316,6 +325,82 @@ pub async fn set_access_locked(
     tx.commit().await?;
     // The policies are the server's again: warn afresh if they are ever altered.
     st.policy_warned.lock().unwrap().remove(table);
+    if access != Access::Private {
+        ensure_owner_index(&conn, table).await;
+    }
+    Ok(())
+}
+
+/// The name of table `table`'s index on `owner`: `hs_owner_<table>`, or, when that exceeds
+/// Postgres's 63 bytes, as much of it as fits followed by `_` and a hash of the table name, so
+/// two long names with a common start do not collide.
+pub fn owner_index_name(table: &str) -> String {
+    let full = format!("hs_owner_{table}");
+    if full.len() <= 63 {
+        return full;
+    }
+    // FNV-1a: a short, stable tag, not a secret.
+    let hash = table.bytes().fold(0x811c_9dc5_u32, |h, b| {
+        (h ^ u32::from(b)).wrapping_mul(0x0100_0193)
+    });
+    let tag = format!("_{hash:08x}");
+    let mut cut = 63 - tag.len();
+    while !full.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    format!("{}{tag}", &full[..cut])
+}
+
+/// Whether a valid, non-partial index of `$1` (`public."name"`) has `owner` as its first column.
+const OWNER_INDEXED_SQL: &str = "SELECT EXISTS (SELECT 1 FROM pg_index i
+    JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = i.indkey[0]
+    WHERE i.indrelid = to_regclass($1) AND a.attname = 'owner' AND i.indisvalid
+      AND i.indpred IS NULL)";
+
+/// Give an `owner` or `public_read` table its index on `owner` (§6), unless an index already
+/// leads with `owner`. Built `CONCURRENTLY`, so outside any transaction and without blocking the
+/// table's readers and writers; an invalid index left by an earlier failed build is dropped
+/// first. A failure is logged, not returned: the access change it follows is already committed,
+/// and the next start tries again.
+pub(crate) async fn ensure_owner_index(client: &tokio_postgres::Client, table: &str) {
+    if let Err(e) = try_owner_index(client, table).await {
+        tracing::warn!(
+            "table {table:?}: cannot create its index on owner yet: {}",
+            e.message
+        );
+    }
+}
+
+async fn try_owner_index(client: &tokio_postgres::Client, table: &str) -> Result<(), ApiError> {
+    let sql_name = format!("public.{}", quote_ident(table));
+    let indexed: bool = client
+        .query_one(OWNER_INDEXED_SQL, &[&sql_name])
+        .await?
+        .get(0);
+    if indexed {
+        return Ok(());
+    }
+    let name = owner_index_name(table);
+    let index = format!("public.{}", quote_ident(&name));
+    let invalid = client
+        .query_opt(
+            "SELECT 1 FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
+             WHERE i.indrelid = to_regclass($1) AND c.relname = $2 AND NOT i.indisvalid",
+            &[&sql_name, &name],
+        )
+        .await?
+        .is_some();
+    if invalid {
+        client
+            .batch_execute(&format!("DROP INDEX CONCURRENTLY IF EXISTS {index}"))
+            .await?;
+    }
+    client
+        .batch_execute(&format!(
+            "CREATE INDEX CONCURRENTLY IF NOT EXISTS {} ON {sql_name} (\"owner\")",
+            quote_ident(&name)
+        ))
+        .await?;
     Ok(())
 }
 
@@ -486,19 +571,25 @@ pub async fn put_lock_constraint(
 /// server's policies (§4.3). No other table is touched. A table locked by someone else for more
 /// than 5 s stops startup with its name rather than hanging.
 pub(crate) async fn rebuild_all(st: &AppState) -> anyhow::Result<()> {
-    let names: Vec<String> = catalog::tables_bounded(&st.pool)
+    let managed: Vec<(String, Access)> = catalog::tables_bounded(&st.admin_pool)
         .await
         .map_err(|e| anyhow::anyhow!("cannot read the tables of schema public: {}", e.message))?
         .into_iter()
         .filter(|t| t.managed())
-        .map(|t| t.name)
+        .map(|t| (t.name, t.access))
         .collect();
-    let mut conn = st.pool.get().await?;
-    for name in names {
+    let mut conn = st.admin_pool.get().await?;
+    for (name, access) in managed {
         let tx = conn.transaction().await?;
         tx.batch_execute(pg::LOCK_TIMEOUT).await?;
         match rebuild_policies(&tx, &st.roles, &name).await {
-            Ok(()) => tx.commit().await?,
+            Ok(()) => {
+                tx.commit().await?;
+                // Tables made before the server indexed `owner` get their index now (§6).
+                if access != Access::Private {
+                    ensure_owner_index(&conn, &name).await;
+                }
+            }
             Err(e) if e.code == "busy" => anyhow::bail!(
                 "table {name:?} stayed locked by another session for 5 s; the server could not \
                  check its row-level security policies. Retry when it is free"
@@ -513,6 +604,22 @@ pub(crate) async fn rebuild_all(st: &AppState) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn owner_index_names_fit_postgres() {
+        assert_eq!(owner_index_name("notes"), "hs_owner_notes");
+        let fits = "a".repeat(54);
+        assert_eq!(owner_index_name(&fits), format!("hs_owner_{fits}"));
+        let (a, b) = (
+            format!("{}x", "a".repeat(62)),
+            format!("{}y", "a".repeat(62)),
+        );
+        for long in [&a, &b, &"é".repeat(31)] {
+            let name = owner_index_name(long);
+            assert!(name.len() <= 63 && name.starts_with("hs_owner_"), "{name}");
+        }
+        assert_ne!(owner_index_name(&a), owner_index_name(&b));
+    }
 
     #[test]
     fn new_names_are_plain_identifiers() {

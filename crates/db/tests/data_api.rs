@@ -1191,6 +1191,146 @@ async fn busy_when_no_connection_frees_up() {
     assert_eq!(s.get("/v1/rows/notes", As::Service).await.status, 200);
 }
 
+/// H1 (§6): one address keeps a table's requests waiting (here on a lock held by another
+/// session). It gets at most 8 requests in flight (`429` beyond); another address's `/v1`
+/// requests and the admin API, which has connections of its own, still answer at once.
+#[tokio::test]
+async fn one_address_cannot_take_every_connection() {
+    let s = start_configured(TestDb::create(), |c| c.trust_proxy = true).await;
+    for name in ["posts", "news"] {
+        create_table(
+            s.st(),
+            name,
+            Access::PublicRead,
+            &[col("title", "text")],
+            false,
+        )
+        .await
+        .unwrap();
+    }
+    let mut pg = s.pg().await;
+    let hold = pg.transaction().await.unwrap();
+    hold.batch_execute("LOCK TABLE posts IN ACCESS EXCLUSIVE MODE")
+        .await
+        .unwrap();
+    let from = |ip: &str, path: &str| {
+        s.req("GET", path, As::Anon)
+            .header("x-forwarded-for", ip.to_string())
+    };
+    let attack: Vec<_> = (0..20)
+        .map(|_| tokio::spawn(send(from("203.0.113.1", "/v1/rows/posts"))))
+        .collect();
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let started = std::time::Instant::now();
+    let other = send(from("203.0.113.2", "/v1/rows/news")).await;
+    assert_eq!(other.status, 200, "{}", other.body);
+    let admin = s.admin("GET", "/admin/tables/news", None).await;
+    assert_eq!(admin.status, 200, "{}", admin.body);
+    let rows = s.admin("GET", "/admin/tables/news/rows", None).await;
+    assert_eq!(rows.status, 200, "{}", rows.body);
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(1),
+        "took {:?}",
+        started.elapsed()
+    );
+    hold.rollback().await.unwrap();
+    let mut statuses = Vec::new();
+    for t in attack {
+        let r = t.await.unwrap();
+        if r.status == 429 {
+            assert_eq!(r.code(), "rate_limited");
+        }
+        statuses.push(r.status);
+    }
+    statuses.sort();
+    assert_eq!(
+        statuses.iter().filter(|s| **s == 429).count(),
+        12,
+        "8 in flight, the rest refused: {statuses:?}"
+    );
+    assert!(statuses[..8].iter().all(|s| *s == 200), "{statuses:?}");
+}
+
+/// The indexes of `table`, as `name: definition`.
+async fn indexes(s: &Server, table: &str) -> Vec<String> {
+    s.pg()
+        .await
+        .query(
+            "SELECT indexname || ': ' || indexdef FROM pg_indexes
+             WHERE schemaname = 'public' AND tablename = $1 ORDER BY 1",
+            &[&table],
+        )
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| r.get(0))
+        .collect()
+}
+
+/// H1 (§6): a table given owner or public_read access gets an index on `owner`
+/// (`hs_owner_<table>`, within Postgres's 63 bytes), unless one already leads with `owner`;
+/// startup adds any that is missing.
+#[tokio::test]
+async fn owner_and_public_read_tables_get_an_owner_index() {
+    let mut s = start().await;
+    let owner_index = |t: &str| {
+        format!("hs_owner_{t}: CREATE INDEX hs_owner_{t} ON public.{t} USING btree (owner)")
+    };
+    s.notes().await;
+    assert!(
+        indexes(&s, "notes").await.contains(&owner_index("notes")),
+        "{:?}",
+        indexes(&s, "notes").await
+    );
+    let long = "p".repeat(55);
+    create_table(s.st(), &long, Access::PublicRead, &[], false)
+        .await
+        .unwrap();
+    let found = indexes(&s, &long).await;
+    let named: Vec<&String> = found
+        .iter()
+        .filter(|i| i.starts_with("hs_owner_") && i.ends_with("USING btree (owner)"))
+        .collect();
+    assert_eq!(named.len(), 1, "{found:?}");
+    let name = named[0].split(':').next().unwrap();
+    assert!(name.len() <= 63, "{name}");
+
+    create_table(s.st(), "plain", Access::Private, &[], false)
+        .await
+        .unwrap();
+    assert!(!indexes(&s, "plain")
+        .await
+        .iter()
+        .any(|i| i.contains("(owner)")));
+    set_access(s.st(), "plain", Access::Owner).await.unwrap();
+    assert!(indexes(&s, "plain").await.contains(&owner_index("plain")));
+
+    create_table(s.st(), "keyed", Access::Private, &[col("k", "text")], false)
+        .await
+        .unwrap();
+    s.pg()
+        .await
+        .batch_execute("CREATE INDEX keyed_by_owner ON keyed (owner, k)")
+        .await
+        .unwrap();
+    set_access(s.st(), "keyed", Access::PublicRead)
+        .await
+        .unwrap();
+    let found = indexes(&s, "keyed").await;
+    assert!(
+        !found.iter().any(|i| i.starts_with("hs_owner_")),
+        "{found:?}"
+    );
+
+    s.pg()
+        .await
+        .batch_execute("DROP INDEX hs_owner_notes")
+        .await
+        .unwrap();
+    s.restart().await;
+    assert!(indexes(&s, "notes").await.contains(&owner_index("notes")));
+}
+
 /// Send `n` requests at once; return how many were rate limited.
 async fn burst(s: &Server, n: usize, forwarded: Option<&str>) -> usize {
     let mut tasks = Vec::new();

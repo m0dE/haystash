@@ -503,7 +503,7 @@ pub(crate) async fn report(
 
 /// `POST …/lock` with `dry_run`: the report, in a read-only transaction.
 pub async fn dry_run(st: &AppState, table: &str, column: &str) -> Result<Report, ApiError> {
-    let mut conn = pg::conn(&st.pool).await?;
+    let mut conn = pg::admin_conn(st).await?;
     let tx = conn.transaction().await?;
     tx.batch_execute(&format!("SET TRANSACTION READ ONLY; {}", pg::LOCK_TIMEOUT))
         .await?;
@@ -529,7 +529,7 @@ pub async fn begin_locked(
     table: &str,
     column: &str,
 ) -> Result<Begin, ApiError> {
-    let mut conn = pg::conn(&st.pool).await?;
+    let mut conn = pg::admin_conn(st).await?;
     let tx = conn.transaction().await?;
     tx.batch_execute(pg::LOCK_TIMEOUT).await?;
     let missing = || ApiError::not_found(format!("no table named {table:?}"));
@@ -616,7 +616,7 @@ pub async fn finish_locked(
     column: &str,
     purge: bool,
 ) -> Result<Finish, ApiError> {
-    let mut conn = pg::conn(&st.pool).await?;
+    let mut conn = pg::admin_conn(st).await?;
     let tx = conn.transaction().await?;
     tx.batch_execute(pg::LOCK_TIMEOUT).await?;
     if !catalog::lock_table(&tx, table, "ACCESS EXCLUSIVE").await? {
@@ -733,7 +733,7 @@ pub async fn finish_locked(
 /// connection of its own with a session lock timeout, which is reset afterwards; a connection
 /// that fails on the way is closed rather than returned to the pool.
 pub async fn scrub(st: &AppState, table: &str) -> Result<(), ApiError> {
-    let conn = pg::conn(&st.pool).await?;
+    let conn = pg::admin_conn(st).await?;
     let exists = catalog::access_of(&**conn, table).await?.is_some();
     if !exists {
         return Err(ApiError::not_found(format!("no table named {table:?}")));

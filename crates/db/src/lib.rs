@@ -44,7 +44,7 @@ use haystash_core::encoding::{b64, unb64_fixed};
 use haystash_gate::ratelimit::{self, RateLimiter};
 use haystash_gate::{Gate, GateConfig};
 use serde_json::json;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, RwLock};
 
 /// Per-IP request rate for the Key Gate's routes.
@@ -53,7 +53,10 @@ const GATE_RATE_PER_SEC: f64 = 20.0;
 /// Shared by every request. The admin API and the sealer add their own fields here.
 pub struct AppState {
     pub cfg: Config,
+    /// `/v1`'s connections (16).
     pub pool: deadpool_postgres::Pool,
+    /// The admin API's and the sealer's connections (4); take them with [`pg::admin_conn`].
+    pub admin_pool: deadpool_postgres::Pool,
     pub gate: Arc<Gate>,
     /// `p_…`, from `haystash.meta` (§4.2).
     pub project: String,
@@ -66,6 +69,8 @@ pub struct AppState {
     pub(crate) manifest: RwLock<Manifest>,
     /// The per-address limit on `/v1` (§6).
     pub(crate) v1_limiter: RateLimiter,
+    /// `/v1` requests in flight per client address (§6).
+    pub(crate) v1_in_flight: InFlight,
     /// Held by every schema change, lock step and reconciliation; take it with
     /// [`schema_guard`].
     pub(crate) schema_lock: tokio::sync::Mutex<()>,
@@ -106,6 +111,7 @@ impl Running {
             let _ = sealer.await;
         }
         self.state.pool.close();
+        self.state.admin_pool.close();
     }
 }
 
@@ -163,12 +169,14 @@ pub async fn start(cfg: Config) -> anyhow::Result<Running> {
     .with_context(|| format!("cannot open the Key Gate database {gate_db_name}"))?;
 
     let pool = pg::pool(&cfg.database_url)?;
+    let admin_pool = pg::admin_pool(&cfg.database_url)?;
     let (project, roles) =
         pg::bootstrap(&pool, &pg::target(&cfg.database_url), cfg.startup_wait).await?;
     let current = manifest::load(&gate, &project)?;
     let state = Arc::new(AppState {
         cfg: cfg.clone(),
         pool,
+        admin_pool,
         gate,
         project,
         roles,
@@ -179,6 +187,7 @@ pub async fn start(cfg: Config) -> anyhow::Result<Running> {
             Some(rate) => RateLimiter::new(rate, rate * 2.0, ratelimit::DEFAULT_CAPACITY),
             None => RateLimiter::new(V1_RATE_PER_SEC, V1_BURST, ratelimit::DEFAULT_CAPACITY),
         },
+        v1_in_flight: InFlight::default(),
         schema_lock: tokio::sync::Mutex::new(()),
         sealer: sealer::Sealer::new(cfg.sealer_interval),
         admin_guard: admin::AdminGuard::default(),
@@ -264,23 +273,64 @@ async fn seal_on_first_request(
 const V1_RATE_PER_SEC: f64 = 50.0;
 const V1_BURST: f64 = 100.0;
 
-/// Per-address token bucket on `/v1`: `429 rate_limited` beyond it. The address is the peer,
-/// or the last `x-forwarded-for` entry behind a trusted proxy (`HAYSTASH_TRUST_PROXY`); see
-/// `haystash_gate::ratelimit`.
-async fn rate_limit(State(st): State<Arc<AppState>>, req: Request, next: Next) -> Response {
-    if st
-        .v1_limiter
-        .allow(ratelimit::request_ip(&req, st.cfg.trust_proxy))
-    {
-        next.run(req).await
-    } else {
-        ApiError::new(
-            StatusCode::TOO_MANY_REQUESTS,
-            "rate_limited",
-            "too many requests from this address; slow down",
-        )
-        .into_response()
+/// `/v1` requests one client address may have in flight at once (§6).
+const V1_IN_FLIGHT: usize = 8;
+
+/// `/v1` requests in flight per client address. An address is listed only while it has some,
+/// so the map holds at most as many entries as there are requests in flight.
+#[derive(Default)]
+pub(crate) struct InFlight(std::sync::Mutex<std::collections::HashMap<IpAddr, usize>>);
+
+impl InFlight {
+    /// A slot for one more request from `key`, or `None` when it has `V1_IN_FLIGHT` already.
+    fn enter(&self, key: IpAddr) -> Option<InFlightSlot<'_>> {
+        let mut m = self.0.lock().unwrap();
+        let n = m.entry(key).or_insert(0);
+        if *n >= V1_IN_FLIGHT {
+            return None;
+        }
+        *n += 1;
+        Some(InFlightSlot { of: self, key })
     }
+}
+
+/// Held for the life of one request; frees its slot when dropped, also on panic or abort.
+struct InFlightSlot<'a> {
+    of: &'a InFlight,
+    key: IpAddr,
+}
+
+impl Drop for InFlightSlot<'_> {
+    fn drop(&mut self) {
+        let mut m = self.of.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(n) = m.get_mut(&self.key) {
+            *n -= 1;
+            if *n == 0 {
+                m.remove(&self.key);
+            }
+        }
+    }
+}
+
+fn rate_limited(message: &str) -> Response {
+    ApiError::new(StatusCode::TOO_MANY_REQUESTS, "rate_limited", message).into_response()
+}
+
+/// Per-address limits on `/v1` (§6), `429 rate_limited` beyond either: a token bucket, and at
+/// most `V1_IN_FLIGHT` requests in flight, so one address cannot hold every database
+/// connection. The address is the peer, or the last `x-forwarded-for` entry behind a trusted
+/// proxy (`HAYSTASH_TRUST_PROXY`), IPv6 counted per /64; see `haystash_gate::ratelimit`.
+async fn rate_limit(State(st): State<Arc<AppState>>, req: Request, next: Next) -> Response {
+    let ip = ratelimit::request_ip(&req, st.cfg.trust_proxy);
+    if !st.v1_limiter.allow(ip) {
+        return rate_limited("too many requests from this address; slow down");
+    }
+    let Some(_slot) = st.v1_in_flight.enter(ratelimit::client_key(ip)) else {
+        return rate_limited(
+            "too many requests from this address at once; wait for some to finish",
+        );
+    };
+    next.run(req).await
 }
 
 /// Freshness (§3.2): every `/v1` response carries the current manifest version.

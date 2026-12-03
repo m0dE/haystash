@@ -15,7 +15,10 @@ use tokio_postgres::config::SslMode;
 use tokio_postgres::error::SqlState;
 use tokio_postgres::{NoTls, Transaction};
 
+/// Connections for `/v1` (§6).
 const POOL_SIZE: usize = 16;
+/// Connections of the admin API and the sealer, so a busy data API cannot stall them (§6).
+const ADMIN_POOL_SIZE: usize = 4;
 /// How long a request waits for a connection before `503 busy` (§6).
 pub const POOL_WAIT: Duration = Duration::from_secs(5);
 /// How long schema changes wait for a table lock before giving up (`409 busy`, or a startup
@@ -25,10 +28,28 @@ pub const LOCK_TIMEOUT: &str = "SET LOCAL lock_timeout = '5s'";
 /// and another one used, so a connection still draining an abandoned query holds up no one.
 const RECYCLE_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// A pool whose connections are reset (`RESET ALL`, `SET SESSION AUTHORIZATION DEFAULT`, …)
-/// every time they are handed out, so no role or `hs.uid` ever outlives its transaction. A
-/// reset that takes longer than `RECYCLE_TIMEOUT` discards the connection.
+/// The `/v1` pool (16 connections). Its connections are reset (`RESET ALL`, `SET SESSION
+/// AUTHORIZATION DEFAULT`, …) every time they are handed out, so no role or `hs.uid` ever
+/// outlives its transaction. A reset that takes longer than `RECYCLE_TIMEOUT` discards the
+/// connection.
 pub fn pool(database_url: &str) -> anyhow::Result<Pool> {
+    build_pool(database_url, POOL_SIZE, true)
+}
+
+/// The pool of the admin API and the sealer (4 connections), apart from `/v1`'s (§6). Take its
+/// connections with [`admin_conn`].
+pub fn admin_pool(database_url: &str) -> anyhow::Result<Pool> {
+    build_pool(database_url, ADMIN_POOL_SIZE, false)
+}
+
+/// A connection for the admin API, the sealer, locking and schema changes, from their own pool:
+/// `503 busy` when none frees up within `POOL_WAIT`.
+pub async fn admin_conn(st: &crate::AppState) -> Result<Object, ApiError> {
+    conn(&st.admin_pool).await
+}
+
+/// A pool of `size` connections; `announce` logs how TLS certificates are checked.
+fn build_pool(database_url: &str, size: usize, announce: bool) -> anyhow::Result<Pool> {
     let (mode, rest) = crate::tls::split(database_url)?;
     // The parser's own message can quote part of the string, password included: not shown.
     let mut cfg: tokio_postgres::Config = rest.parse().map_err(|_| {
@@ -43,15 +64,17 @@ pub fn pool(database_url: &str) -> anyhow::Result<Pool> {
         crate::tls::Mode::Plain => Manager::from_config(cfg, NoTls, manager),
         crate::tls::Mode::Verified { root_file } => {
             let (tls, source) = crate::tls::MakeRustls::new(root_file.as_deref())?;
-            tracing::info!(
-                "Postgres connections use TLS; certificates are checked against {source}"
-            );
+            if announce {
+                tracing::info!(
+                    "Postgres connections use TLS; certificates are checked against {source}"
+                );
+            }
             cfg.ssl_mode(SslMode::Require);
             Manager::from_config(cfg, tls, manager)
         }
     };
     Pool::builder(mgr)
-        .max_size(POOL_SIZE)
+        .max_size(size)
         .runtime(Runtime::Tokio1)
         .wait_timeout(Some(POOL_WAIT))
         .create_timeout(Some(Duration::from_secs(10)))

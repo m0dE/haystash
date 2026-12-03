@@ -284,7 +284,7 @@ async fn any_waiting(
     column: &str,
     timeout: &str,
 ) -> Result<bool, ApiError> {
-    let mut conn = pg::conn(&st.pool).await?;
+    let mut conn = pg::admin_conn(st).await?;
     let tx = conn.transaction().await?;
     tx.batch_execute(&format!(
         "{}; SET LOCAL statement_timeout = '{timeout}'",
@@ -326,7 +326,7 @@ async fn locking_table(
     table: &str,
     column: &str,
 ) -> Result<Option<Table>, ApiError> {
-    let mut conn = pg::conn(&st.pool).await?;
+    let mut conn = pg::admin_conn(st).await?;
     let tx = conn.transaction().await?;
     tx.batch_execute(pg::LOCK_TIMEOUT).await?;
     if !catalog::lock_table(&tx, table, "ACCESS SHARE").await? {
@@ -485,7 +485,7 @@ async fn read_waiting(
     timeout: &str,
 ) -> Result<Vec<Waiting>, ApiError> {
     let (table, qpk, qc) = (t.sql_name(), quote_ident(pk), quote_ident(column));
-    let mut conn = pg::conn(&st.pool).await?;
+    let mut conn = pg::admin_conn(st).await?;
     let tx = conn.transaction().await?;
     tx.batch_execute(&format!(
         "{}; SET LOCAL statement_timeout = '{timeout}'",
@@ -529,7 +529,7 @@ async fn apply(
     timeout: &str,
 ) -> Result<u64, ApiError> {
     let (table, qpk, qc) = (t.sql_name(), quote_ident(pk), quote_ident(column));
-    let mut conn = pg::conn(&st.pool).await?;
+    let mut conn = pg::admin_conn(st).await?;
     let tx = conn.transaction().await?;
     tx.batch_execute(&format!(
         "{}; SET LOCAL statement_timeout = '{timeout}'",

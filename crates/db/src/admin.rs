@@ -312,7 +312,7 @@ pub(crate) fn policies_intact(t: &Table) -> bool {
 
 /// One table as JSON, in a fresh transaction waiting at most 5 s for its lock.
 async fn read_table(st: &AppState, name: &str) -> Result<Value, ApiError> {
-    let mut conn = pg::conn(&st.pool).await?;
+    let mut conn = pg::admin_conn(st).await?;
     let tx = conn.transaction().await?;
     tx.batch_execute(pg::LOCK_TIMEOUT).await?;
     if !catalog::lock_table(&tx, name, "ACCESS SHARE").await? {
@@ -336,7 +336,7 @@ async fn read_table(st: &AppState, name: &str) -> Result<Value, ApiError> {
 async fn list_tables(State(st): St) -> Response {
     done(
         async {
-            let mut conn = pg::conn(&st.pool).await?;
+            let mut conn = pg::admin_conn(&st).await?;
             let tx = conn.transaction().await?;
             tx.batch_execute(pg::LOCK_TIMEOUT).await?;
             catalog::lock_all_shared(&tx).await?;
@@ -404,7 +404,7 @@ async fn overview(State(st): St, req: Request) -> Response {
         async {
             let gate = gate_admin(&st, "/admin/overview", peer).await?;
             let imports = gate_admin(&st, "/admin/imports", peer).await?;
-            let mut conn = pg::conn(&st.pool).await?;
+            let mut conn = pg::admin_conn(&st).await?;
             let tx = conn.transaction().await?;
             tx.batch_execute(pg::LOCK_TIMEOUT).await?;
             let version: String = tx
@@ -524,7 +524,7 @@ async fn delete_table(State(st): St, Path(name): Path<String>, req: Request) -> 
             confirmed(&body, &name)?;
             let guard = schema_guard(&st).await?;
             complete_pending(&st, &guard).await;
-            let mut conn = pg::conn(&st.pool).await?;
+            let mut conn = pg::admin_conn(&st).await?;
             let tx = conn.transaction().await?;
             tx.batch_execute(pg::LOCK_TIMEOUT).await?;
             if !catalog::lock_table(&tx, &name, "ACCESS EXCLUSIVE").await? {
@@ -593,7 +593,7 @@ async fn add_column(State(st): St, Path(table): Path<String>, req: Request) -> R
                     ),
                 ));
             }
-            let mut conn = pg::conn(&st.pool).await?;
+            let mut conn = pg::admin_conn(&st).await?;
             let tx = conn.transaction().await?;
             tx.batch_execute(pg::LOCK_TIMEOUT).await?;
             if !catalog::lock_table(&tx, &table, "ACCESS EXCLUSIVE").await? {
@@ -677,7 +677,7 @@ async fn drop_column(
             let body = body_or_empty(req.into_body()).await?;
             let guard = schema_guard(&st).await?;
             complete_pending(&st, &guard).await;
-            let mut conn = pg::conn(&st.pool).await?;
+            let mut conn = pg::admin_conn(&st).await?;
             let tx = conn.transaction().await?;
             tx.batch_execute(pg::LOCK_TIMEOUT).await?;
             if !catalog::lock_table(&tx, &table, "ACCESS EXCLUSIVE").await? {
@@ -878,7 +878,7 @@ async fn view_rows(State(st): St, Path(table): Path<String>, Query(p): Query<Pag
             };
             let limit = number(&p.limit, DEFAULT_VIEW_ROWS, "limit")?.min(MAX_VIEW_ROWS);
             let offset = number(&p.offset, 0, "offset")?.min(crate::query::MAX_OFFSET);
-            let mut conn = pg::conn(&st.pool).await?;
+            let mut conn = pg::admin_conn(&st).await?;
             let tx = conn.transaction().await?;
             tx.batch_execute(&format!(
                 "{}; SET LOCAL statement_timeout = '60s'; SET TRANSACTION READ ONLY",
@@ -1021,7 +1021,7 @@ async fn insert_rows(
                     ))
                 }
             };
-            let mut conn = pg::conn(&st.pool).await?;
+            let mut conn = pg::admin_conn(&st).await?;
             let tx = conn.transaction().await?;
             tx.batch_execute(&format!(
                 "{}; SET LOCAL statement_timeout = '60s'",

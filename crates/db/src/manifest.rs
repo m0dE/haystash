@@ -167,7 +167,7 @@ pub async fn reconcile(st: &AppState) -> Result<(), ApiError> {
 /// so a column missing from the later catalog read really is gone.
 pub async fn reconcile_locked(st: &AppState, _held: &SchemaGuard<'_>) -> Result<(), ApiError> {
     let current = st.manifest();
-    let tables = catalog::tables_bounded(&st.pool).await?;
+    let tables = catalog::tables_bounded(&st.admin_pool).await?;
     let listed = |t: &str, c: &str| {
         current.body.as_ref().and_then(|b| {
             b.columns
