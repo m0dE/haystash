@@ -1,0 +1,77 @@
+# Haystash DB: Postgres 17 and the haystash-db server.
+#
+#   cp deploy/db.env.example deploy/.env     # then put two long random passwords in it:
+#                                            #   openssl rand -hex 32
+#   docker compose -f deploy/docker-compose.db.yml up -d --build
+#
+# Compose reads deploy/.env (next to this file) by itself and refuses to start while either
+# password is missing. Keep that file: the passwords are written into the Postgres volume the
+# first time it starts, and the server must keep using the same ones.
+#
+# Then open http://127.0.0.1:7400/console/ and sign in with the admin token.
+#
+# FIRST START: the server prints the admin token and the service key once, in its log:
+#   docker compose -f deploy/docker-compose.db.yml logs server | grep -E 'Admin token|Service key'
+# Copy both somewhere safe. The admin token is also kept in the server's data volume
+# (docker compose -f deploy/docker-compose.db.yml exec server cat /data/admin.token). The service
+# key is not kept anywhere (only a hash of it): if it is lost, make a new one from the console
+# or the admin API. The log is lost when the container is removed (`docker compose down`).
+#
+# KEEP THE haystash-data VOLUME. It holds the Key Gate's database and master key. If it is
+# lost, every user is locked out of their locked data for good, and nobody (including you) can
+# get it back. Back it up together with the Postgres volume, at the same time: a backup of one
+# without the other is not enough.
+
+services:
+  postgres:
+    image: postgres:17.12-bookworm
+    restart: unless-stopped
+    environment:
+      # The superuser's password, for maintenance only; the server never uses it.
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in deploy/.env (see deploy/db.env.example)}
+      # Read by db-init/10-haystash-role.sh on the first start.
+      HAYSTASH_DB_PASSWORD: ${HAYSTASH_DB_PASSWORD:?set HAYSTASH_DB_PASSWORD in deploy/.env (see deploy/db.env.example)}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - ./db-init:/docker-entrypoint-initdb.d:ro
+    # Not published on the host: only the server reaches it, over the compose network.
+    healthcheck:
+      # Over TCP: while the image initialises its data on first start, it listens on a Unix
+      # socket only, and is not ready for the server yet.
+      test: ["CMD-SHELL", "pg_isready -q -h 127.0.0.1 -U haystash_server -d haystash"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+      start_period: 30s
+
+  server:
+    build:
+      context: ..
+      dockerfile: Dockerfile.db
+    image: ${HAYSTASH_DB_IMAGE:-haystash-db:local}
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      # An ordinary role that owns its database and can create roles; not the superuser.
+      DATABASE_URL: postgres://haystash_server:${HAYSTASH_DB_PASSWORD:?set HAYSTASH_DB_PASSWORD in deploy/.env (see deploy/db.env.example)}@postgres:5432/haystash
+      # Browser origins (comma-separated) of apps on other sites that call this server.
+      HAYSTASH_ORIGINS: ${HAYSTASH_ORIGINS:-}
+      # 1 only behind a reverse proxy that sets x-forwarded-for.
+      HAYSTASH_TRUST_PROXY: ${HAYSTASH_TRUST_PROXY:-0}
+      RUST_LOG: ${RUST_LOG:-info}
+    ports:
+      # Reachable from this machine only. To let other machines reach it, put a reverse proxy
+      # with TLS (Caddy, nginx, Traefik) in front of it and set HAYSTASH_TRUST_PROXY=1; only for
+      # a trusted private network, set HAYSTASH_PUBLISH=0.0.0.0:7400 (plain HTTP: tokens and
+      # passwords would cross the network unencrypted).
+      - "${HAYSTASH_PUBLISH:-127.0.0.1:7400}:7400"
+    volumes:
+      - haystash-data:/data
+    stop_grace_period: 30s
+
+volumes:
+  postgres-data:
+  # The Key Gate's database and master key: see "KEEP THE haystash-data VOLUME" above.
+  haystash-data:

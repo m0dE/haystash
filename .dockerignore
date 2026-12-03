@@ -4,3 +4,11 @@ node_modules/
 **/node_modules/
 .git/
 *.log
+# Local state and secrets: never part of an image's build context.
+.haystash-db/
+.data/
+.haystack/
+.superpowers/
+deploy/digitalocean/.state/
+.env
+**/.env
