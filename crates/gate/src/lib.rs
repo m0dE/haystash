@@ -732,6 +732,42 @@ async fn signup(State(g): G, Json(r): Json<SignupReq>) -> ApiResult<Json<Value>>
     out
 }
 
+/// An unfinished ordinary sign-up older than this can be started over without its password
+/// (SPEC §7 item 10).
+const UNFINISHED_SIGNUP_MS: u64 = 15 * 60 * 1000;
+
+/// The account that holds an email at `/signup`.
+struct Holder {
+    id: String,
+    status: String,
+    pw: String,
+    created: i64,
+}
+
+/// Remove an unfinished (pending) ordinary sign-up so it can be started over (SPEC §7 item 10).
+/// Nothing is removed if `id` is no longer pending.
+fn discard_unfinished_signup(db: &Connection, id: &str) -> rusqlite::Result<()> {
+    let pending = db
+        .query_row(
+            "SELECT 1 FROM users WHERE id=?1 AND status='pending'",
+            params![id],
+            |_| Ok(()),
+        )
+        .optional()?;
+    if pending.is_some() {
+        for sql in [
+            "DELETE FROM sessions WHERE user_id=?1",
+            "DELETE FROM devices WHERE user_id=?1",
+            "DELETE FROM pending WHERE user_id=?1",
+            "DELETE FROM grants WHERE user_id=?1",
+            "DELETE FROM users WHERE id=?1",
+        ] {
+            db.execute(sql, params![id])?;
+        }
+    }
+    Ok(())
+}
+
 /// Signup proper. Sets `checked` once a password has been verified, after which every refusal
 /// is held to the failure floor by `signup`.
 async fn signup_checked(g: &Arc<Gate>, r: SignupReq, checked: &mut bool) -> ApiResult<Json<Value>> {
@@ -746,27 +782,54 @@ async fn signup_checked(g: &Arc<Gate>, r: SignupReq, checked: &mut bool) -> ApiR
     let (import, holder) = {
         let db = g.db.lock().unwrap();
         let import = imports::import_for(&db, &email)?;
-        let holder: Option<String> = db
-            .query_row("SELECT id FROM users WHERE email=?1", params![email], |r| {
-                r.get(0)
-            })
+        let holder: Option<Holder> = db
+            .query_row(
+                "SELECT id, status, pw, created FROM users WHERE email=?1",
+                params![email],
+                |r| {
+                    Ok(Holder {
+                        id: r.get(0)?,
+                        status: r.get(1)?,
+                        pw: r.get(2)?,
+                        created: r.get(3)?,
+                    })
+                },
+            )
             .optional()?;
         if (import.is_some() || holder.is_some()) && g.locked_out(&db, &email)? {
             return Err(imports::too_many_attempts());
         }
         (import, holder)
     };
-    let verified =
-        imports::check_password(import.as_ref().map(|i| i.pw.clone()), r.password.clone()).await;
+    // An unfinished ordinary sign-up (not a claim in progress, which is checked against its
+    // import) is checked against its own password: still the one verification (§7 item 10).
+    let unfinished = holder
+        .as_ref()
+        .filter(|h| import.is_none() && h.status == "pending");
+    let hash = match &import {
+        Some(i) => Some(i.pw.clone()),
+        None => unfinished.map(|h| h.pw.clone()),
+    };
+    let verified = imports::check_password(hash, r.password.clone()).await;
     *checked = true;
     let taken = import.is_some() || holder.is_some();
     let claim = import.filter(|_| verified);
+    // Start an unfinished sign-up over when the password matches it, or when it is more than
+    // 15 minutes old (then the email is as good as free).
+    let restart = unfinished
+        .filter(|h| verified || (h.created.max(0) as u64) + UNFINISHED_SIGNUP_MS < now_ms())
+        .map(|h| h.id.clone());
     if taken {
         let db = g.db.lock().unwrap();
-        if claim.is_some() {
+        if claim.is_some() || (restart.is_some() && verified) {
             g.attempt_cleared(&db, &email)?;
-        } else {
-            g.attempt_failed(&db, &email, holder.as_deref(), "signup_refused")?;
+        } else if restart.is_none() {
+            g.attempt_failed(
+                &db,
+                &email,
+                holder.as_ref().map(|h| h.id.as_str()),
+                "signup_refused",
+            )?;
         }
     }
     if claim.is_none() && r.password.len() < 10 {
@@ -796,14 +859,18 @@ async fn signup_checked(g: &Arc<Gate>, r: SignupReq, checked: &mut bool) -> ApiR
     .map_err(|e| bad(e.to_string()))?
     .map_err(|e| bad(e.to_string()))?;
 
-    let db = g.db.lock().unwrap();
-    let policy = g.policy_in(&db);
+    // The account's rows go in one transaction, with the removal of any unfinished sign-up it
+    // replaces. The key-transparency entry and the log follow, as before.
+    let mut db = g.db.lock().unwrap();
+    let tx = db.transaction()?;
+    let policy = g.policy_in(&tx);
     if claim.is_none() && policy.invite_only {
+        // A restart may present the invite its unfinished sign-up used.
         let code = r.invite.as_deref().unwrap_or("");
-        let ok: Option<String> = db
+        let ok: Option<String> = tx
             .query_row(
-                "SELECT email FROM invites WHERE code=?1 AND used IS NULL",
-                params![code],
+                "SELECT email FROM invites WHERE code=?1 AND (used IS NULL OR ?2)",
+                params![code, restart.is_some()],
                 |r| r.get(0),
             )
             .optional()?;
@@ -812,7 +879,7 @@ async fn signup_checked(g: &Arc<Gate>, r: SignupReq, checked: &mut bool) -> ApiR
                 "this platform is invite-only; use the invite code sent to this email",
             ));
         }
-        db.execute(
+        tx.execute(
             "UPDATE invites SET used=?2 WHERE code=?1",
             params![code, now_ms() as i64],
         )?;
@@ -824,10 +891,15 @@ async fn signup_checked(g: &Arc<Gate>, r: SignupReq, checked: &mut bool) -> ApiR
         )
     };
     let user = match &claim {
-        Some(i) if imports::begin_claim(&db, &i.id, &email)? => i.id.clone(),
+        Some(i) if imports::begin_claim(&tx, &i.id, &email)? => i.id.clone(),
         Some(_) => return Err(conflict()),
         None => {
-            let taken = db
+            // If the unfinished sign-up was finished or replaced meanwhile, nothing is removed
+            // and the email is taken.
+            if let Some(old) = &restart {
+                discard_unfinished_signup(&tx, old)?;
+            }
+            let taken = tx
                 .query_row(
                     "SELECT 1 FROM users WHERE email=?1 UNION ALL SELECT 1 FROM imports WHERE email=?1",
                     params![email],
@@ -844,19 +916,20 @@ async fn signup_checked(g: &Arc<Gate>, r: SignupReq, checked: &mut bool) -> ApiR
     let dsecret = crypto::random::<32>();
     let rsecret = crypto::random::<32>();
     let now = now_ms() as i64;
-    db.execute(
+    tx.execute(
         "INSERT INTO users(id, email, name, pw, status, created, sign_pub, box_pub, entry, recovery_secret) VALUES(?1, ?2, ?3, ?4, 'pending', ?5, ?6, ?7, ?8, ?9)",
         params![user, email, name, hash, now, r.sign_pub, r.box_pub, serde_json::to_string(&r.entry).unwrap(), g.enc_secret(&format!("{user}/recovery"), &rsecret)],
     )?;
-    db.execute("INSERT INTO devices(id, user_id, name, sign_pub, secret, status, created) VALUES(?1, ?2, ?3, ?4, ?5, 'active', ?6)", params![device, user, r.device.name, r.device.key, g.enc_secret(&device, &dsecret), now])?;
-    let session = g.new_session(&db, &user)?;
+    tx.execute("INSERT INTO devices(id, user_id, name, sign_pub, secret, status, created) VALUES(?1, ?2, ?3, ?4, ?5, 'active', ?6)", params![device, user, r.device.name, r.device.key, g.enc_secret(&device, &dsecret), now])?;
+    let session = g.new_session(&tx, &user)?;
+    tx.commit()?;
     g.kt_append(&db, &user, &r.entry)?;
     Gate::log_in(
         &db,
         &user,
         "account_created",
         "info",
-        json!({ "device": device, "device_name": r.device.name, "claimed": claim.is_some() }),
+        json!({ "device": device, "device_name": r.device.name, "claimed": claim.is_some(), "restarted": restart.is_some() }),
     )?;
     drop(db);
     let g2 = g.clone();
@@ -902,7 +975,20 @@ async fn signup_complete(
         params![r.device_id, user, r.device_wrap],
     )?;
     if n != 1 {
-        return Err(bad("device already set up"));
+        // An identical repeat, from a device that did not hear the answer, gets the same answer
+        // (SPEC §7 item 10). Anything else is refused.
+        let repeat = tx
+            .query_row(
+                "SELECT 1 FROM devices d JOIN users u ON u.id=d.user_id
+                   WHERE d.id=?1 AND d.user_id=?2 AND d.wrap=?3 AND u.recovery_wrap=?4 AND u.status!='pending'",
+                params![r.device_id, user, r.device_wrap, r.recovery_wrap],
+                |_| Ok(()),
+            )
+            .optional()?;
+        return match repeat {
+            Some(()) => Ok(Json(json!({ "ok": true }))),
+            None => Err(bad("device already set up")),
+        };
     }
     let activated = tx.execute(
         "UPDATE users SET recovery_wrap=?2, status='active' WHERE id=?1 AND status='pending'",
