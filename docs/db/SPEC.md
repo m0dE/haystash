@@ -491,16 +491,17 @@ const db = await createClient('https://db.example.com', {
   storage, fetch,           // optional: defaults to encrypted browser storage and global fetch
 })
 
-const { user, recoveryCode } = await db.auth.signUp({ email, password, name })
+const { data, error } = await db.auth.signUp({ email, password, name })
+//  data: { user, recoveryCode }
 const r = await db.auth.signIn({ email, password })
-//  { status: 'signed_in', user, recoveryCode? }   recoveryCode is present the first time an imported user signs in
-//  { status: 'new_device', requestApproval(), recover(recoveryCode) }
+//  r.data: { status: 'signed_in', user, recoveryCode? }   recoveryCode is present the first time an imported user signs in
+//       or { status: 'new_device', requestApproval(), recover(recoveryCode) }
 await db.auth.signOut()
 db.auth.user                       // { id, email } or null
 db.auth.onChange(fn)
-await db.auth.pendingDevices()     // devices waiting for approval
+await db.auth.pendingDevices()     // data: devices waiting for approval
 await db.auth.approveDevice(id, code)
-await db.auth.newRecoveryCode(password)
+await db.auth.newRecoveryCode(password)   // data: { recoveryCode }
 
 const { data, error } = await db.from('notes').select('*').eq('archived', false).order('created_at', { ascending: false }).limit(20)
 await db.from('notes').insert({ title: 'Monday', body: 'only I can read this' })
@@ -508,7 +509,10 @@ await db.from('notes').update({ body: '…' }).eq('id', id)
 await db.from('notes').delete().eq('id', id)
 ```
 
-- Results are `{ data, error }`; nothing throws for an API error. `error` is
+- Every call that reaches the network, queries and `db.auth` methods alike (and `recover`,
+  `requestApproval` and its `done`), resolves to `{ data, error }`; nothing throws for an API
+  error. Only a programming mistake (a missing argument) throws. `createClient` itself rejects
+  when the manifest is refused, since there is no client to return. `error` is
   `{ code, message, status }`.
 - Builder methods: `select insert update delete eq neq gt gte lt lte like ilike in is order
   limit range single maybeSingle`.
