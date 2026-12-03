@@ -164,6 +164,13 @@ in Postgres, and is the only thing that signs one. A new version is made by `adv
 - `advance` refuses an empty change list and a change that leaves a state as it is, so callers
   skip no-ops themselves.
 
+**After restoring a backup.** A restored Key Gate signs an older version than devices have
+already seen, and they refuse it (§3.1), which is the rollback protection working. The operator
+recovers with `skip` (`core::locked::skip(prev, by)`, `Gate::manifest_skip(project, by)`): the
+same list, unchanged, signed at the previous version plus `by` (1 to 1,000,000). It cannot
+drop a column or move a state, so L9 holds; a column that was locked after the backup was
+taken must be locked again first, because devices also refuse a list that lacks it.
+
 So a column, once listed, is listed forever. Dropping a locked column or its table leaves a
 `dropped` entry, and that table and column name can never be used again. Nothing in Postgres
 can roll the manifest back or shorten it. The server holds the current manifest in memory and
@@ -431,10 +438,13 @@ timestamptz date jsonb uuid double precision`.
 | `PUT /admin/tables/{t}/access` | `{"access": …}` |
 | `POST /admin/tables/{t}/columns/{c}/lock`, `…/purge`, `POST /admin/tables/{t}/scrub` | §5 |
 | `GET /admin/tables/{t}/rows?limit&offset` | rows exactly as stored (`limit` ≤ 200), plus `total` |
-| `POST /admin/tables/{t}/rows` | bulk insert (array, up to 5000) as the owner role, for imports. Locked columns accept only `null`. Query options: `on_conflict=skip` leaves rows whose primary key already exists; `unknown_owners=skip` leaves out rows whose `owner` is not a user or imported user in the Key Gate. Returns `201 {inserted, existing, unknown_owner}`. A JSON `null` is always stored as SQL `NULL`, also in a `jsonb` column. |
+| `POST /admin/tables/{t}/rows` | bulk insert (array, up to 5000) as the owner role, for imports. Locked columns accept only `null`. Query options: `on_conflict=skip` leaves rows whose primary key already exists. On a table with an `owner` column, a row whose `owner` is not a user or imported user in the Key Gate is refused by default (`400 unknown_owner` with `{count, examples}` (up to five owner values), nothing inserted), because such a row later blocks every lock on the table; `unknown_owners=skip` leaves those rows out and `unknown_owners=allow` inserts them anyway. Returns `201 {inserted, existing, unknown_owner}`. A JSON `null` is always stored as SQL `NULL`, also in a `jsonb` column. |
 | `POST /admin/import/users` | `[{id, email, name?, password_hash}]` → `{imported, skipped: [{email, reason}]}` (§7) |
 | `GET /admin/keys`, `POST /admin/keys/rotate` | service key suffix and creation time; rotation returns the new key once |
 | `GET /admin/manifest` | the current claim and its version |
+| `POST /admin/manifest/skip` | `{"by": n, "confirm": "skip"}` → `{manifest_version}`. For use after restoring a backup (§3). Logged as high-risk. `400 invalid_skip` outside 1 to 1,000,000; `409 no_manifest` before the first lock. |
+| `GET /admin/whoami` | `{project}`. Does no counting: the cheap way to check a token. |
+| `POST /admin/tables/{t}/policies/repair` | installs the table's access rules again for its recorded mode and returns the `Table`. The explicit form of what setting the access mode again does. |
 
 Response shapes (the console relies on these names):
 
@@ -446,6 +456,7 @@ Response shapes (the console relies on these names):
   `row_count`, the three row counts in `lock`, and the overview's `waiting_cells` are `null`
   when counting took longer than 10 s. `pk` is `null` when there is no single-column primary key; `type` is the logical type, or
   the Postgres spelling when there is none; `default` is the SQL text or `null`.
+- Blocker `detail` sentences agree in number ("1 row has", "2 rows have").
 - Lock report blockers are `{code, count, detail}` with `code` one of `no_primary_key`,
   `no_owner_column`, `access_public_read`, `rows_without_owner`, `column_is_primary_key`,
   `column_is_owner`, `already_locked`, `column_has_index`, `column_has_default`,
@@ -455,6 +466,9 @@ Response shapes (the console relies on these names):
 - A lock that starts → `{state: "locking" | "locked", manifest_version}`.
   `POST …/purge` → `{sealed, purged, state, manifest_version}`, or `409 purge_incomplete` when
   values of active users who have no keys on record remain (they are never removed silently).
+  With `{"dry_run": true}` (no `confirm` needed) nothing changes and the answer is
+  `{to_seal, to_remove, kept_for_active_users}`: values that would be sealed first, values that
+  would then be removed, and values that would make the purge answer `purge_incomplete`.
   `POST …/scrub` → `{scrubbed: true}`.
   Deleting a table or a locked column also returns `manifest_version`.
 - `GET /admin/tables/{t}/rows` → `{rows, total}`
@@ -539,6 +553,11 @@ email at `/login` and like an existing account at `/signup` (L7).
     stable `code` where a client must tell cases apart: `email_taken` (sign-up),
     `device_revoked` and `device_incomplete` (unlock), `session_expired` (any call with a
     session that has ended). Other errors carry no code and are told apart by status.
+13. **Listing users.** `GET /admin/users?q&limit&offset` (limit at most 500, default 500)
+    returns `{users, total}`, where `total` counts every user matching `q`.
+14. **An unfinished sign-up cannot be finished by a later sign-in.** `/login` refuses an
+    account whose sign-up was never completed with the same answer as a wrong password, so
+    only the session that `/signup` (or a restart of it, item 10) issued can complete it.
 
 ## 8. JavaScript client (`@haystash/db`)
 
