@@ -16,8 +16,7 @@ path = "src/main.rs"
 haystash-core.workspace = true
 haystash-gate.workspace = true
 serde.workspace = true
-# float_roundtrip: the sealer parses and re-encodes `double precision` values exactly (§2.2).
-serde_json = { workspace = true, features = ["float_roundtrip"] }
+serde_json.workspace = true
 thiserror.workspace = true
 anyhow.workspace = true
 tokio.workspace = true
@@ -30,7 +29,14 @@ regex.workspace = true
 futures.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+# TLS to Postgres (§1, `sslmode=require`/`verify-full`): rustls with ring, as elsewhere in the
+# workspace; the system's root certificates, else Mozilla's bundled ones.
+tokio-rustls.workspace = true
+rustls-pemfile.workspace = true
+webpki-roots = "1"
 
 [dev-dependencies]
 haystash-sdk = { workspace = true, features = ["native"] }
 reqwest.workspace = true
+# Tests that make a Key Gate anomaly (an active account without a key) edit gate.db directly.
+rusqlite.workspace = true

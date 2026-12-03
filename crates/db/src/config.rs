@@ -22,6 +22,11 @@ pub struct Config {
     pub trust_proxy: bool,
     /// How often the sealer runs while a column is `locking` (§5): 60 s. Tests shorten it.
     pub sealer_interval: std::time::Duration,
+    /// How long startup waits for Postgres to accept connections (§1): 60 s.
+    pub startup_wait: std::time::Duration,
+    /// How long the row counts of one admin response may take in all before they are shown as
+    /// `null` (§6.3): 10 s. Tests shorten it.
+    pub admin_count_budget: std::time::Duration,
 }
 
 /// Never prints the database URL, only what `describe_database` allows.
@@ -39,6 +44,8 @@ impl std::fmt::Debug for Config {
             .field("web_dir", &self.web_dir)
             .field("trust_proxy", &self.trust_proxy)
             .field("sealer_interval", &self.sealer_interval)
+            .field("startup_wait", &self.startup_wait)
+            .field("admin_count_budget", &self.admin_count_budget)
             .finish()
     }
 }
@@ -49,6 +56,9 @@ impl std::fmt::Debug for Config {
 /// one `@`, or URL syntax inside a parsed field).
 pub fn describe_database(url: &str) -> Option<String> {
     use tokio_postgres::config::Host;
+    // `sslmode` and `sslrootcert` are taken out first, as for connecting (`tls::split`).
+    let (_, url) = crate::tls::split(url).ok()?;
+    let url = url.as_str();
     let cfg: tokio_postgres::Config = url.parse().ok()?;
     let is_url = url.starts_with("postgres://") || url.starts_with("postgresql://");
     let hosts: Vec<String> = cfg
@@ -118,6 +128,8 @@ impl Config {
             web_dir: default_web_dir(),
             trust_proxy: false,
             sealer_interval: std::time::Duration::from_secs(60),
+            startup_wait: std::time::Duration::from_secs(60),
+            admin_count_budget: std::time::Duration::from_secs(10),
         }
     }
 
@@ -156,7 +168,7 @@ impl Config {
                 .filter(|v| !v.is_empty())
         };
         let url = get("--database-url", "DATABASE_URL")
-            .context("DATABASE_URL is required (a Postgres 14+ connection string)")?;
+            .context("DATABASE_URL is required (a Postgres 15+ connection string)")?;
         let mut cfg = Config::new(url);
         if let Some(d) = get("--data-dir", "HAYSTASH_DATA_DIR") {
             cfg.data_dir = d.into();
@@ -212,7 +224,14 @@ pub fn create_data_dir(dir: &Path) -> anyhow::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).with_context(
+            || {
+                format!(
+                    "cannot set the permissions of the data directory {}",
+                    dir.display()
+                )
+            },
+        )?;
     }
     Ok(())
 }
@@ -232,8 +251,9 @@ pub fn write_secret(path: &Path, content: &[u8]) -> anyhow::Result<()> {
     let mut f = opts
         .open(&tmp)
         .with_context(|| format!("cannot write {}", tmp.display()))?;
-    f.write_all(content)?;
-    f.sync_all()?;
+    f.write_all(content)
+        .and_then(|()| f.sync_all())
+        .with_context(|| format!("cannot write {}", tmp.display()))?;
     std::fs::rename(&tmp, path).with_context(|| format!("cannot write {}", path.display()))?;
     Ok(())
 }
@@ -248,7 +268,8 @@ pub fn restrict_file(path: &Path) -> anyhow::Result<()> {
         opts.mode(0o600);
         opts.open(path)
             .with_context(|| format!("cannot open {}", path.display()))?;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("cannot set the permissions of {}", path.display()))?;
     }
     #[cfg(not(unix))]
     opts.open(path)

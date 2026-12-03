@@ -49,8 +49,8 @@ async fn admin_routes_need_the_token_and_guesses_are_limited() {
     let r = s.admin("GET", "/admin/no/such/route", None).await;
     assert_eq!(r.status, 404);
 
-    // A fresh server: wrong tokens are answered 401 for a burst, then 429, and while refused
-    // even the right token gets 429, so a right guess looks like a wrong one.
+    // A fresh server: wrong tokens are answered 401 for a burst, then 429; the right token is
+    // accepted all along, so guesses from an address cannot lock its owner out.
     let s = start().await;
     let mut refused = 0;
     for i in 0..12 {
@@ -72,7 +72,16 @@ async fn admin_routes_need_the_token_and_guesses_are_limited() {
     }
     assert!(refused >= 1);
     let r = send(with_token(&s, "GET", "/admin/overview", &s.admin_token)).await;
-    assert_eq!(r.status, 429);
+    assert_eq!(
+        r.status, 200,
+        "the right token, while wrong ones get 429: {}",
+        r.body
+    );
+    let r = send(with_token(&s, "GET", "/admin/overview", "guess-again")).await;
+    assert_eq!(
+        r.status, 429,
+        "a right token does not reset the count of failures"
+    );
     tokio::time::sleep(Duration::from_millis(2100)).await;
     let r = send(with_token(&s, "GET", "/admin/overview", &s.admin_token)).await;
     assert_eq!(r.status, 200, "{}", r.body);
@@ -639,7 +648,10 @@ async fn bulk_insert_validates_every_row_before_any_sql() {
     rows[9]["body"] = Value::Null;
     let r = s.admin("POST", path, Some(json!(rows))).await;
     assert_eq!(r.status, 201, "{}", r.body);
-    assert_eq!(r.body, json!({ "inserted": 10 }));
+    assert_eq!(
+        r.body,
+        json!({ "inserted": 10, "existing": 0, "unknown_owner": 0 })
+    );
     let r = s
         .admin(
             "POST",
@@ -647,7 +659,10 @@ async fn bulk_insert_validates_every_row_before_any_sql() {
             Some(Value::Array(vec![json!({ "owner": "u" }); 5000])),
         )
         .await;
-    assert_eq!(r.body, json!({ "inserted": 5000 }));
+    assert_eq!(
+        r.body,
+        json!({ "inserted": 5000, "existing": 0, "unknown_owner": 0 })
+    );
     assert_eq!(count().await, 5010);
     assert_eq!(
         s.admin("POST", "/admin/tables/nope/rows", Some(json!([{}])))
@@ -655,6 +670,149 @@ async fn bulk_insert_validates_every_row_before_any_sql() {
             .status,
         404
     );
+}
+
+#[tokio::test]
+async fn bulk_insert_options_skip_existing_rows_and_unknown_owners() {
+    let s = start().await;
+    let (alice, _) = s.sign_up("alice@example.com").await;
+    s.import_user("imp_bob", "bob@example.com").await;
+    s.import_user("imp_gone", "gone@example.com").await;
+    let r = send(with_token(
+        &s,
+        "DELETE",
+        "/gate/admin/imports/imp_gone",
+        &s.admin_token,
+    ))
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let pg = s.pg().await;
+    pg.batch_execute(
+        "CREATE TABLE public.pets (code text PRIMARY KEY, owner text, data jsonb, secret text)",
+    )
+    .await
+    .unwrap();
+    let r = s
+        .admin(
+            "POST",
+            "/admin/tables/pets/columns/secret/lock",
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(r.body["state"], "locked", "{}", r.body);
+    let a = alice.user_id.as_str();
+    let insert = |query: &'static str, rows: Value| {
+        let s = &s;
+        async move {
+            s.admin(
+                "POST",
+                &format!("/admin/tables/pets/rows{query}"),
+                Some(rows),
+            )
+            .await
+        }
+    };
+    let data = |code: &'static str| {
+        let pg = &pg;
+        async move {
+            pg.query_opt("SELECT data FROM pets WHERE code = $1", &[&code])
+                .await
+                .unwrap()
+                .map(|r| r.get::<_, Option<Value>>(0))
+        }
+    };
+    let count = || async {
+        pg.query_one("SELECT count(*) FROM pets", &[])
+            .await
+            .unwrap()
+            .get::<_, i64>(0)
+    };
+
+    // Without options, as before: unknown owners are inserted, a JSON null is SQL NULL (also in
+    // jsonb), and an existing key is refused with nothing written.
+    let r = insert(
+        "",
+        json!([
+            { "code": "p1", "owner": a, "data": { "k": 1 }, "secret": null },
+            { "code": "p2", "owner": "nobody", "data": null, "secret": null },
+        ]),
+    )
+    .await;
+    assert_eq!(r.status, 201, "{}", r.body);
+    assert_eq!(
+        r.body,
+        json!({ "inserted": 2, "existing": 0, "unknown_owner": 0 })
+    );
+    assert_eq!(data("p2").await, Some(None), "SQL NULL, not a JSON null");
+    let r = insert(
+        "",
+        json!([{ "code": "p3", "owner": a }, { "code": "p1", "owner": a }]),
+    )
+    .await;
+    assert_eq!(r.status, 409, "{}", r.body);
+    assert_eq!(count().await, 2);
+
+    // on_conflict=skip: existing keys are left as they are.
+    let r = insert(
+        "?on_conflict=skip",
+        json!([
+            { "code": "p1", "owner": a, "data": { "k": 2 } },
+            { "code": "p3", "owner": "imp_bob", "data": null },
+        ]),
+    )
+    .await;
+    assert_eq!(
+        r.body,
+        json!({ "inserted": 1, "existing": 1, "unknown_owner": 0 })
+    );
+    assert_eq!(data("p1").await, Some(Some(json!({ "k": 1 }))));
+
+    // unknown_owners=skip: no such user, a deleted import, and a null owner are left out.
+    let r = insert(
+        "?unknown_owners=skip",
+        json!([
+            { "code": "p4", "owner": a },
+            { "code": "p5", "owner": "nobody" },
+            { "code": "p6", "owner": "imp_gone" },
+            { "code": "p7", "owner": null },
+            { "code": "p8", "owner": "imp_bob" },
+        ]),
+    )
+    .await;
+    assert_eq!(
+        r.body,
+        json!({ "inserted": 2, "existing": 0, "unknown_owner": 3 })
+    );
+    for gone in ["p5", "p6", "p7"] {
+        assert_eq!(data(gone).await, None, "{gone}");
+    }
+
+    // Both together.
+    let r = insert(
+        "?on_conflict=skip&unknown_owners=skip",
+        json!([
+            { "code": "p4", "owner": a },
+            { "code": "p9", "owner": "nobody" },
+            { "code": "p10", "owner": a },
+        ]),
+    )
+    .await;
+    assert_eq!(
+        r.body,
+        json!({ "inserted": 1, "existing": 1, "unknown_owner": 1 })
+    );
+    assert_eq!(count().await, 6);
+
+    // Every check still applies to every row, the ones an option leaves out included.
+    let r = insert(
+        "?on_conflict=skip&unknown_owners=skip",
+        json!([{ "code": "p1", "owner": "nobody", "secret": "plaintext" }]),
+    )
+    .await;
+    assert_eq!((r.status, r.code()), (403, "locked_column"), "{}", r.body);
+    let r = insert("?on_conflict=sometimes", json!([{ "code": "p11" }])).await;
+    assert_eq!((r.status, r.code()), (400, "invalid_query"), "{}", r.body);
+    assert_eq!(count().await, 6);
 }
 
 #[tokio::test]
@@ -807,6 +965,8 @@ async fn static_files_are_served_safely() {
         ("packages/db/pkg/x_bg.wasm", "\0asm"),
         ("packages/db/test/index.js", "test"),
         ("packages/db/node_modules/x/y.js", "dep"),
+        ("packages/db/package.json", "{\"secret\": 1}"),
+        ("apps/console/data.json", "{\"secret\": 1}"),
         ("outside.js", "outside"),
     ] {
         std::fs::write(web.join(path), text).unwrap();
@@ -816,6 +976,11 @@ async fn static_files_are_served_safely() {
         std::os::unix::fs::symlink(web.join("outside.js"), console.join("escape.js")).unwrap();
         std::os::unix::fs::symlink(console.join("app.js"), console.join("alias.js")).unwrap();
         std::os::unix::fs::symlink(&web, console.join("up")).unwrap();
+        // Visible names linking to hidden places inside the served directory.
+        let sdk = web.join("packages/db");
+        std::os::unix::fs::symlink(sdk.join("node_modules/x/y.js"), sdk.join("dep.js")).unwrap();
+        std::os::unix::fs::symlink(sdk.join("test/index.js"), sdk.join("t.js")).unwrap();
+        std::os::unix::fs::symlink(console.join(".env"), console.join("env.js")).unwrap();
     }
     let web_dir = web.clone();
     let s = start_configured(TestDb::create(), move |c| c.web_dir = web_dir).await;
@@ -840,6 +1005,13 @@ async fn static_files_are_served_safely() {
         assert_eq!(r.header("referrer-policy"), Some("no-referrer"));
         let console = path.starts_with("/console/");
         assert_eq!(r.header("x-frame-options").is_some(), console, "{path}");
+        // The SDK may be imported from any origin; nothing else is shared cross-origin.
+        let sdk = path.starts_with("/sdk/");
+        assert_eq!(
+            r.header("access-control-allow-origin"),
+            sdk.then_some("*"),
+            "{path}"
+        );
         if console {
             assert_eq!(r.header("x-frame-options"), Some("DENY"));
             assert!(r
@@ -868,6 +1040,11 @@ async fn static_files_are_served_safely() {
         "/console/%2e%2e%2f%2e%2e%2fCargo.toml",
         "/sdk/test/index.js",
         "/sdk/node_modules/x/y.js",
+        "/sdk/package.json",
+        "/console/data.json",
+        "/sdk/dep.js",
+        "/sdk/t.js",
+        "/console/env.js",
         "/sdk/",
         "/journal/",
         "/journal/index.html",
@@ -884,6 +1061,7 @@ async fn static_files_are_served_safely() {
     // The security headers are on every response.
     for path in ["/health", "/admin/overview", "/v1/manifest", "/gate/info"] {
         let r = get(path).await;
+        assert!(r.header("access-control-allow-origin").is_none(), "{path}");
         assert_eq!(
             r.header("x-content-type-options"),
             Some("nosniff"),
@@ -983,4 +1161,186 @@ async fn startup_does_not_lock_the_metadata_table() {
     let text = format!("{err:#}").to_lowercase();
     assert!(text.contains("lock") || text.contains("in use"), "{text}");
     tx.rollback().await.unwrap();
+}
+
+#[tokio::test]
+async fn row_counts_past_their_time_budget_are_null() {
+    let s = start_configured(TestDb::create(), |c| {
+        c.admin_count_budget = Duration::from_millis(5)
+    })
+    .await;
+    s.pg()
+        .await
+        .batch_execute(
+            "CREATE TABLE public.big (id int PRIMARY KEY, owner text);
+             INSERT INTO big SELECT g, 'o' FROM generate_series(1, 1000000) g;",
+        )
+        .await
+        .unwrap();
+    let r = s.admin("GET", "/admin/tables/big", None).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(r.body["row_count"], Value::Null, "{}", r.body);
+    assert_eq!(r.body["name"], "big");
+    let r = s.admin("GET", "/admin/tables", None).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(r.body["tables"][0]["row_count"], Value::Null);
+    let r = s.admin("GET", "/admin/overview", None).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+}
+
+/// A free port on 127.0.0.1 that nothing listens on (for now).
+fn free_port() -> u16 {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    l.local_addr().unwrap().port()
+}
+
+#[tokio::test]
+async fn startup_waits_for_postgres_and_names_only_host_and_port() {
+    let dir = temp_dir();
+    let port = free_port();
+    let mut cfg = haystash_db::Config::new(format!("postgres://hs:s3cret-pw@127.0.0.1:{port}/db"));
+    cfg.data_dir = dir.join("a");
+    cfg.port = 0;
+    cfg.startup_wait = Duration::from_millis(1500);
+    let started = Instant::now();
+    let err = haystash_db::start(cfg)
+        .await
+        .err()
+        .expect("no Postgres there");
+    let message = format!("{err:#}");
+    assert!(started.elapsed() >= Duration::from_millis(1400));
+    assert!(message.contains(&format!("127.0.0.1:{port}")), "{message}");
+    assert!(
+        message.contains("did not accept connections within"),
+        "{message}"
+    );
+    assert!(
+        !message.contains("s3cret") && !message.contains("hs:"),
+        "{message}"
+    );
+
+    // Postgres that starts accepting during the wait is used: a proxy to the dev cluster opens
+    // on the port a second after the server starts.
+    let db = TestDb::create();
+    let proxy_port = free_port();
+    let url = db.url.replacen(":54329/", &format!(":{proxy_port}/"), 1);
+    let proxy = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let l = tokio::net::TcpListener::bind(("127.0.0.1", proxy_port))
+            .await
+            .unwrap();
+        loop {
+            let (mut inbound, _) = l.accept().await.unwrap();
+            tokio::spawn(async move {
+                let mut out = tokio::net::TcpStream::connect("127.0.0.1:54329")
+                    .await
+                    .unwrap();
+                let _ = tokio::io::copy_bidirectional(&mut inbound, &mut out).await;
+            });
+        }
+    });
+    let mut cfg = haystash_db::Config::new(url);
+    cfg.data_dir = dir.join("b");
+    cfg.port = 0;
+    cfg.startup_wait = Duration::from_secs(20);
+    let started = Instant::now();
+    let run = haystash_db::start(cfg)
+        .await
+        .expect("starts once Postgres answers");
+    assert!(started.elapsed() >= Duration::from_millis(900));
+    run.stop().await;
+    proxy.abort();
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn data_directory_errors_name_the_path() {
+    let dir = temp_dir();
+    // A directory where the service key record should be: reading it fails.
+    std::fs::create_dir_all(dir.join("service.key.hash")).unwrap();
+    let db = TestDb::create();
+    let mut cfg = config(&db, &dir, &[]);
+    cfg.startup_wait = Duration::from_secs(5);
+    let err = haystash_db::start(cfg).await.err().expect("refused");
+    let message = format!("{err:#}");
+    assert!(
+        message.contains(&dir.join("service.key.hash").display().to_string()),
+        "{message}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn the_binary_logs_plainly_and_says_where_the_secrets_are() {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+    let db = TestDb::create();
+    let dir = temp_dir();
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_haystash-db"))
+        .env("DATABASE_URL", &db.url)
+        .env("HAYSTASH_DATA_DIR", &dir)
+        .env("PORT", "0")
+        .env_remove("NO_COLOR")
+        .env_remove("RUST_LOG")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut out = String::new();
+    let read_until_key = async {
+        loop {
+            let mut line = String::new();
+            if stdout.read_line(&mut line).await.unwrap() == 0 {
+                break;
+            }
+            out.push_str(&line);
+            if line.contains("rotate it later") {
+                break;
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(60), read_until_key)
+        .await
+        .expect("the server starts and prints its secrets");
+    let pid = child.id().unwrap().to_string();
+    let killed = std::process::Command::new("kill")
+        .args(["-TERM", &pid])
+        .status()
+        .unwrap();
+    assert!(killed.success());
+    let status = tokio::time::timeout(Duration::from_secs(20), child.wait())
+        .await
+        .expect("stops on SIGTERM")
+        .unwrap();
+    stdout.read_to_string(&mut out).await.unwrap();
+    let mut err = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut err)
+        .await
+        .unwrap();
+    // The output holds this test server's secrets: assertions say what is wrong, never print it.
+    assert!(status.success(), "{status:?}");
+    assert!(
+        !out.contains('\x1b') && !err.contains('\x1b'),
+        "colour codes in piped output"
+    );
+    let token_file = dir.join("admin.token");
+    assert!(
+        out.contains(&format!("stored in {}", token_file.display())),
+        "the token's file is named"
+    );
+    assert!(out.contains("shown only this once"), "the service key note");
+    let token = std::fs::read_to_string(&token_file).unwrap();
+    assert!(
+        out.contains(token.trim()),
+        "the admin token is shown on first start"
+    );
+    assert!(out.contains("shutting down"), "a clean stop is logged");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
 }

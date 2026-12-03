@@ -11,6 +11,8 @@ use deadpool_postgres::{
 use haystash_core::crypto;
 use haystash_core::encoding::base32;
 use std::time::Duration;
+use tokio_postgres::config::SslMode;
+use tokio_postgres::error::SqlState;
 use tokio_postgres::{NoTls, Transaction};
 
 const POOL_SIZE: usize = 16;
@@ -27,19 +29,27 @@ const RECYCLE_TIMEOUT: Duration = Duration::from_secs(2);
 /// every time they are handed out, so no role or `hs.uid` ever outlives its transaction. A
 /// reset that takes longer than `RECYCLE_TIMEOUT` discards the connection.
 pub fn pool(database_url: &str) -> anyhow::Result<Pool> {
+    let (mode, rest) = crate::tls::split(database_url)?;
     // The parser's own message can quote part of the string, password included: not shown.
-    let cfg: tokio_postgres::Config = database_url.parse().map_err(|_| {
+    let mut cfg: tokio_postgres::Config = rest.parse().map_err(|_| {
         anyhow::anyhow!(
             "DATABASE_URL is not a valid Postgres connection string (its text is not shown, as it may hold a password)"
         )
     })?;
-    let mgr = Manager::from_config(
-        cfg,
-        NoTls,
-        ManagerConfig {
-            recycling_method: RecyclingMethod::Clean,
-        },
-    );
+    let manager = ManagerConfig {
+        recycling_method: RecyclingMethod::Clean,
+    };
+    let mgr = match mode {
+        crate::tls::Mode::Plain => Manager::from_config(cfg, NoTls, manager),
+        crate::tls::Mode::Verified { root_file } => {
+            let (tls, source) = crate::tls::MakeRustls::new(root_file.as_deref())?;
+            tracing::info!(
+                "Postgres connections use TLS; certificates are checked against {source}"
+            );
+            cfg.ssl_mode(SslMode::Require);
+            Manager::from_config(cfg, tls, manager)
+        }
+    };
     Pool::builder(mgr)
         .max_size(POOL_SIZE)
         .runtime(Runtime::Tokio1)
@@ -48,6 +58,97 @@ pub fn pool(database_url: &str) -> anyhow::Result<Pool> {
         .recycle_timeout(Some(RECYCLE_TIMEOUT))
         .build()
         .context("cannot build the connection pool")
+}
+
+/// Where `database_url` points, as `host:port` (several joined with `,`), never more: for
+/// messages while waiting for Postgres.
+pub fn target(database_url: &str) -> String {
+    use tokio_postgres::config::Host;
+    let Ok(cfg) = crate::tls::split(database_url)
+        .ok()
+        .map(|(_, rest)| rest)
+        .unwrap_or_default()
+        .parse::<tokio_postgres::Config>()
+    else {
+        return "the database".into();
+    };
+    let ports = cfg.get_ports();
+    let hosts: Vec<String> = cfg
+        .get_hosts()
+        .iter()
+        .enumerate()
+        .map(|(i, h)| {
+            let port = ports.get(i).or(ports.first()).copied().unwrap_or(5432);
+            match h {
+                Host::Tcp(h) => format!("{h}:{port}"),
+                #[cfg(unix)]
+                Host::Unix(p) => format!("{}:{port}", p.display()),
+            }
+        })
+        .collect();
+    if hosts.is_empty() {
+        format!("localhost:{}", ports.first().copied().unwrap_or(5432))
+    } else {
+        hosts.join(",")
+    }
+}
+
+/// Whether a failed first connection is worth retrying: Postgres not reachable yet (refused,
+/// reset, timed out, name not resolvable yet), or still starting up. A refused login, a missing
+/// database, or a TLS failure (an untrusted certificate, a server without TLS) is not.
+fn retryable(e: &PoolError) -> bool {
+    match e {
+        PoolError::Backend(e) => {
+            if let Some(db) = e.as_db_error() {
+                return *db.code() == SqlState::CANNOT_CONNECT_NOW;
+            }
+            let mut source = std::error::Error::source(e);
+            while let Some(s) = source {
+                if let Some(io) = s.downcast_ref::<std::io::Error>() {
+                    return io.kind() != std::io::ErrorKind::InvalidData;
+                }
+                source = s.source();
+            }
+            false
+        }
+        PoolError::Timeout(_) => true,
+        _ => false,
+    }
+}
+
+/// The first connection at startup (§1): retried for up to `wait` while Postgres is not
+/// accepting connections, saying so every few seconds; then an error naming only `target`
+/// (host and port).
+pub async fn first_connection(pool: &Pool, target: &str, wait: Duration) -> anyhow::Result<Object> {
+    let start = std::time::Instant::now();
+    let mut next_note = start;
+    loop {
+        match pool.get().await {
+            Ok(c) => return Ok(c),
+            Err(e) if retryable(&e) && start.elapsed() < wait => {
+                if std::time::Instant::now() >= next_note {
+                    tracing::info!(
+                        "waiting for Postgres at {target} to accept connections ({}s of {}s)",
+                        start.elapsed().as_secs(),
+                        wait.as_secs()
+                    );
+                    next_note = std::time::Instant::now() + Duration::from_secs(5);
+                }
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            Err(e) if retryable(&e) => {
+                bail!(
+                    "Postgres at {target} did not accept connections within {}s; check that it is \
+                     running and that DATABASE_URL points at it",
+                    wait.as_secs()
+                )
+            }
+            Err(e) => {
+                return Err(anyhow::Error::new(e)
+                    .context(format!("cannot connect to Postgres at {target}")))
+            }
+        }
+    }
 }
 
 /// A connection for one request: `503 busy` when none frees up within `POOL_WAIT`.
@@ -86,11 +187,8 @@ fn membership_sql(server_version_num: i32, role: &str) -> String {
 
 /// Create roles, schema `haystash` and its tables if missing; return the project id, creating it
 /// on first start. Works for a non-superuser role that owns the database and has CREATEROLE.
-pub async fn bootstrap(pool: &Pool) -> anyhow::Result<String> {
-    let mut client = pool
-        .get()
-        .await
-        .context("cannot connect to Postgres (DATABASE_URL)")?;
+pub async fn bootstrap(pool: &Pool, target: &str, wait: Duration) -> anyhow::Result<String> {
+    let mut client = first_connection(pool, target, wait).await?;
     let version: i32 = client
         .query_one("SELECT current_setting('server_version_num')::int", &[])
         .await?
@@ -213,7 +311,7 @@ mod tests {
         ] {
             let e = format!("{:#}", pool(url).map(|_| ()).expect_err("refused"));
             assert!(!e.contains("s3cret") && !e.contains("notaport"), "{e}");
-            assert!(e.starts_with("DATABASE_URL is not a valid"), "{e}");
+            assert!(e.starts_with("DATABASE_URL "), "{e}");
         }
     }
 

@@ -11,6 +11,7 @@ use haystash_db::schema::put_lock_constraint;
 use haystash_db::{rebuild_policies, schema_guard, sealer};
 use haystash_sdk::Account;
 use serde_json::{json, Value};
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 /// `diary`: owner access, standard columns plus `entry text`.
@@ -144,7 +145,7 @@ async fn dry_run_changes_nothing() {
             "table": "diary", "column": "entry", "type": "text",
             "rows_total": 4, "rows_null": 1, "rows_sealable_now": 1,
             "rows_waiting": 2, "owners_waiting": 1, "rows_owner_deleted": 0,
-            "blockers": [],
+            "rows_owner_without_keys": 0, "blockers": [],
         })
     );
     assert_eq!(snapshot(&s, "diary").await, before);
@@ -458,6 +459,279 @@ async fn a_users_first_request_after_a_lock_seals_their_cells() {
 }
 
 #[tokio::test]
+async fn the_first_request_hook_scans_only_for_owners_left_waiting() {
+    let s = start().await;
+    let (alice, _) = s.sign_up("alice@example.com").await;
+    let (erin, _) = s.sign_up("erin@example.com").await;
+    s.import_user("imp_bob", "bob@example.com").await;
+    diary(&s).await;
+    diary_rows(
+        &s,
+        &[
+            (&alice.user_id, Some("a")),
+            ("imp_bob", Some("b1")),
+            ("imp_bob", Some("b2")),
+        ],
+    )
+    .await;
+    assert_eq!(lock(&s, "diary", "entry").await.body["state"], "locking");
+    sealer::pass(s.st()).await.unwrap();
+    let scans = || s.st().sealer.hook_scans.load(Ordering::SeqCst);
+    assert_eq!(
+        s.st().sealer.waiting_owners("diary", "entry"),
+        ["imp_bob".to_string()].into()
+    );
+    // Users the pass did not leave waiting cost no query: one with sealed cells, one with none.
+    for user in [&alice, &erin, &alice] {
+        let r = s.get("/v1/rows/diary", As::User(user)).await;
+        assert_eq!(r.status, 200, "{}", r.body);
+    }
+    assert_eq!(scans(), 0, "no table query for users who were not waiting");
+    // Bob claims: his first request seals his cells (one scan), and he leaves the set.
+    let bob = s.claim("bob@example.com").await;
+    s.get("/v1/rows/diary", As::User(&bob)).await;
+    assert_eq!(scans(), 1);
+    for (owner, c) in s.cells("diary", "entry").await {
+        if owner == "imp_bob" {
+            assert_eq!(
+                open_cell(&s, &bob, "diary", "entry", &c.unwrap()).1,
+                Origin::Sealed
+            );
+        }
+    }
+    assert!(s.st().sealer.waiting_owners("diary", "entry").is_empty());
+    s.get("/v1/rows/diary", As::User(&bob)).await;
+    assert_eq!(scans(), 1, "once sealed, bob costs nothing more");
+    wait_locked(&s, "diary", "entry").await;
+}
+
+#[tokio::test]
+async fn a_read_whose_hook_completes_a_lock_carries_the_new_manifest_version() {
+    let s = start().await;
+    s.import_user("imp_bob", "bob@example.com").await;
+    diary(&s).await;
+    diary_rows(&s, &[("imp_bob", Some("b1")), ("imp_bob", Some("b2"))]).await;
+    assert_eq!(lock(&s, "diary", "entry").await.body["state"], "locking");
+    sealer::pass(s.st()).await.unwrap();
+    let v = s.st().manifest_version();
+    let bob = s.claim("bob@example.com").await;
+    // Bob's cells are the last Waiting ones: his first read seals them and completes the lock,
+    // and its response already says so.
+    let r = s.get("/v1/rows/diary", As::User(&bob)).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let header: u64 = r.header("x-haystash-manifest").unwrap().parse().unwrap();
+    assert_eq!(header, v + 1);
+    assert_eq!(
+        manifest_state(&s, "diary", "entry").as_deref(),
+        Some("locked")
+    );
+    // The client settles with the version it was just given: accepted, not stale.
+    let ctx = CellCtx {
+        project: &s.st().project,
+        table: "diary",
+        column: "entry",
+        owner: &bob.user_id,
+    };
+    let entries: Vec<Value> = r
+        .rows()
+        .iter()
+        .map(|row| {
+            let cell = encrypt(bob.keys(), &ctx, &json!("settled")).unwrap();
+            json!({ "pk": row["id"], "set": { "entry": cell } })
+        })
+        .collect();
+    let r = send(
+        s.req("POST", "/v1/settle/diary", As::User(&bob))
+            .header("x-haystash-manifest", header.to_string())
+            .json(&json!(entries)),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(r.body, json!({ "settled": 2 }));
+}
+
+#[tokio::test]
+async fn a_pass_that_leaves_waiting_cells_never_locks_the_table() {
+    let s = start().await;
+    let (alice, _) = s.sign_up("alice@example.com").await;
+    s.import_user("imp_bob", "bob@example.com").await;
+    diary(&s).await;
+    diary_rows(&s, &[(&alice.user_id, Some("a")), ("imp_bob", Some("b"))]).await;
+    assert_eq!(lock(&s, "diary", "entry").await.body["state"], "locking");
+    let attempts = || s.st().sealer.finish_attempts.load(Ordering::SeqCst);
+    for _ in 0..3 {
+        sealer::pass(s.st()).await.unwrap();
+    }
+    assert_eq!(
+        attempts(),
+        0,
+        "bob never signed in: no pass tries to finish"
+    );
+
+    // A session reading the table holds ACCESS SHARE until it commits. A pass asking for ACCESS
+    // EXCLUSIVE would wait behind it, and every /v1 read would queue behind that request.
+    let reader = s.pg().await;
+    reader
+        .batch_execute("BEGIN; SELECT count(*) FROM diary")
+        .await
+        .unwrap();
+    let started = Instant::now();
+    let st = s.st().clone();
+    let pass = tokio::spawn(async move { sealer::pass(&st).await.unwrap() });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let r = s.get("/v1/rows/diary", As::User(&alice)).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "a /v1 read waited {:?} behind a pass",
+        started.elapsed()
+    );
+    pass.await.unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "the pass waited {:?} for the table",
+        started.elapsed()
+    );
+    reader.batch_execute("COMMIT").await.unwrap();
+    assert_eq!(attempts(), 0);
+
+    // Once bob has keys, a pass seals his cell and only then finishes the lock.
+    s.claim("bob@example.com").await;
+    sealer::pass(s.st()).await.unwrap();
+    assert!(attempts() >= 1);
+    wait_locked(&s, "diary", "entry").await;
+}
+
+/// Make `user` an active account without a box public key, which the Key Gate should never
+/// hold: an anomaly the sealer and purge must not paper over.
+fn break_box_key(s: &Server, user: &str) {
+    let db = rusqlite::Connection::open(s.dir.join("gate.db")).unwrap();
+    db.busy_timeout(Duration::from_secs(5)).unwrap();
+    let n = db
+        .execute("UPDATE users SET box_pub = '!' WHERE id = ?1", [user])
+        .unwrap();
+    assert_eq!(n, 1);
+}
+
+#[tokio::test]
+async fn an_active_account_without_keys_is_reported_and_never_purged() {
+    let s = start().await;
+    let (alice, _) = s.sign_up("alice@example.com").await;
+    s.import_user("imp_bob", "bob@example.com").await;
+    diary(&s).await;
+    diary_rows(&s, &[(&alice.user_id, Some("a")), ("imp_bob", Some("b"))]).await;
+    break_box_key(&s, &alice.user_id);
+    let r = dry_run(&s, "diary", "entry").await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(r.body["rows_owner_without_keys"], 1, "{}", r.body);
+    assert_eq!(r.body["rows_sealable_now"], 0);
+    assert_eq!(
+        r.body["rows_waiting"], 1,
+        "not folded into the waiting owners"
+    );
+    assert_eq!(r.body["owners_waiting"], 1);
+    assert_eq!(r.body["blockers"], json!([]));
+
+    assert_eq!(lock(&s, "diary", "entry").await.body["state"], "locking");
+    sealer::pass(s.st()).await.unwrap();
+    let before = s.cells("diary", "entry").await;
+    assert!(before
+        .iter()
+        .all(|(_, c)| c.as_deref().is_some_and(|c| c.starts_with("hs0."))));
+    let r = s
+        .admin(
+            "POST",
+            "/admin/tables/diary/columns/entry/purge",
+            Some(json!({ "confirm": "diary.entry" })),
+        )
+        .await;
+    assert_eq!(r.status, 409, "{}", r.body);
+    assert_eq!(r.code(), "purge_incomplete");
+    let message = r.body["message"].as_str().unwrap();
+    assert!(
+        message.contains("1 Waiting cells belong to 1 accounts"),
+        "{message}"
+    );
+    assert!(!message.contains(&alice.user_id), "ids go to the log only");
+    assert_eq!(
+        s.cells("diary", "entry").await,
+        before,
+        "nothing was purged"
+    );
+    assert_eq!(s.lock_of("diary", "entry").await["state"], "locking");
+}
+
+#[tokio::test]
+async fn purge_seals_owners_with_keys_first_and_leaves_other_columns() {
+    let s = start().await;
+    let (alice, _) = s.sign_up("alice@example.com").await;
+    s.import_user("imp_bob", "bob@example.com").await;
+    s.import_user("imp_carol", "carol@example.com").await;
+    diary(&s).await;
+    let r = s
+        .admin(
+            "POST",
+            "/admin/tables/diary/columns",
+            Some(json!({ "name": "mood", "type": "text" })),
+        )
+        .await;
+    assert_eq!(r.status, 201, "{}", r.body);
+    let pg = s.pg().await;
+    for (owner, entry) in [
+        (alice.user_id.as_str(), "a"),
+        ("imp_bob", "b1"),
+        ("imp_bob", "b2"),
+        ("imp_carol", "c1"),
+        ("imp_carol", "c2"),
+    ] {
+        pg.execute(
+            "INSERT INTO diary(owner, entry, mood) VALUES ($1, $2, $2 || ' mood')",
+            &[&owner, &entry],
+        )
+        .await
+        .unwrap();
+    }
+    assert_eq!(lock(&s, "diary", "entry").await.body["state"], "locking");
+    assert_eq!(lock(&s, "diary", "mood").await.body["state"], "locking");
+    // Let the passes the locks woke run, so nothing but the purge seals what follows.
+    sealer::pass(s.st()).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    sealer::pass(s.st()).await.unwrap();
+    // Carol claims her account after the passes: her cells are still Waiting, and she has keys.
+    let carol = s.claim("carol@example.com").await;
+    let mood_before = s.cells("diary", "mood").await;
+
+    let r = s
+        .admin(
+            "POST",
+            "/admin/tables/diary/columns/entry/purge",
+            Some(json!({ "confirm": "diary.entry" })),
+        )
+        .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(r.body["sealed"], 2, "{}", r.body);
+    assert_eq!(r.body["purged"], 2, "{}", r.body);
+    assert_eq!(r.body["state"], "locked");
+    for (owner, c) in s.cells("diary", "entry").await {
+        match owner.as_str() {
+            "imp_bob" => assert_eq!(c, None),
+            "imp_carol" => {
+                let (v, origin) = open_cell(&s, &carol, "diary", "entry", &c.unwrap());
+                assert_eq!(origin, Origin::Sealed);
+                assert!(v == json!("c1") || v == json!("c2"), "{v}");
+            }
+            _ => assert_eq!(form(&c.unwrap()), Some(Origin::Sealed)),
+        }
+    }
+    assert_eq!(
+        s.cells("diary", "mood").await,
+        mood_before,
+        "the other locking column is untouched"
+    );
+    assert_eq!(s.lock_of("diary", "mood").await["state"], "locking");
+}
+
+#[tokio::test]
 async fn purge_requires_confirmation_and_completes_the_lock() {
     let s = start().await;
     let (alice, _) = s.sign_up("alice@example.com").await;
@@ -494,7 +768,7 @@ async fn purge_requires_confirmation_and_completes_the_lock() {
     assert_eq!(r.status, 200, "{}", r.body);
     assert_eq!(
         r.body,
-        json!({ "purged": 2, "state": "locked", "manifest_version": v + 1 })
+        json!({ "sealed": 0, "purged": 2, "state": "locked", "manifest_version": v + 1 })
     );
     assert_eq!(
         manifest_state(&s, "diary", "entry").as_deref(),
@@ -768,6 +1042,50 @@ async fn dropping_a_locked_column_retires_its_name() {
 }
 
 #[tokio::test]
+async fn a_drop_interrupted_before_the_manifest_is_completed_at_startup() {
+    let mut s = start().await;
+    s.notes().await; // body: locked
+    diary(&s).await;
+    assert_eq!(lock(&s, "diary", "entry").await.body["state"], "locked");
+    // The drops commit in Postgres; the process stops before the manifest says `dropped`.
+    s.pg()
+        .await
+        .batch_execute("ALTER TABLE notes DROP COLUMN body CASCADE; DROP TABLE diary")
+        .await
+        .unwrap();
+    assert_eq!(
+        manifest_state(&s, "notes", "body").as_deref(),
+        Some("locked")
+    );
+    let v = s.st().manifest_version();
+    s.restart().await;
+    assert_eq!(
+        manifest_state(&s, "notes", "body").as_deref(),
+        Some("dropped")
+    );
+    assert_eq!(
+        manifest_state(&s, "diary", "entry").as_deref(),
+        Some("dropped")
+    );
+    assert_eq!(s.st().manifest_version(), v + 1);
+    let r = s
+        .admin(
+            "POST",
+            "/admin/tables/notes/columns",
+            Some(json!({ "name": "body", "type": "text" })),
+        )
+        .await;
+    assert_eq!(r.code(), "name_retired", "{}", r.body);
+    let r = s
+        .admin("POST", "/admin/tables", Some(json!({ "name": "diary" })))
+        .await;
+    assert_eq!(r.code(), "name_retired", "{}", r.body);
+    // The policies the drop took with it are back.
+    let t = s.admin("GET", "/admin/tables/notes", None).await;
+    assert_eq!(t.body["policies_intact"], true, "{}", t.body);
+}
+
+#[tokio::test]
 async fn interrupted_lock_is_repaired_at_startup() {
     let mut s = start().await;
     let (alice, _) = s.sign_up("alice@example.com").await;
@@ -977,8 +1295,16 @@ async fn deleted_users_waiting_cells_are_removed() {
 /// Lock a column of Postgres type `pg_type` holding `values` (SQL literals) for a signed-up
 /// user, seal it, and open every cell on the user's "device": each must give back `expected`
 /// with the JSON type §2.2 gives its logical type. `None` expects SQL `NULL`.
+///
+/// The database's own defaults are a time zone other than UTC and `extra_float_digits = 0`
+/// (doubles printed to 15 digits): the conversion must not depend on them.
 async fn round_trip(pg_type: &str, logical: &str, values: &[(&str, Option<Value>)]) {
-    let s = start().await;
+    let db = TestDb::create();
+    psql(&format!(
+        "ALTER DATABASE {0} SET TimeZone = 'America/New_York'; ALTER DATABASE {0} SET extra_float_digits = 0",
+        db.name
+    ));
+    let s = start_configured(db, |_| {}).await;
     let (alice, _) = s.sign_up("alice@example.com").await;
     let pg = s.pg().await;
     pg.batch_execute(&format!(
@@ -1261,6 +1587,15 @@ async fn values_json_cannot_hold_are_blockers() {
         (3, "'-Infinity'", "'-Infinity'", "'[0.1, 1e-400]'"),
         (4, "1", "'Infinity'", "'123456789012345678901234567890'"),
         (5, "2", "2", "'0.12345678901234567890123'"),
+        // Strings and objects next to numbers are never cast; an out-of-range number among
+        // them is a blocker, not a Postgres error, in whatever order conditions are evaluated.
+        (6, "3", "3", r#"'["text", {"k": "1e400"}, 3, 2.5]'"#),
+        (
+            7,
+            "4",
+            "4",
+            r#"'{"s": "x", "big": -1e400, "list": ["y", 1e-400]}'"#,
+        ),
     ] {
         pg.execute(
             &format!("INSERT INTO odd VALUES ({i}, $1, {f}, {n}, {j})"),
@@ -1269,7 +1604,7 @@ async fn values_json_cannot_hold_are_blockers() {
         .await
         .unwrap();
     }
-    for (column, count) in [("f", 3), ("n", 3), ("j", 4)] {
+    for (column, count) in [("f", 3), ("n", 3), ("j", 5)] {
         let r = dry_run(&s, "odd", column).await;
         let b = &r.body["blockers"][0];
         assert_eq!(b["code"], "unrepresentable_values", "{column}: {}", r.body);

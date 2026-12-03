@@ -63,7 +63,7 @@ impl ServiceKey {
                 })?))
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e.into()),
+            Err(e) => Err(anyhow::Error::new(e).context(format!("cannot read {}", path.display()))),
         }
     }
 

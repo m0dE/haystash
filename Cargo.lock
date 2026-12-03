@@ -1020,15 +1020,19 @@ dependencies = [
  "haystash-sdk",
  "regex",
  "reqwest",
+ "rusqlite",
+ "rustls-pemfile",
  "serde",
  "serde_json",
  "thiserror 1.0.69",
  "tokio",
  "tokio-postgres",
+ "tokio-rustls",
  "tower",
  "tower-http",
  "tracing",
  "tracing-subscriber",
+ "webpki-roots 1.0.12",
 ]
 
 [[package]]

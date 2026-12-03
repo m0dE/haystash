@@ -16,7 +16,7 @@ use crate::schema::{
     check_new_name, complete_pending, create_table_locked, put_lock_constraint, rebuild_policies,
     set_access_locked, ColumnSpec,
 };
-use crate::{keys, pg, AppState};
+use crate::{keys, pg, sealer, AppState};
 use axum::body::Body;
 use axum::extract::{ConnectInfo, Path, Query, Request, State};
 use axum::http::{header, StatusCode};
@@ -33,7 +33,8 @@ use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio_postgres::GenericClient;
+use tokio_postgres::error::SqlState;
+use tokio_postgres::Transaction;
 use tower::ServiceExt;
 
 type St = State<Arc<AppState>>;
@@ -49,13 +50,13 @@ pub const MAX_IMPORT_USERS: usize = 10_000;
 /// Failed admin-token attempts allowed per client address: a burst, then one per 2 s.
 const FAIL_BURST: f64 = 10.0;
 const FAIL_RATE: f64 = 0.5;
-/// How long an address that used up its failures is refused outright, right token or not.
+/// How long an address that used up its failures gets `429` for every wrong token.
 const BLOCK: Duration = Duration::from_secs(2);
 const BLOCKED_CAP: usize = 50_000;
 
-/// Limits guessing of the admin token: failures are counted per client address with the shared
-/// limiter, and an address over its limit is refused before its token is even checked, so a
-/// right guess is no more visible than a wrong one.
+/// Limits guessing of the admin token: only failures are counted, per client address, with the
+/// shared limiter. An address over its limit gets `429` for wrong tokens, but the right token is
+/// always accepted, so guessing from an address cannot lock its owner out.
 pub struct AdminGuard {
     failures: RateLimiter,
     blocked: Mutex<HashMap<IpAddr, Instant>>,
@@ -112,17 +113,14 @@ fn rate_limited() -> Response {
 }
 
 async fn admin_auth(State(st): St, req: Request, next: Next) -> Response {
+    if st.gate.require_admin(req.headers()).is_ok() {
+        return next.run(req).await;
+    }
     let ip = ratelimit::client_key(ratelimit::request_ip(&req, st.cfg.trust_proxy));
-    if st.admin_guard.is_blocked(ip) {
+    if st.admin_guard.is_blocked(ip) || st.admin_guard.failed(ip) {
         return rate_limited();
     }
-    if st.gate.require_admin(req.headers()).is_err() {
-        if st.admin_guard.failed(ip) {
-            return rate_limited();
-        }
-        return ApiError::unauthorized("the admin token is missing or wrong").into_response();
-    }
-    next.run(req).await
+    ApiError::unauthorized("the admin token is missing or wrong").into_response()
 }
 
 /// The `/admin` routes, behind the admin token.
@@ -195,12 +193,46 @@ fn no_column(table: &str, column: &str) -> ApiError {
 
 // ---- Table shape -----------------------------------------------------------------------------
 
+/// Run counting query `sql` in `tx` with what is left before `deadline` as its statement timeout.
+/// `None` when the time runs out (the transaction carries on, through a savepoint).
+async fn count_within(
+    tx: &Transaction<'_>,
+    sql: &str,
+    deadline: Instant,
+) -> Result<Option<tokio_postgres::Row>, ApiError> {
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        return Ok(None);
+    }
+    tx.batch_execute(&format!(
+        "SAVEPOINT hs_count; SET LOCAL statement_timeout = {}",
+        left.as_millis().max(1)
+    ))
+    .await?;
+    match tx.query_one(sql, &[]).await {
+        Ok(row) => {
+            tx.batch_execute("RELEASE SAVEPOINT hs_count; SET LOCAL statement_timeout = DEFAULT")
+                .await?;
+            Ok(Some(row))
+        }
+        Err(e) if e.code() == Some(&SqlState::QUERY_CANCELED) => {
+            tx.batch_execute("ROLLBACK TO SAVEPOINT hs_count; RELEASE SAVEPOINT hs_count")
+                .await?;
+            Ok(None)
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
 /// `Table = {name, access, pk, row_count, columns, policies_intact}` (§6.3), counting rows and
-/// each locked column's cells by form, in `client`'s transaction.
-async fn table_json<C: GenericClient>(
-    client: &C,
+/// each locked column's cells by form, in `tx`. The counts share a time budget ending at
+/// `deadline`; past it they are `null` (`row_count: number | null`, and the same for the cell
+/// counts).
+async fn table_json(
+    tx: &Transaction<'_>,
     t: &Table,
     m: Option<&ManifestBody>,
+    deadline: Instant,
 ) -> Result<Value, ApiError> {
     let locked: Vec<&catalog::Column> = t.locked_columns().collect();
     let mut select = vec!["count(*)::int8".to_string()];
@@ -216,12 +248,19 @@ async fn table_json<C: GenericClient>(
             "count(*) FILTER (WHERE left({q}, 6) = 'hs1.k.')::int8"
         ));
     }
-    let row = client
-        .query_one(
-            &format!("SELECT {} FROM {}", select.join(", "), t.sql_name()),
-            &[],
-        )
-        .await?;
+    let row = count_within(
+        tx,
+        &format!("SELECT {} FROM {}", select.join(", "), t.sql_name()),
+        deadline,
+    )
+    .await?;
+    if row.is_none() {
+        tracing::warn!(
+            "counting the rows of table {:?} took too long; the admin API shows its counts as null",
+            t.name
+        );
+    }
+    let n = |k: usize| row.as_ref().map(|r| r.get::<_, i64>(k));
     let since = |c: &str| {
         m.and_then(|m| {
             m.columns
@@ -236,7 +275,6 @@ async fn table_json<C: GenericClient>(
         .iter()
         .map(|c| {
             let lock = c.lock.map(|state| {
-                let n = |k: usize| row.get::<_, i64>(k);
                 let v = json!({
                     "state": state.as_str(),
                     "since": since(&c.name),
@@ -260,7 +298,7 @@ async fn table_json<C: GenericClient>(
         "name": t.name,
         "access": t.access.as_str(),
         "pk": t.single_pk(),
-        "row_count": row.get::<_, i64>(0),
+        "row_count": n(0),
         "columns": columns,
         "policies_intact": policies_intact(t),
     }))
@@ -284,7 +322,13 @@ async fn read_table(st: &AppState, name: &str) -> Result<Value, ApiError> {
     let t = catalog::table(&*tx, name, m.as_ref())
         .await?
         .ok_or_else(|| no_table(name))?;
-    let v = table_json(&*tx, &t, m.as_ref()).await?;
+    let v = table_json(
+        &tx,
+        &t,
+        m.as_ref(),
+        Instant::now() + st.cfg.admin_count_budget,
+    )
+    .await?;
     tx.commit().await?;
     Ok(v)
 }
@@ -298,8 +342,9 @@ async fn list_tables(State(st): St) -> Response {
             catalog::lock_all_shared(&tx).await?;
             let m = st.manifest_body();
             let mut out = Vec::new();
+            let deadline = Instant::now() + st.cfg.admin_count_budget;
             for t in catalog::tables(&*tx, m.as_ref()).await? {
-                out.push(table_json(&*tx, &t, m.as_ref()).await?);
+                out.push(table_json(&tx, &t, m.as_ref(), deadline).await?);
             }
             tx.commit().await?;
             Ok(Json(json!({ "tables": out })).into_response())
@@ -369,7 +414,8 @@ async fn overview(State(st): St, req: Request) -> Response {
             catalog::lock_all_shared(&tx).await?;
             let m = st.manifest_body();
             let tables = catalog::tables(&*tx, m.as_ref()).await?;
-            let (mut locked, mut locking, mut waiting) = (0, 0, 0i64);
+            let (mut locked, mut locking, mut waiting) = (0, 0, Some(0i64));
+            let deadline = Instant::now() + st.cfg.admin_count_budget;
             for t in &tables {
                 for c in t.locked_columns() {
                     match c.lock {
@@ -377,16 +423,15 @@ async fn overview(State(st): St, req: Request) -> Response {
                         Some(LockState::Locking) => {
                             locking += 1;
                             let q = quote_ident(&c.name);
-                            waiting += tx
-                                .query_one(
-                                    &format!(
-                                        "SELECT count(*)::int8 FROM {} WHERE left({q}, 4) = 'hs0.'",
-                                        t.sql_name()
-                                    ),
-                                    &[],
-                                )
-                                .await?
-                                .get::<_, i64>(0);
+                            let sql = format!(
+                                "SELECT count(*)::int8 FROM {} WHERE left({q}, 4) = 'hs0.'",
+                                t.sql_name()
+                            );
+                            // Past the budget the total is unknown: `null`.
+                            waiting = match (waiting, count_within(&tx, &sql, deadline).await?) {
+                                (Some(w), Some(r)) => Some(w + r.get::<_, i64>(0)),
+                                _ => None,
+                            };
                         }
                         None => {}
                     }
@@ -786,23 +831,19 @@ async fn purge(
         async {
             let body = body_or_empty(req.into_body()).await?;
             confirmed(&body, &format!("{table}.{column}"))?;
-            let guard = schema_guard(&st).await?;
-            complete_pending(&st, &guard).await;
-            match lock::finish_locked(&st, &guard, &table, &column, true).await? {
-                Some((purged, version)) => {
-                    tracing::warn!("{table}.{column}: {purged} Waiting cells purged");
-                    Ok(Json(json!({
-                        "purged": purged,
-                        "state": "locked",
-                        "manifest_version": version,
-                    }))
-                    .into_response())
-                }
-                None => Err(ApiError::conflict(
-                    "not_locking",
-                    format!("{table}.{column} is not a column being locked"),
-                )),
-            }
+            let p = sealer::purge(&st, &table, &column).await?;
+            tracing::warn!(
+                "{table}.{column}: purge sealed {} values and set {} Waiting cells to NULL",
+                p.sealed,
+                p.purged
+            );
+            Ok(Json(json!({
+                "sealed": p.sealed,
+                "purged": p.purged,
+                "state": "locked",
+                "manifest_version": p.version,
+            }))
+            .into_response())
         }
         .await,
     )
@@ -924,9 +965,46 @@ fn check_rows(t: &Table, rows: &[Map<String, Value>]) -> Result<Vec<String>, Api
     Ok(keys)
 }
 
-async fn insert_rows(State(st): St, Path(table): Path<String>, req: Request) -> Response {
+/// Query options of a bulk insert (§6.3).
+#[derive(Deserialize)]
+struct InsertOptions {
+    /// `skip`: rows whose primary key already exists are left as they are.
+    on_conflict: Option<String>,
+    /// `skip`: rows whose owner is not a user or imported user in the Key Gate are left out.
+    unknown_owners: Option<String>,
+}
+
+fn skip_option(value: Option<&str>, name: &str) -> Result<bool, ApiError> {
+    match value {
+        None => Ok(false),
+        Some("skip") => Ok(true),
+        Some(_) => Err(ApiError::bad(
+            "invalid_query",
+            format!("{name} may only be \"skip\""),
+        )),
+    }
+}
+
+/// Whether the Key Gate knows `owner` as a user or imported user that still exists. Synchronous
+/// (SQLite): run it off the async worker threads.
+fn known_owner(gate: &haystash_gate::Gate, owner: &str) -> bool {
+    use haystash_gate::AccountState as S;
+    matches!(
+        gate.account_state(owner),
+        S::Active | S::Suspended | S::Pending | S::Imported
+    )
+}
+
+async fn insert_rows(
+    State(st): St,
+    Path(table): Path<String>,
+    Query(opts): Query<InsertOptions>,
+    req: Request,
+) -> Response {
     done(
         async {
+            let skip_existing = skip_option(opts.on_conflict.as_deref(), "on_conflict")?;
+            let skip_unknown = skip_option(opts.unknown_owners.as_deref(), "unknown_owners")?;
             let rows: Vec<Map<String, Value>> = match read_json(req.into_body()).await? {
                 Value::Array(a) if !a.is_empty() && a.len() <= MAX_INSERT_ROWS => a
                     .into_iter()
@@ -961,20 +1039,81 @@ async fn insert_rows(State(st): St, Path(table): Path<String>, req: Request) -> 
             let t = catalog::table(&*tx, &table, st.manifest_body().as_ref())
                 .await?
                 .ok_or_else(|| no_table(&table))?;
+            // Every row is checked, the ones an option leaves out included.
             let keys = check_rows(&t, &rows)?;
+            let mut rows = rows;
+            let mut unknown_owner = 0;
+            if skip_unknown {
+                if t.column("owner").is_none() {
+                    return Err(ApiError::bad(
+                        "no_owner_column",
+                        format!("table {table:?} has no owner column; drop unknown_owners=skip"),
+                    ));
+                }
+                // Each distinct owner once, in the Key Gate, off the async worker threads.
+                let owners: Vec<String> = rows
+                    .iter()
+                    .filter_map(|r| r.get("owner").and_then(Value::as_str))
+                    .map(str::to_string)
+                    .collect::<std::collections::HashSet<_>>()
+                    .into_iter()
+                    .collect();
+                let gate = st.gate.clone();
+                let known: std::collections::HashSet<String> =
+                    tokio::task::spawn_blocking(move || {
+                        owners
+                            .into_iter()
+                            .filter(|o| known_owner(&gate, o))
+                            .collect()
+                    })
+                    .await
+                    .map_err(ApiError::internal)?;
+                let before = rows.len();
+                rows.retain(|r| {
+                    r.get("owner")
+                        .and_then(Value::as_str)
+                        .is_some_and(|o| known.contains(o))
+                });
+                unknown_owner = before - rows.len();
+            }
+            let conflict = if skip_existing {
+                if t.pk.is_empty() {
+                    return Err(ApiError::bad(
+                        "no_primary_key",
+                        format!("table {table:?} has no primary key; drop on_conflict=skip"),
+                    ));
+                }
+                let pk = t.pk.iter().map(|k| quote_ident(k)).collect::<Vec<_>>().join(", ");
+                format!(" ON CONFLICT ({pk}) DO NOTHING")
+            } else {
+                String::new()
+            };
             let name = t.sql_name();
             let insert = if keys.is_empty() {
-                format!("INSERT INTO {name} SELECT FROM jsonb_array_elements($1::jsonb)")
+                format!("INSERT INTO {name} SELECT FROM jsonb_array_elements($1::jsonb){conflict}")
             } else {
                 let cols = keys.iter().map(|k| quote_ident(k)).collect::<Vec<_>>().join(", ");
                 format!(
-                    "INSERT INTO {name} ({cols}) SELECT {cols} FROM jsonb_populate_recordset(NULL::{name}, $1::jsonb)"
+                    "INSERT INTO {name} ({cols}) SELECT {cols} FROM jsonb_populate_recordset(NULL::{name}, $1::jsonb){conflict}"
                 )
             };
-            let rows = Value::Array(rows.into_iter().map(Value::Object).collect());
-            let n = tx.execute(&insert, &[&rows]).await?;
+            let offered = rows.len() as u64;
+            let inserted = if rows.is_empty() {
+                0
+            } else {
+                let rows = Value::Array(rows.into_iter().map(Value::Object).collect());
+                tx.execute(&insert, &[&rows]).await?
+            };
             tx.commit().await?;
-            Ok((StatusCode::CREATED, Json(json!({ "inserted": n }))).into_response())
+            Ok((
+                StatusCode::CREATED,
+                Json(json!({
+                    "inserted": inserted,
+                    "existing": offered - inserted,
+                    "unknown_owner": unknown_owner,
+                })),
+            )
+                .into_response())
         }
         .await,
     )

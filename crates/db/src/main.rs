@@ -1,10 +1,14 @@
 //! `haystash-db`: configuration from flags and the environment (`docs/db/SPEC.md` §1).
 
 use haystash_db::{start, Config};
+use std::io::IsTerminal;
 
 #[tokio::main]
 async fn main() {
+    // Colour only on a terminal, and never with NO_COLOR set (https://no-color.org).
+    let colour = std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none();
     tracing_subscriber::fmt()
+        .with_ansi(colour)
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
         )
@@ -17,17 +21,22 @@ async fn main() {
 
 async fn run() -> anyhow::Result<()> {
     let cfg = Config::from_env()?;
+    let token_file = cfg.data_dir.join("admin.token");
     let running = start(cfg).await?;
     tracing::info!("haystash-db listening on {}", running.base_url);
     // Shown once, on the terminal, when created; never logged.
     if running.new_admin_token {
         println!(
-            "Admin token (shown once; also in the data directory): {}",
-            running.admin_token
+            "Admin token: {}\n  (stored in {}; read it there later)",
+            running.admin_token,
+            token_file.display()
         );
     }
     if let Some(key) = &running.service_key {
-        println!("Service key (shown once; only its hash is kept): {key}");
+        println!(
+            "Service key: {key}\n  (shown only this once: only its hash is kept; copy it now, or \
+             rotate it later in the console)"
+        );
     }
     shutdown_signal().await;
     tracing::info!("shutting down");

@@ -3,8 +3,13 @@
 //!
 //! Only files of known static types are served, with their content type. Never a directory
 //! listing, a dot-file, a `*.mjs` development script, a test or screenshot directory, or
-//! `node_modules`. A path is checked segment by segment and then resolved with symlinks
-//! followed; it must still lie inside the served directory.
+//! `node_modules`; JSON only for the files listed in `SERVED_JSON` (none today, so neither
+//! `package.json` nor any stray JSON file). A path is checked segment by segment, then resolved
+//! with symlinks followed, and the resolved path is checked again the same way: it must still lie
+//! inside the served directory.
+//!
+//! `/sdk/` responses carry `access-control-allow-origin: *` (public files, no credentials), so an
+//! app on another origin can `import` the SDK (§1).
 
 use crate::AppState;
 use axum::extract::{Request, State};
@@ -26,7 +31,11 @@ const CONSOLE_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'sel
 /// Directory names never served at any depth.
 const HIDDEN_DIRS: [&str; 5] = ["node_modules", "shots", "test", "tests", "target"];
 
-/// Served file types and their content types.
+/// JSON files that must be served, as paths below the served directories (`console/…`,
+/// `journal/…`, `sdk/…`). No page needs one today.
+const SERVED_JSON: [&str; 0] = [];
+
+/// Served file types and their content types (`.json` only for `SERVED_JSON`).
 fn content_type(name: &str) -> Option<&'static str> {
     if name.ends_with(".d.ts") {
         return Some("application/typescript; charset=utf-8");
@@ -36,7 +45,6 @@ fn content_type(name: &str) -> Option<&'static str> {
         "html" => "text/html; charset=utf-8",
         "js" => "text/javascript; charset=utf-8",
         "css" => "text/css; charset=utf-8",
-        "json" => "application/json",
         "wasm" => "application/wasm",
         "svg" => "image/svg+xml",
         "png" => "image/png",
@@ -117,31 +125,61 @@ pub(crate) fn relative(rest: &str) -> Option<PathBuf> {
         }
         path.push(seg);
     }
-    let name = path.file_name()?.to_str()?;
-    content_type(name)?;
+    path.file_name()?.to_str()?;
     Some(path)
 }
 
-/// The served directory for a request path, and the rest of the path after its prefix.
-fn served<'a>(web_dir: &Path, path: &'a str) -> Option<(PathBuf, &'a str)> {
-    for (prefix, dir) in [
-        ("/console/", "apps/console"),
-        ("/journal/", "apps/journal"),
-        ("/sdk/", "packages/db"),
+/// The served directory for a request path, its name (`console`, `journal`, `sdk`), and the
+/// rest of the path after its prefix.
+fn served<'a>(web_dir: &Path, path: &'a str) -> Option<(PathBuf, &'static str, &'a str)> {
+    for (name, dir) in [
+        ("console", "apps/console"),
+        ("journal", "apps/journal"),
+        ("sdk", "packages/db"),
     ] {
-        if let Some(rest) = path.strip_prefix(prefix) {
-            return Some((web_dir.join(dir), rest));
+        if let Some(rest) = path
+            .strip_prefix('/')
+            .and_then(|p| p.strip_prefix(name))
+            .and_then(|p| p.strip_prefix('/'))
+        {
+            return Some((web_dir.join(dir), name, rest));
         }
     }
     None
 }
 
+/// Whether `rel` (below served directory `name`) may be served: every directory segment
+/// visible and not hidden, and the file of a served type, or a listed JSON file.
+fn allowed(name: &str, rel: &Path) -> bool {
+    let mut parts = rel.components().peekable();
+    while let Some(part) = parts.next() {
+        let std::path::Component::Normal(seg) = part else {
+            return false;
+        };
+        let Some(seg) = seg.to_str() else {
+            return false;
+        };
+        let last = parts.peek().is_none();
+        if seg.starts_with('.') || (!last && HIDDEN_DIRS.contains(&seg)) {
+            return false;
+        }
+        if last {
+            if seg.ends_with(".json") {
+                let listed = format!("{name}/{}", rel.to_string_lossy());
+                return SERVED_JSON.contains(&listed.as_str());
+            }
+            return content_type(seg).is_some();
+        }
+    }
+    false
+}
+
 async fn file(State(st): State<Arc<AppState>>, req: Request) -> Response {
     let path = req.uri().path().to_string();
-    let Some((dir, rest)) = served(&st.cfg.web_dir, &path) else {
+    let Some((dir, name, rest)) = served(&st.cfg.web_dir, &path) else {
         return not_found();
     };
-    let Some(rel) = relative(rest) else {
+    let Some(rel) = relative(rest).filter(|rel| allowed(name, rel)) else {
         return not_found();
     };
     let Ok(base) = tokio::fs::canonicalize(&dir).await else {
@@ -150,14 +188,11 @@ async fn file(State(st): State<Arc<AppState>>, req: Request) -> Response {
     let Ok(full) = tokio::fs::canonicalize(base.join(&rel)).await else {
         return not_found();
     };
-    // Symlinks are followed above; the target must still be inside the served directory and be
-    // a regular file of a served type.
-    let inside = full.starts_with(&base)
-        && full
-            .file_name()
-            .and_then(|n| n.to_str())
-            .and_then(content_type)
-            .is_some();
+    // Symlinks are followed above; the target must still be inside the served directory, pass
+    // the same checks as the request path, and be a regular file.
+    let inside = full
+        .strip_prefix(&base)
+        .is_ok_and(|resolved| allowed(name, resolved));
     let is_file = tokio::fs::metadata(&full).await.is_ok_and(|m| m.is_file());
     if !inside || !is_file {
         return not_found();
@@ -165,20 +200,27 @@ async fn file(State(st): State<Arc<AppState>>, req: Request) -> Response {
     let Ok(bytes) = tokio::fs::read(&full).await else {
         return not_found();
     };
-    let name = rel.file_name().and_then(|n| n.to_str()).unwrap_or("");
     let mut res = bytes.into_response();
     let h = res.headers_mut();
+    let file_name = rel.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let ty = if file_name.ends_with(".json") {
+        Some("application/json")
+    } else {
+        content_type(file_name)
+    };
     h.insert(
         header::CONTENT_TYPE,
-        HeaderValue::from_static(content_type(name).unwrap_or("application/octet-stream")),
+        HeaderValue::from_static(ty.unwrap_or("application/octet-stream")),
     );
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
     res
 }
 
-/// On every response: `nosniff` and `no-referrer`; on `/console/`, no framing.
+/// On every response: `nosniff` and `no-referrer`; on `/console/`, no framing; on `/sdk/`,
+/// `access-control-allow-origin: *`.
 pub(crate) async fn security_headers(req: Request, next: Next) -> Response {
     let console = req.uri().path() == "/console" || req.uri().path().starts_with("/console/");
+    let sdk = req.uri().path() == "/sdk" || req.uri().path().starts_with("/sdk/");
     let mut res = next.run(req).await;
     let h = res.headers_mut();
     h.insert(
@@ -189,6 +231,12 @@ pub(crate) async fn security_headers(req: Request, next: Next) -> Response {
         header::REFERRER_POLICY,
         HeaderValue::from_static("no-referrer"),
     );
+    if sdk {
+        h.insert(
+            header::ACCESS_CONTROL_ALLOW_ORIGIN,
+            HeaderValue::from_static("*"),
+        );
+    }
     if console {
         h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
         h.insert(
@@ -205,7 +253,12 @@ mod tests {
 
     #[test]
     fn only_plain_static_paths_resolve() {
-        assert_eq!(relative(""), Some(PathBuf::from("index.html")));
+        let ok = |p: &str| relative(p).filter(|r| allowed("sdk", r));
+        assert_eq!(ok(""), Some(PathBuf::from("index.html")));
+        assert_eq!(ok("package.json"), None);
+        assert_eq!(ok("pkg/package.json"), None);
+        assert!(!allowed("sdk", Path::new("node_modules/x.js")));
+        assert!(!allowed("sdk", Path::new("a/.git/x.js")));
         assert_eq!(relative("app.js"), Some(PathBuf::from("app.js")));
         assert_eq!(
             relative("views/lock.js"),
@@ -237,7 +290,7 @@ mod tests {
             "%zz.js",
             "%c3%28.js",
         ] {
-            assert_eq!(relative(bad), None, "{bad}");
+            assert_eq!(ok(bad), None, "{bad}");
         }
         assert_eq!(content_type("x.wasm"), Some("application/wasm"));
     }

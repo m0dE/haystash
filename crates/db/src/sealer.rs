@@ -1,30 +1,40 @@
 //! The sealer (`docs/db/SPEC.md` §5): replaces each Waiting cell of a `locking` column with a
 //! Sealed cell for its owner (or `NULL` for a deleted owner), then finishes the lock.
 //!
-//! - It runs right after a lock starts, every `Config::sealer_interval` (60 s) while any column
-//!   is `locking`, and for a user at the start of that user's first `/v1` request after a lock
-//!   started ([`on_v1_request`]).
-//! - It works in transactions of at most 500 rows. Every replacement is conditional on the row's
-//!   primary key, its owner and the cell it read (compared by SHA-256, so the plaintext is not
-//!   sent back to Postgres), so a newer value written meanwhile is never overwritten.
+//! - It runs right after a lock starts, and every `Config::sealer_interval` (60 s) while any
+//!   column is `locking`.
+//! - It walks the Waiting cells in primary-key order, at most 500 rows per transaction, each
+//!   statement under a time limit. Every replacement is conditional on the row's primary key,
+//!   its owner and the cell it read. The cell is compared by a salted SHA-256 (a fresh random
+//!   salt per batch), so neither the plaintext nor a plain hash of it is sent back to Postgres.
+//!   A newer value written meanwhile is therefore never overwritten.
 //! - Plaintext is held only for one batch and is never logged or returned.
-//! - One pass per column at a time: a per-column mutex. The `/v1` hook only tries it and skips
-//!   a column a pass is already working on.
+//! - Only a pass that left no Waiting cell, and then found none with an ordinary read, takes
+//!   `ACCESS EXCLUSIVE` to finish the lock. While some owners never sign in, the table is never
+//!   locked against users.
+//! - Each pass remembers, per column, the owners whose cells it left because they had no keys
+//!   yet. A user's `/v1` request ([`on_v1_request`]) seals that user's cells only if the user is
+//!   in one of those sets and has keys now. Anyone else costs one in-memory lookup.
+//! - One pass per column at a time, through a per-column mutex. The `/v1` hook only tries the
+//!   mutex, and skips a column a pass is already working on.
 //! - It stops between batches when the server shuts down.
+//! - Purge ([`purge`]) runs a full pass on the column first, then sets the cells that are left
+//!   to `NULL`.
 
 use crate::auth::{caller, Caller};
 use crate::catalog::{self, quote_ident, LockState, Table};
 use crate::error::ApiError;
-use crate::lock::{finish_locked, owner_fate, OwnerFate};
+use crate::lock::{finish_locked, owner_fate, Finish, OwnerFate};
 use crate::manifest::{reconcile, schema_guard};
 use crate::pg;
+use crate::schema::complete_pending;
 use crate::AppState;
-use axum::http::HeaderMap;
+use axum::http::{HeaderMap, StatusCode};
 use haystash_core::crypto;
 use haystash_core::locked::{seal_for, CellCtx, ManifestColumn};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::Notify;
@@ -33,12 +43,17 @@ use tokio::sync::Notify;
 pub const BATCH: i64 = 500;
 /// How long the `/v1` hook may spend on one user before the request goes on.
 const USER_HOOK_WAIT: Duration = Duration::from_secs(5);
-/// Sessions remembered as already served; beyond this the memory is cleared (sealing a user
-/// again finds nothing to do).
-const SERVED_CAP: usize = 100_000;
+/// Time limit for each statement of a background pass or a purge.
+const PASS_STATEMENT_TIMEOUT: &str = "60s";
+/// Time limit for each statement the `/v1` hook runs. It is below `USER_HOOK_WAIT`, so a hook
+/// that gives up leaves no query running on in Postgres.
+const HOOK_STATEMENT_TIMEOUT: &str = "4s";
+/// Times a purge seals again because an owner got keys while it ran.
+const PURGE_ATTEMPTS: usize = 3;
 
 /// Held by the one pass working on a column.
 type ColumnLock = Arc<tokio::sync::Mutex<()>>;
+type ColumnKey = (String, String);
 
 /// The sealer's shared state, in `AppState`.
 pub struct Sealer {
@@ -48,9 +63,17 @@ pub struct Sealer {
     stopping: AtomicBool,
     /// Set when a manifest advance failed; the next tick reconciles.
     reconcile: AtomicBool,
-    columns: Mutex<HashMap<(String, String), ColumnLock>>,
-    /// SHA-256 of the sessions whose user was sealed since the last lock started.
-    served: Mutex<HashSet<[u8; 32]>>,
+    columns: Mutex<HashMap<ColumnKey, ColumnLock>>,
+    /// Per `locking` column, the owners whose cells the last pass left because they had no
+    /// keys yet (imported and not claimed, or a sign-up not finished).
+    waiting: Mutex<HashMap<ColumnKey, HashSet<String>>>,
+    /// Accounts already logged as active without a key, so the log says it once.
+    anomalies: Mutex<HashSet<String>>,
+    /// Table scans the `/v1` hook has run, for tests.
+    pub hook_scans: AtomicU64,
+    /// Times the sealer tried to finish a lock, which takes `ACCESS EXCLUSIVE` on the table, for
+    /// tests.
+    pub finish_attempts: AtomicU64,
 }
 
 /// What one pass did.
@@ -69,6 +92,18 @@ impl Sealed {
     }
 }
 
+/// One walk over a column's Waiting cells.
+#[derive(Default)]
+struct Walk {
+    done: Sealed,
+    /// Waiting cells the walk saw and did not replace.
+    left: u64,
+    /// Owners of those cells who have no keys yet.
+    waiting_owners: HashSet<String>,
+    /// The walk reached the end of the column (it was not stopped by a shutdown).
+    complete: bool,
+}
+
 impl Sealer {
     pub fn new(interval: Duration) -> Sealer {
         Sealer {
@@ -78,13 +113,15 @@ impl Sealer {
             stopping: AtomicBool::new(false),
             reconcile: AtomicBool::new(false),
             columns: Mutex::new(HashMap::new()),
-            served: Mutex::new(HashSet::new()),
+            waiting: Mutex::new(HashMap::new()),
+            anomalies: Mutex::new(HashSet::new()),
+            hook_scans: AtomicU64::new(0),
+            finish_attempts: AtomicU64::new(0),
         }
     }
 
-    /// A lock started: run a pass now, and seal every user again at their next request.
+    /// A lock started: run a pass now.
     pub fn lock_started(&self) {
-        self.served.lock().unwrap().clear();
         self.wake.notify_one();
     }
 
@@ -111,6 +148,32 @@ impl Sealer {
             .entry((table.to_string(), column.to_string()))
             .or_default()
             .clone()
+    }
+
+    /// Whether the last pass left any owner waiting for keys on any column.
+    pub fn anyone_waiting(&self) -> bool {
+        self.waiting.lock().unwrap().values().any(|s| !s.is_empty())
+    }
+
+    /// The owners the last pass on `table.column` left waiting for keys.
+    pub fn waiting_owners(&self, table: &str, column: &str) -> HashSet<String> {
+        self.waiting
+            .lock()
+            .unwrap()
+            .get(&(table.to_string(), column.to_string()))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Log, once per account, an account that is active but has no key: the Key Gate should never
+    /// hold one, and its cells are left (ids only).
+    pub(crate) fn anomaly(&self, owner: &str) {
+        if self.anomalies.lock().unwrap().insert(owner.to_string()) {
+            tracing::warn!(
+                "Key Gate anomaly: account {owner:?} is active but has no box public key; its \
+                 Waiting cells are left and a purge will not remove them"
+            );
+        }
     }
 }
 
@@ -148,7 +211,7 @@ pub(crate) async fn run(st: Arc<AppState>) {
     }
 }
 
-/// One pass over every `locking` column; columns with no Waiting cells left are finished.
+/// One pass over every `locking` column; a column found with no Waiting cell is finished.
 pub async fn pass(st: &AppState) -> Result<Sealed, ApiError> {
     if st.sealer.reconcile.swap(false, Ordering::SeqCst) {
         if let Err(e) = reconcile(st).await {
@@ -157,8 +220,15 @@ pub async fn pass(st: &AppState) -> Result<Sealed, ApiError> {
             tracing::warn!("sealer: reconciling the manifest: {}", e.message);
         }
     }
+    let columns = locking(st);
+    // Columns no longer `locking` keep no waiting set.
+    st.sealer
+        .waiting
+        .lock()
+        .unwrap()
+        .retain(|(t, c), _| columns.iter().any(|m| m.table == *t && m.column == *c));
     let mut total = Sealed::default();
-    for c in locking(st) {
+    for c in columns {
         if st.sealer.stopping() {
             break;
         }
@@ -175,41 +245,99 @@ pub async fn pass(st: &AppState) -> Result<Sealed, ApiError> {
 async fn seal_column(st: &AppState, c: &ManifestColumn) -> Result<Sealed, ApiError> {
     let lock = st.sealer.column_lock(&c.table, &c.column);
     let _held = lock.lock().await;
-    let done = seal_rows(st, c, None).await?;
-    if !st.sealer.stopping() {
-        try_finish(st, c).await?;
+    let Some(t) = locking_table(st, &c.table, &c.column).await? else {
+        return Ok(Sealed::default());
+    };
+    let walk = walk(st, &t, &c.column, None, PASS_STATEMENT_TIMEOUT).await?;
+    remember(st, c, &walk);
+    // Finishing takes ACCESS EXCLUSIVE: only when this walk left nothing, and an ordinary read
+    // finds nothing either.
+    if walk.complete
+        && walk.left == 0
+        && !st.sealer.stopping()
+        && !any_waiting(st, &t, &c.column, PASS_STATEMENT_TIMEOUT).await?
+    {
+        st.sealer.finish_attempts.fetch_add(1, Ordering::SeqCst);
+        try_finish(st, &c.table, &c.column).await?;
     }
-    Ok(done)
+    Ok(walk.done)
+}
+
+/// Keep the owners a complete walk left waiting, for the `/v1` hook.
+fn remember(st: &AppState, c: &ManifestColumn, walk: &Walk) {
+    let key = (c.table.clone(), c.column.clone());
+    let mut waiting = st.sealer.waiting.lock().unwrap();
+    if walk.complete {
+        waiting.insert(key, walk.waiting_owners.clone());
+    } else {
+        waiting
+            .entry(key)
+            .or_default()
+            .extend(walk.waiting_owners.iter().cloned());
+    }
+}
+
+/// Whether the column holds any Waiting cell, by an ordinary read (no lock beyond `ACCESS SHARE`).
+async fn any_waiting(
+    st: &AppState,
+    t: &Table,
+    column: &str,
+    timeout: &str,
+) -> Result<bool, ApiError> {
+    let mut conn = pg::conn(&st.pool).await?;
+    let tx = conn.transaction().await?;
+    tx.batch_execute(&format!(
+        "{}; SET LOCAL statement_timeout = '{timeout}'",
+        pg::LOCK_TIMEOUT
+    ))
+    .await?;
+    let qc = quote_ident(column);
+    let found: bool = tx
+        .query_one(
+            &format!(
+                "SELECT EXISTS (SELECT 1 FROM {} WHERE left({qc}, 4) = 'hs0.')",
+                t.sql_name()
+            ),
+            &[],
+        )
+        .await?
+        .get(0);
+    tx.commit().await?;
+    Ok(found)
 }
 
 /// Finish the lock if no Waiting cell is left; a busy schema lock leaves it for the next tick.
-async fn try_finish(st: &AppState, c: &ManifestColumn) -> Result<(), ApiError> {
+async fn try_finish(st: &AppState, table: &str, column: &str) -> Result<(), ApiError> {
     let guard = match schema_guard(st).await {
         Ok(g) => g,
         Err(e) if e.code == "busy" => return Ok(()),
         Err(e) => return Err(e),
     };
-    match finish_locked(st, &guard, &c.table, &c.column, false).await {
+    match finish_locked(st, &guard, table, column, false).await {
         Ok(_) => Ok(()),
         Err(e) if e.code == "busy" => Ok(()),
         Err(e) => Err(e),
     }
 }
 
-/// The table behind a `locking` manifest column, if it is still there and still `locking`.
-async fn locking_table(st: &AppState, c: &ManifestColumn) -> Result<Option<Table>, ApiError> {
+/// The table holding `table.column`, if it is still there and the column is still `locking`.
+async fn locking_table(
+    st: &AppState,
+    table: &str,
+    column: &str,
+) -> Result<Option<Table>, ApiError> {
     let mut conn = pg::conn(&st.pool).await?;
     let tx = conn.transaction().await?;
     tx.batch_execute(pg::LOCK_TIMEOUT).await?;
-    if !catalog::lock_table(&tx, &c.table, "ACCESS SHARE").await? {
+    if !catalog::lock_table(&tx, table, "ACCESS SHARE").await? {
         return Ok(None);
     }
-    let t = catalog::table(&*tx, &c.table, None).await?;
+    let t = catalog::table(&*tx, table, None).await?;
     tx.commit().await?;
     Ok(t.filter(|t| {
         t.single_pk().is_some()
             && t.column("owner").is_some_and(|o| o.pg_type == "text")
-            && t.column(&c.column)
+            && t.column(column)
                 .is_some_and(|col| col.constraint == Some(LockState::Locking))
     }))
 }
@@ -221,48 +349,73 @@ struct Waiting {
     cell: String,
 }
 
-/// Walk the column's Waiting cells in primary-key order, 500 at a time, and replace each whose
-/// owner has keys (Sealed) or was deleted (`NULL`).
-async fn seal_rows(
+/// The fate of each owner, looked up in the Key Gate off the async worker threads.
+pub(crate) async fn fates(
     st: &AppState,
-    c: &ManifestColumn,
+    owners: Vec<String>,
+) -> Result<HashMap<String, OwnerFate>, ApiError> {
+    if owners.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let gate = st.gate.clone();
+    tokio::task::spawn_blocking(move || {
+        owners
+            .into_iter()
+            .map(|o| {
+                let f = owner_fate(&gate, &o);
+                (o, f)
+            })
+            .collect()
+    })
+    .await
+    .map_err(ApiError::internal)
+}
+
+/// Walk the column's Waiting cells (of one `owner`, or all) in primary-key order, `BATCH` at a
+/// time, and replace each whose owner has keys (Sealed) or was deleted (`NULL`).
+async fn walk(
+    st: &AppState,
+    t: &Table,
+    column: &str,
     owner: Option<&str>,
-) -> Result<Sealed, ApiError> {
-    let Some(t) = locking_table(st, c).await? else {
-        return Ok(Sealed::default());
-    };
+    timeout: &str,
+) -> Result<Walk, ApiError> {
     let pk = t.single_pk().unwrap_or_default().to_string();
-    let mut fates: HashMap<String, OwnerFate> = HashMap::new();
+    let mut fate_of: HashMap<String, OwnerFate> = HashMap::new();
     let mut after: Option<Value> = None;
-    let mut done = Sealed::default();
+    let mut out = Walk::default();
     loop {
         if st.sealer.stopping() {
-            break;
+            return Ok(out);
         }
-        let batch = read_waiting(st, &t, &pk, &c.column, owner, after.as_ref()).await?;
+        let batch = read_waiting(st, t, &pk, column, owner, after.as_ref(), timeout).await?;
         let full = batch.len() as i64 == BATCH;
         let Some(last) = batch.last() else { break };
         after = Some(last.pk.clone());
+        let new: Vec<String> = batch
+            .iter()
+            .map(|w| w.owner.clone())
+            .filter(|o| !fate_of.contains_key(o))
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        fate_of.extend(fates(st, new).await?);
+        let salt = crypto::random::<16>();
+        let hash = |cell: &str| {
+            let mut salted = salt.to_vec();
+            salted.extend_from_slice(cell.as_bytes());
+            hex(&crypto::sha256(&salted))
+        };
         let (mut seals, mut removals) = (Vec::new(), Vec::new());
         let mut unreadable = 0;
         for w in &batch {
-            let fate = fates
-                .entry(w.owner.clone())
-                .or_insert_with(|| owner_fate(&st.gate, &w.owner));
-            let replacement = |new: Value| {
-                json!({
-                    "k": { &pk: w.pk },
-                    "o": w.owner,
-                    "h": hex(&crypto::sha256(w.cell.as_bytes())),
-                    "n": new,
-                })
-            };
-            match fate {
+            let replacement = |new: Value| json!({ "k": { &pk: w.pk }, "o": w.owner, "h": hash(&w.cell), "n": new });
+            match &fate_of[&w.owner] {
                 OwnerFate::Seal(key) => {
                     let ctx = CellCtx {
                         project: &st.project,
-                        table: &c.table,
-                        column: &c.column,
+                        table: &t.name,
+                        column,
                         owner: &w.owner,
                     };
                     let sealed = serde_json::from_str::<Value>(&w.cell[4..])
@@ -275,28 +428,46 @@ async fn seal_rows(
                     }
                 }
                 OwnerFate::Remove => removals.push(replacement(Value::Null)),
-                OwnerFate::Wait | OwnerFate::Unknown => {}
+                OwnerFate::Wait => {
+                    out.left += 1;
+                    out.waiting_owners.insert(w.owner.clone());
+                }
+                OwnerFate::NoKeys => {
+                    out.left += 1;
+                    st.sealer.anomaly(&w.owner);
+                }
+                OwnerFate::Unknown => out.left += 1,
             }
         }
         drop(batch);
         if unreadable > 0 {
+            out.left += unreadable;
             tracing::warn!(
-                "sealer: {}.{}: {unreadable} Waiting cells do not hold a JSON value and were left; purge them",
-                c.table,
-                c.column
+                "sealer: {}.{column}: {unreadable} Waiting cells do not hold a JSON value and were left; purge them",
+                t.name,
             );
         }
+        let wanted = (seals.len() + removals.len()) as u64;
+        let mut changed = 0;
         if !seals.is_empty() {
-            done.sealed += apply(st, &t, &pk, &c.column, seals).await?;
+            let n = apply(st, t, &pk, column, &salt, seals, timeout).await?;
+            out.done.sealed += n;
+            changed += n;
         }
         if !removals.is_empty() {
-            done.removed += apply(st, &t, &pk, &c.column, removals).await?;
+            let n = apply(st, t, &pk, column, &salt, removals, timeout).await?;
+            out.done.removed += n;
+            changed += n;
         }
+        // A replacement whose condition no longer held: the row changed meanwhile, and may hold
+        // a newer Waiting cell.
+        out.left += wanted - changed;
         if !full {
             break;
         }
     }
-    Ok(done)
+    out.complete = true;
+    Ok(out)
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -311,12 +482,13 @@ async fn read_waiting(
     column: &str,
     owner: Option<&str>,
     after: Option<&Value>,
+    timeout: &str,
 ) -> Result<Vec<Waiting>, ApiError> {
     let (table, qpk, qc) = (t.sql_name(), quote_ident(pk), quote_ident(column));
     let mut conn = pg::conn(&st.pool).await?;
     let tx = conn.transaction().await?;
     tx.batch_execute(&format!(
-        "{}; SET LOCAL statement_timeout = '60s'",
+        "{}; SET LOCAL statement_timeout = '{timeout}'",
         pg::LOCK_TIMEOUT
     ))
     .await?;
@@ -344,21 +516,23 @@ async fn read_waiting(
         .collect())
 }
 
-/// Apply replacements `[{k: {pk: value}, o: owner, h: sha256 hex of the old cell, n: new cell
-/// or null}]` in one transaction. A row is changed only if its key, owner and cell are still
-/// the ones read. Returns the number of rows changed.
+/// Apply replacements `[{k: {pk: value}, o: owner, h: hex sha256(salt || old cell), n: new
+/// cell or null}]` in one transaction. A row is changed only if its key, owner and cell are
+/// still the ones read. Returns the number of rows changed.
 async fn apply(
     st: &AppState,
     t: &Table,
     pk: &str,
     column: &str,
+    salt: &[u8],
     replacements: Vec<Value>,
+    timeout: &str,
 ) -> Result<u64, ApiError> {
     let (table, qpk, qc) = (t.sql_name(), quote_ident(pk), quote_ident(column));
     let mut conn = pg::conn(&st.pool).await?;
     let tx = conn.transaction().await?;
     tx.batch_execute(&format!(
-        "{}; SET LOCAL statement_timeout = '60s'",
+        "{}; SET LOCAL statement_timeout = '{timeout}'",
         pg::LOCK_TIMEOUT
     ))
     .await?;
@@ -370,9 +544,9 @@ async fn apply(
                               e->>'o' AS o, e->>'h' AS h, e->>'n' AS n
                        FROM jsonb_array_elements($1::jsonb) AS e) AS u
                  WHERE x.{qpk} = u.k AND x.\"owner\" = u.o AND left(x.{qc}, 4) = 'hs0.'
-                   AND encode(sha256(convert_to(x.{qc}, 'UTF8')), 'hex') = u.h"
+                   AND encode(sha256($2::bytea || convert_to(x.{qc}, 'UTF8')), 'hex') = u.h"
             ),
-            &[&Value::Array(replacements)],
+            &[&Value::Array(replacements), &salt],
         )
         .await?;
     tx.commit().await?;
@@ -391,60 +565,89 @@ pub async fn replace_waiting(
     old: &str,
     new: Option<&str>,
 ) -> Result<u64, ApiError> {
-    let c = ManifestColumn {
-        table: table.into(),
-        column: column.into(),
-        logical_type: String::new(),
-        state: "locking".into(),
-        since: 0,
-    };
-    let t = locking_table(st, &c)
+    let t = locking_table(st, table, column)
         .await?
         .ok_or_else(|| ApiError::not_found("no such locking column"))?;
     let key = t.single_pk().unwrap_or_default().to_string();
-    let r = json!({ "k": { &key: pk }, "o": owner, "h": hex(&crypto::sha256(old.as_bytes())), "n": new });
-    apply(st, &t, &key, column, vec![r]).await
+    let salt = crypto::random::<16>();
+    let mut salted = salt.to_vec();
+    salted.extend_from_slice(old.as_bytes());
+    let r = json!({ "k": { &key: pk }, "o": owner, "h": hex(&crypto::sha256(&salted)), "n": new });
+    apply(st, &t, &key, column, &salt, vec![r], PASS_STATEMENT_TIMEOUT).await
 }
 
-/// The `/v1` hook (§5): at the start of a signed-in user's first request after a lock started,
-/// seal that user's Waiting cells. Costs one manifest read when nothing is `locking`, and a
-/// hash lookup per request after the first. Never fails the request.
-pub(crate) async fn on_v1_request(st: &AppState, headers: &HeaderMap) {
-    let columns = locking(st);
-    if columns.is_empty() {
+/// The `/v1` hook (§5): a signed-in user whom the last pass left waiting for keys, and who has
+/// keys now (an imported user who just claimed, a sign-up just finished), has their Waiting
+/// cells sealed before the request runs. For everyone else it costs one in-memory lookup. It
+/// never fails the request, and gives up after 5 s (its statements stop at 4 s).
+pub(crate) async fn on_v1_request(st: &Arc<AppState>, headers: &HeaderMap) {
+    if !st.sealer.anyone_waiting() || !headers.contains_key("authorization") {
         return;
-    }
-    let Some(token) = headers
-        .get("authorization")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-    else {
-        return;
-    };
-    let id = crypto::sha256(token.as_bytes());
-    if st.sealer.served.lock().unwrap().contains(&id) {
-        return;
-    }
-    let Ok(Caller::User(uid)) = caller(st, headers) else {
-        return;
-    };
-    {
-        let mut served = st.sealer.served.lock().unwrap();
-        if served.len() >= SERVED_CAP {
-            served.clear();
-        }
-        served.insert(id);
     }
     let work = async {
-        for c in &columns {
-            let lock = st.sealer.column_lock(&c.table, &c.column);
+        let (st2, h) = (st.clone(), headers.clone());
+        let Ok(Ok(Caller::User(uid))) = tokio::task::spawn_blocking(move || caller(&st2, &h)).await
+        else {
+            return;
+        };
+        let columns: Vec<ColumnKey> = st
+            .sealer
+            .waiting
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, owners)| owners.contains(&uid))
+            .map(|(k, _)| k.clone())
+            .collect();
+        if columns.is_empty() {
+            return;
+        }
+        match fates(st, vec![uid.clone()])
+            .await
+            .ok()
+            .and_then(|mut f| f.remove(&uid))
+        {
+            Some(OwnerFate::Seal(_)) => {}
+            Some(OwnerFate::NoKeys) => return st.sealer.anomaly(&uid),
+            _ => return,
+        }
+        for (table, column) in columns {
+            let lock = st.sealer.column_lock(&table, &column);
             // A pass already on this column covers the user.
             let Ok(_held) = lock.try_lock() else { continue };
-            match seal_rows(st, c, Some(&uid)).await {
-                // The column may now be ready to finish: let the background pass look.
-                Ok(done) if done.sealed + done.removed > 0 => st.sealer.wake.notify_one(),
-                Ok(_) => {}
-                Err(e) => tracing::warn!("sealer: {}.{}: {}", c.table, c.column, e.message),
+            st.sealer.hook_scans.fetch_add(1, Ordering::SeqCst);
+            let result = async {
+                let Some(t) = locking_table(st, &table, &column).await? else {
+                    return Ok(());
+                };
+                let w = walk(st, &t, &column, Some(&uid), HOOK_STATEMENT_TIMEOUT).await?;
+                let nobody_left = {
+                    let mut waiting = st.sealer.waiting.lock().unwrap();
+                    let set = waiting.entry((table.clone(), column.clone())).or_default();
+                    set.remove(&uid);
+                    set.is_empty()
+                };
+                if w.done.sealed + w.done.removed == 0 {
+                    return Ok(());
+                }
+                // This user's cells were the last ones: finish the lock now, so this very
+                // response carries the new manifest version (§3.2) and the user's next write
+                // (a settle) is not refused as stale. Otherwise the background pass looks.
+                if nobody_left
+                    && w.left == 0
+                    && !any_waiting(st, &t, &column, HOOK_STATEMENT_TIMEOUT).await?
+                {
+                    st.sealer.finish_attempts.fetch_add(1, Ordering::SeqCst);
+                    try_finish(st, &table, &column).await
+                } else {
+                    st.sealer.wake.notify_one();
+                    Ok(())
+                }
+            }
+            .await;
+            match result {
+                Ok(()) => {}
+                Err(e) => tracing::warn!("sealer: {table}.{column}: {}", e.message),
             }
         }
     };
@@ -453,4 +656,75 @@ pub(crate) async fn on_v1_request(st: &AppState, headers: &HeaderMap) {
             "sealer: sealing a user's cells took longer than 5 s; the next pass continues"
         );
     }
+}
+
+/// What a purge did.
+pub struct Purged {
+    pub sealed: u64,
+    pub purged: u64,
+    pub version: u64,
+}
+
+/// `POST /admin/tables/{t}/columns/{c}/purge` (§5): under the column's mutex, a full sealer pass
+/// on the column, so every value whose owner has keys is sealed; then, under `ACCESS
+/// EXCLUSIVE`, the Waiting cells that are left (owners who never signed in, or deleted) are set
+/// to `NULL` and the lock is finished. An active account without a key is never purged: its
+/// cells are left and the purge answers `409 purge_incomplete`.
+pub async fn purge(st: &AppState, table: &str, column: &str) -> Result<Purged, ApiError> {
+    let not_locking = || {
+        ApiError::conflict(
+            "not_locking",
+            format!("{table}.{column} is not a column being locked"),
+        )
+    };
+    let lock = st.sealer.column_lock(table, column);
+    let _held = lock.lock().await;
+    let mut done = Sealed::default();
+    for _ in 0..PURGE_ATTEMPTS {
+        let Some(t) = locking_table(st, table, column).await? else {
+            return Err(not_locking());
+        };
+        let w = walk(st, &t, column, None, PASS_STATEMENT_TIMEOUT).await?;
+        if !w.complete {
+            return Err(ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "shutting_down",
+                "the server is shutting down; purge again after it restarts",
+            ));
+        }
+        done.add(w.done);
+        let guard = schema_guard(st).await?;
+        complete_pending(st, &guard).await;
+        match finish_locked(st, &guard, table, column, true).await? {
+            Finish::Locked { purged, version } => {
+                return Ok(Purged {
+                    sealed: done.sealed,
+                    purged: purged + done.removed,
+                    version,
+                })
+            }
+            Finish::NotLocking => return Err(not_locking()),
+            // An owner got keys after the walk: seal again.
+            Finish::Waiting => continue,
+            Finish::OwnersWithoutKeys { rows, owners } => {
+                for o in &owners {
+                    st.sealer.anomaly(o);
+                }
+                return Err(ApiError::conflict(
+                    "purge_incomplete",
+                    format!(
+                        "{rows} Waiting cells belong to {} accounts that are active but have no \
+                         key, which should not happen; they were left, and nothing was purged \
+                         ({} values were sealed). The account ids are in the server log",
+                        owners.len(),
+                        done.sealed
+                    ),
+                ));
+            }
+        }
+    }
+    Err(ApiError::conflict(
+        "busy",
+        "owners kept signing in during the purge; try again",
+    ))
 }

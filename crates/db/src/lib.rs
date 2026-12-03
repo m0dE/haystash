@@ -18,6 +18,7 @@ pub mod pg;
 pub mod query;
 pub mod schema;
 pub mod sealer;
+pub mod tls;
 pub mod web;
 
 pub use access::Access;
@@ -146,6 +147,7 @@ pub async fn start(cfg: Config) -> anyhow::Result<Running> {
     // SQLite gives its -wal and -shm files the database file's mode, so 0600 covers all three.
     let gate_db = dir.join("gate.db");
     config::restrict_file(&gate_db)?;
+    let gate_db_name = gate_db.display().to_string();
     let gate = Gate::open(GateConfig {
         db_path: gate_db,
         master_key: master,
@@ -156,10 +158,10 @@ pub async fn start(cfg: Config) -> anyhow::Result<Running> {
         trust_forwarded: cfg.trust_proxy,
         max_deletes_ceiling: 20,
     })
-    .context("cannot open the Key Gate database")?;
+    .with_context(|| format!("cannot open the Key Gate database {gate_db_name}"))?;
 
     let pool = pg::pool(&cfg.database_url)?;
-    let project = pg::bootstrap(&pool).await?;
+    let project = pg::bootstrap(&pool, &pg::target(&cfg.database_url), cfg.startup_wait).await?;
     let current = manifest::load(&gate, &project)?;
     let state = Arc::new(AppState {
         cfg: cfg.clone(),
