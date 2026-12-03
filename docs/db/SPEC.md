@@ -464,7 +464,8 @@ Response shapes (the console relies on these names):
   `confirm_required`; an unknown table or column is `404 not_found`. Ten wrong admin tokens
   from one address make further wrong tokens from that address answer `429 rate_limited` for
   2 s. The correct token is always accepted, so someone guessing from a shared address cannot
-  lock the admin out; the token's length (192 random bits when the server generates it), not this limit, is what protects it.
+  lock the admin out; the token's length (192 random bits when the server generates it),
+  not this limit, is what protects it.
 
 The Key Gate's own admin routes stay under `/gate/admin/*`.
 
@@ -528,6 +529,10 @@ email at `/login` and like an existing account at `/signup` (L7).
 11. **Sessions belong to devices.** A session records the device it was unlocked or enrolled
     on. Revoking a device (by its user or by an admin) ends that device's sessions at once, so
     its next request to the Key Gate or `/v1` answers 401. Other devices stay signed in.
+    One session, one device: a session that already belongs to a device cannot unlock a
+    different device or enrol a new one (`403`, nothing released); sign in again for that.
+    The check and the release happen under one lock, so a revocation cannot land between
+    them. Sessions that existed before a Key Gate gained this rule are ended when it upgrades.
 12. **Error codes.** Besides the sentence in `error`, the Key Gate's error body carries a
     stable `code` where a client must tell cases apart: `email_taken` (sign-up),
     `device_revoked` and `device_incomplete` (unlock), `session_expired` (any call with a
