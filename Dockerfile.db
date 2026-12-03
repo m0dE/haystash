@@ -45,7 +45,11 @@ RUN set -eu; \
     test -f /web/packages/db/pkg/haystash_db_wasm_bg.wasm
 
 FROM debian:12.15-slim
-RUN groupadd --system --gid 10001 haystash \
+# ca-certificates: the system's trusted roots, used when DATABASE_URL asks for TLS to Postgres.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --system --gid 10001 haystash \
     && useradd --system --uid 10001 --gid haystash --home-dir /data --shell /usr/sbin/nologin haystash \
     && mkdir -p /data \
     && chown haystash:haystash /data \
