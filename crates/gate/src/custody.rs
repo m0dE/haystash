@@ -11,6 +11,10 @@ use haystash_core::encoding::unb64;
 
 pub const UNLOCK_SKEW_MS: u64 = 2 * 60 * 1000;
 
+/// Unlock denials a client must tell apart: the gate gives each a stable code (SPEC §7 item 12).
+pub const DEVICE_REVOKED: &str = "device revoked";
+pub const DEVICE_INCOMPLETE: &str = "device setup incomplete";
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct Denial {
     pub reason: &'static str,
@@ -66,7 +70,7 @@ pub fn decide_unlock(
 ) -> Result<(), Denial> {
     let d = device.ok_or(deny("unknown device", "high"))?;
     if !d.active {
-        return Err(deny("device revoked", "high"));
+        return Err(deny(DEVICE_REVOKED, "high"));
     }
     let k = key(d.key).ok_or(deny("corrupt device key", "high"))?;
     let p: UnlockProof = proof
@@ -83,7 +87,7 @@ pub fn decide_unlock(
         return Err(deny("rate limited", "medium"));
     }
     if !d.ready {
-        return Err(deny("device setup incomplete", "low"));
+        return Err(deny(DEVICE_INCOMPLETE, "low"));
     }
     Ok(())
 }

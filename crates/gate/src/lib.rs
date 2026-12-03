@@ -84,22 +84,34 @@ pub struct ApiError(pub StatusCode, pub String);
 /// 12). The code is found from the status and the sentence, so `ApiError` keeps the same two
 /// fields for every app that builds one. Every other error carries no code: in particular none
 /// of the answers that must not show whether an email exists (§7 items 2 to 4) gains one.
+/// Every sentence here is a constant used where the error is raised, so the two cannot drift.
 const SESSION_EXPIRED: &str = "session expired";
 const EMAIL_TAKEN: &str = "an account with this email already exists";
+const UNLOCK_REVOKED: &str = "unlock refused: device revoked";
+const UNLOCK_INCOMPLETE: &str = "unlock refused: device setup incomplete";
 const CODES: [(StatusCode, &str, &str); 4] = [
     (StatusCode::UNAUTHORIZED, SESSION_EXPIRED, "session_expired"),
     (StatusCode::CONFLICT, EMAIL_TAKEN, "email_taken"),
+    (StatusCode::FORBIDDEN, UNLOCK_REVOKED, "device_revoked"),
     (
         StatusCode::FORBIDDEN,
-        "unlock refused: device revoked",
-        "device_revoked",
-    ),
-    (
-        StatusCode::FORBIDDEN,
-        "unlock refused: device setup incomplete",
+        UNLOCK_INCOMPLETE,
         "device_incomplete",
     ),
 ];
+
+/// One session, one device (SPEC §7 item 11): a session that belongs to a device cannot unlock
+/// another one or enrol a new one.
+const OTHER_DEVICE: &str = "this sign-in belongs to another device; sign in again";
+
+/// The sentence for an unlock refused by `custody::decide_unlock` for `reason`.
+fn unlock_refusal(reason: &str) -> String {
+    match reason {
+        custody::DEVICE_REVOKED => UNLOCK_REVOKED.to_string(),
+        custody::DEVICE_INCOMPLETE => UNLOCK_INCOMPLETE.to_string(),
+        other => format!("unlock refused: {other}"),
+    }
+}
 
 impl ApiError {
     /// The stable code a client branches on, for the few errors that have one.
@@ -111,12 +123,19 @@ impl ApiError {
     }
 }
 
-impl IntoResponse for ApiError {
-    fn into_response(self) -> Response {
-        let body = match self.code() {
+impl ApiError {
+    /// The response body: the sentence, and the code when there is one.
+    fn body(&self) -> Value {
+        match self.code() {
             Some(code) => json!({ "error": self.1, "code": code }),
             None => json!({ "error": self.1 }),
-        };
+        }
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let body = self.body();
         (self.0, Json(body)).into_response()
     }
 }
@@ -155,8 +174,30 @@ fn session_hash(headers: &HeaderMap) -> Option<Vec<u8>> {
     bearer(headers).map(|t| crypto::sha256(t.as_bytes()).to_vec())
 }
 
-/// Tie a session that belongs to no device yet to `device` (SPEC §7 item 11). A session already
-/// tied to a device stays with it.
+/// The live session stored under `hash`, and the device it belongs to (none yet after `/login`),
+/// read under the caller's hold of the database lock: a handler that decides on the session and
+/// acts on it under that one hold cannot be overtaken by a revocation or sign-out in between.
+fn session_in(db: &Connection, hash: &[u8]) -> ApiResult<(Session, Option<String>)> {
+    let row: Option<(String, i64, String, Option<String>)> = db
+        .query_row("SELECT s.user_id, s.expires, u.status, s.device_id FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.hash=?1", params![hash], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .optional()?;
+    match row {
+        Some((user, exp, status, device)) if exp as u64 > now_ms() => {
+            if status == "suspended" || status == "deleted" {
+                return Err(forbidden(format!("account {status}")));
+            }
+            db.execute(
+                "UPDATE users SET last_seen=?2 WHERE id=?1",
+                params![user, now_ms() as i64],
+            )?;
+            Ok((Session { user }, device))
+        }
+        _ => Err(unauthorized(SESSION_EXPIRED)),
+    }
+}
+
+/// Tie a session that belongs to no device yet to `device` (SPEC §7 item 11). Callers have
+/// already refused a session that belongs to another device (one session, one device).
 fn tie_session(db: &Connection, hash: &[u8], device: &str) -> rusqlite::Result<()> {
     db.execute(
         "UPDATE sessions SET device_id=?2 WHERE hash=?1 AND device_id IS NULL",
@@ -274,7 +315,11 @@ impl Gate {
         add_column(&conn, "imports", "deleted", "INTEGER")?;
         add_column(&conn, "attempts", "updated", "INTEGER NOT NULL DEFAULT 0")?;
         // The device a session was unlocked or enrolled on (SPEC §7 item 11); null until then.
-        add_column(&conn, "sessions", "device_id", "TEXT")?;
+        // Sessions from before this column belong to no device, so revoking a device could not
+        // end them: they end with the upgrade, once, and everyone signs in again.
+        if add_column(&conn, "sessions", "device_id", "TEXT")? {
+            conn.execute("DELETE FROM sessions", [])?;
+        }
         conn.execute_batch("CREATE INDEX IF NOT EXISTS sessions_device ON sessions(device_id)")?;
         let sign = crypto::SigningKey::from_seed(&crypto::hkdf32(&cfg.master_key, "gate-sign"));
         let leaves: Vec<Hash> = {
@@ -537,22 +582,7 @@ impl Gate {
     pub fn session(&self, headers: &HeaderMap) -> ApiResult<Session> {
         let hash = session_hash(headers).ok_or_else(|| unauthorized("sign in required"))?;
         let db = self.db.lock().unwrap();
-        let row: Option<(String, i64, String)> = db
-            .query_row("SELECT s.user_id, s.expires, u.status FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.hash=?1", params![hash], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-            .optional()?;
-        match row {
-            Some((user, exp, status)) if exp as u64 > now_ms() => {
-                if status == "suspended" || status == "deleted" {
-                    return Err(forbidden(format!("account {status}")));
-                }
-                db.execute(
-                    "UPDATE users SET last_seen=?2 WHERE id=?1",
-                    params![user, now_ms() as i64],
-                )?;
-                Ok(Session { user })
-            }
-            _ => Err(unauthorized(SESSION_EXPIRED)),
-        }
+        Ok(session_in(&db, &hash)?.0)
     }
 
     pub fn require_admin(&self, headers: &HeaderMap) -> ApiResult<()> {
@@ -1186,9 +1216,21 @@ struct UnlockReq {
 
 /// HTTP around `custody::decide_unlock`, the one place the gate decides to release its factor.
 async fn unlock(State(g): G, h: HeaderMap, Json(r): Json<UnlockReq>) -> ApiResult<Json<Value>> {
-    let s = g.session(&h)?;
-    let hash = session_hash(&h).unwrap_or_default();
+    let hash = session_hash(&h).ok_or_else(|| unauthorized("sign in required"))?;
+    // The session, the decision and the release under one hold of the lock: a revocation or
+    // sign-out that lands first wins.
     let db = g.db.lock().unwrap();
+    let (s, tied) = session_in(&db, &hash)?;
+    if tied.as_deref().is_some_and(|d| d != r.device_id) {
+        Gate::log_in(
+            &db,
+            &s.user,
+            "unlock_denied",
+            "high",
+            json!({ "reason": "session belongs to another device", "device": r.device_id }),
+        )?;
+        return Err(forbidden(OTHER_DEVICE));
+    }
     let policy = g.policy_in(&db);
     let now = now_ms();
     let dev: Option<DeviceRow> = db
@@ -1224,7 +1266,7 @@ async fn unlock(State(g): G, h: HeaderMap, Json(r): Json<UnlockReq>) -> ApiResul
             d.risk,
             json!({ "reason": d.reason, "device": r.device_id, "device_name": dev.as_ref().map(|d| d.4.clone()) }),
         )?;
-        if d.reason == "device revoked" {
+        if d.reason == custody::DEVICE_REVOKED {
             // A session that presents a revoked device ends with the refusal (SPEC §7 item 11).
             db.execute("DELETE FROM sessions WHERE hash=?1", params![hash])?;
         }
@@ -1233,7 +1275,7 @@ async fn unlock(State(g): G, h: HeaderMap, Json(r): Json<UnlockReq>) -> ApiResul
         } else {
             StatusCode::FORBIDDEN
         };
-        return Err(ApiError(code, format!("unlock refused: {}", d.reason)));
+        return Err(ApiError(code, unlock_refusal(d.reason)));
     }
     let (_, Some(wrap), Some(secret), _, name) = dev.unwrap() else {
         unreachable!("decide_unlock checked readiness")
@@ -1367,12 +1409,23 @@ async fn register_device(
     h: HeaderMap,
     Json(r): Json<RegisterDeviceReq>,
 ) -> ApiResult<Json<Value>> {
-    let s = g.session(&h)?;
+    let hash = session_hash(&h).ok_or_else(|| unauthorized("sign in required"))?;
+    // The session, the decision and the release under one hold of the lock (see `unlock`).
+    let mut db = g.db.lock().unwrap();
+    let (s, tied) = session_in(&db, &hash)?;
     if r.name.is_empty() || r.name.len() > 80 {
         return Err(bad("device name must be 1-80 characters"));
     }
-    let hash = session_hash(&h).unwrap_or_default();
-    let mut db = g.db.lock().unwrap();
+    if tied.is_some() {
+        Gate::log_in(
+            &db,
+            &s.user,
+            "device_denied",
+            "high",
+            json!({ "reason": "session belongs to another device", "device_name": r.name }),
+        )?;
+        return Err(forbidden(OTHER_DEVICE));
+    }
     let user_pub: String = db.query_row(
         "SELECT sign_pub FROM users WHERE id=?1",
         params![s.user],
@@ -2113,15 +2166,15 @@ async fn admin_invites(State(g): G, h: HeaderMap) -> ApiResult<Json<Value>> {
 /// (sign_pub, wrap, secret, status, name) of a device row.
 type DeviceRow = (String, Option<String>, Option<Vec<u8>>, String, String);
 
-/// Add a column to an existing table if it isn't there yet.
-fn add_column(conn: &Connection, table: &str, column: &str, decl: &str) -> rusqlite::Result<()> {
+/// Add a column to an existing table if it isn't there yet. Returns whether it was added.
+fn add_column(conn: &Connection, table: &str, column: &str, decl: &str) -> rusqlite::Result<bool> {
     let present = conn
         .prepare(&format!("SELECT {column} FROM {table} LIMIT 0"))
         .is_ok();
     if !present {
         conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {decl}"))?;
     }
-    Ok(())
+    Ok(!present)
 }
 
 pub fn schema_guard(conn: &Connection, version: i32, what: &str) -> rusqlite::Result<()> {
@@ -2142,4 +2195,49 @@ pub fn schema_guard(conn: &Connection, version: i32, what: &str) -> rusqlite::Re
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every entry of `CODES`: its error, raised as the gate raises it, carries the code and the
+    /// unchanged sentence; no two entries share a code or a (status, sentence).
+    #[test]
+    fn every_code_in_the_table_reaches_the_body() {
+        // How the gate raises each of them: the constants at the raising sites, and the unlock
+        // refusals from `custody`'s own reasons.
+        let raised = [
+            unauthorized(SESSION_EXPIRED),
+            ApiError(StatusCode::CONFLICT, EMAIL_TAKEN.into()),
+            forbidden(unlock_refusal(custody::DEVICE_REVOKED)),
+            forbidden(unlock_refusal(custody::DEVICE_INCOMPLETE)),
+        ];
+        assert_eq!(raised.len(), CODES.len());
+        for (status, sentence, code) in CODES {
+            let e = raised
+                .iter()
+                .find(|e| e.0 == status && e.1 == sentence)
+                .unwrap_or_else(|| panic!("no raising site for {code}"));
+            assert_eq!(e.code(), Some(code));
+            assert_eq!(e.body(), json!({ "error": sentence, "code": code }));
+            assert_eq!(CODES.iter().filter(|c| c.2 == code).count(), 1, "{code}");
+            assert_eq!(
+                CODES
+                    .iter()
+                    .filter(|c| c.0 == status && c.1 == sentence)
+                    .count(),
+                1,
+                "{code}"
+            );
+        }
+        // The same sentence under another status, and every other error, has no code.
+        assert_eq!(forbidden(SESSION_EXPIRED).code(), None);
+        assert_eq!(forbidden(unlock_refusal("rate limited")).code(), None);
+        assert_eq!(forbidden(OTHER_DEVICE).code(), None);
+        assert_eq!(
+            unauthorized("invalid email or password").body(),
+            json!({ "error": "invalid email or password" })
+        );
+    }
 }

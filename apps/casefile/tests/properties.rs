@@ -385,6 +385,15 @@ async fn p3_unlocking_needs_two_parties_and_devices_need_the_users_key() {
     );
 
     // Device approval: the existing device checks the code against the keys, then seals the root.
+    // On a sign-in of its own: the one above now belongs to the new laptop (one session, one
+    // device), so the gate refuses to enrol another device with it.
+    let SignIn::NeedsDevice { session, .. } =
+        Session::sign_in(&s.p, &s.net, "alice@x.com", PW, None)
+            .await
+            .unwrap()
+    else {
+        panic!()
+    };
     let pending = Session::request_approval(&s.p, &session, "tablet")
         .await
         .unwrap();

@@ -33,20 +33,24 @@ impl Drop for TestGate {
     }
 }
 
-async fn start() -> TestGate {
-    let dir = std::env::temp_dir().join(format!("gate-sessions-{}", b64(&crypto::random::<9>())));
-    std::fs::create_dir_all(&dir).unwrap();
-    let gate = Gate::open(GateConfig {
+/// The configuration of the test gate in `dir` (the same each time, so it can be reopened).
+fn config(dir: &std::path::Path) -> GateConfig {
+    GateConfig {
         db_path: dir.join("gate.db"),
-        master_key: crypto::random::<32>(),
+        master_key: [7; 32],
         admin_token: ADMIN.into(),
         services: vec![],
         witnesses: vec![],
         rate_per_sec: 0.0,
         trust_forwarded: false,
         max_deletes_ceiling: 20,
-    })
-    .unwrap();
+    }
+}
+
+async fn start() -> TestGate {
+    let dir = std::env::temp_dir().join(format!("gate-sessions-{}", b64(&crypto::random::<9>())));
+    std::fs::create_dir_all(&dir).unwrap();
+    let gate = Gate::open(config(&dir)).unwrap();
     gate.set_failure_floor_ms(0);
     let app = axum::Router::new().nest("/gate/v1", gate.clone().router());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -193,22 +197,7 @@ impl TestGate {
     /// recovery or approval.
     async fn enroll(&self, a: &Account, session: &str) -> Device {
         let key = SigningKey::generate();
-        let proof = Claim::sign(
-            &a.keys.signing,
-            KIND_DEVICE,
-            &DeviceProof {
-                user: a.user.clone(),
-                device_key: b64(key.public()),
-            },
-        );
-        let (st, r) = self
-            .call(
-                "POST",
-                "/devices",
-                Some(session),
-                Some(json!({ "name": "another", "key": b64(key.public()), "proof": proof })),
-            )
-            .await;
+        let (st, r) = self.enroll_raw(a, &key, session).await;
         assert_eq!(st, 200, "{r}");
         let id = r["device_id"].as_str().unwrap().to_string();
         let (st, r) = self
@@ -221,6 +210,34 @@ impl TestGate {
             .await;
         assert_eq!(st, 200, "{r}");
         Device { key, id }
+    }
+
+    /// `POST /devices` for a new device key, answered as it is.
+    async fn enroll_raw(&self, a: &Account, key: &SigningKey, session: &str) -> (u16, Value) {
+        let proof = Claim::sign(
+            &a.keys.signing,
+            KIND_DEVICE,
+            &DeviceProof {
+                user: a.user.clone(),
+                device_key: b64(key.public()),
+            },
+        );
+        self.call(
+            "POST",
+            "/devices",
+            Some(session),
+            Some(json!({ "name": "another", "key": b64(key.public()), "proof": proof })),
+        )
+        .await
+    }
+
+    /// The user's devices, as the admin sees them.
+    async fn device_count(&self, a: &Account) -> usize {
+        let (st, r) = self
+            .call("GET", &format!("/admin/users/{}", a.user), None, None)
+            .await;
+        assert_eq!(st, 200, "{r}");
+        r["devices"].as_array().unwrap().len()
     }
 
     /// Is `session` still a signed-in session, for `/me` and for `Gate::session`?
@@ -351,11 +368,12 @@ async fn a_session_is_tied_to_the_device_it_unlocked() {
     assert_eq!(st, 200, "{r}");
     let approved = t.enroll(&a, &approving).await;
 
-    // A plain sign-in is tied by its first successful unlock; a later unlock of another device
-    // with it does not move it.
+    // A plain sign-in is tied by its first successful unlock, and can unlock that device again
+    // (a resume); the sign-up's session can unlock the device it created.
     let unlocked = t.login(&a).await;
     assert_eq!(t.unlock(&a, &first, &unlocked).await.0, 200);
-    assert_eq!(t.unlock(&a, &recovered, &unlocked).await.0, 200);
+    assert_eq!(t.unlock(&a, &first, &unlocked).await.0, 200);
+    assert_eq!(t.unlock(&a, &first, &signup_session).await.0, 200);
     // A sign-in that never unlocked belongs to no device.
     let untied = t.login(&a).await;
 
@@ -399,6 +417,89 @@ async fn a_session_is_tied_to_the_device_it_unlocked() {
         )
     );
     assert!(!t.alive(&untied).await);
+}
+
+/// One session, one device (SPEC §7 item 11): what a session that belongs to a device is
+/// refused, with nothing released.
+#[tokio::test]
+async fn a_session_that_belongs_to_a_device_cannot_unlock_another_or_enrol_one() {
+    let t = start().await;
+    let (a, first, signup_session) = t.account("ada@x.com").await;
+    let second_session = t.login(&a).await;
+    let second = t.enroll(&a, &second_session).await;
+    let other = json!({ "error": "this sign-in belongs to another device; sign in again" });
+
+    // Unlocking another device: refused, no factor, and the session stays as it was.
+    for (session, device) in [(&signup_session, &second), (&second_session, &first)] {
+        let (st, r) = t.unlock(&a, device, session).await;
+        assert_eq!((st, &r), (403, &other));
+        assert!(t.alive(session).await);
+    }
+    // Tied by an unlock: the same.
+    let unlocked = t.login(&a).await;
+    assert_eq!(t.unlock(&a, &first, &unlocked).await.0, 200);
+    assert_eq!(t.unlock(&a, &second, &unlocked).await, (403, other.clone()));
+
+    // Enrolling a new device: refused for every session that belongs to a device (sign-up,
+    // unlock, enrolment), and no device is added.
+    let before = t.device_count(&a).await;
+    for session in [&signup_session, &unlocked, &second_session] {
+        let (st, r) = t.enroll_raw(&a, &SigningKey::generate(), session).await;
+        assert_eq!((st, &r), (403, &other));
+    }
+    assert_eq!(t.device_count(&a).await, before, "nothing was added");
+
+    // The sessions keep their own devices: revoking the second device ends only its session.
+    t.call(
+        "POST",
+        &format!("/admin/devices/{}/revoke", second.id),
+        None,
+        None,
+    )
+    .await;
+    assert!(!t.alive(&second_session).await);
+    assert!(t.alive(&unlocked).await && t.alive(&signup_session).await);
+}
+
+/// Every session that received device Y's factor belongs to Y: revoking Y ends all of them,
+/// including one that was already another device's when it tried Y.
+#[tokio::test]
+async fn revoking_a_device_ends_a_session_that_unlocked_it() {
+    let t = start().await;
+    let (a, first, signup_session) = t.account("ada@x.com").await;
+    let enrolling = t.login(&a).await;
+    let y = t.enroll(&a, &enrolling).await;
+    let on_y = t.login(&a).await;
+    let on_first = t.login(&a).await;
+    assert_eq!(t.unlock(&a, &first, &on_first).await.0, 200);
+
+    // Who gets Y's factor.
+    let mut got_y = vec![enrolling.clone()];
+    for session in [&on_y, &on_first, &signup_session] {
+        let (st, r) = t.unlock(&a, &y, session).await;
+        assert_eq!(st == 200, r.get("gate_secret").is_some(), "{r}");
+        if st == 200 {
+            got_y.push(session.clone());
+        }
+    }
+    assert!(got_y.contains(&on_y));
+
+    let (st, r) = t
+        .call(
+            "DELETE",
+            &format!("/devices/{}", y.id),
+            Some(&on_first),
+            None,
+        )
+        .await;
+    assert_eq!(st, 200, "{r}");
+    for session in &got_y {
+        assert!(
+            !t.alive(session).await,
+            "a session that got Y's factor ended"
+        );
+    }
+    assert!(t.alive(&on_first).await && t.alive(&signup_session).await);
 }
 
 #[tokio::test]
@@ -487,38 +588,36 @@ impl TestGate {
     }
 }
 
-#[test]
-fn a_gate_db_from_before_device_sessions_is_migrated() {
-    let dir = std::env::temp_dir().join(format!("gate-migrate-{}", b64(&crypto::random::<9>())));
-    std::fs::create_dir_all(&dir).unwrap();
-    let config = || GateConfig {
-        db_path: dir.join("gate.db"),
-        master_key: [7; 32],
-        admin_token: ADMIN.into(),
-        services: vec![],
-        witnesses: vec![],
-        rate_per_sec: 0.0,
-        trust_forwarded: false,
-        max_deletes_ceiling: 20,
-    };
-    drop(Gate::open(config()).unwrap());
-    // Make it look like a gate.db written before sessions had a device, holding a session.
-    let db = rusqlite::Connection::open(dir.join("gate.db")).unwrap();
-    db.execute_batch(
-        "DROP INDEX sessions_device; ALTER TABLE sessions DROP COLUMN device_id;
-         INSERT INTO sessions(hash, user_id, created, expires) VALUES(x'00', 'u_1', 0, 1);",
-    )
-    .unwrap();
-    drop(db);
-    drop(Gate::open(config()).unwrap());
-    let db = rusqlite::Connection::open(dir.join("gate.db")).unwrap();
-    let device: Option<String> = db
-        .query_row(
-            "SELECT device_id FROM sessions WHERE user_id='u_1'",
-            [],
-            |r| r.get(0),
-        )
+/// A Key Gate upgraded to device-bound sessions ends every session from before (SPEC §7 item
+/// 11): they belong to no device, so revoking a device could not end them. Only once: sessions
+/// made after the upgrade survive the next start.
+#[tokio::test]
+async fn a_gate_db_from_before_device_sessions_is_migrated() {
+    let t = start().await;
+    let (a, _, signup_session) = t.account("ada@x.com").await;
+    let plain = t.login(&a).await;
+    assert!(t.alive(&signup_session).await && t.alive(&plain).await);
+
+    // Make the file look like a gate.db written before sessions had a device.
+    let db = rusqlite::Connection::open(t.dir.join("gate.db")).unwrap();
+    db.execute_batch("DROP INDEX sessions_device; ALTER TABLE sessions DROP COLUMN device_id;")
         .unwrap();
-    assert_eq!(device, None, "an older session belongs to no device");
-    let _ = std::fs::remove_dir_all(&dir);
+    let count = |db: &rusqlite::Connection| -> i64 {
+        db.query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))
+            .unwrap()
+    };
+    assert_eq!(count(&db), 2, "both sessions are there before the upgrade");
+
+    // The upgrade: the gate starts on that file.
+    drop(Gate::open(config(&t.dir)).unwrap());
+    assert_eq!(count(&db), 0);
+    let (st, r) = t.call("GET", "/me", Some(&plain), None).await;
+    assert_eq!((st, r["code"].as_str()), (401, Some("session_expired")));
+    assert!(!t.alive(&signup_session).await);
+
+    // Signing in again works, and that session (tied to no device yet) survives the next start.
+    let after = t.login(&a).await;
+    drop(Gate::open(config(&t.dir)).unwrap());
+    assert!(t.alive(&after).await);
+    assert_eq!(count(&db), 1);
 }
