@@ -7,21 +7,41 @@
 //! email. Because a check never shares its core with more checks than there are cores, its
 //! duration does not grow with load, and the failure floor (counted from the moment the check
 //! starts) hides it; time spent waiting is the same for every kind of email.
+//!
+//! One client address (keyed like every other per-address limit: IPv6 by its /64) holds at most
+//! [`PLACES_PER_ADDRESS`] places, running or waiting, so one address cannot fill the queue and
+//! keep everyone else from signing in. Many addresses still can; that needs proof of work or an
+//! upstream filter.
+//!
+//! The limiter also records its longest check, so the gate can tell when checks come near the
+//! failure floor (SPEC §7 item 15).
 
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use crate::ratelimit::client_key;
+use std::collections::HashMap;
+use std::net::IpAddr;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 /// Waiting places per running place.
 pub const QUEUE_PER_SLOT: usize = 8;
+
+/// Places (running or waiting) one client address may hold at once.
+pub const PLACES_PER_ADDRESS: usize = 2;
 
 struct Inner {
     slots: usize,
     capacity: usize,
     /// Admitted: running or waiting.
     admitted: AtomicUsize,
+    /// Places held per client key; an address holding none has no entry, so at most
+    /// `capacity` entries exist.
+    by_address: Mutex<HashMap<IpAddr, usize>>,
     running: AtomicUsize,
     peak: AtomicUsize,
+    /// The longest check so far, in microseconds.
+    longest_us: AtomicU64,
     sem: Arc<Semaphore>,
 }
 
@@ -37,8 +57,10 @@ impl PasswordLimiter {
             slots,
             capacity: slots * (1 + QUEUE_PER_SLOT),
             admitted: AtomicUsize::new(0),
+            by_address: Mutex::new(HashMap::new()),
             running: AtomicUsize::new(0),
             peak: AtomicUsize::new(0),
+            longest_us: AtomicU64::new(0),
             sem: Arc::new(Semaphore::new(slots)),
         }))
     }
@@ -48,15 +70,31 @@ impl PasswordLimiter {
         PasswordLimiter::new(std::thread::available_parallelism().map_or(1, |n| n.get()))
     }
 
-    /// A place in the queue, or `None` when it is full (answer `429`).
-    pub fn admit(&self) -> Option<Ticket> {
+    /// A place in the queue for a request from `client`, or `None` when the queue is full or
+    /// that address already holds [`PLACES_PER_ADDRESS`] places (answer `429` either way).
+    pub fn admit(&self, client: IpAddr) -> Option<Ticket> {
+        let key = client_key(client);
+        let mut held = self.0.by_address.lock().unwrap();
+        let mine = held.get(&key).copied().unwrap_or(0);
+        if mine >= PLACES_PER_ADDRESS {
+            return None;
+        }
         self.0
             .admitted
             .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
                 (n < self.0.capacity).then_some(n + 1)
             })
-            .ok()
-            .map(|_| Ticket(self.0.clone()))
+            .ok()?;
+        held.insert(key, mine + 1);
+        Some(Ticket {
+            inner: self.0.clone(),
+            key,
+        })
+    }
+
+    /// The longest check so far (the time its work held a slot).
+    pub fn longest_check(&self) -> Duration {
+        Duration::from_micros(self.0.longest_us.load(Ordering::Acquire))
     }
 
     /// Checks allowed to run at once.
@@ -80,12 +118,22 @@ impl PasswordLimiter {
     }
 }
 
-/// A place in the queue. Dropping it gives the place back.
-pub struct Ticket(Arc<Inner>);
+/// A place in the queue. Dropping it (on completion or cancellation) gives the place back.
+pub struct Ticket {
+    inner: Arc<Inner>,
+    key: IpAddr,
+}
 
 impl Drop for Ticket {
     fn drop(&mut self) {
-        self.0.admitted.fetch_sub(1, Ordering::AcqRel);
+        let mut held = self.inner.by_address.lock().unwrap();
+        match held.get_mut(&self.key) {
+            Some(n) if *n > 1 => *n -= 1,
+            _ => {
+                held.remove(&self.key);
+            }
+        }
+        self.inner.admitted.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -93,14 +141,14 @@ impl Ticket {
     /// Wait for a running slot, in arrival order.
     pub async fn start(self) -> Check {
         let permit = self
-            .0
+            .inner
             .sem
             .clone()
             .acquire_owned()
             .await
             .expect("the semaphore is never closed");
-        let now = self.0.running.fetch_add(1, Ordering::AcqRel) + 1;
-        self.0.peak.fetch_max(now, Ordering::AcqRel);
+        let now = self.inner.running.fetch_add(1, Ordering::AcqRel) + 1;
+        self.inner.peak.fetch_max(now, Ordering::AcqRel);
         Check {
             _permit: permit,
             ticket: self,
@@ -116,21 +164,28 @@ pub struct Check {
 
 impl Drop for Check {
     fn drop(&mut self) {
-        self.ticket.0.running.fetch_sub(1, Ordering::AcqRel);
+        self.ticket.inner.running.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
 impl Check {
     /// Run `work` off the async runtime and hold the slot until it ends, even if the request
-    /// that started it is dropped (a client that hangs up cannot free its slot early). `None`
-    /// if `work` panicked.
+    /// that started it is dropped (a client that hangs up cannot free its slot early). How long
+    /// `work` took counts toward [`PasswordLimiter::longest_check`]. `None` if `work` panicked.
     pub async fn run<T: Send + 'static>(
         self,
         work: impl FnOnce() -> T + Send + 'static,
     ) -> Option<T> {
         tokio::task::spawn_blocking(move || {
-            let _slot = self;
-            work()
+            let started = Instant::now();
+            let out = work();
+            let took = started.elapsed().as_micros().try_into().unwrap_or(u64::MAX);
+            self.ticket
+                .inner
+                .longest_us
+                .fetch_max(took, Ordering::AcqRel);
+            drop(self);
+            out
         })
         .await
         .ok()
@@ -141,22 +196,56 @@ impl Check {
 mod tests {
     use super::*;
 
+    fn v4(i: u32) -> IpAddr {
+        IpAddr::from(i.to_be_bytes())
+    }
+
     #[tokio::test]
     async fn the_queue_holds_eight_per_slot_and_refuses_beyond() {
         let lim = PasswordLimiter::new(2);
         assert_eq!(lim.capacity(), 18);
-        let tickets: Vec<Ticket> = (0..18).map(|_| lim.admit().expect("room")).collect();
-        assert!(lim.admit().is_none(), "full");
+        let tickets: Vec<Ticket> = (0..18).map(|i| lim.admit(v4(i)).expect("room")).collect();
+        assert!(lim.admit(v4(100)).is_none(), "full");
         drop(tickets);
-        assert!(lim.admit().is_some(), "places come back");
+        assert!(lim.admit(v4(100)).is_some(), "places come back");
+    }
+
+    #[tokio::test]
+    async fn one_address_holds_at_most_two_places() {
+        let lim = PasswordLimiter::new(4);
+        let a: IpAddr = "2001:db8:1:2::1".parse().unwrap();
+        let same_64: IpAddr = "2001:db8:1:2:ffff::9".parse().unwrap();
+        let first = lim.admit(a).expect("room");
+        let second = lim.admit(same_64).expect("room");
+        assert!(lim.admit(a).is_none(), "a third place for the /64");
+        assert!(lim.admit("2001:db8:1:3::1".parse().unwrap()).is_some());
+        // Given back on completion and on cancellation alike: a waiting ticket that is dropped.
+        drop(first);
+        let third = lim.admit(a).expect("a place came back");
+        let check = third.start().await;
+        drop(second);
+        assert!(lim.admit(a).is_some());
+        drop(check);
+        assert!(lim.0.by_address.lock().unwrap().is_empty(), "no entry left");
+    }
+
+    #[tokio::test]
+    async fn the_longest_check_is_recorded() {
+        let lim = PasswordLimiter::new(1);
+        let check = lim.admit(v4(1)).unwrap().start().await;
+        check
+            .run(|| std::thread::sleep(Duration::from_millis(30)))
+            .await
+            .unwrap();
+        assert!(lim.longest_check() >= Duration::from_millis(30));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn no_more_than_slots_run_at_once() {
         let lim = PasswordLimiter::new(2);
         let tasks: Vec<_> = (0..12)
-            .map(|_| {
-                let ticket = lim.admit().expect("room");
+            .map(|i| {
+                let ticket = lim.admit(v4(i)).expect("room");
                 tokio::spawn(async move {
                     ticket
                         .start()
@@ -171,7 +260,7 @@ mod tests {
         }
         assert_eq!(lim.peak(), 2);
         assert_eq!(lim.running(), 0);
-        let held: Vec<Ticket> = (0..18).filter_map(|_| lim.admit()).collect();
+        let held: Vec<Ticket> = (0..18).filter_map(|i| lim.admit(v4(i))).collect();
         assert_eq!(held.len(), 18, "every place was given back");
     }
 }

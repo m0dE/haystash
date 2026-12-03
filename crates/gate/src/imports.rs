@@ -250,9 +250,13 @@ impl Gate {
         }
     }
 
-    /// Rebuild the dummy from the imports on record (at start and after an import), keeping the
-    /// current one when its algorithm and cost are still the costliest.
+    /// Rebuild the dummy from the imports on record (at start, and when the last import of the
+    /// dummy's kind goes): the costlier of the gate's own Argon2 dummy and the costliest import.
+    /// Rebuilds are serialised, from reading the imports to storing the result, so a slower
+    /// rebuild that read an older set cannot overwrite a newer one. It may hash: run it on the
+    /// blocking pool (`Gate::in_blocking_pool`).
     pub(crate) fn refresh_dummy(&self) {
+        let _one_at_a_time = self.dummy_refresh.lock().unwrap();
         let hashes: Vec<String> = {
             let db = self.db.lock().unwrap();
             let rows = db
@@ -269,21 +273,28 @@ impl Gate {
                 }
             }
         };
-        let costliest = hashes
-            .iter()
-            .filter_map(|h| Some((cost_of(h)?, h)))
-            .max_by_key(|(cost, _)| *cost)
-            .map(|(_, h)| h.as_str());
+        let costliest = costliest(hashes.iter().map(String::as_str));
         let prefix = costliest.and_then(params_prefix).unwrap_or_default();
-        if prefix == self.dummy().prefix {
-            return;
+        if prefix != self.dummy().prefix {
+            *self.dummy.lock().unwrap() = Arc::new(Dummy::like(costliest));
         }
-        let dummy = Arc::new(Dummy::like(costliest));
-        *self.dummy.lock().unwrap() = dummy;
+    }
+
+    /// Imports with these hashes were added: make the dummy like the costliest of them if that
+    /// costs more than the current dummy. Only the new rows are looked at. Serialised with
+    /// `refresh_dummy`; may hash, so run it on the blocking pool.
+    pub(crate) fn dummy_after_import(&self, added: &[String]) {
+        let _one_at_a_time = self.dummy_refresh.lock().unwrap();
+        let Some(costliest) = costliest(added.iter().map(String::as_str)) else {
+            return;
+        };
+        if cost_of(costliest).is_some_and(|c| c > self.dummy().cost) {
+            *self.dummy.lock().unwrap() = Arc::new(Dummy::like(Some(costliest)));
+        }
     }
 
     /// An import with `hash` was claimed or deleted: rebuild the dummy if it copied that kind of
-    /// hash and no other import of that kind is left.
+    /// hash and no other import of that kind is left. May hash: run it on the blocking pool.
     pub(crate) fn dummy_after_removal(&self, hash: &str) {
         let Some(prefix) = params_prefix(hash) else {
             return;
@@ -305,6 +316,16 @@ impl Gate {
             self.refresh_dummy();
         }
     }
+}
+
+/// The costliest of `hashes`, if it costs more than the gate's own Argon2 hash (review M1: the
+/// dummy is never cheaper than that).
+fn costliest<'a>(hashes: impl Iterator<Item = &'a str>) -> Option<&'a str> {
+    hashes
+        .filter_map(|h| Some((cost_of(h)?, h)))
+        .filter(|(cost, _)| *cost > own_cost())
+        .max_by_key(|(cost, _)| *cost)
+        .map(|(_, h)| h)
 }
 
 pub(crate) fn too_many_attempts() -> ApiError {
@@ -392,10 +413,14 @@ impl Gate {
         };
         let now = now_ms() as i64;
         let mut imported = vec![];
+        let mut hashes = vec![];
         for row in rows {
             let email = row.email.trim().to_lowercase();
             match self.import_one(&tx, &row, &email, now) {
-                Ok(None) => imported.push(email),
+                Ok(None) => {
+                    imported.push(email);
+                    hashes.push(row.password_hash);
+                }
                 Ok(Some(why)) => report.skipped.push((email, why.to_string())),
                 Err(e) => report.skipped.push((email, format!("database: {e}"))),
             }
@@ -409,7 +434,7 @@ impl Gate {
         drop(db);
         if report.imported > 0 {
             // The dummy follows the costliest imported hash (§7 item 15).
-            self.refresh_dummy();
+            self.in_blocking_pool(move |g| g.dummy_after_import(&hashes));
         }
         report
     }
@@ -669,7 +694,7 @@ pub(crate) async fn admin_delete_import(
     )?;
     tx.commit()?;
     drop(db);
-    tokio::task::spawn_blocking(move || g.dummy_after_removal(&hash));
+    g.in_blocking_pool(move |g| g.dummy_after_removal(&hash));
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -734,12 +759,23 @@ mod tests {
             name: None,
             password_hash: hash.into(),
         };
+        // Cheaper than the gate's own Argon2 (review M1): the dummy stays the default.
         let cheap = bcrypt::hash_with_result("pw", 4)
             .unwrap()
             .format_for_version(bcrypt::Version::TwoB);
-        let costly = argon2_like(argon2::Algorithm::Argon2id, 8192, 3);
-        g.import_users(vec![row("a", &cheap), row("b", &cheap)]);
-        assert_eq!(g.dummy().prefix, "$2b$04$");
+        g.import_users(vec![row("cheap", &cheap)]);
+        assert_eq!(
+            g.dummy().prefix,
+            "",
+            "cheap imports never make the dummy cheaper"
+        );
+        // Costlier than the gate's own (35 ms): bcrypt 10 (66 ms), then Argon2 32 MiB × 3 (88 ms).
+        let mid = bcrypt::hash_with_result("pw", 10)
+            .unwrap()
+            .format_for_version(bcrypt::Version::TwoB);
+        let costly = argon2_like(argon2::Algorithm::Argon2id, 32 * 1024, 3);
+        g.import_users(vec![row("a", &mid), row("b", &mid)]);
+        assert_eq!(g.dummy().prefix, "$2b$10$");
         g.import_users(vec![row("c", &costly)]);
         assert_eq!(g.dummy().prefix, params_prefix(&costly).unwrap());
 
@@ -751,11 +787,11 @@ mod tests {
             g.dummy_after_removal(hash);
         };
         remove("c", &costly);
-        assert_eq!(g.dummy().prefix, "$2b$04$", "the costliest left");
-        remove("a", &cheap);
-        assert_eq!(g.dummy().prefix, "$2b$04$", "one of its kind is left");
-        remove("b", &cheap);
-        assert_eq!(g.dummy().prefix, "", "none left: the default");
+        assert_eq!(g.dummy().prefix, "$2b$10$", "the costliest left");
+        remove("a", &mid);
+        assert_eq!(g.dummy().prefix, "$2b$10$", "one of its kind is left");
+        remove("b", &mid);
+        assert_eq!(g.dummy().prefix, "", "only a cheaper one left: the default");
         drop(g);
         let _ = std::fs::remove_dir_all(&dir);
     }

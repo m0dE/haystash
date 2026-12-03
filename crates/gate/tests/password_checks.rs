@@ -155,26 +155,30 @@ impl TestGate {
     }
 }
 
-fn median(mut v: Vec<u128>) -> u128 {
+fn median(mut v: Vec<i128>) -> i128 {
     v.sort();
     v[v.len() / 2]
 }
 
-/// The review's regression test for H2. One client keeps 30 wrong-password sign-ins at imported
-/// emails in flight; another times wrong-password sign-ins at an imported, an unknown and an
-/// ordinary email. Their medians stay within 100 ms of each other, and no more checks than the
-/// limit ever run at once.
+/// The review's regression test for H2. Thirty clients keep wrong-password sign-ins at imported
+/// emails in flight; three more time wrong-password sign-ins at an imported, an unknown and an
+/// ordinary email, sent together in each round. The median of the per-round differences stays
+/// under 100 ms, and the server-side facts that make this hold on any machine are checked: no
+/// more checks than the limit ever ran at once, the longest check ended before the floor in
+/// force, and every held answer was held at least the floor from the moment its check started.
 ///
-/// To keep the run short this uses bcrypt cost 10 (about 65 ms here) rather than 12, and a
-/// failure floor of 300 ms rather than 500 ms. That still holds the assertion's meaning: without
-/// the limit and the matching dummy, 30 checks in flight on a few cores stretch an imported
-/// check far past the floor while an unknown email's cheaper dummy stays near it.
+/// To keep the run short this uses bcrypt cost 10 (about 65 ms alone) rather than 12. That
+/// still holds the assertion's meaning: without the limit and the matching dummy, 30 checks in
+/// flight on a few cores stretch an imported check far past the floor while an unknown email's
+/// cheaper dummy stays near it. The floor is the real 500 ms: with every core hashing, the
+/// load's own clients and other builds on a shared machine, a check here was seen to take up
+/// to 450 ms, and a lower floor would mostly test the self-raising floor.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn l7_timing_does_not_depend_on_load() {
     let t = start().await;
-    let probe = client([127, 0, 0, 1]);
-    t.no_lockout(&probe).await;
-    t.account(&probe, "ordinary@x.com").await;
+    let admin = client([127, 0, 0, 1]);
+    t.no_lockout(&admin).await;
+    t.account(&admin, "ordinary@x.com").await;
     let hash = bcrypt::hash_with_result(PW, 10)
         .unwrap()
         .format_for_version(bcrypt::Version::TwoB);
@@ -187,16 +191,17 @@ async fn l7_timing_does_not_depend_on_load() {
         })
         .collect();
     assert_eq!(t.gate.import_users(rows).imported, 31);
-    let floor = 300u128;
-    t.gate.set_failure_floor_ms(floor as u64);
+    let floor = haystash_gate::FAILURE_FLOOR_MS;
+    t.gate.set_failure_floor_ms(floor);
 
-    // The load: 30 sign-ins in flight at all times from 127.0.0.2.
+    // The load: 30 sign-ins in flight at all times, one from each of 30 addresses (one address
+    // may hold only two places).
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let load: Vec<_> = (0..30)
+    let load: Vec<_> = (0..30u8)
         .map(|i| {
             let (base, stop) = (t.base.clone(), stop.clone());
             tokio::spawn(async move {
-                let http = client([127, 0, 0, 2]);
+                let http = client([127, 0, 1, i + 1]);
                 while !stop.load(std::sync::atomic::Ordering::Relaxed) {
                     let (st, _) = login(&http, &base, &format!("imported{i}@x.com"), WRONG).await;
                     assert!(st == 401 || st == 429, "{st}");
@@ -207,32 +212,41 @@ async fn l7_timing_does_not_depend_on_load() {
     tokio::time::sleep(Duration::from_millis(1500)).await;
 
     // Each round sends the three probes together, in a random order, so they meet the same
-    // load: what is compared is the work done for each kind of email, not when a probe happened
-    // to arrive in the load's cycle.
-    let mut times: [Vec<u128>; 3] = Default::default();
+    // load; the differences within a round are compared, which cancels the load's own rhythm.
+    let emails = ["imported30@x.com", "nobody@x.com", "ordinary@x.com"];
+    let (mut imported, mut ordinary) = (vec![], vec![]);
     for _ in 0..10 {
         let first = usize::from(crypto::random::<1>()[0]) % 3;
         let probes: Vec<_> = (0..3)
             .map(|k| (first + k) % 3)
             .map(|n| {
-                let (http, base) = (probe.clone(), t.base.clone());
-                let email = ["imported30@x.com", "nobody@x.com", "ordinary@x.com"][n];
+                let base = t.base.clone();
                 tokio::spawn(async move {
+                    let http = client([127, 0, 2, n as u8 + 1]);
                     let at = Instant::now();
-                    assert_eq!(login(&http, &base, email, WRONG).await.0, 401, "{email}");
-                    (n, at.elapsed().as_millis())
+                    assert_eq!(login(&http, &base, emails[n], WRONG).await.0, 401);
+                    (n, at.elapsed().as_millis() as i128)
                 })
             })
             .collect();
+        let mut ms = [0i128; 3];
         for p in probes {
-            let (n, ms) = p.await.unwrap();
-            times[n].push(ms);
+            let (n, took) = p.await.unwrap();
+            assert!(took >= floor as i128, "{} took {took} ms", emails[n]);
+            ms[n] = took;
         }
+        imported.push(ms[0] - ms[1]);
+        ordinary.push(ms[2] - ms[1]);
     }
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     for l in load {
         l.await.unwrap();
     }
+    let (imported, ordinary) = (median(imported), median(ordinary));
+    let all = format!("imported - unknown {imported} ms, ordinary - unknown {ordinary} ms");
+    assert!(imported.abs() < 100, "{all}");
+    assert!(ordinary.abs() < 100, "{all}");
+
     let limiter = t.gate.password_limiter();
     assert!(
         (1..=limiter.slots()).contains(&limiter.peak()),
@@ -240,18 +254,24 @@ async fn l7_timing_does_not_depend_on_load() {
         limiter.peak(),
         limiter.slots()
     );
-    let [imported, unknown, ordinary] = times.map(median);
-    let all = format!("imported {imported} ms, unknown {unknown} ms, ordinary {ordinary} ms");
+    // Every check ended before the floor in force: the configured floor, or twice the longest
+    // check once that passed 80% of it (other work on a shared machine can slow a check).
+    let in_force = Duration::from_millis(t.gate.failure_floor_in_force_ms());
+    assert!(in_force >= Duration::from_millis(floor));
     assert!(
-        imported >= floor && unknown >= floor && ordinary >= floor,
-        "{all}"
+        limiter.longest_check() < in_force,
+        "the longest check took {:?}; the floor in force is {in_force:?}",
+        limiter.longest_check()
     );
-    assert!(imported.abs_diff(unknown) < 100, "{all}");
-    assert!(ordinary.abs_diff(unknown) < 100, "{all}");
+    assert!(
+        t.gate.shortest_held_answer() >= Duration::from_millis(floor),
+        "a held answer came {:?} after its check started",
+        t.gate.shortest_held_answer()
+    );
 }
 
 /// The lockout check and the count are one step: guesses sent in parallel cannot all pass the
-/// check before any of them is counted (SPEC §7 item 2).
+/// check before any of them is counted (SPEC §7 item 2). Each guess comes from its own address.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn parallel_guesses_cannot_pass_the_lockout_together() {
     let t = start().await;
@@ -266,10 +286,14 @@ async fn parallel_guesses_cannot_pass_the_lockout_together() {
     );
     t.account(&http, "known@x.com").await;
     for email in ["known@x.com", "nobody@x.com"] {
-        let guesses: Vec<_> = (0..12)
-            .map(|_| {
-                let (http, base) = (http.clone(), t.base.clone());
-                tokio::spawn(async move { login(&http, &base, email, WRONG).await.0 })
+        let guesses: Vec<_> = (0..12u8)
+            .map(|i| {
+                let base = t.base.clone();
+                tokio::spawn(async move {
+                    login(&client([127, 0, 3, i + 1]), &base, email, WRONG)
+                        .await
+                        .0
+                })
             })
             .collect();
         let mut answers = vec![];
@@ -285,45 +309,181 @@ async fn parallel_guesses_cannot_pass_the_lockout_together() {
     }
 }
 
-/// When the queue is full the answer is `429`, the same for a known, an imported and an unknown
-/// email, at `/login` and at `/signup`, and nothing about the email is looked at (§7 item 15).
+impl TestGate {
+    /// Every answer `http` gets at `/login` and `/signup` for a known, an imported, an unknown
+    /// and a locked email, with the right and a wrong password.
+    async fn answers_for_every_email(&self, http: &reqwest::Client) -> Vec<(u16, Value)> {
+        let mut answers = vec![];
+        for email in [
+            "known@x.com",
+            "imported@x.com",
+            "nobody@x.com",
+            "locked@x.com",
+        ] {
+            for pw in [PW, WRONG] {
+                answers.push(login(http, &self.base, email, pw).await);
+                answers.push(
+                    call(
+                        http,
+                        &self.base,
+                        "POST",
+                        "/signup",
+                        Some(signup_body(email, pw)),
+                    )
+                    .await,
+                );
+            }
+        }
+        answers
+    }
+
+    /// A known account, an imported one, and a locked email.
+    async fn every_kind_of_email(&self, http: &reqwest::Client) {
+        self.account(http, "known@x.com").await;
+        self.gate.import_users(vec![ImportUser {
+            id: "imp1".into(),
+            email: "imported@x.com".into(),
+            name: None,
+            password_hash: bcrypt::hash_with_result(PW, 4)
+                .unwrap()
+                .format_for_version(bcrypt::Version::TwoB),
+        }]);
+        let (_, mut p) = call(http, &self.base, "GET", "/admin/policy", None).await;
+        p["lock_after_failed_logins"] = json!(1);
+        assert_eq!(
+            call(http, &self.base, "PUT", "/admin/policy", Some(p))
+                .await
+                .0,
+            200
+        );
+        assert_eq!(login(http, &self.base, "locked@x.com", WRONG).await.0, 401);
+        let locked = login(http, &self.base, "locked@x.com", WRONG).await;
+        assert_eq!(locked.0, 429, "{locked:?}");
+    }
+}
+
+/// When the queue is full the answer is `429`, the same for a known, an imported, an unknown
+/// and a locked email, at `/login` and at `/signup`. A locked email would answer its own 429 if
+/// the queue were decided after the email is read: the queue comes first (§7 item 15).
 #[tokio::test]
 async fn a_full_queue_answers_the_same_for_every_email() {
     let t = start().await;
     let http = client([127, 0, 0, 1]);
-    t.account(&http, "known@x.com").await;
-    t.gate.import_users(vec![ImportUser {
-        id: "imp1".into(),
-        email: "imported@x.com".into(),
-        name: None,
-        password_hash: bcrypt::hash_with_result(PW, 4)
-            .unwrap()
-            .format_for_version(bcrypt::Version::TwoB),
-    }]);
+    t.every_kind_of_email(&http).await;
     let limiter = t.gate.password_limiter();
-    let held: Vec<_> = (0..limiter.capacity())
-        .map(|_| limiter.admit().expect("room"))
+    let held: Vec<_> = (0..limiter.capacity() as u32)
+        .map(|i| {
+            limiter
+                .admit(std::net::IpAddr::from((0x0a00_0000 + i).to_be_bytes()))
+                .expect("room")
+        })
         .collect();
-    let mut answers = vec![];
-    for email in ["known@x.com", "imported@x.com", "nobody@x.com"] {
-        for pw in [PW, WRONG] {
-            answers.push(login(&http, &t.base, email, pw).await);
-            answers.push(
-                call(
-                    &http,
-                    &t.base,
-                    "POST",
-                    "/signup",
-                    Some(signup_body(email, pw)),
-                )
-                .await,
-            );
-        }
-    }
+    let answers = t.answers_for_every_email(&http).await;
     let busy = answers[0].clone();
     assert_eq!(busy.0, 429, "{busy:?}");
     assert!(answers.iter().all(|a| *a == busy), "{answers:?}");
     drop(held);
     assert_eq!(login(&http, &t.base, "known@x.com", PW).await.0, 200);
     assert_eq!(t.gate.password_limiter().running(), 0);
+}
+
+/// One client address holds at most two places; a third request from it answers the same 429
+/// at once, whatever the email, before the email is read (§7 item 15). Other addresses are
+/// not affected.
+#[tokio::test]
+async fn an_address_holding_its_places_gets_the_same_429_for_every_email() {
+    let t = start().await;
+    let http = client([127, 0, 0, 1]);
+    t.every_kind_of_email(&http).await;
+    let limiter = t.gate.password_limiter();
+    let held: Vec<_> = (0..2)
+        .map(|_| limiter.admit([127, 0, 0, 1].into()).expect("room"))
+        .collect();
+    let answers = t.answers_for_every_email(&http).await;
+    let busy = answers[0].clone();
+    assert_eq!(busy.0, 429, "{busy:?}");
+    assert!(answers.iter().all(|a| *a == busy), "{answers:?}");
+    let other = client([127, 0, 0, 2]);
+    assert_eq!(login(&other, &t.base, "known@x.com", PW).await.0, 200);
+    // The same answer as a full queue.
+    let all: Vec<_> = (0..limiter.capacity() as u32)
+        .filter_map(|i| limiter.admit(std::net::IpAddr::from((0x0a00_0000 + i).to_be_bytes())))
+        .collect();
+    assert_eq!(login(&other, &t.base, "known@x.com", PW).await, busy);
+    drop((held, all));
+    assert_eq!(login(&http, &t.base, "known@x.com", PW).await.0, 200);
+}
+
+/// I1: one address flooding wrong-password sign-ins at unknown emails, with costly imports on
+/// record, cannot keep a sign-in from another address from being checked promptly.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_address_cannot_keep_others_from_signing_in() {
+    let t = start().await;
+    let http = client([127, 0, 0, 1]);
+    t.account(&http, "known@x.com").await;
+    t.no_lockout(&http).await;
+    t.gate.import_users(vec![ImportUser {
+        id: "imp1".into(),
+        email: "imported@x.com".into(),
+        name: None,
+        password_hash: bcrypt::hash_with_result(PW, 10)
+            .unwrap()
+            .format_for_version(bcrypt::Version::TwoB),
+    }]);
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let refused = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let flood: Vec<_> = (0..3 * t.gate.password_limiter().capacity())
+        .map(|i| {
+            let (base, stop, refused) = (t.base.clone(), stop.clone(), refused.clone());
+            tokio::spawn(async move {
+                let http = client([127, 0, 0, 9]);
+                let mut n = 0;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    n += 1;
+                    let (st, _) = login(&http, &base, &format!("x{i}-{n}@x.com"), WRONG).await;
+                    if st == 429 {
+                        refused.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                }
+            })
+        })
+        .collect();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let other = client([127, 0, 0, 2]);
+    for _ in 0..3 {
+        let at = Instant::now();
+        let (st, r) = login(&other, &t.base, "known@x.com", PW).await;
+        assert_eq!(st, 200, "{r}");
+        assert!(at.elapsed() < Duration::from_secs(2), "{:?}", at.elapsed());
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    for f in flood {
+        f.await.unwrap();
+    }
+    assert!(refused.load(std::sync::atomic::Ordering::Relaxed) > 0);
+}
+
+/// M3: the limiter measures its longest check; once that passes 80% of the floor the floor in
+/// force becomes twice that measure, never less than the configured floor.
+#[tokio::test]
+async fn the_floor_rises_when_checks_come_near_it() {
+    let t = start().await;
+    let http = client([127, 0, 0, 1]);
+    t.no_lockout(&http).await;
+    t.gate.set_failure_floor_ms(500);
+    assert_eq!(t.gate.failure_floor_in_force_ms(), 500);
+    // An injected slow check: 450 ms is past 80% of 500.
+    t.gate.set_check_delay_ms(450);
+    assert_eq!(login(&http, &t.base, "nobody@x.com", WRONG).await.0, 401);
+    t.gate.set_check_delay_ms(0);
+    let raised = t.gate.failure_floor_in_force_ms();
+    assert!(raised >= 900, "{raised}");
+    let at = Instant::now();
+    assert_eq!(login(&http, &t.base, "nobody@x.com", WRONG).await.0, 401);
+    assert!(
+        at.elapsed() >= Duration::from_millis(raised),
+        "{:?}",
+        at.elapsed()
+    );
 }

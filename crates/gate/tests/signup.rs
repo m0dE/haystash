@@ -605,3 +605,88 @@ async fn login_refuses_an_unfinished_signup_like_a_wrong_password() {
     assert_eq!(st, 200, "{r}");
     assert_eq!(r["user_id"], second["user_id"]);
 }
+
+/// The transparency-log entry is written in the transaction that completes the sign-up: if it
+/// cannot be written, the sign-up is not completed, and a retry completes it with its entry. A
+/// completed account always has its entry, also after an identical repeat (review M4).
+#[tokio::test]
+async fn a_completed_account_always_has_its_transparency_entry() {
+    let t = start().await;
+    let (_, r) = t.signup("alice@x.com", PW).await;
+    t.db()
+        .execute_batch(
+            "CREATE TRIGGER refuse_kt BEFORE INSERT ON kt BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+        )
+        .unwrap();
+    assert_eq!(t.complete(&r).await.0, 500);
+    assert_eq!(t.gate.account_state(&id(&r)), AccountState::Pending);
+    assert_eq!(t.kt_size(), 0);
+    t.db().execute_batch("DROP TRIGGER refuse_kt").unwrap();
+    assert_eq!(t.complete(&r).await, (200, json!({ "ok": true })));
+    assert_eq!(t.gate.account_state(&id(&r)), AccountState::Active);
+    assert_eq!(t.complete(&r).await.0, 200, "an identical repeat");
+    let leaves: i64 = t
+        .db()
+        .query_row(
+            "SELECT COUNT(*) FROM kt WHERE user_id=?1",
+            rusqlite::params![id(&r)],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(leaves, 1);
+    // The in-memory log agrees with the table: the directory proves the entry.
+    let (st, dir) = t
+        .call(
+            "GET",
+            "/directory?email=alice@x.com",
+            r["session"].as_str(),
+            None,
+        )
+        .await;
+    assert_eq!(st, 200, "{dir}");
+    assert_eq!(dir["kt"]["index"], 0, "{dir}");
+}
+
+/// The host sets the sign-ups per hour per address (`GateOptions::signups_per_hour`, 1 to
+/// 100,000; review M5).
+#[tokio::test]
+async fn the_signup_budget_is_set_by_the_host() {
+    let t = start().await;
+    let open = |n: f64| {
+        Gate::open_with(
+            config(&t.dir, t.master, false),
+            haystash_gate::GateOptions {
+                signups_per_hour: n,
+            },
+        )
+    };
+    for bad in [0.0, -1.0, 100_001.0, f64::NAN] {
+        assert!(open(bad).is_err(), "{bad}");
+    }
+    let gate = open(3.0).unwrap();
+    gate.set_failure_floor_ms(0);
+    let app = axum::Router::new().nest("/gate/v1", gate.router());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/gate/v1", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        .unwrap()
+    });
+    let mut answers = vec![];
+    for i in 0..4 {
+        let r = t
+            .http
+            .post(format!("{base}/signup"))
+            .json(&signup_body(&format!("u{i}@x.com"), PW, None))
+            .send()
+            .await
+            .unwrap();
+        answers.push(r.status().as_u16());
+    }
+    server.abort();
+    assert_eq!(answers, [200, 200, 200, 429]);
+}

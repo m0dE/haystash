@@ -1204,3 +1204,68 @@ async fn policy_reads_are_capped_and_updates_keep_omitted_fields() {
     })
     .is_err());
 }
+
+/// The clean-up of unfinished sign-ups removes an unfinished claim's account but keeps its
+/// import, which can then be claimed again (review M7).
+#[tokio::test]
+async fn sweeping_an_unfinished_claim_keeps_the_import() {
+    let t = start().await;
+    t.gate
+        .import_users(vec![import("imp1", "imported@x.com", argon2_hash(PW))]);
+    let (st, first) = t.signup("imported@x.com", PW).await;
+    assert_eq!(st, 200, "{first}");
+    let db = rusqlite::Connection::open(t.dir.join("gate.db")).unwrap();
+    db.execute(
+        "UPDATE users SET created = created - 25 * 3600000 WHERE id='imp1'",
+        [],
+    )
+    .unwrap();
+    t.gate.remove_unfinished_signups().unwrap();
+    let left: (i64, i64) = db
+        .query_row(
+            "SELECT (SELECT COUNT(*) FROM users WHERE id='imp1'), (SELECT COUNT(*) FROM imports WHERE id='imp1' AND deleted IS NULL)",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(left, (0, 1), "the account went, the import stayed");
+    assert_eq!(t.gate.account_state("imp1"), AccountState::Imported);
+    assert_eq!(t.complete(&first).await.0, 401, "its session went too");
+    let (st, second) = t.signup("imported@x.com", PW).await;
+    assert_eq!(st, 200, "{second}");
+    assert_eq!(t.complete(&second).await.0, 200);
+    assert_eq!(t.gate.account_state("imp1"), AccountState::Active);
+}
+
+/// The sdk's `unconfirmed` outcome when `/signup/complete` never got through (SPEC §7 item 10),
+/// at the gate: signing in does not finish the account, and signing up again with the same
+/// password does, for an ordinary sign-up and for a claim (review M7; the sdk is being
+/// rewritten, so this is covered here).
+#[tokio::test]
+async fn an_unconfirmed_signup_is_finished_by_signing_up_again() {
+    let t = start().await;
+    t.gate
+        .import_users(vec![import("imp1", "imported@x.com", argon2_hash(PW))]);
+    let ordinary = "a long enough password";
+    for (email, password) in [("alice@x.com", ordinary), ("imported@x.com", PW)] {
+        let (st, lost) = t.signup(email, password).await;
+        assert_eq!(st, 200, "{lost}");
+        // The client never heard back from `/signup/complete`; the person signs in.
+        let (st, r) = t.login(email, password).await;
+        match email {
+            "alice@x.com" => assert_eq!(
+                (st, r),
+                (401, json!({ "error": "email or password is incorrect" }))
+            ),
+            _ => assert_eq!((st, r), (200, json!({ "claim_required": true }))),
+        }
+        // Then signs up again with the same password: that account works.
+        let (st, again) = t.signup(email, password).await;
+        assert_eq!(st, 200, "{again}");
+        assert_eq!(t.complete(&again).await.0, 200);
+        assert_eq!(t.complete(&lost).await.0, 401, "the lost attempt is gone");
+        let (st, r) = t.login(email, password).await;
+        assert_eq!(st, 200, "{r}");
+        assert_eq!(r["user_id"], again["user_id"]);
+    }
+}

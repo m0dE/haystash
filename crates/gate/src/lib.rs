@@ -34,7 +34,9 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::time::Duration;
 
 #[derive(Clone)]
 pub struct GateConfig {
@@ -69,8 +71,27 @@ pub const UNFINISHED_TTL_MS: u64 = 24 * 3_600_000;
 /// How often the clean-up of unfinished sign-ups runs (it also runs at start).
 const SWEEP_EVERY: std::time::Duration = std::time::Duration::from_secs(3600);
 
-/// Sign-ups one client address may start per hour (SPEC §7 item 16).
+/// Sign-ups one client address may start per hour by default (SPEC §7 item 16); see
+/// [`GateOptions::signups_per_hour`].
 pub const SIGNUPS_PER_HOUR: f64 = 100.0;
+
+/// Settings added after [`GateConfig`] was in use, with their defaults, so that hosts that build
+/// a `GateConfig` keep compiling. Pass them with [`Gate::open_with`].
+#[derive(Clone, Debug)]
+pub struct GateOptions {
+    /// Sign-ups one client address may start per hour, 1 to 100,000 (SPEC §7 item 16; the
+    /// server's `HAYSTASH_SIGNUPS_PER_HOUR`). Many people behind one shared address may need
+    /// more than the default of 100.
+    pub signups_per_hour: f64,
+}
+
+impl Default for GateOptions {
+    fn default() -> Self {
+        GateOptions {
+            signups_per_hour: SIGNUPS_PER_HOUR,
+        }
+    }
+}
 
 pub struct Gate {
     db: Mutex<Connection>,
@@ -92,8 +113,20 @@ pub struct Gate {
     passwords: pwlimit::PasswordLimiter,
     /// What a check is made against when there is nothing to check (`imports::Dummy`).
     dummy: Mutex<Arc<imports::Dummy>>,
+    /// Serialises rebuilds of `dummy` (read the imports, build, store).
+    dummy_refresh: Mutex<()>,
     /// Sign-ups started per client address (SPEC §7 item 16). Always on.
     signups: ratelimit::RateLimiter,
+    /// This gate, for work it hands to the blocking pool.
+    me: OnceLock<Weak<Gate>>,
+    /// The longest check the floor was last raised for, in ms (a warning is logged once each).
+    floor_raised_for_ms: AtomicU64,
+    /// The shortest time, in µs, from a check's start to its held answer (for tests).
+    shortest_held_us: AtomicU64,
+    /// Test only: extra time every check takes, in ms.
+    check_delay_ms: AtomicU64,
+    /// A request was counted under the unknown-address fallback (warned once).
+    unknown_address_warned: AtomicBool,
 }
 
 #[derive(Debug)]
@@ -303,8 +336,16 @@ pub struct GrantRow {
 
 impl Gate {
     pub fn open(cfg: GateConfig) -> rusqlite::Result<Arc<Self>> {
+        Gate::open_with(cfg, GateOptions::default())
+    }
+
+    /// [`Gate::open`] with the settings of [`GateOptions`].
+    pub fn open_with(cfg: GateConfig, opts: GateOptions) -> rusqlite::Result<Arc<Self>> {
         if cfg.max_deletes_ceiling < 0 {
             return Err(config_error("max_deletes_ceiling must be 0 or more"));
+        }
+        if !(1.0..=100_000.0).contains(&opts.signups_per_hour) {
+            return Err(config_error("signups_per_hour must be 1 to 100000"));
         }
         let conn = Connection::open(&cfg.db_path)?;
         schema_guard(&conn, 3, "Key Gate")?;
@@ -380,13 +421,20 @@ impl Gate {
             failure_floor_ms: FAILURE_FLOOR_MS.into(),
             passwords: pwlimit::PasswordLimiter::per_core(),
             dummy: Mutex::new(Arc::new(imports::Dummy::like(None))),
+            dummy_refresh: Mutex::new(()),
             signups: ratelimit::RateLimiter::new(
-                SIGNUPS_PER_HOUR / 3600.0,
-                SIGNUPS_PER_HOUR,
+                opts.signups_per_hour / 3600.0,
+                opts.signups_per_hour,
                 ratelimit::DEFAULT_CAPACITY,
             ),
+            me: OnceLock::new(),
+            floor_raised_for_ms: AtomicU64::new(0),
+            shortest_held_us: AtomicU64::new(u64::MAX),
+            check_delay_ms: AtomicU64::new(0),
+            unknown_address_warned: AtomicBool::new(false),
         });
-        gate.refresh_dummy();
+        let _ = gate.me.set(Arc::downgrade(&gate));
+        gate.in_blocking_pool(|g| g.refresh_dummy());
         gate.remove_unfinished_signups()?;
         gate.clone().sweep_on_a_timer();
         Ok(gate)
@@ -395,7 +443,9 @@ impl Gate {
     /// Remove every account whose sign-up was never completed, with its devices and sessions,
     /// and every device that never received its wrap (it can unlock nothing), with the sessions
     /// tied to it, once they are older than [`UNFINISHED_TTL_MS`] (SPEC §7 item 16). Revoked
-    /// devices are kept. Runs at start and every hour; returns how many rows went.
+    /// devices are kept, and so is an unfinished claim's import. Access-log events already
+    /// recorded under a removed account's id (failed sign-ins) stay, as its audit trail. Runs at
+    /// start and every hour; returns how many rows went.
     pub fn remove_unfinished_signups(&self) -> rusqlite::Result<usize> {
         let cutoff = now_ms().saturating_sub(UNFINISHED_TTL_MS) as i64;
         let mut db = self.db.lock().unwrap();
@@ -419,6 +469,37 @@ impl Gate {
         }
         tx.commit()?;
         Ok(users.len() + devices.len())
+    }
+
+    /// Run `work` on the blocking pool when inside a Tokio runtime (it may hash, which must not
+    /// hold up an async worker), else right here.
+    pub(crate) fn in_blocking_pool(&self, work: impl FnOnce(&Gate) + Send + 'static) {
+        let me = self.me.get().and_then(Weak::upgrade);
+        match (tokio::runtime::Handle::try_current(), me) {
+            (Ok(rt), Some(me)) => {
+                rt.spawn_blocking(move || work(&me));
+            }
+            _ => work(self),
+        }
+    }
+
+    /// The address a request is counted under by the per-address limits (SPEC §1): the trusted
+    /// proxy's entry or the peer. When neither is known every client shares the fallback
+    /// address, so one client could exhaust a budget for all; that is logged once.
+    fn client_of(&self, h: &HeaderMap, peer: Option<ConnectInfo<SocketAddr>>) -> std::net::IpAddr {
+        let peer = peer.map(|c| c.0);
+        let ip = ratelimit::client_ip(h, peer, self.trust_forwarded);
+        if peer.is_none()
+            && ip.is_unspecified()
+            && !self.unknown_address_warned.swap(true, Ordering::Relaxed)
+        {
+            tracing::warn!(
+                "the Key Gate cannot see client addresses (serve it with \
+                 into_make_service_with_connect_info): every client shares one sign-up budget \
+                 and one share of the password-check queue"
+            );
+        }
+        ip
     }
 
     /// Run [`Gate::remove_unfinished_signups`] every hour while the gate exists, when opened
@@ -467,15 +548,20 @@ impl Gate {
         c
     }
 
-    fn kt_append(&self, db: &Connection, user: &str, entry: &Claim) -> rusqlite::Result<()> {
+    /// Write `user`'s key-transparency row in `db`'s transaction, after the `leaves` the caller
+    /// holds locked; returns the leaf hash to push once the transaction commits.
+    fn kt_insert(
+        db: &Connection,
+        leaves: &[Hash],
+        user: &str,
+        entry: &Claim,
+    ) -> rusqlite::Result<Hash> {
         let leaf = kt::leaf(user, entry);
-        let mut leaves = self.kt_leaves.lock().unwrap();
         db.execute(
             "INSERT INTO kt(idx, user_id, entry, at) VALUES(?1, ?2, ?3, ?4)",
             params![leaves.len() as i64, user, leaf, now_ms() as i64],
         )?;
-        leaves.push(kt::leaf_hash(&leaf));
-        Ok(())
+        Ok(kt::leaf_hash(&leaf))
     }
 
     fn kt_proof_for(&self, user: &str) -> Option<Value> {
@@ -565,8 +651,10 @@ impl Gate {
 
     /// A place in the password-check queue, then a running slot (SPEC §7 item 15). Taken before
     /// anything about the email is looked at, so a full queue answers the same for every email.
-    async fn password_check(&self) -> ApiResult<pwlimit::Check> {
-        let ticket = self.passwords.admit().ok_or_else(|| {
+    /// One client address holds at most `pwlimit::PLACES_PER_ADDRESS` places; beyond that the
+    /// answer is the same 429 as a full queue.
+    async fn password_check(&self, client: std::net::IpAddr) -> ApiResult<pwlimit::Check> {
+        let ticket = self.passwords.admit(client).ok_or_else(|| {
             ApiError(
                 StatusCode::TOO_MANY_REQUESTS,
                 "too many sign-in attempts right now; try again in a moment".into(),
@@ -575,12 +663,56 @@ impl Gate {
         Ok(ticket.start().await)
     }
 
-    /// Hold a failed sign-in or signup until the failure floor has passed since `started`.
+    /// The failure floor in force (SPEC §7 item 15): the configured floor, or, once the longest
+    /// check has passed 80% of it, twice that check (logged once each time it grows). A floor
+    /// set to 0, which only tests do, stays 0.
+    #[doc(hidden)]
+    pub fn failure_floor_in_force_ms(&self) -> u64 {
+        let floor = self.failure_floor_ms.load(Ordering::Relaxed);
+        let longest = self.passwords.longest_check().as_millis() as u64;
+        if floor == 0 || longest * 5 <= floor * 4 {
+            return floor;
+        }
+        if self
+            .floor_raised_for_ms
+            .fetch_max(longest, Ordering::Relaxed)
+            < longest
+        {
+            tracing::warn!(
+                "a password check took {longest} ms, past 80% of the {floor} ms failure floor; \
+                 failures are now held {} ms (the host may be overloaded or its imports costly)",
+                2 * longest
+            );
+        }
+        floor.max(2 * longest)
+    }
+
+    /// Hold a failed sign-in or signup until the floor in force has passed since `started`.
     async fn hold_failure(&self, started: tokio::time::Instant) {
-        let ms = self
-            .failure_floor_ms
-            .load(std::sync::atomic::Ordering::Relaxed);
-        tokio::time::sleep_until(started + std::time::Duration::from_millis(ms)).await;
+        let ms = self.failure_floor_in_force_ms();
+        tokio::time::sleep_until(started + Duration::from_millis(ms)).await;
+        let held = started.elapsed().as_micros().try_into().unwrap_or(u64::MAX);
+        self.shortest_held_us.fetch_min(held, Ordering::Relaxed);
+    }
+
+    /// The shortest time any held answer came after its check started (for tests).
+    #[doc(hidden)]
+    pub fn shortest_held_answer(&self) -> Duration {
+        Duration::from_micros(self.shortest_held_us.load(Ordering::Relaxed))
+    }
+
+    /// Tests only: make every password check take `ms` longer.
+    #[doc(hidden)]
+    pub fn set_check_delay_ms(&self, ms: u64) {
+        self.check_delay_ms.store(ms, Ordering::Relaxed);
+    }
+
+    /// The test-only delay, at the start of a check's work.
+    fn test_delay(&self) {
+        let ms = self.check_delay_ms.load(Ordering::Relaxed);
+        if ms > 0 {
+            std::thread::sleep(Duration::from_millis(ms));
+        }
     }
 
     /// Deletion guard (SPEC §7.8): at most `max_deletes_per_hour` user or import deletions per
@@ -943,14 +1075,14 @@ async fn signup(
     h: HeaderMap,
     Json(r): Json<SignupReq>,
 ) -> ApiResult<Json<Value>> {
-    let ip = ratelimit::client_ip(&h, peer.map(|c| c.0), g.trust_forwarded);
+    let ip = g.client_of(&h, peer);
     if !g.signups.allow(ip) {
         return Err(ApiError(
             StatusCode::TOO_MANY_REQUESTS,
             "too many sign-ups from this address; try again later".into(),
         ));
     }
-    let check = g.password_check().await?;
+    let check = g.password_check(ip).await?;
     // The failure floor counts from the moment this request's check starts (§7 item 15).
     let started = tokio::time::Instant::now();
     let g2 = g.clone();
@@ -1012,6 +1144,7 @@ fn discard_unfinished_signup(db: &Connection, id: &str) -> rusqlite::Result<()> 
 /// under the database lock). Sets `checked` once a password has been verified, after which
 /// every refusal is held to the failure floor by `signup`.
 fn signup_checked(g: &Gate, r: SignupReq, checked: &mut bool) -> ApiResult<Json<Value>> {
+    g.test_delay();
     let email = r.email.trim().to_lowercase();
     if !valid_email(&email) {
         return Err(bad("enter a valid email address"));
@@ -1240,20 +1373,25 @@ async fn signup_complete(
         params![user, r.device_id],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
-    tx.commit()?;
     let entry: Claim = serde_json::from_str(&entry).map_err(|_| internal("stored entry"))?;
-    g.kt_append(&db, &user, &entry)?;
+    // The account enters the key-transparency log in the transaction that completes it, so a
+    // completed account always has its entry; the in-memory leaf follows the commit, under the
+    // same locks (database, then leaves) as every append.
+    let mut leaves = g.kt_leaves.lock().unwrap();
+    let leaf = Gate::kt_insert(&tx, &leaves, &user, &entry)?;
     Gate::log_in(
-        &db,
+        &tx,
         &user,
         "account_created",
         "info",
         json!({ "device": r.device_id, "device_name": device_name, "claimed": claimed.is_some() }),
     )?;
+    tx.commit()?;
+    leaves.push(leaf);
+    drop(leaves);
     drop(db);
     if let Some(pw) = claimed {
-        let g2 = g.clone();
-        tokio::task::spawn_blocking(move || g2.dummy_after_removal(&pw));
+        g.in_blocking_pool(move |g| g.dummy_after_removal(&pw));
     }
     let g2 = g.clone();
     tokio::spawn(async move {
@@ -1275,8 +1413,13 @@ enum SignIn {
     Refused,
 }
 
-async fn login(State(g): G, Json(r): Json<LoginReq>) -> ApiResult<Json<Value>> {
-    let check = g.password_check().await?;
+async fn login(
+    State(g): G,
+    peer: Option<ConnectInfo<SocketAddr>>,
+    h: HeaderMap,
+    Json(r): Json<LoginReq>,
+) -> ApiResult<Json<Value>> {
+    let check = g.password_check(g.client_of(&h, peer)).await?;
     // The failure floor counts from the moment this request's check starts (§7 item 15).
     let started = tokio::time::Instant::now();
     let g2 = g.clone();
@@ -1304,6 +1447,7 @@ async fn login(State(g): G, Json(r): Json<LoginReq>) -> ApiResult<Json<Value>> {
 /// its claim completes. An account whose sign-up was never completed is refused exactly as a
 /// wrong password is (§7 item 14).
 fn login_checked(g: &Gate, r: &LoginReq) -> ApiResult<SignIn> {
+    g.test_delay();
     let email = r.email.trim().to_lowercase();
     type Target = (Option<String>, Option<String>, Option<String>, bool);
     let (attempt, (user, hash, status, imported)) = {
