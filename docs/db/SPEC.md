@@ -178,8 +178,10 @@ in Postgres, and is the only thing that signs one. A new version is made by `adv
 already seen, and they refuse it (§3.1), which is the rollback protection working. The operator
 recovers with `skip` (`core::locked::skip(prev, by)`, `Gate::manifest_skip(project, by)`): the
 same list, unchanged, signed at the previous version plus `by` (1 to 1,000,000). It cannot
-drop a column or move a state, so L9 holds; a column that was locked after the backup was
-taken must be locked again first, because devices also refuse a list that lacks it.
+drop a column or move a state, so L9 holds. The order matters: skip first, past the highest
+version any device can have seen, then lock again every column that was locked after the
+backup was taken (devices refuse a list that lacks one, rule 4, until it is back). Skipping
+first means no version number is ever used for two different lists.
 
 So a column, once listed, is listed forever. Dropping a locked column or its table leaves a
 `dropped` entry, and that table and column name can never be used again. Nothing in Postgres
@@ -206,7 +208,9 @@ manifest from the server it MUST refuse (L5), with a distinct error for each:
    furthest one seen (`locked` back to `locking`, `dropped` back to anything), or in a state
    the device does not know.
 7. **Two lists at one version:** a manifest whose version equals one the device has already
-   accepted but whose contents differ.
+   accepted but whose contents differ. Like the other rules this refuses that manifest and
+   stops the client until the app is reloaded; it leaves no lasting mark, so a later, higher
+   version that covers everything the device has seen is accepted as usual.
 
 A response with `claim: null` (nothing locked yet) is not signed, so it is accepted only by a
 device that has never accepted a manifest and whose app pins no columns: otherwise it is a
@@ -723,7 +727,10 @@ await db.from('notes').delete().eq('id', id)
   factors until the person has finished recovery or approval; only then are they replaced.
   Recovery stores the new factors under the email the person typed, never one the server sent. A sign-in answer that says the
   account must be claimed or signed up again is refused when the device already holds factors
-  for that email.
+  for that email. When the person explicitly signs up again with such an email, the new
+  factors become current and every earlier record that differs in any way is kept aside (the
+  five most recent); at sign-in the client uses whichever kept record belongs to the user id
+  the sign-in names, so an account that still exists stays reachable from this device.
 - Device factors are stored encrypted under a non-extractable WebCrypto key kept in IndexedDB
   (browser), or in the supplied `storage`.
 - **Staying signed in.** With `persistSession: true` (the default in browsers; off elsewhere)
