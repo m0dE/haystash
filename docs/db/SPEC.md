@@ -638,9 +638,10 @@ email at `/login` and like an existing account at `/signup` (L7).
     filter, and the docs say so.) An
     unknown email, and a wrong guess at an ordinary account, are checked against a dummy hash
     of the same algorithm and cost as the costliest imported hash on record, or the Key Gate's
-    own Argon2 dummy when that is costlier or there are no imports. The Key Gate measures its
-    longest check; when that passes 80% of the floor it logs a warning and uses twice that
-    measure as the floor from then on. The 500 ms floor of item 2 is counted from the
+    own Argon2 dummy when that is costlier or there are no imports. The Key Gate measures how
+    long the hashing itself takes (not waiting for a place or for its database); when the
+    longest such time passes 80% of the floor it logs a warning and uses twice that time as
+    the floor, never more than 2 s, until it restarts. The 500 ms floor of item 2 is counted from the
     moment a request's check starts, not from its arrival, so time spent queueing is the same
     for every kind of email. This is what keeps L7 true while someone is loading the server.
 16. **Unfinished sign-ups do not pile up.** An account whose sign-up was never completed is
