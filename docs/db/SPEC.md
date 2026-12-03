@@ -406,6 +406,23 @@ timestamptz date jsonb uuid double precision`.
 | `GET /admin/keys`, `POST /admin/keys/rotate` | service key suffix and creation time; rotation returns the new key once |
 | `GET /admin/manifest` | the current claim and its version |
 
+Response shapes (the console relies on these names):
+
+- `GET /admin/overview` → `{project, postgres, tables, locked_columns, locking_columns, waiting_cells, users, imported_unclaimed, manifest_version}`
+- `GET /admin/tables` → `{tables: [Table]}`; `GET /admin/tables/{t}` → `Table`, where
+  `Table = {name, access, pk, row_count, columns: [{name, type, nullable, default, lock}]}`.
+  `pk` is `null` when there is no single-column primary key; `type` is the logical type, or
+  the Postgres spelling when there is none; `default` is the SQL text or `null`.
+- Lock report blockers are `{code, count, detail}` with `code` one of `no_primary_key`,
+  `no_owner_column`, `access_public_read`, `rows_without_owner`, `column_is_primary_key`,
+  `column_is_owner`, `already_locked`, `column_has_index`, `column_has_default`,
+  `column_has_foreign_key`, `column_is_generated`, `unsupported_type`.
+- A lock that starts → `{state: "locking" | "locked", manifest_version}`.
+  `POST …/purge` → `{purged}`. `POST …/scrub` → `{scrubbed: true}`.
+- `GET /admin/tables/{t}/rows` → `{rows, total}`
+- `GET /admin/keys` → `{suffix, created}`; `POST /admin/keys/rotate` → `{key, created}`
+- `GET /admin/manifest` → `{version, claim}` (`claim` is `null` before the first lock)
+
 The Key Gate's own admin routes stay under `/gate/admin/*`.
 
 ## 7. Key Gate changes
