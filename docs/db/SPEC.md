@@ -46,6 +46,7 @@ Configuration, by flag or environment variable:
 | `HAYSTASH_EXAMPLES` | off | `1` serves the example app at `/journal/`. For trying the product, not for production. |
 | `HAYSTASH_TRUST_PROXY` | off | Set to `1` only behind a reverse proxy that sets `x-forwarded-for`: the per-address request limits then use the last address in that header (the one the proxy added; earlier entries are chosen by the client). IPv6 clients are counted per /64. |
 | `HAYSTASH_RATE_PER_SEC` | unset | Requests per second allowed from one client address, for `/v1` and for the Key Gate alike, with a burst of twice that. Unset: 50 for `/v1` (burst 100) and the Key Gate's own default of 20. Must be above 0: the limit can be raised, not switched off. |
+| `HAYSTASH_SIGNUPS_PER_HOUR` | 100 | Sign-ups one client address may start per hour (1 to 100000). |
 
 ## 2. Cells
 
@@ -630,16 +631,23 @@ email at `/login` and like an existing account at `/signup` (L7).
     only the session that `/signup` (or a restart of it, item 10) issued can complete it.
 15. **Password checks are limited and their timing does not depend on load.** At most one
     password check per CPU core runs at a time; further checks wait in a queue of at most 8 per
-    core, and a request that finds the queue full answers `429` whatever the email. An
+    core, and a request that finds the queue full answers `429` whatever the email. One client
+    address holds at most 2 places (running or queued) at a time; a third request from it
+    answers the same `429` at once, so one address cannot fill the queue and keep everyone
+    else from signing in. (Many addresses still can; that needs proof of work or an upstream
+    filter, and the docs say so.) An
     unknown email, and a wrong guess at an ordinary account, are checked against a dummy hash
-    of the same algorithm and cost as the costliest imported hash on record (the default
-    Argon2 dummy when there are no imports). The 500 ms floor of item 2 is counted from the
+    of the same algorithm and cost as the costliest imported hash on record, or the Key Gate's
+    own Argon2 dummy when that is costlier or there are no imports. The Key Gate measures its
+    longest check; when that passes 80% of the floor it logs a warning and uses twice that
+    measure as the floor from then on. The 500 ms floor of item 2 is counted from the
     moment a request's check starts, not from its arrival, so time spent queueing is the same
     for every kind of email. This is what keeps L7 true while someone is loading the server.
 16. **Unfinished sign-ups do not pile up.** An account whose sign-up was never completed is
     removed after 24 hours with its device and sessions. Nothing is added to the transparency
     log before `/signup/complete`. One client address may start at most 100 sign-ups per hour
-    (`429`). There is no email verification in this version; the docs say so.
+    (`429`; `HAYSTASH_SIGNUPS_PER_HOUR`, 1 to 100000, changes it: many people behind one
+    shared address may need more). There is no email verification in this version; the docs say so.
 
 ## 8. JavaScript client (`@haystash/db`)
 
