@@ -1,0 +1,307 @@
+//! What Postgres says about the tables in schema `public`: the only source of identifiers the
+//! server ever puts in SQL (`docs/db/SPEC.md` §6). A table or column name that is not here is
+//! refused before any SQL mentions it, and every name taken from here is quoted.
+
+use crate::access::Access;
+use crate::error::ApiError;
+use haystash_core::locked::ManifestBody;
+use serde::Deserialize;
+use tokio_postgres::types::Json;
+use tokio_postgres::GenericClient;
+
+/// Lock state of a column, from its `hs_lock_` constraint or the manifest (§3, §4.4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LockState {
+    Locking,
+    Locked,
+}
+
+impl LockState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LockState::Locking => "locking",
+            LockState::Locked => "locked",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Column {
+    pub name: String,
+    /// Postgres's own spelling (`format_type`).
+    pub pg_type: String,
+    pub nullable: bool,
+    /// SQL text of the default, if any.
+    pub default: Option<String>,
+    pub generated: bool,
+    pub identity: bool,
+    /// State given by the column's `hs_lock_<column>` constraint, if it has one.
+    pub constraint: Option<LockState>,
+    /// The logical type recorded with that constraint (its comment), if any.
+    pub constraint_type: Option<String>,
+    /// The column's lock state: the manifest's, or else the constraint's (§3: a column is
+    /// locked if the manifest says so **or** it carries the constraint). Set by
+    /// `Table::apply_manifest`.
+    pub lock: Option<LockState>,
+    /// The logical type: for a locked column the type before locking, otherwise the mapping of
+    /// `pg_type` (§4.4), if it has one.
+    pub logical_type: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Table {
+    pub name: String,
+    pub access: Access,
+    pub columns: Vec<Column>,
+    /// Primary key columns, in key order.
+    pub pk: Vec<String>,
+}
+
+impl Table {
+    pub fn column(&self, name: &str) -> Option<&Column> {
+        self.columns.iter().find(|c| c.name == name)
+    }
+
+    /// The primary key when it is a single column.
+    pub fn single_pk(&self) -> Option<&str> {
+        match self.pk.as_slice() {
+            [one] => Some(one),
+            _ => None,
+        }
+    }
+
+    pub fn has_owner(&self) -> bool {
+        self.column("owner").is_some()
+    }
+
+    /// `public."<name>"`.
+    pub fn sql_name(&self) -> String {
+        format!("public.{}", quote_ident(&self.name))
+    }
+
+    pub fn locked_columns(&self) -> impl Iterator<Item = &Column> {
+        self.columns.iter().filter(|c| c.lock.is_some())
+    }
+
+    /// Merge the manifest into each column's lock state and logical type.
+    pub fn apply_manifest(&mut self, m: Option<&ManifestBody>) {
+        for c in &mut self.columns {
+            let listed = m.and_then(|m| {
+                m.columns
+                    .iter()
+                    .find(|mc| mc.table == self.name && mc.column == c.name)
+            });
+            c.lock = match listed.map(|l| l.state.as_str()) {
+                Some("locking") => Some(LockState::Locking),
+                // A dropped name should never be back in a table (§3); if it is, nothing but a
+                // cell or null goes into it.
+                Some(_) => Some(LockState::Locked),
+                None => c.constraint,
+            };
+            c.logical_type = match (listed, c.lock) {
+                (Some(l), _) => Some(l.logical_type.clone()),
+                (None, Some(_)) => Some(c.constraint_type.clone().unwrap_or_else(|| "text".into())),
+                (None, None) => logical_type(&c.pg_type).map(str::to_string),
+            };
+        }
+    }
+}
+
+/// `"name"`, with any `"` doubled. The only way an identifier enters SQL.
+pub fn quote_ident(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+/// `'text'`, with any `'` doubled. Only for constants the server itself defines.
+pub fn quote_literal(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "''"))
+}
+
+/// The ten logical types a locked column may have (§4.4, §6.3).
+pub const LOGICAL_TYPES: [&str; 10] = [
+    "text",
+    "integer",
+    "bigint",
+    "numeric",
+    "boolean",
+    "timestamptz",
+    "date",
+    "jsonb",
+    "uuid",
+    "double precision",
+];
+
+/// Map Postgres's spelling of a type (`format_type`) to its logical name (§4.4), if it has one.
+pub fn logical_type(pg_type: &str) -> Option<&'static str> {
+    let base = pg_type.split('(').next().unwrap_or(pg_type).trim();
+    Some(match base {
+        "text" | "character varying" | "character" | "citext" | "public.citext" => "text",
+        "smallint" | "integer" => "integer",
+        "bigint" => "bigint",
+        "numeric" => "numeric",
+        "boolean" => "boolean",
+        "timestamp with time zone" | "timestamptz" => "timestamptz",
+        "date" => "date",
+        "json" | "jsonb" => "jsonb",
+        "uuid" => "uuid",
+        "real" | "double precision" => "double precision",
+        _ => return None,
+    })
+}
+
+#[derive(Deserialize)]
+struct RawColumn {
+    name: String,
+    #[serde(rename = "type")]
+    pg_type: String,
+    not_null: bool,
+    default: Option<String>,
+    generated: bool,
+    identity: bool,
+}
+
+#[derive(Deserialize)]
+struct RawLock {
+    column: String,
+    def: String,
+    #[serde(rename = "type")]
+    logical_type: Option<String>,
+}
+
+/// One query for one table (`Some(name)`) or every table in `public` (`None`).
+const CATALOG_SQL: &str = r#"
+SELECT c.relname::text,
+  coalesce((SELECT t.access FROM haystash.tables t WHERE t.name = c.relname), 'private'),
+  coalesce((SELECT jsonb_agg(jsonb_build_object(
+      'name', a.attname, 'type', format_type(a.atttypid, a.atttypmod), 'not_null', a.attnotnull,
+      'default', pg_get_expr(d.adbin, d.adrelid),
+      'generated', a.attgenerated::text <> '', 'identity', a.attidentity::text <> '')
+      ORDER BY a.attnum)
+    FROM pg_attribute a LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
+    WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped), '[]'::jsonb),
+  coalesce((SELECT jsonb_agg(a.attname ORDER BY array_position(i.indkey::int2[], a.attnum))
+    FROM pg_index i JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY (i.indkey)
+    WHERE i.indrelid = c.oid AND i.indisprimary), '[]'::jsonb),
+  coalesce((SELECT jsonb_agg(jsonb_build_object(
+      'column', a.attname, 'def', pg_get_constraintdef(k.oid),
+      'type', obj_description(k.oid, 'pg_constraint')))
+    FROM pg_constraint k JOIN pg_attribute a ON a.attrelid = k.conrelid AND a.attnum = k.conkey[1]
+    WHERE k.conrelid = c.oid AND k.contype = 'c' AND k.conname LIKE 'hs\_lock\_%'), '[]'::jsonb)
+FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p') AND NOT c.relispartition
+  AND ($1::text IS NULL OR c.relname = $1)
+ORDER BY c.relname
+"#;
+
+/// A constraint definition that admits Waiting cells is the `locking` check (§4.4).
+fn constraint_state(def: &str) -> LockState {
+    if def.contains("hs0") {
+        LockState::Locking
+    } else {
+        LockState::Locked
+    }
+}
+
+async fn load<C: GenericClient>(client: &C, name: Option<&str>) -> Result<Vec<Table>, ApiError> {
+    let rows = client.query(CATALOG_SQL, &[&name]).await?;
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let Json(raw): Json<Vec<RawColumn>> = row.get(2);
+        let Json(pk): Json<Vec<String>> = row.get(3);
+        let Json(locks): Json<Vec<RawLock>> = row.get(4);
+        let access: String = row.get(1);
+        let columns = raw
+            .into_iter()
+            .map(|c| {
+                let lock = locks.iter().find(|l| l.column == c.name);
+                Column {
+                    constraint: lock.map(|l| constraint_state(&l.def)),
+                    constraint_type: lock.and_then(|l| l.logical_type.clone()),
+                    lock: None,
+                    logical_type: None,
+                    name: c.name,
+                    pg_type: c.pg_type,
+                    nullable: !c.not_null,
+                    default: c.default,
+                    generated: c.generated,
+                    identity: c.identity,
+                }
+            })
+            .collect();
+        out.push(Table {
+            name: row.get(0),
+            access: Access::parse(&access).map_err(|_| {
+                ApiError::internal(format!(
+                    "haystash.tables holds an unknown access mode {access:?}"
+                ))
+            })?,
+            columns,
+            pk,
+        });
+    }
+    Ok(out)
+}
+
+/// One table of `public`, with the manifest applied, or `None` if there is no such table.
+pub async fn table<C: GenericClient>(
+    client: &C,
+    name: &str,
+    m: Option<&ManifestBody>,
+) -> Result<Option<Table>, ApiError> {
+    let mut t = load(client, Some(name)).await?.pop();
+    if let Some(t) = t.as_mut() {
+        t.apply_manifest(m);
+    }
+    Ok(t)
+}
+
+/// Every table of `public`, with the manifest applied, sorted by name.
+pub async fn tables<C: GenericClient>(
+    client: &C,
+    m: Option<&ManifestBody>,
+) -> Result<Vec<Table>, ApiError> {
+    let mut all = load(client, None).await?;
+    for t in &mut all {
+        t.apply_manifest(m);
+    }
+    Ok(all)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quoting_doubles_quotes() {
+        assert_eq!(quote_ident("notes"), "\"notes\"");
+        assert_eq!(quote_ident("a\"b"), "\"a\"\"b\"");
+        assert_eq!(quote_literal("it's"), "'it''s'");
+    }
+
+    #[test]
+    fn postgres_spellings_map_to_logical_types() {
+        for (pg, logical) in [
+            ("character varying(20)", "text"),
+            ("character varying", "text"),
+            ("character(3)", "text"),
+            ("citext", "text"),
+            ("smallint", "integer"),
+            ("real", "double precision"),
+            ("numeric(10,2)", "numeric"),
+            ("json", "jsonb"),
+            ("timestamp with time zone", "timestamptz"),
+            ("uuid", "uuid"),
+            ("date", "date"),
+            ("boolean", "boolean"),
+            ("bigint", "bigint"),
+        ] {
+            assert_eq!(logical_type(pg), Some(logical), "{pg}");
+        }
+        for pg in ["timestamp without time zone", "bytea", "text[]", "interval"] {
+            assert_eq!(logical_type(pg), None, "{pg}");
+        }
+        for t in LOGICAL_TYPES {
+            assert_eq!(logical_type(t), Some(t));
+        }
+    }
+}

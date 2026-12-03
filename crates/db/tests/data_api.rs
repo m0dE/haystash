@@ -1,0 +1,1056 @@
+//! The data API (`docs/db/SPEC.md` §6.2) against a real server and Postgres.
+
+mod common;
+
+use common::*;
+use haystash_core::locked::{seal_for, waiting, CellCtx};
+use haystash_db::{create_table, set_access, Access};
+use serde_json::{json, Value};
+
+fn titles(r: &Response) -> Vec<String> {
+    let mut t: Vec<String> = r
+        .rows()
+        .iter()
+        .map(|row| row["title"].as_str().unwrap_or("<null>").to_string())
+        .collect();
+    t.sort();
+    t
+}
+
+async fn seed_fruit(s: &Server, who: As<'_>) {
+    for (title, n) in [
+        (json!("apple"), 1),
+        (json!("banana"), 2),
+        (json!("cherry"), 3),
+        (json!("Apricot"), 4),
+        (Value::Null, 5),
+    ] {
+        let r = s
+            .write(
+                "POST",
+                "/v1/rows/notes",
+                who,
+                Some(json!({ "title": title, "n": n })),
+            )
+            .await;
+        assert_eq!(r.status, 201, "{}", r.body);
+    }
+}
+
+#[tokio::test]
+async fn crud_round_trip_per_filter_operator() {
+    let s = start().await;
+    s.notes().await;
+    let (a, _) = s.sign_up("a@example.com").await;
+    let r = s
+        .write(
+            "POST",
+            "/v1/rows/notes",
+            As::User(&a),
+            Some(json!({ "title": "first", "n": 0 })),
+        )
+        .await;
+    assert_eq!(r.status, 201, "{}", r.body);
+    let row = &r.rows()[0];
+    assert_eq!(row["owner"], json!(a.user_id));
+    assert!(row["id"].is_string() && row["created_at"].is_string());
+    let r = s
+        .write("DELETE", "/v1/rows/notes?n=eq.0", As::User(&a), None)
+        .await;
+    assert_eq!(r.rows().len(), 1);
+
+    seed_fruit(&s, As::User(&a)).await;
+    let q = |query: &'static str| {
+        let s = &s;
+        let a = &a;
+        async move { s.get(&format!("/v1/rows/notes?{query}"), As::User(a)).await }
+    };
+    let cases: [(&str, &[&str]); 12] = [
+        ("n=eq.2", &["banana"]),
+        ("n=neq.2", &["<null>", "Apricot", "apple", "cherry"]),
+        ("n=gt.2", &["<null>", "Apricot", "cherry"]),
+        ("n=gte.2", &["<null>", "Apricot", "banana", "cherry"]),
+        ("n=lt.2", &["apple"]),
+        ("n=lte.2", &["apple", "banana"]),
+        ("title=like.a%25", &["apple"]),
+        ("title=ilike.a%25", &["Apricot", "apple"]),
+        ("n=in.(1,3)", &["apple", "cherry"]),
+        ("title=is.null", &["<null>"]),
+        (
+            "title=not.is.null",
+            &["Apricot", "apple", "banana", "cherry"],
+        ),
+        ("n=gt.1&n=lt.4", &["banana", "cherry"]),
+    ];
+    for (query, want) in cases {
+        let r = q(query).await;
+        assert_eq!(r.status, 200, "{query}: {}", r.body);
+        assert_eq!(titles(&r), want, "{query}");
+    }
+
+    let r = s
+        .write(
+            "PATCH",
+            "/v1/rows/notes?n=eq.2",
+            As::User(&a),
+            Some(json!({ "title": "blueberry" })),
+        )
+        .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(titles(&r), ["blueberry"]);
+    assert_eq!(titles(&q("n=eq.2").await), ["blueberry"]);
+
+    let r = s
+        .write("DELETE", "/v1/rows/notes?n=in.(2,3)", As::User(&a), None)
+        .await;
+    assert_eq!(titles(&r), ["blueberry", "cherry"]);
+    assert!(q("n=in.(2,3)").await.rows().is_empty());
+
+    // Updates and deletes need a filter.
+    let r = s
+        .write("DELETE", "/v1/rows/notes", As::User(&a), None)
+        .await;
+    assert_eq!((r.status, r.code()), (400, "filter_required"));
+    let r = s
+        .write(
+            "PATCH",
+            "/v1/rows/notes",
+            As::User(&a),
+            Some(json!({ "title": "x" })),
+        )
+        .await;
+    assert_eq!((r.status, r.code()), (400, "filter_required"));
+}
+
+#[tokio::test]
+async fn select_projection() {
+    let s = start().await;
+    s.notes().await;
+    let (a, _) = s.sign_up("a@example.com").await;
+    seed_fruit(&s, As::User(&a)).await;
+    let r = s
+        .get("/v1/rows/notes?select=title,n&n=eq.1", As::User(&a))
+        .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(r.body, json!({ "rows": [{ "title": "apple", "n": 1 }] }));
+    let r = s.get("/v1/rows/notes?select=*", As::User(&a)).await;
+    let keys: Vec<&String> = r.rows()[0].as_object().unwrap().keys().collect();
+    assert_eq!(keys.len(), 6, "{keys:?}");
+    let r = s
+        .get("/v1/rows/notes?select=title,nope", As::User(&a))
+        .await;
+    assert_eq!((r.status, r.code()), (400, "unknown_column"));
+}
+
+#[tokio::test]
+async fn order_limit_offset() {
+    let s = start().await;
+    s.notes().await;
+    let (a, _) = s.sign_up("a@example.com").await;
+    seed_fruit(&s, As::User(&a)).await;
+    let ns =
+        |r: &Response| -> Vec<i64> { r.rows().iter().map(|r| r["n"].as_i64().unwrap()).collect() };
+    let r = s
+        .get("/v1/rows/notes?order=n.desc&limit=2&offset=1", As::User(&a))
+        .await;
+    assert_eq!(ns(&r), [4, 3]);
+    let r = s
+        .get("/v1/rows/notes?order=n.asc&limit=3", As::User(&a))
+        .await;
+    assert_eq!(ns(&r), [1, 2, 3]);
+    let r = s
+        .get(
+            "/v1/rows/notes?order=title.desc,n.asc&limit=1",
+            As::User(&a),
+        )
+        .await;
+    assert_eq!(ns(&r), [5], "nulls sort first descending");
+    let r = s.get("/v1/rows/notes?limit=-1", As::User(&a)).await;
+    assert_eq!((r.status, r.code()), (400, "invalid_query"));
+    let r = s.get("/v1/rows/notes?order=nope.asc", As::User(&a)).await;
+    assert_eq!((r.status, r.code()), (400, "unknown_column"));
+}
+
+#[tokio::test]
+async fn locked_column_cannot_filter_or_order() {
+    let s = start().await;
+    s.notes().await;
+    let (a, _) = s.sign_up("a@example.com").await;
+    for query in [
+        "body=is.null",
+        "body=eq.x",
+        "order=body.asc",
+        "order=n.asc,body.desc",
+    ] {
+        let r = s
+            .get(&format!("/v1/rows/notes?{query}"), As::User(&a))
+            .await;
+        assert_eq!((r.status, r.code()), (400, "locked_column"), "{query}");
+        let r = s.get(&format!("/v1/rows/notes?{query}"), As::Service).await;
+        assert_eq!((r.status, r.code()), (400, "locked_column"), "{query}");
+    }
+    let r = s
+        .write("DELETE", "/v1/rows/notes?body=is.null", As::User(&a), None)
+        .await;
+    assert_eq!((r.status, r.code()), (400, "locked_column"));
+}
+
+#[tokio::test]
+async fn plaintext_or_stale_writes_are_manifest_stale() {
+    let s = start().await;
+    s.notes().await;
+    let (a, _) = s.sign_up("a@example.com").await;
+    let m = s.manifest();
+    let ctx = CellCtx {
+        project: &m.project,
+        table: "notes",
+        column: "body",
+        owner: &a.user_id,
+    };
+    let sealed = seal_for(a.keys().boxk.public(), &ctx, &json!("x")).unwrap();
+    let wait = waiting(&json!("x")).unwrap();
+    for body in [
+        json!("plain"),
+        json!(sealed),
+        json!(wait),
+        json!(5),
+        json!({ "a": 1 }),
+        json!("hs1.k.1.!!"),
+    ] {
+        let r = s
+            .write(
+                "POST",
+                "/v1/rows/notes",
+                As::User(&a),
+                Some(json!({ "title": "t", "body": body })),
+            )
+            .await;
+        assert_eq!((r.status, r.code()), (409, "manifest_stale"), "{body}");
+    }
+    let cell = s.lock(&a, "notes", json!({ "title": "t", "body": "secret" }));
+    let r = s
+        .write("POST", "/v1/rows/notes", As::User(&a), Some(cell.clone()))
+        .await;
+    assert_eq!(r.status, 201, "{}", r.body);
+    assert!(r.rows()[0]["body"]
+        .as_str()
+        .unwrap()
+        .starts_with("hs1.k.1."));
+    let r = s
+        .write(
+            "PATCH",
+            "/v1/rows/notes?title=eq.t",
+            As::User(&a),
+            Some(json!({ "body": "plain" })),
+        )
+        .await;
+    assert_eq!((r.status, r.code()), (409, "manifest_stale"));
+    let r = s
+        .write(
+            "PATCH",
+            "/v1/rows/notes?title=eq.t",
+            As::User(&a),
+            Some(json!({ "body": null })),
+        )
+        .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+
+    // A write made against an older manifest is refused before its body is even read: an
+    // unparseable body gets 409, not 400.
+    assert_eq!(s.st().manifest_version(), 1);
+    for header in [Some("0"), None] {
+        let mut rb = s
+            .req("POST", "/v1/rows/notes", As::User(&a))
+            .header("content-type", "application/json")
+            .body("{ not json");
+        if let Some(h) = header {
+            rb = rb.header("x-haystash-manifest", h);
+        }
+        let r = send(rb).await;
+        assert_eq!((r.status, r.code()), (409, "manifest_stale"), "{header:?}");
+        let mut rb = s.req("POST", "/v1/rows/notes", As::User(&a)).json(&cell);
+        if let Some(h) = header {
+            rb = rb.header("x-haystash-manifest", h);
+        }
+        assert_eq!(send(rb).await.code(), "manifest_stale");
+    }
+    let r = send(
+        s.req("DELETE", "/v1/rows/notes?title=eq.t", As::User(&a))
+            .header("x-haystash-manifest", "0"),
+    )
+    .await;
+    assert_eq!((r.status, r.code()), (409, "manifest_stale"));
+    let r = send(
+        s.req("POST", "/v1/rows/notes", As::User(&a))
+            .header("x-haystash-manifest", "1")
+            .header("content-type", "application/json")
+            .body("{ not json"),
+    )
+    .await;
+    assert_eq!((r.status, r.code()), (400, "invalid_json"));
+
+    // Nothing refused was stored.
+    let pg = s.pg().await;
+    let n: i64 = pg
+        .query_one("SELECT count(*) FROM notes", &[])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(n, 1);
+}
+
+#[tokio::test]
+async fn service_key_writes_only_null_to_locked_columns() {
+    let s = start().await;
+    s.notes().await;
+    let (a, _) = s.sign_up("a@example.com").await;
+    let cell = s.lock(
+        &a,
+        "notes",
+        json!({ "owner": a.user_id, "title": "t", "body": "secret" }),
+    );
+    let r = s
+        .write("POST", "/v1/rows/notes", As::Service, Some(cell))
+        .await;
+    assert_eq!((r.status, r.code()), (403, "locked_column"));
+    let r = s
+        .write(
+            "POST",
+            "/v1/rows/notes",
+            As::Service,
+            Some(json!({ "owner": a.user_id, "title": "t", "body": "plain" })),
+        )
+        .await;
+    assert_eq!((r.status, r.code()), (403, "locked_column"));
+    let r = s
+        .write(
+            "POST",
+            "/v1/rows/notes",
+            As::Service,
+            Some(json!({ "owner": a.user_id, "title": "t", "body": null })),
+        )
+        .await;
+    assert_eq!(r.status, 201, "{}", r.body);
+    let r = s
+        .write(
+            "PATCH",
+            "/v1/rows/notes?title=eq.t",
+            As::Service,
+            Some(json!({ "body": "plain" })),
+        )
+        .await;
+    assert_eq!((r.status, r.code()), (403, "locked_column"));
+    // The service key reaches every row, and the user sees the row the service wrote for them.
+    assert_eq!(s.get("/v1/rows/notes", As::Service).await.rows().len(), 1);
+    assert_eq!(s.get("/v1/rows/notes", As::User(&a)).await.rows().len(), 1);
+    // A wrong service key is refused, never treated as anonymous.
+    let r = send(
+        s.req("GET", "/v1/rows/notes", As::Anon)
+            .header("apikey", "hsk_wrong"),
+    )
+    .await;
+    assert_eq!(r.status, 401);
+}
+
+#[tokio::test]
+async fn owner_column_is_defaulted_and_cannot_change() {
+    let s = start().await;
+    s.notes().await;
+    let (a, _) = s.sign_up("a@example.com").await;
+    let (b, _) = s.sign_up("b@example.com").await;
+    let r = s
+        .write(
+            "POST",
+            "/v1/rows/notes",
+            As::User(&a),
+            Some(json!({ "title": "mine" })),
+        )
+        .await;
+    assert_eq!(r.rows()[0]["owner"], json!(a.user_id));
+    let r = s
+        .write(
+            "POST",
+            "/v1/rows/notes",
+            As::User(&a),
+            Some(json!({ "title": "own", "owner": a.user_id })),
+        )
+        .await;
+    assert_eq!(r.status, 201);
+    let r = s
+        .write(
+            "POST",
+            "/v1/rows/notes",
+            As::User(&a),
+            Some(json!([{ "title": "x", "owner": b.user_id }])),
+        )
+        .await;
+    assert_eq!((r.status, r.code()), (403, "owner_column"));
+    for owner in [&b.user_id, &a.user_id] {
+        let r = s
+            .write(
+                "PATCH",
+                "/v1/rows/notes?title=eq.mine",
+                As::User(&a),
+                Some(json!({ "owner": owner })),
+            )
+            .await;
+        assert_eq!((r.status, r.code()), (403, "owner_column"));
+    }
+    let r = s.get("/v1/rows/notes", As::User(&a)).await;
+    assert!(r.rows().iter().all(|row| row["owner"] == json!(a.user_id)));
+    assert!(s
+        .get("/v1/rows/notes", As::User(&b))
+        .await
+        .rows()
+        .is_empty());
+}
+
+#[tokio::test]
+async fn private_table_is_unreachable_for_users_and_anon() {
+    let s = start().await;
+    create_table(
+        s.st(),
+        "secrets",
+        Access::Private,
+        &[col("v", "text")],
+        false,
+    )
+    .await
+    .unwrap();
+    let (a, _) = s.sign_up("a@example.com").await;
+    let r = s
+        .write(
+            "POST",
+            "/v1/rows/secrets",
+            As::Service,
+            Some(json!({ "owner": a.user_id, "v": "x" })),
+        )
+        .await;
+    assert_eq!(r.status, 201, "{}", r.body);
+    assert_eq!(s.get("/v1/rows/secrets", As::Service).await.rows().len(), 1);
+    for who in [As::User(&a), As::Anon] {
+        assert_eq!(s.get("/v1/rows/secrets", who).await.status, 404);
+    }
+    let r = s
+        .write(
+            "POST",
+            "/v1/rows/secrets",
+            As::User(&a),
+            Some(json!({ "v": "y" })),
+        )
+        .await;
+    assert_eq!((r.status, r.code()), (404, "not_found"));
+    let r = s
+        .write("DELETE", "/v1/rows/secrets?v=eq.x", As::User(&a), None)
+        .await;
+    assert_eq!(r.status, 404);
+    let r = s
+        .write(
+            "POST",
+            "/v1/rows/secrets",
+            As::Anon,
+            Some(json!({ "v": "y" })),
+        )
+        .await;
+    assert_eq!(r.status, 401);
+    let schema = s.get("/v1/schema", As::User(&a)).await;
+    assert!(schema.body["tables"].get("secrets").is_none());
+    let schema = s.get("/v1/schema", As::Service).await;
+    assert_eq!(schema.body["tables"]["secrets"]["access"], json!("private"));
+}
+
+#[tokio::test]
+async fn public_read_is_readable_by_anon() {
+    let s = start().await;
+    create_table(
+        s.st(),
+        "posts",
+        Access::PublicRead,
+        &[col("title", "text")],
+        false,
+    )
+    .await
+    .unwrap();
+    let (a, _) = s.sign_up("a@example.com").await;
+    let (b, _) = s.sign_up("b@example.com").await;
+    let r = s
+        .write(
+            "POST",
+            "/v1/rows/posts",
+            As::User(&a),
+            Some(json!({ "title": "hello" })),
+        )
+        .await;
+    assert_eq!(r.status, 201, "{}", r.body);
+    let r = s.get("/v1/rows/posts", As::Anon).await;
+    assert_eq!(titles(&r), ["hello"]);
+    assert_eq!(
+        titles(&s.get("/v1/rows/posts", As::User(&b)).await),
+        ["hello"]
+    );
+    let schema = s.get("/v1/schema", As::Anon).await;
+    assert_eq!(
+        schema.body["tables"]["posts"]["access"],
+        json!("public_read")
+    );
+    let r = s
+        .write(
+            "POST",
+            "/v1/rows/posts",
+            As::Anon,
+            Some(json!({ "title": "x" })),
+        )
+        .await;
+    assert_eq!(r.status, 401);
+    // Another user reads the post but cannot change or delete it.
+    let r = s
+        .write(
+            "PATCH",
+            "/v1/rows/posts?title=eq.hello",
+            As::User(&b),
+            Some(json!({ "title": "mine now" })),
+        )
+        .await;
+    assert_eq!(r.body, json!({ "rows": [] }));
+    let r = s
+        .write(
+            "DELETE",
+            "/v1/rows/posts?title=eq.hello",
+            As::User(&b),
+            None,
+        )
+        .await;
+    assert_eq!(r.body, json!({ "rows": [] }));
+    assert_eq!(titles(&s.get("/v1/rows/posts", As::Anon).await), ["hello"]);
+    // A table with a locked column cannot be made public_read.
+    s.notes().await;
+    let e = set_access(s.st(), "notes", Access::PublicRead)
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, "access_public_read");
+}
+
+#[tokio::test]
+async fn identifiers_are_quoted_or_refused() {
+    let s = start().await;
+    let pg = s.pg().await;
+    pg.batch_execute(
+        r#"CREATE TABLE public."we""ird; x" (id serial PRIMARY KEY, owner text NOT NULL, "co""l;--" text);
+           CREATE SCHEMA other;
+           CREATE TABLE other.hidden (id int);"#,
+    )
+    .await
+    .unwrap();
+    set_access(s.st(), "we\"ird; x", Access::Owner)
+        .await
+        .unwrap();
+    let (a, _) = s.sign_up("a@example.com").await;
+    let path = "/v1/rows/we%22ird%3B%20x";
+    let r = s
+        .write("POST", path, As::User(&a), Some(json!({ "co\"l;--": "v" })))
+        .await;
+    assert_eq!(r.status, 201, "{}", r.body);
+    assert_eq!(
+        r.rows()[0]["id"],
+        json!(1),
+        "the serial sequence is usable by hs_user"
+    );
+    let r = s
+        .get(
+            &format!("{path}?co%22l%3B--=eq.v&order=co%22l%3B--.desc"),
+            As::User(&a),
+        )
+        .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(r.rows().len(), 1);
+
+    for (p, who) in [
+        ("/v1/rows/notes%22%3B%20DROP%20TABLE%20x%3B--", As::Service),
+        ("/v1/rows/haystash.tables", As::Service),
+        ("/v1/rows/meta", As::Service),
+        ("/v1/rows/tables", As::Service),
+        ("/v1/rows/other.hidden", As::Service),
+        ("/v1/rows/hidden", As::Service),
+        ("/v1/rows/pg_class", As::Service),
+    ] {
+        let r = s.get(p, who).await;
+        assert_eq!((r.status, r.code()), (404, "not_found"), "{p}");
+    }
+    for q in ["x%22%3B--=eq.1", "select=id,%22x", "order=%22id%22.asc"] {
+        let r = s.get(&format!("{path}?{q}"), As::User(&a)).await;
+        assert_eq!((r.status, r.code()), (400, "unknown_column"), "{q}");
+    }
+    let r = s
+        .write("POST", path, As::User(&a), Some(json!({ "nope\"": "v" })))
+        .await;
+    assert_eq!((r.status, r.code()), (400, "unknown_column"));
+    let schema = s.get("/v1/schema", As::Service).await;
+    assert!(schema.body["tables"].get("we\"ird; x").is_some());
+    assert!(schema.body["tables"].get("hidden").is_none());
+}
+
+#[tokio::test]
+async fn cors_only_for_configured_origins() {
+    let s = start_with(&["https://app.example"]).await;
+    let origin = |path: &str, o: &str| s.req("GET", path, As::Anon).header("origin", o.to_string());
+    let r = send(origin("/v1/schema", "https://app.example")).await;
+    assert_eq!(
+        r.header("access-control-allow-origin"),
+        Some("https://app.example")
+    );
+    assert_eq!(
+        r.header("access-control-expose-headers"),
+        Some("x-haystash-manifest")
+    );
+    let r = send(origin("/v1/schema", "https://evil.example")).await;
+    assert_eq!(r.status, 200);
+    assert!(r.header("access-control-allow-origin").is_none());
+    let r = send(origin("/gate/v1/info", "https://app.example")).await;
+    assert_eq!(
+        r.header("access-control-allow-origin"),
+        Some("https://app.example")
+    );
+
+    let preflight = |path: &str| {
+        s.req("OPTIONS", path, As::Anon)
+            .header("origin", "https://app.example")
+            .header("access-control-request-method", "POST")
+            .header(
+                "access-control-request-headers",
+                "authorization, x-haystash-manifest",
+            )
+    };
+    let r = send(preflight("/v1/rows/notes")).await;
+    assert_eq!(r.status, 204);
+    assert_eq!(
+        r.header("access-control-allow-origin"),
+        Some("https://app.example")
+    );
+    let allowed = r.header("access-control-allow-headers").unwrap();
+    for h in [
+        "authorization",
+        "apikey",
+        "content-type",
+        "x-haystash-manifest",
+    ] {
+        assert!(allowed.contains(h), "{h} in {allowed}");
+    }
+    for p in [
+        "/admin/tables",
+        "/gate/admin/users",
+        "/gate/v1/admin/users",
+        "/health",
+    ] {
+        let r = send(preflight(p)).await;
+        assert!(
+            r.headers
+                .keys()
+                .all(|k| !k.as_str().starts_with("access-control-")),
+            "{p}"
+        );
+        let r = send(origin(p, "https://app.example")).await;
+        assert!(
+            r.headers
+                .keys()
+                .all(|k| !k.as_str().starts_with("access-control-")),
+            "{p}"
+        );
+    }
+
+    // No origins configured: no CORS headers anywhere.
+    let s2 = start().await;
+    let r = send(
+        s2.req("GET", "/v1/schema", As::Anon)
+            .header("origin", "https://app.example"),
+    )
+    .await;
+    assert!(r.header("access-control-allow-origin").is_none());
+}
+
+#[tokio::test]
+async fn every_v1_response_carries_the_manifest_version() {
+    let s = start().await;
+    let r = s.get("/v1/schema", As::Anon).await;
+    assert_eq!(r.header("x-haystash-manifest"), Some("0"));
+    let r = s.get("/v1/manifest", As::Anon).await;
+    assert_eq!(r.body["claim"], Value::Null);
+    assert_eq!(r.body["project"], json!(s.st().project));
+    s.notes().await;
+    for p in ["/v1/schema", "/v1/rows/nope", "/v1/rows/notes"] {
+        let r = s.get(p, As::Anon).await;
+        assert_eq!(r.header("x-haystash-manifest"), Some("1"), "{p}");
+    }
+    let r = s.get("/v1/manifest", As::Anon).await;
+    assert_eq!(r.body["project"], json!(s.st().project));
+    assert_eq!(r.body["gate_key"], json!(s.st().gate.public_key()));
+    assert_eq!(r.body["claim"]["kind"], json!("manifest"));
+    assert!(r.body["project"].as_str().unwrap().starts_with("p_"));
+    assert_eq!(r.body["project"].as_str().unwrap().len(), 18);
+}
+
+#[tokio::test]
+async fn schema_describes_reachable_tables() {
+    let s = start().await;
+    s.notes().await;
+    let (a, _) = s.sign_up("a@example.com").await;
+    let r = s.get("/v1/schema", As::User(&a)).await;
+    let notes = &r.body["tables"]["notes"];
+    assert_eq!(notes["access"], json!("owner"));
+    assert_eq!(notes["pk"], json!("id"));
+    let col = |name: &str| {
+        notes["columns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == json!(name))
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(
+        col("body"),
+        json!({ "name": "body", "type": "text", "nullable": true, "locked": "locked" })
+    );
+    assert_eq!(
+        col("n"),
+        json!({ "name": "n", "type": "integer", "nullable": true, "locked": null })
+    );
+    assert_eq!(col("owner")["nullable"], json!(false));
+    assert_eq!(col("created_at")["type"], json!("timestamptz"));
+    assert!(s.get("/v1/schema", As::Anon).await.body["tables"]
+        .get("notes")
+        .is_none());
+}
+
+#[tokio::test]
+async fn settle_upgrades_only_sealed_or_waiting_cells_of_callers_rows() {
+    let s = start().await;
+    s.letters_locking().await;
+    let (a, _) = s.sign_up("a@example.com").await;
+    let (b, _) = s.sign_up("b@example.com").await;
+    let m = s.manifest();
+    let sealed_for = |acct: &haystash_sdk::Account| {
+        let ctx = CellCtx {
+            project: &m.project,
+            table: "letters",
+            column: "body",
+            owner: &acct.user_id,
+        };
+        seal_for(acct.keys().boxk.public(), &ctx, &json!("migrated")).unwrap()
+    };
+    let device = |acct: &haystash_sdk::Account| {
+        s.lock(acct, "letters", json!({ "body": "fresh" }))["body"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let pg = s.pg().await;
+    let insert = "INSERT INTO letters(owner, body) VALUES ($1, $2) RETURNING id::text";
+    let id = |row: tokio_postgres::Row| row.get::<_, String>(0);
+    let a_sealed = id(pg
+        .query_one(insert, &[&a.user_id, &sealed_for(&a)])
+        .await
+        .unwrap());
+    let a_waiting = id(pg
+        .query_one(insert, &[&a.user_id, &waiting(&json!("w")).unwrap()])
+        .await
+        .unwrap());
+    let a_device_cell = device(&a);
+    let a_device = id(pg
+        .query_one(insert, &[&a.user_id, &a_device_cell])
+        .await
+        .unwrap());
+    let b_sealed_cell = sealed_for(&b);
+    let b_sealed = id(pg
+        .query_one(insert, &[&b.user_id, &b_sealed_cell])
+        .await
+        .unwrap());
+
+    let new = [device(&a), device(&a), device(&a), device(&a)];
+    let entries: Vec<Value> = [&a_sealed, &a_waiting, &a_device, &b_sealed]
+        .iter()
+        .zip(&new)
+        .map(|(pk, cell)| json!({ "pk": pk, "set": { "body": cell } }))
+        .collect();
+    let r = s
+        .write(
+            "POST",
+            "/v1/settle/letters",
+            As::User(&a),
+            Some(json!(entries)),
+        )
+        .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(r.body, json!({ "settled": 2 }));
+    let stored = |pk: String| {
+        let pg = &pg;
+        async move {
+            pg.query_one("SELECT body FROM letters WHERE id::text = $1", &[&pk])
+                .await
+                .unwrap()
+                .get::<_, String>(0)
+        }
+    };
+    assert_eq!(stored(a_sealed).await, new[0]);
+    assert_eq!(stored(a_waiting).await, new[1]);
+    assert_eq!(
+        stored(a_device).await,
+        a_device_cell,
+        "a Device cell is never replaced"
+    );
+    assert_eq!(
+        stored(b_sealed.clone()).await,
+        b_sealed_cell,
+        "another user's cell is untouched"
+    );
+
+    let one = |cell: Value, column: &str| json!([{ "pk": b_sealed, "set": { column: cell } }]);
+    let r = s
+        .write(
+            "POST",
+            "/v1/settle/letters",
+            As::User(&a),
+            Some(one(json!("plain"), "body")),
+        )
+        .await;
+    assert_eq!((r.status, r.code()), (400, "invalid_cell"));
+    let r = s
+        .write(
+            "POST",
+            "/v1/settle/letters",
+            As::User(&a),
+            Some(one(json!(new[0]), "owner")),
+        )
+        .await;
+    assert_eq!((r.status, r.code()), (400, "not_locked"));
+    let r = s
+        .write(
+            "POST",
+            "/v1/settle/letters",
+            As::Service,
+            Some(one(json!(new[0]), "body")),
+        )
+        .await;
+    assert_eq!((r.status, r.code()), (403, "session_required"));
+}
+
+#[tokio::test]
+async fn pooled_connections_hold_no_role_or_uid() {
+    let s = start().await;
+    s.notes().await;
+    let (a, _) = s.sign_up("a@example.com").await;
+    for _ in 0..3 {
+        s.write(
+            "POST",
+            "/v1/rows/notes",
+            As::User(&a),
+            Some(json!({ "title": "t" })),
+        )
+        .await;
+        s.get("/v1/rows/notes", As::User(&a)).await;
+        s.get("/v1/rows/notes", As::Anon).await;
+        // A request that fails inside its transaction, after the role was set.
+        let r = s
+            .write(
+                "POST",
+                "/v1/rows/notes",
+                As::User(&a),
+                Some(json!({ "n": "not a number" })),
+            )
+            .await;
+        assert_eq!(r.status, 400);
+    }
+    let pool = &s.st().pool;
+    let size = pool.status().size;
+    assert!(size >= 1);
+    let mut held = Vec::new();
+    for _ in 0..size {
+        held.push(pool.get().await.unwrap());
+    }
+    for c in &held {
+        let row = c
+            .query_one(
+                "SELECT current_user::text, session_user::text, coalesce(current_setting('hs.uid', true), '')",
+                &[],
+            )
+            .await
+            .unwrap();
+        let (current, session, uid): (String, String, String) =
+            (row.get(0), row.get(1), row.get(2));
+        assert_eq!(current, session, "no role is left set");
+        assert_eq!(uid, "", "no hs.uid is left set");
+    }
+}
+
+#[tokio::test]
+async fn bodies_over_8_mib_are_refused() {
+    let s = start().await;
+    s.notes().await;
+    let (a, _) = s.sign_up("a@example.com").await;
+    let big = json!({ "title": "x".repeat(9 << 20) });
+    let r = s
+        .write("POST", "/v1/rows/notes", As::User(&a), Some(big))
+        .await;
+    assert_eq!((r.status, r.code()), (413, "body_too_large"));
+}
+
+#[tokio::test]
+async fn postgres_errors_map_to_codes_without_sql_or_values() {
+    let s = start().await;
+    let mut nick = col("nick", "text");
+    nick.nullable = false;
+    create_table(
+        s.st(),
+        "people",
+        Access::Owner,
+        &[col("email", "text"), col("age", "integer"), nick],
+        false,
+    )
+    .await
+    .unwrap();
+    s.pg()
+        .await
+        .batch_execute("CREATE UNIQUE INDEX people_email ON people(email)")
+        .await
+        .unwrap();
+    let (a, _) = s.sign_up("a@example.com").await;
+    let row = json!({ "email": "secret-value@example.com", "age": 3, "nick": "n" });
+    let r = s
+        .write("POST", "/v1/rows/people", As::User(&a), Some(row.clone()))
+        .await;
+    assert_eq!(r.status, 201, "{}", r.body);
+    let mut errors = Vec::new();
+    let r = s
+        .write("POST", "/v1/rows/people", As::User(&a), Some(row))
+        .await;
+    assert_eq!((r.status, r.code()), (409, "unique_violation"));
+    errors.push(r);
+    let r = s
+        .write(
+            "POST",
+            "/v1/rows/people",
+            As::User(&a),
+            Some(json!({ "email": "e", "age": "secret-value", "nick": "n" })),
+        )
+        .await;
+    assert_eq!((r.status, r.code()), (400, "invalid_value"));
+    assert!(
+        r.body["message"].as_str().unwrap().contains("age"),
+        "{}",
+        r.body
+    );
+    errors.push(r);
+    let r = s
+        .get("/v1/rows/people?age=eq.secret-value", As::User(&a))
+        .await;
+    assert_eq!((r.status, r.code()), (400, "invalid_value"));
+    assert!(
+        r.body["message"].as_str().unwrap().contains("age"),
+        "{}",
+        r.body
+    );
+    errors.push(r);
+    let r = s
+        .write(
+            "POST",
+            "/v1/rows/people",
+            As::User(&a),
+            Some(json!({ "email": "f" })),
+        )
+        .await;
+    assert_eq!((r.status, r.code()), (400, "not_null_violation"));
+    assert!(
+        r.body["message"].as_str().unwrap().contains("nick"),
+        "{}",
+        r.body
+    );
+    errors.push(r);
+    for r in errors {
+        let text = r.body.to_string();
+        for leak in [
+            "secret-value",
+            "SELECT",
+            "INSERT",
+            "postgres://",
+            "jsonb_populate",
+        ] {
+            assert!(!text.contains(leak), "{leak} in {text}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn startup_reconciles_constraints_with_the_manifest() {
+    let mut s = start().await;
+    create_table(
+        s.st(),
+        "t",
+        Access::Owner,
+        &[col("c", "text"), col("d", "text")],
+        false,
+    )
+    .await
+    .unwrap();
+    // A lock interrupted between its two steps (§5): constraint present, manifest not advanced.
+    s.pg()
+        .await
+        .batch_execute(&format!(
+            "ALTER TABLE t ADD CONSTRAINT hs_lock_c CHECK (c IS NULL OR c ~ '{}');
+             COMMENT ON CONSTRAINT hs_lock_c ON t IS 'integer';",
+            haystash_core::locked::CHECK_LOCKING
+        ))
+        .await
+        .unwrap();
+    let cfg = config(&s.db, &s.dir, &[]);
+    s.run.take().unwrap().stop().await;
+    let run = haystash_db::start(cfg.clone()).await.unwrap();
+    assert!(
+        run.service_key.is_none() && !run.new_admin_token,
+        "secrets are made once"
+    );
+    let m = run.state.manifest_body().unwrap();
+    assert_eq!(m.columns.len(), 1);
+    let c = &m.columns[0];
+    assert_eq!(
+        (
+            c.table.as_str(),
+            c.column.as_str(),
+            c.logical_type.as_str(),
+            c.state.as_str()
+        ),
+        ("t", "c", "integer", "locking")
+    );
+    run.stop().await;
+
+    // A locked column whose constraint has gone is a hard error, naming the column.
+    s.pg()
+        .await
+        .batch_execute("ALTER TABLE t DROP CONSTRAINT hs_lock_c")
+        .await
+        .unwrap();
+    let err = haystash_db::start(cfg)
+        .await
+        .err()
+        .expect("refuses to start");
+    assert!(format!("{err:#}").contains("t.c"), "{err:#}");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode =
+            |p: std::path::PathBuf| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(s.dir.clone()), 0o700);
+        for f in [
+            "gate.master.key",
+            "admin.token",
+            "service.key.hash",
+            "gate.db",
+        ] {
+            assert_eq!(mode(s.dir.join(f)), 0o600, "{f}");
+        }
+    }
+    let stored = std::fs::read_to_string(s.dir.join("service.key.hash")).unwrap();
+    assert!(
+        !stored.contains(&s.service_key[4..]),
+        "only the key's hash is stored"
+    );
+}

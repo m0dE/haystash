@@ -1,1 +1,291 @@
 //! Haystash DB: a Postgres database with locked columns. See `docs/db/SPEC.md`.
+//!
+//! One process is one project: stock Postgres plus this server, which embeds the Key Gate
+//! (`/gate`) and serves the data API (`/v1`).
+
+pub mod access;
+pub mod auth;
+pub mod catalog;
+pub mod config;
+pub mod data;
+pub mod error;
+pub mod manifest;
+pub mod pg;
+pub mod query;
+pub mod schema;
+
+pub use access::Access;
+pub use auth::{Caller, ServiceKey};
+pub use config::Config;
+pub use error::ApiError;
+pub use manifest::{advance_manifest, Manifest};
+pub use schema::{create_table, rebuild_policies, set_access, ColumnSpec};
+
+use anyhow::Context;
+use axum::extract::{Request, State};
+use axum::http::{header, HeaderValue, Method, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use axum::{Json, Router};
+use haystash_core::crypto;
+use haystash_core::encoding::{b64, unb64_fixed};
+use haystash_gate::{Gate, GateConfig};
+use serde_json::json;
+use std::net::SocketAddr;
+use std::sync::{Arc, RwLock};
+
+/// Per-IP request rate for the Key Gate's routes.
+const GATE_RATE_PER_SEC: f64 = 20.0;
+
+/// Shared by every request. The admin API and the sealer add their own fields here.
+pub struct AppState {
+    pub cfg: Config,
+    pub pool: deadpool_postgres::Pool,
+    pub gate: Arc<Gate>,
+    /// `p_…`, from `haystash.meta` (§4.2).
+    pub project: String,
+    pub admin_token: String,
+    /// The stored record of the current service key; replaced on rotation.
+    pub service_key: RwLock<ServiceKey>,
+    /// The verified current manifest. Changed only by `advance_manifest`.
+    pub(crate) manifest: RwLock<Manifest>,
+}
+
+/// A started server.
+pub struct Running {
+    pub base_url: String,
+    pub admin_token: String,
+    /// The service key, only when it was created by this start (it is never stored).
+    pub service_key: Option<String>,
+    /// Whether the admin token was created by this start.
+    pub new_admin_token: bool,
+    pub state: Arc<AppState>,
+    shutdown: Option<tokio::sync::oneshot::Sender<()>>,
+    server: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl Running {
+    /// Stop accepting connections, let requests in flight finish, and wait.
+    pub async fn stop(mut self) {
+        if let Some(tx) = self.shutdown.take() {
+            let _ = tx.send(());
+        }
+        if let Some(server) = self.server.take() {
+            let _ = server.await;
+        }
+        self.state.pool.close();
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        if let Some(server) = self.server.take() {
+            server.abort();
+        }
+    }
+}
+
+/// Start the server: data directory and secrets, Key Gate, Postgres bootstrap (§4.1, §4.2),
+/// manifest reconciliation (§3), policies on every table (§4.3), then listen.
+pub async fn start(cfg: Config) -> anyhow::Result<Running> {
+    let dir = cfg.data_dir.clone();
+    config::create_data_dir(&dir)?;
+    let (master, _) =
+        config::load_or_create(
+            &dir.join("gate.master.key"),
+            || b64(&crypto::random::<32>()),
+        )?;
+    let master = unb64_fixed::<32>(&master)
+        .ok()
+        .context("gate.master.key is damaged; restore it from a backup")?;
+    let (admin_token, new_admin_token) =
+        config::load_or_create(&dir.join("admin.token"), || b64(&crypto::random::<24>()))?;
+    let key_path = dir.join("service.key.hash");
+    let (service_key, new_service_key) = match ServiceKey::load(&key_path)? {
+        Some(record) => (record, None),
+        None => {
+            let (key, record) = ServiceKey::generate();
+            record.save(&key_path)?;
+            (record, Some(key))
+        }
+    };
+
+    // SQLite gives its -wal and -shm files the database file's mode, so 0600 covers all three.
+    let gate_db = dir.join("gate.db");
+    config::restrict_file(&gate_db)?;
+    let gate = Gate::open(GateConfig {
+        db_path: gate_db,
+        master_key: master,
+        admin_token: admin_token.clone(),
+        services: vec![],
+        witnesses: vec![],
+        rate_per_sec: GATE_RATE_PER_SEC,
+        trust_forwarded: false,
+        max_deletes_ceiling: 20,
+    })
+    .context("cannot open the Key Gate database")?;
+
+    let pool = pg::pool(&cfg.database_url)?;
+    let project = pg::bootstrap(&pool).await?;
+    let current = manifest::load(&gate, &project)?;
+    let state = Arc::new(AppState {
+        cfg: cfg.clone(),
+        pool,
+        gate,
+        project,
+        admin_token: admin_token.clone(),
+        service_key: RwLock::new(service_key),
+        manifest: RwLock::new(current),
+    });
+    manifest::reconcile(&state).await?;
+    schema::rebuild_all(&state).await?;
+
+    let listener = tokio::net::TcpListener::bind((cfg.bind.as_str(), cfg.port))
+        .await
+        .with_context(|| format!("cannot listen on {}:{}", cfg.bind, cfg.port))?;
+    let addr = listener.local_addr()?;
+    let app = router(state.clone());
+    let (shutdown, signal) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(async move {
+        let serve = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(async {
+            let _ = signal.await;
+        });
+        if let Err(e) = serve.await {
+            tracing::error!("server stopped: {e}");
+        }
+    });
+    Ok(Running {
+        base_url: format!("http://{addr}"),
+        admin_token,
+        service_key: new_service_key,
+        new_admin_token,
+        state,
+        shutdown: Some(shutdown),
+        server: Some(server),
+    })
+}
+
+/// Every route the server serves, in one place (§1).
+pub fn router(st: Arc<AppState>) -> Router {
+    let gate = st.gate.clone();
+    let v1 =
+        data::router(st.clone()).layer(middleware::from_fn_with_state(st.clone(), manifest_header));
+    Router::new()
+        .route("/health", get(|| async { Json(json!({ "ok": true })) }))
+        .nest("/v1", v1)
+        .nest("/gate", gate.clone().router())
+        // The client SDK calls the gate at `/gate/v1/…`, as every other Haystash app mounts it.
+        .nest("/gate/v1", gate.router())
+        .layer(middleware::from_fn_with_state(st, cors))
+}
+
+/// Freshness (§3.2): every `/v1` response carries the current manifest version.
+async fn manifest_header(State(st): State<Arc<AppState>>, req: Request, next: Next) -> Response {
+    let mut res = next.run(req).await;
+    res.headers_mut().insert(
+        data::MANIFEST_HEADER,
+        HeaderValue::from(st.manifest_version()),
+    );
+    res
+}
+
+/// Paths a browser may call cross-origin: `/v1` and the gate's user routes, never an admin route.
+fn cors_path(path: &str) -> bool {
+    let gate_user = |rest: &str| !(rest == "/admin" || rest.starts_with("/admin/"));
+    if path.starts_with("/v1/") {
+        return true;
+    }
+    match path.strip_prefix("/gate/v1") {
+        Some(rest) if rest.starts_with('/') => gate_user(rest),
+        _ => path
+            .strip_prefix("/gate")
+            .is_some_and(|rest| rest.starts_with('/') && gate_user(rest)),
+    }
+}
+
+/// CORS (§1): reflect an origin listed in `HAYSTASH_ORIGINS` (or any, with `*`) on `/v1` and
+/// the gate's user routes; send no CORS headers at all anywhere else.
+async fn cors(State(st): State<Arc<AppState>>, req: Request, next: Next) -> Response {
+    let origin = req
+        .headers()
+        .get(header::ORIGIN)
+        .and_then(|o| o.to_str().ok())
+        .map(str::to_string);
+    let allowed = origin.filter(|o| {
+        cors_path(req.uri().path())
+            && st
+                .cfg
+                .origins
+                .iter()
+                .any(|a| a == "*" || a.eq_ignore_ascii_case(o))
+    });
+    let Some(origin) = allowed.and_then(|o| HeaderValue::from_str(&o).ok()) else {
+        return next.run(req).await;
+    };
+    let preflight = req.method() == Method::OPTIONS
+        && req
+            .headers()
+            .contains_key(header::ACCESS_CONTROL_REQUEST_METHOD);
+    let mut res = if preflight {
+        let mut res = StatusCode::NO_CONTENT.into_response();
+        let h = res.headers_mut();
+        h.insert(
+            header::ACCESS_CONTROL_ALLOW_METHODS,
+            HeaderValue::from_static("GET, POST, PUT, PATCH, DELETE, OPTIONS"),
+        );
+        h.insert(
+            header::ACCESS_CONTROL_ALLOW_HEADERS,
+            HeaderValue::from_static("authorization, apikey, content-type, x-haystash-manifest"),
+        );
+        h.insert(
+            header::ACCESS_CONTROL_MAX_AGE,
+            HeaderValue::from_static("600"),
+        );
+        res
+    } else {
+        next.run(req).await
+    };
+    let h = res.headers_mut();
+    h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin);
+    h.insert(
+        header::ACCESS_CONTROL_EXPOSE_HEADERS,
+        HeaderValue::from_static(data::MANIFEST_HEADER),
+    );
+    h.append(header::VARY, HeaderValue::from_static("origin"));
+    res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cors_path;
+
+    #[test]
+    fn cors_never_covers_admin_routes() {
+        for yes in [
+            "/v1/rows/notes",
+            "/v1/manifest",
+            "/gate/login",
+            "/gate/v1/signup",
+            "/gate/v1/me",
+        ] {
+            assert!(cors_path(yes), "{yes}");
+        }
+        for no in [
+            "/admin/tables",
+            "/gate/admin/users",
+            "/gate/admin",
+            "/gate/v1/admin/users",
+            "/gatekeeper",
+            "/health",
+            "/console/",
+            "/v1",
+        ] {
+            assert!(!cors_path(no), "{no}");
+        }
+    }
+}

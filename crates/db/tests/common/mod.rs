@@ -1,0 +1,339 @@
+//! Test harness: a fresh database on the `scripts/pg-dev.sh` cluster (never any other Postgres)
+//! and a fresh data directory per server, both removed afterwards, also on panic.
+#![allow(dead_code)]
+
+use haystash_core::crypto;
+use haystash_core::custody::RecoveryCode;
+use haystash_core::encoding::base32;
+use haystash_core::locked::{lock_row, ManifestBody, ManifestColumn};
+use haystash_db::catalog::LockState;
+use haystash_db::schema::put_lock_constraint;
+use haystash_db::{
+    advance_manifest, create_table, rebuild_policies, Access, AppState, ColumnSpec, Config, Running,
+};
+use haystash_sdk::transport::native::Native;
+use haystash_sdk::{Account, Platform};
+use serde_json::{json, Map, Value};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+
+pub const PW: &str = "a long enough password";
+
+fn repo() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+/// The pg-dev cluster's URL (port 54329), with the database name replaced.
+fn url_for(db: &str) -> String {
+    let out = Command::new(repo().join("scripts/pg-dev.sh"))
+        .arg("url")
+        .output()
+        .expect("scripts/pg-dev.sh url");
+    let url = String::from_utf8(out.stdout).unwrap().trim().to_string();
+    assert!(
+        url.contains(":54329/"),
+        "tests only use the pg-dev cluster on port 54329"
+    );
+    let (base, _) = url.rsplit_once('/').unwrap();
+    format!("{base}/{db}")
+}
+
+fn psql(sql: &str) {
+    let out = Command::new("psql")
+        .arg(url_for("haystash"))
+        .args(["-v", "ON_ERROR_STOP=1", "-qAtc", sql])
+        .output()
+        .expect("psql");
+    assert!(
+        out.status.success(),
+        "psql failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// `CREATE DATABASE hs_test_<random>`, dropped (with its connections) when this is dropped.
+pub struct TestDb {
+    pub name: String,
+    pub url: String,
+}
+
+impl TestDb {
+    pub fn create() -> TestDb {
+        let name = format!("hs_test_{}", base32(&crypto::random::<10>()).to_lowercase());
+        psql(&format!("CREATE DATABASE {name}"));
+        TestDb {
+            url: url_for(&name),
+            name,
+        }
+    }
+}
+
+impl Drop for TestDb {
+    fn drop(&mut self) {
+        psql(&format!(
+            "DROP DATABASE IF EXISTS {} WITH (FORCE)",
+            self.name
+        ));
+    }
+}
+
+pub fn temp_dir() -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "hs-db-test-{}",
+        base32(&crypto::random::<8>()).to_lowercase()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+pub struct Response {
+    pub status: u16,
+    pub headers: reqwest::header::HeaderMap,
+    pub body: Value,
+}
+
+impl Response {
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers.get(name).and_then(|v| v.to_str().ok())
+    }
+    pub fn rows(&self) -> &Vec<Value> {
+        self.body["rows"]
+            .as_array()
+            .unwrap_or_else(|| panic!("no rows in {} {}", self.status, self.body))
+    }
+    pub fn code(&self) -> &str {
+        self.body["error"].as_str().unwrap_or("")
+    }
+}
+
+/// A running server on a random port against its own database and data directory.
+pub struct Server {
+    pub run: Option<Running>,
+    pub dir: PathBuf,
+    pub http: reqwest::Client,
+    pub platform: Platform,
+    pub base: String,
+    pub admin_token: String,
+    pub service_key: String,
+    pub db: TestDb,
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        drop(self.run.take());
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+pub fn config(db: &TestDb, dir: &Path, origins: &[&str]) -> Config {
+    let mut cfg = Config::new(db.url.clone());
+    cfg.data_dir = dir.to_path_buf();
+    cfg.port = 0;
+    cfg.origins = origins.iter().map(|s| s.to_string()).collect();
+    cfg
+}
+
+pub async fn start() -> Server {
+    start_with(&[]).await
+}
+
+pub async fn start_with(origins: &[&str]) -> Server {
+    let db = TestDb::create();
+    let dir = temp_dir();
+    let run = haystash_db::start(config(&db, &dir, origins))
+        .await
+        .expect("server starts");
+    run.state.gate.set_failure_floor_ms(0);
+    let service_key = run
+        .service_key
+        .clone()
+        .expect("first start makes a service key");
+    Server {
+        base: run.base_url.clone(),
+        admin_token: run.admin_token.clone(),
+        platform: Platform::new(
+            &run.base_url,
+            Native::new(std::time::Duration::from_secs(30)),
+        ),
+        http: reqwest::Client::new(),
+        run: Some(run),
+        dir,
+        service_key,
+        db,
+    }
+}
+
+pub async fn send(rb: reqwest::RequestBuilder) -> Response {
+    let r = rb.send().await.expect("request");
+    let status = r.status().as_u16();
+    let headers = r.headers().clone();
+    let text = r.text().await.unwrap();
+    let body = if text.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_str(&text).unwrap_or(Value::String(text))
+    };
+    Response {
+        status,
+        headers,
+        body,
+    }
+}
+
+/// Who a request is sent as.
+#[derive(Clone, Copy)]
+pub enum As<'a> {
+    Anon,
+    User(&'a Account),
+    Service,
+}
+
+impl Server {
+    pub fn st(&self) -> &Arc<AppState> {
+        &self.run.as_ref().unwrap().state
+    }
+
+    pub fn manifest(&self) -> ManifestBody {
+        self.st().manifest_body().expect("a manifest")
+    }
+
+    pub async fn sign_up(&self, email: &str) -> (Account, RecoveryCode) {
+        Account::sign_up(&self.platform, email, "Test", PW, "test device")
+            .await
+            .expect("sign up")
+    }
+
+    pub fn req(&self, method: &str, path: &str, who: As) -> reqwest::RequestBuilder {
+        let rb = self.http.request(
+            reqwest::Method::from_bytes(method.as_bytes()).unwrap(),
+            format!("{}{path}", self.base),
+        );
+        match who {
+            As::Anon => rb,
+            As::User(a) => rb.bearer_auth(&a.session),
+            As::Service => rb.header("apikey", &self.service_key),
+        }
+    }
+
+    pub async fn get(&self, path: &str, who: As<'_>) -> Response {
+        send(self.req("GET", path, who)).await
+    }
+
+    /// A write carrying the current manifest version, as a client that is up to date sends it.
+    pub async fn write(
+        &self,
+        method: &str,
+        path: &str,
+        who: As<'_>,
+        body: Option<Value>,
+    ) -> Response {
+        let mut rb = self.req(method, path, who).header(
+            "x-haystash-manifest",
+            self.st().manifest_version().to_string(),
+        );
+        if let Some(b) = body {
+            rb = rb.json(&b);
+        }
+        send(rb).await
+    }
+
+    /// A row as `user` would insert it: locked values encrypted on the device (§3.2).
+    pub fn lock(&self, user: &Account, table: &str, row: Value) -> Value {
+        let mut row: Map<String, Value> = row.as_object().unwrap().clone();
+        lock_row(
+            user.keys(),
+            &self.manifest(),
+            table,
+            &user.user_id,
+            &mut row,
+        )
+        .unwrap();
+        Value::Object(row)
+    }
+
+    /// A superuser connection to the test database, for checks under the API.
+    pub async fn pg(&self) -> tokio_postgres::Client {
+        let (client, conn) = tokio_postgres::connect(&self.db.url, tokio_postgres::NoTls)
+            .await
+            .unwrap();
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        client
+    }
+
+    /// `notes`: owner access; `title text`, `n integer`, and `body` locked (logical type text).
+    pub async fn notes(&self) {
+        create_table(
+            self.st(),
+            "notes",
+            Access::Owner,
+            &[
+                col("title", "text"),
+                col("n", "integer"),
+                ColumnSpec {
+                    locked: true,
+                    ..col("body", "text")
+                },
+            ],
+            false,
+        )
+        .await
+        .unwrap();
+    }
+
+    /// `letters`: owner access, `body` in state `locking` (logical type text), made the way a
+    /// lock's first step makes it (§5): constraint and policies in one transaction, then the
+    /// manifest.
+    pub async fn letters_locking(&self) {
+        create_table(
+            self.st(),
+            "letters",
+            Access::Owner,
+            &[col("body", "text")],
+            false,
+        )
+        .await
+        .unwrap();
+        let mut conn = self.st().pool.get().await.unwrap();
+        let tx = conn.transaction().await.unwrap();
+        put_lock_constraint(&tx, "letters", "body", "text", LockState::Locking)
+            .await
+            .unwrap();
+        rebuild_policies(&tx, "letters").await.unwrap();
+        tx.commit().await.unwrap();
+        advance_manifest(
+            self.st(),
+            &[ManifestColumn {
+                table: "letters".into(),
+                column: "body".into(),
+                logical_type: "text".into(),
+                state: "locking".into(),
+                since: 0,
+            }],
+        )
+        .await
+        .unwrap();
+    }
+
+    pub async fn admin_post(&self, path: &str) -> Response {
+        send(
+            self.http
+                .post(format!("{}{path}", self.base))
+                .header("x-admin-token", &self.admin_token)
+                .json(&json!({})),
+        )
+        .await
+    }
+}
+
+pub fn col(name: &str, ty: &str) -> ColumnSpec {
+    ColumnSpec {
+        name: name.into(),
+        ty: ty.into(),
+        nullable: true,
+        locked: false,
+        primary_key: false,
+    }
+}

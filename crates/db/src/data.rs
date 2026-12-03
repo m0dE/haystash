@@ -1,0 +1,573 @@
+//! The data API, `/v1` (`docs/db/SPEC.md` §6.2). Each request that touches user data runs in
+//! one transaction set up for its caller (§4.1). Values bound for locked columns are checked
+//! before any SQL carries them (§4.4).
+
+use crate::access::Access;
+use crate::auth::{caller, Caller};
+use crate::catalog::{self, quote_ident, Table};
+use crate::error::{is_data_exception, ApiError};
+use crate::pg::act_as;
+use crate::query::{self, known, Param, RowQuery, Sql};
+use crate::AppState;
+use axum::body::Body;
+use axum::extract::{Path, Query, Request, State};
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use haystash_core::locked::{form, Origin, CHECK_LOCKED};
+use serde_json::{json, Map, Value};
+use std::sync::{Arc, LazyLock};
+use tokio_postgres::GenericClient;
+
+/// Request bodies are limited to 8 MiB (§6).
+pub const MAX_BODY: usize = 8 << 20;
+/// Rows in one insert, and entries in one settle (§6.2).
+pub const MAX_ROWS: usize = 1000;
+/// The precondition header on writes and the freshness header on every response (§3.2).
+pub const MANIFEST_HEADER: &str = "x-haystash-manifest";
+
+type St = State<Arc<AppState>>;
+
+pub fn router(st: Arc<AppState>) -> Router {
+    Router::new()
+        .route("/manifest", get(manifest))
+        .route("/schema", get(schema))
+        .route(
+            "/rows/:table",
+            get(select_rows)
+                .post(insert_rows)
+                .patch(update_rows)
+                .delete(delete_rows),
+        )
+        .route("/settle/:table", post(settle))
+        .with_state(st)
+}
+
+/// Read a request body of at most `MAX_BODY` bytes as JSON.
+pub async fn read_json(body: Body) -> Result<Value, ApiError> {
+    let bytes = axum::body::to_bytes(body, MAX_BODY).await.map_err(|_| {
+        ApiError::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "body_too_large",
+            "request bodies are limited to 8 MiB",
+        )
+    })?;
+    serde_json::from_slice(&bytes)
+        .map_err(|_| ApiError::bad("invalid_json", "the request body is not valid JSON"))
+}
+
+static DEVICE_CELL: LazyLock<regex::Regex> =
+    LazyLock::new(|| regex::Regex::new(CHECK_LOCKED).expect("CHECK_LOCKED is a valid regex"));
+
+/// A well-formed Device cell (§2.1).
+pub fn is_device_cell(s: &str) -> bool {
+    form(s) == Some(Origin::Device) && DEVICE_CELL.is_match(s)
+}
+
+/// `{"rows": [...]}` from rows Postgres already encoded as JSON text, so numbers are passed
+/// through exactly as Postgres printed them.
+fn rows_response(status: StatusCode, rows: &[String]) -> Response {
+    let body = format!("{{\"rows\":[{}]}}", rows.join(","));
+    (status, [(header::CONTENT_TYPE, "application/json")], body).into_response()
+}
+
+fn result(r: Result<Response, ApiError>) -> Response {
+    r.unwrap_or_else(IntoResponse::into_response)
+}
+
+/// §3.2 precondition: a write made against an older manifest is refused before its body is
+/// read. A session caller that sends no header is taken to have seen none.
+fn check_manifest_header(st: &AppState, headers: &HeaderMap, who: &Caller) -> Result<(), ApiError> {
+    let given = match headers.get(MANIFEST_HEADER) {
+        None => None,
+        Some(v) => Some(
+            v.to_str()
+                .ok()
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .ok_or_else(|| {
+                    ApiError::bad(
+                        "invalid_manifest_header",
+                        "x-haystash-manifest must be a version number",
+                    )
+                })?,
+        ),
+    };
+    let current = st.manifest_version();
+    let stale = match who {
+        Caller::User(_) => given.unwrap_or(0) < current,
+        _ => given.is_some_and(|g| g < current),
+    };
+    if stale {
+        Err(ApiError::manifest_stale())
+    } else {
+        Ok(())
+    }
+}
+
+/// The table, if this caller may reach it this way. Tables outside `public`, and tables the
+/// caller may not reach, are `404` as if they did not exist; anonymous writes are `401`.
+async fn reachable<C: GenericClient>(
+    st: &AppState,
+    client: &C,
+    who: &Caller,
+    name: &str,
+    write: bool,
+) -> Result<Table, ApiError> {
+    if write && *who == Caller::Anon {
+        return Err(ApiError::unauthorized("sign in to change data"));
+    }
+    let m = st.manifest_body();
+    let t = catalog::table(client, name, m.as_ref()).await?;
+    match t {
+        Some(t) if write && t.access.writable_by(who) => Ok(t),
+        Some(t) if !write && t.access.readable_by(who) => Ok(t),
+        _ => Err(ApiError::not_found(format!("no table named {name:?}"))),
+    }
+}
+
+/// Check one row bound for a write: known columns, values for locked columns (§6.2) and the
+/// owner column (a session caller cannot set it to anyone else).
+fn check_row(
+    t: &Table,
+    who: &Caller,
+    row: &Map<String, Value>,
+    insert: bool,
+) -> Result<(), ApiError> {
+    for (k, v) in row {
+        let c = known(t, k)?;
+        if c.lock.is_some() && !v.is_null() {
+            match who {
+                Caller::Service => {
+                    return Err(ApiError::forbidden(
+                        "locked_column",
+                        format!("column {k:?} is locked: a service key may write only null to it"),
+                    ))
+                }
+                _ => {
+                    if !v.as_str().is_some_and(is_device_cell) {
+                        return Err(ApiError::manifest_stale());
+                    }
+                }
+            }
+        }
+        if k == "owner" {
+            if let Caller::User(uid) = who {
+                if !insert || v.as_str() != Some(uid.as_str()) {
+                    return Err(ApiError::forbidden(
+                        "owner_column",
+                        "the owner column is set by the server and cannot be changed",
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// After a Postgres type error, find which column's value caused it, trying each value alone.
+/// Runs no SQL that reads or writes a table.
+async fn find_bad_column<C: GenericClient>(
+    client: &C,
+    t: &Table,
+    candidates: &[(String, Value)],
+) -> Option<String> {
+    for (column, value) in candidates {
+        let sql = format!(
+            "SELECT (jsonb_populate_record(NULL::{}, $1::jsonb)).{} IS NULL",
+            t.sql_name(),
+            quote_ident(column)
+        );
+        if client
+            .query_one(&sql, &[&json!({ column: value })])
+            .await
+            .is_err()
+        {
+            return Some(column.clone());
+        }
+    }
+    None
+}
+
+/// Run `sql` for `who` in one transaction on table `t` and return the rows (JSON text). A
+/// Postgres type error names the column whose value caused it, when it can be found.
+async fn run(
+    st: &AppState,
+    who: &Caller,
+    name: &str,
+    write: bool,
+    build: impl FnOnce(&Table) -> Result<(Sql, Vec<(String, Value)>), ApiError>,
+) -> Result<(Vec<String>, u64), ApiError> {
+    let mut conn = st.pool.get().await?;
+    let (t, outcome, candidates) = {
+        let tx = conn.transaction().await?;
+        let t = reachable(st, &*tx, who, name, write).await?;
+        let (sql, candidates) = build(&t)?;
+        act_as(&tx, who).await?;
+        let outcome = match tx.query(&sql.text, &sql.refs()).await {
+            Ok(rows) => {
+                tx.commit().await?;
+                Ok(rows)
+            }
+            Err(e) => Err(e),
+        };
+        (t, outcome, candidates)
+    };
+    match outcome {
+        Ok(rows) => {
+            let n = rows.len() as u64;
+            Ok((rows.iter().map(|r| r.get::<_, String>(0)).collect(), n))
+        }
+        Err(e) if is_data_exception(&e) => Err(ApiError::invalid_value(
+            find_bad_column(&**conn, &t, &candidates).await.as_deref(),
+        )),
+        Err(e) => Err(e.into()),
+    }
+}
+
+async fn manifest(State(st): St) -> Json<Value> {
+    let m = st.manifest();
+    Json(json!({ "project": st.project, "gate_key": st.gate.public_key(), "claim": m.claim }))
+}
+
+async fn schema(State(st): St, headers: HeaderMap) -> Response {
+    result(schema_inner(&st, &headers).await)
+}
+
+async fn schema_inner(st: &AppState, headers: &HeaderMap) -> Result<Response, ApiError> {
+    let who = caller(st, headers)?;
+    let conn = st.pool.get().await?;
+    let m = st.manifest_body();
+    let mut out = Map::new();
+    for t in catalog::tables(&**conn, m.as_ref()).await? {
+        if !t.access.readable_by(&who) {
+            continue;
+        }
+        let columns: Vec<Value> = t
+            .columns
+            .iter()
+            .map(|c| {
+                json!({
+                    "name": c.name,
+                    "type": c.logical_type.clone().unwrap_or_else(|| c.pg_type.clone()),
+                    "nullable": c.nullable,
+                    "locked": c.lock.map(|l| l.as_str()),
+                })
+            })
+            .collect();
+        out.insert(
+            t.name.clone(),
+            json!({ "access": t.access.as_str(), "pk": t.single_pk(), "columns": columns }),
+        );
+    }
+    Ok(Json(json!({ "tables": out })).into_response())
+}
+
+async fn select_rows(
+    State(st): St,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+    Query(params): Query<Vec<(String, String)>>,
+) -> Response {
+    result(select_inner(&st, &name, &headers, &params).await)
+}
+
+async fn select_inner(
+    st: &AppState,
+    name: &str,
+    headers: &HeaderMap,
+    params: &[(String, String)],
+) -> Result<Response, ApiError> {
+    let who = caller(st, headers)?;
+    let q = RowQuery::parse(params)?;
+    let (rows, _) = run(st, &who, name, false, |t| {
+        q.check(t)?;
+        let mut sql = Sql::default();
+        let filters = query::where_clause(t, &q.filters, "t", &mut sql);
+        let (limit, offset) = (sql.bind(Param::Int(q.limit)), sql.bind(Param::Int(q.offset)));
+        sql.text = format!(
+            "SELECT to_json(r)::text FROM (SELECT {} FROM {} AS t{filters}{} LIMIT {limit}::int8 OFFSET {offset}::int8) AS r",
+            query::projection(q.select.as_deref(), "t"),
+            t.sql_name(),
+            query::order_clause(&q.order, "t"),
+        );
+        Ok((sql, query::filter_values(&q.filters)))
+    })
+    .await?;
+    Ok(rows_response(StatusCode::OK, &rows))
+}
+
+/// Caller, then the manifest precondition, then the body: in that order (§3.2).
+async fn write_prelude(st: &AppState, req: Request) -> Result<(Caller, Value), ApiError> {
+    let (parts, body) = req.into_parts();
+    let who = caller(st, &parts.headers)?;
+    check_manifest_header(st, &parts.headers, &who)?;
+    if who == Caller::Anon {
+        return Err(ApiError::unauthorized("sign in to change data"));
+    }
+    Ok((who, read_json(body).await?))
+}
+
+async fn insert_rows(State(st): St, Path(name): Path<String>, req: Request) -> Response {
+    result(insert_inner(&st, &name, req).await)
+}
+
+async fn insert_inner(st: &AppState, name: &str, req: Request) -> Result<Response, ApiError> {
+    let (who, body) = write_prelude(st, req).await?;
+    let mut rows: Vec<Map<String, Value>> = match body {
+        Value::Object(o) => vec![o],
+        Value::Array(a) if !a.is_empty() && a.len() <= MAX_ROWS => a
+            .into_iter()
+            .map(|v| match v {
+                Value::Object(o) => Ok(o),
+                _ => Err(ApiError::bad(
+                    "invalid_body",
+                    "every row must be a JSON object",
+                )),
+            })
+            .collect::<Result<_, _>>()?,
+        _ => {
+            return Err(ApiError::bad(
+                "invalid_body",
+                format!("send a row object or an array of 1 to {MAX_ROWS} row objects"),
+            ))
+        }
+    };
+    let (rows, _) = run(st, &who, name, true, |t| {
+        if let Caller::User(uid) = &who {
+            if t.has_owner() {
+                for r in &mut rows {
+                    if !r.contains_key("owner") {
+                        r.insert("owner".into(), Value::String(uid.clone()));
+                    }
+                }
+            }
+        }
+        let keys: Vec<String> = rows[0].keys().cloned().collect();
+        for r in &rows {
+            if r.len() != keys.len() || !keys.iter().all(|k| r.contains_key(k)) {
+                return Err(ApiError::bad(
+                    "inconsistent_rows",
+                    "every row in one insert must have the same columns",
+                ));
+            }
+            check_row(t, &who, r, true)?;
+        }
+        let mut sql = Sql::default();
+        let candidates = rows
+            .iter()
+            .flat_map(|r| r.iter().map(|(k, v)| (k.clone(), v.clone())))
+            .collect();
+        let p = sql.bind(Param::Json(Value::Array(
+            rows.iter().cloned().map(Value::Object).collect(),
+        )));
+        let table = t.sql_name();
+        let insert = if keys.is_empty() {
+            format!("INSERT INTO {table} SELECT FROM jsonb_array_elements({p}::jsonb)")
+        } else {
+            let cols = keys.iter().map(|k| quote_ident(k)).collect::<Vec<_>>().join(", ");
+            format!(
+                "INSERT INTO {table} ({cols}) SELECT {cols} FROM jsonb_populate_recordset(NULL::{table}, {p}::jsonb)"
+            )
+        };
+        sql.text = format!("WITH r AS ({insert} RETURNING *) SELECT to_json(r)::text FROM r");
+        Ok((sql, candidates))
+    })
+    .await?;
+    Ok(rows_response(StatusCode::CREATED, &rows))
+}
+
+fn filters_required(q: &RowQuery) -> Result<(), ApiError> {
+    if q.filters.is_empty() {
+        Err(ApiError::bad(
+            "filter_required",
+            "updates and deletes need at least one filter",
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+async fn update_rows(
+    State(st): St,
+    Path(name): Path<String>,
+    Query(params): Query<Vec<(String, String)>>,
+    req: Request,
+) -> Response {
+    result(update_inner(&st, &name, &params, req).await)
+}
+
+async fn update_inner(
+    st: &AppState,
+    name: &str,
+    params: &[(String, String)],
+    req: Request,
+) -> Result<Response, ApiError> {
+    let (who, body) = write_prelude(st, req).await?;
+    let q = RowQuery::parse(params)?;
+    filters_required(&q)?;
+    let Value::Object(set) = body else {
+        return Err(ApiError::bad(
+            "invalid_body",
+            "send an object of the columns to set",
+        ));
+    };
+    if set.is_empty() {
+        return Err(ApiError::bad(
+            "invalid_body",
+            "send at least one column to set",
+        ));
+    }
+    let (rows, _) = run(st, &who, name, true, |t| {
+        q.check(t)?;
+        check_row(t, &who, &set, false)?;
+        let mut sql = Sql::default();
+        let p = sql.bind(Param::Json(Value::Object(set.clone())));
+        let filters = query::where_clause(t, &q.filters, "t", &mut sql);
+        let assignments = set
+            .keys()
+            .map(|k| format!("{0} = s.{0}", quote_ident(k)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let table = t.sql_name();
+        sql.text = format!(
+            "WITH s AS (SELECT * FROM jsonb_populate_record(NULL::{table}, {p}::jsonb)), \
+             r AS (UPDATE {table} AS t SET {assignments} FROM s{filters} RETURNING t.*) \
+             SELECT to_json(r)::text FROM r"
+        );
+        let mut candidates: Vec<(String, Value)> =
+            set.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        candidates.extend(query::filter_values(&q.filters));
+        Ok((sql, candidates))
+    })
+    .await?;
+    Ok(rows_response(StatusCode::OK, &rows))
+}
+
+async fn delete_rows(
+    State(st): St,
+    Path(name): Path<String>,
+    Query(params): Query<Vec<(String, String)>>,
+    req: Request,
+) -> Response {
+    result(delete_inner(&st, &name, &params, req.headers()).await)
+}
+
+async fn delete_inner(
+    st: &AppState,
+    name: &str,
+    params: &[(String, String)],
+    headers: &HeaderMap,
+) -> Result<Response, ApiError> {
+    let who = caller(st, headers)?;
+    check_manifest_header(st, headers, &who)?;
+    let q = RowQuery::parse(params)?;
+    filters_required(&q)?;
+    let (rows, _) = run(st, &who, name, true, |t| {
+        q.check(t)?;
+        let mut sql = Sql::default();
+        let filters = query::where_clause(t, &q.filters, "t", &mut sql);
+        sql.text = format!(
+            "WITH r AS (DELETE FROM {} AS t{filters} RETURNING t.*) SELECT to_json(r)::text FROM r",
+            t.sql_name()
+        );
+        Ok((sql, query::filter_values(&q.filters)))
+    })
+    .await?;
+    Ok(rows_response(StatusCode::OK, &rows))
+}
+
+async fn settle(State(st): St, Path(name): Path<String>, req: Request) -> Response {
+    result(settle_inner(&st, &name, req).await)
+}
+
+/// `POST /v1/settle/{table}` (§2.5, §6.2): replace the caller's own Sealed or Waiting cells with
+/// Device cells. A cell in any other form is left as it is.
+async fn settle_inner(st: &AppState, name: &str, req: Request) -> Result<Response, ApiError> {
+    let (who, body) = write_prelude(st, req).await?;
+    let Caller::User(_) = &who else {
+        return Err(ApiError::forbidden(
+            "session_required",
+            "only a signed-in user settles cells",
+        ));
+    };
+    let entries = match body {
+        Value::Array(a) if a.len() <= MAX_ROWS => a,
+        _ => {
+            return Err(ApiError::bad(
+                "invalid_body",
+                format!("send an array of at most {MAX_ROWS} {{pk, set}} entries"),
+            ))
+        }
+    };
+    let mut conn = st.pool.get().await?;
+    let tx = conn.transaction().await?;
+    let t = reachable(st, &*tx, &who, name, true).await?;
+    if t.access != Access::Owner {
+        return Err(ApiError::bad(
+            "not_locked",
+            format!("table {name:?} has no locked columns"),
+        ));
+    }
+    let pk = t.single_pk().ok_or_else(|| {
+        ApiError::bad(
+            "no_primary_key",
+            format!("table {name:?} has no single-column primary key"),
+        )
+    })?;
+    let mut statements = Vec::new();
+    for e in &entries {
+        let (Some(pk_value), Some(Value::Object(set))) = (e.get("pk"), e.get("set")) else {
+            return Err(ApiError::bad(
+                "invalid_body",
+                "each entry is {\"pk\": <value>, \"set\": {<column>: <cell>}}",
+            ));
+        };
+        if set.is_empty() || pk_value.is_null() {
+            return Err(ApiError::bad(
+                "invalid_body",
+                "each entry needs a pk and at least one column",
+            ));
+        }
+        let mut sql = Sql::default();
+        let key = sql.bind(Param::Json(json!({ pk: pk_value })));
+        let (mut assignments, mut settleable) = (Vec::new(), Vec::new());
+        for (column, cell) in set {
+            if known(&t, column)?.lock.is_none() {
+                return Err(ApiError::bad(
+                    "not_locked",
+                    format!("column {column:?} is not locked"),
+                ));
+            }
+            if !cell.as_str().is_some_and(is_device_cell) {
+                return Err(ApiError::bad(
+                    "invalid_cell",
+                    format!("the value for {column:?} is not a Device cell"),
+                ));
+            }
+            let c = quote_ident(column);
+            let p = sql.bind(Param::Text(cell.as_str().unwrap_or_default().into()));
+            let upgradable = format!("(left({c}, 6) = 'hs1.s.' OR left({c}, 4) = 'hs0.')");
+            assignments.push(format!(
+                "{c} = CASE WHEN {upgradable} THEN {p}::text ELSE {c} END"
+            ));
+            settleable.push(upgradable);
+        }
+        let table = t.sql_name();
+        let pkc = quote_ident(pk);
+        sql.text = format!(
+            "UPDATE {table} SET {} WHERE {pkc} = (jsonb_populate_record(NULL::{table}, {key}::jsonb)).{pkc} \
+             AND \"owner\" = nullif(current_setting('hs.uid', true), '') AND ({})",
+            assignments.join(", "),
+            settleable.join(" OR ")
+        );
+        statements.push(sql);
+    }
+    act_as(&tx, &who).await?;
+    let mut settled = 0u64;
+    for sql in &statements {
+        settled += tx.execute(&sql.text, &sql.refs()).await?;
+    }
+    tx.commit().await?;
+    Ok(Json(json!({ "settled": settled })).into_response())
+}
