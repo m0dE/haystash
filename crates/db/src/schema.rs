@@ -185,7 +185,7 @@ pub async fn create_table_locked(
 
 /// Before a schema change: complete anything an earlier change left pending (a lock constraint
 /// the manifest does not list yet). A failure is logged and does not stop the change.
-async fn complete_pending(st: &AppState, guard: &SchemaGuard<'_>) {
+pub(crate) async fn complete_pending(st: &AppState, guard: &SchemaGuard<'_>) {
     if let Err(e) = reconcile_locked(st, guard).await {
         tracing::warn!(
             "reconciling the manifest before a schema change: {}",
@@ -314,6 +314,8 @@ pub async fn set_access_locked(
     }
     rebuild_policies(&tx, table).await?;
     tx.commit().await?;
+    // The policies are the server's again: warn afresh if they are ever altered.
+    st.policy_warned.lock().unwrap().remove(table);
     Ok(())
 }
 

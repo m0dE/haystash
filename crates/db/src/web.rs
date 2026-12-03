@@ -1,0 +1,244 @@
+//! Static files (`docs/db/SPEC.md` §1): `/console/` from `apps/console`, `/journal/` from
+//! `apps/journal`, `/sdk/` from `packages/db`, and `/` redirecting to `/console/`.
+//!
+//! Only files of known static types are served, with their content type. Never a directory
+//! listing, a dot-file, a `*.mjs` development script, a test or screenshot directory, or
+//! `node_modules`. A path is checked segment by segment and then resolved with symlinks
+//! followed; it must still lie inside the served directory.
+
+use crate::AppState;
+use axum::extract::{Request, State};
+use axum::http::{header, HeaderValue, StatusCode};
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Redirect, Response};
+use axum::routing::get;
+use axum::{Json, Router};
+use serde_json::json;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+/// The console's own policy (as in its `index.html`), plus `frame-ancestors`, which only a
+/// header can carry.
+const CONSOLE_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; \
+    font-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; \
+    form-action 'none'; frame-ancestors 'none'";
+
+/// Directory names never served at any depth.
+const HIDDEN_DIRS: [&str; 5] = ["node_modules", "shots", "test", "tests", "target"];
+
+/// Served file types and their content types.
+fn content_type(name: &str) -> Option<&'static str> {
+    if name.ends_with(".d.ts") {
+        return Some("application/typescript; charset=utf-8");
+    }
+    let ext = name.rsplit_once('.')?.1;
+    Some(match ext {
+        "html" => "text/html; charset=utf-8",
+        "js" => "text/javascript; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "json" => "application/json",
+        "wasm" => "application/wasm",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "ico" => "image/x-icon",
+        "woff2" => "font/woff2",
+        "woff" => "font/woff",
+        _ => return None,
+    })
+}
+
+/// The static routes.
+pub fn router(st: Arc<AppState>) -> Router {
+    Router::new()
+        .route("/", get(|| async { Redirect::temporary("/console/") }))
+        .route(
+            "/console",
+            get(|| async { Redirect::permanent("/console/") }),
+        )
+        .route(
+            "/journal",
+            get(|| async { Redirect::permanent("/journal/") }),
+        )
+        .route("/sdk", get(|| async { Redirect::permanent("/sdk/") }))
+        .route("/console/", get(file))
+        .route("/console/*rest", get(file))
+        .route("/journal/", get(file))
+        .route("/journal/*rest", get(file))
+        .route("/sdk/", get(file))
+        .route("/sdk/*rest", get(file))
+        .with_state(st)
+}
+
+fn not_found() -> Response {
+    (
+        StatusCode::NOT_FOUND,
+        Json(json!({ "error": "not_found", "message": "no such file" })),
+    )
+        .into_response()
+}
+
+/// Decode `%XX` escapes; `None` for a bad escape or text that is not UTF-8.
+fn percent_decode(s: &str) -> Option<String> {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' {
+            let hex = std::str::from_utf8(b.get(i + 1..i + 3)?).ok()?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// The path below the served directory for request path `rest` (what follows the prefix's
+/// `/`), or `None` if any segment is not one that may be served. An empty last segment means
+/// the directory's `index.html`.
+pub(crate) fn relative(rest: &str) -> Option<PathBuf> {
+    let mut path = PathBuf::new();
+    let segments: Vec<&str> = rest.split('/').collect();
+    for (i, raw) in segments.iter().enumerate() {
+        let last = i == segments.len() - 1;
+        let seg = percent_decode(raw)?;
+        if seg.is_empty() && last {
+            path.push("index.html");
+            break;
+        }
+        let bad = seg.is_empty()
+            || seg.starts_with('.')
+            || seg.contains(['/', '\\', '\0', ':'])
+            || (!last && HIDDEN_DIRS.contains(&seg.as_str()));
+        if bad {
+            return None;
+        }
+        path.push(seg);
+    }
+    let name = path.file_name()?.to_str()?;
+    content_type(name)?;
+    Some(path)
+}
+
+/// The served directory for a request path, and the rest of the path after its prefix.
+fn served<'a>(web_dir: &Path, path: &'a str) -> Option<(PathBuf, &'a str)> {
+    for (prefix, dir) in [
+        ("/console/", "apps/console"),
+        ("/journal/", "apps/journal"),
+        ("/sdk/", "packages/db"),
+    ] {
+        if let Some(rest) = path.strip_prefix(prefix) {
+            return Some((web_dir.join(dir), rest));
+        }
+    }
+    None
+}
+
+async fn file(State(st): State<Arc<AppState>>, req: Request) -> Response {
+    let path = req.uri().path().to_string();
+    let Some((dir, rest)) = served(&st.cfg.web_dir, &path) else {
+        return not_found();
+    };
+    let Some(rel) = relative(rest) else {
+        return not_found();
+    };
+    let Ok(base) = tokio::fs::canonicalize(&dir).await else {
+        return not_found();
+    };
+    let Ok(full) = tokio::fs::canonicalize(base.join(&rel)).await else {
+        return not_found();
+    };
+    // Symlinks are followed above; the target must still be inside the served directory and be
+    // a regular file of a served type.
+    let inside = full.starts_with(&base)
+        && full
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(content_type)
+            .is_some();
+    let is_file = tokio::fs::metadata(&full).await.is_ok_and(|m| m.is_file());
+    if !inside || !is_file {
+        return not_found();
+    }
+    let Ok(bytes) = tokio::fs::read(&full).await else {
+        return not_found();
+    };
+    let name = rel.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let mut res = bytes.into_response();
+    let h = res.headers_mut();
+    h.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static(content_type(name).unwrap_or("application/octet-stream")),
+    );
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    res
+}
+
+/// On every response: `nosniff` and `no-referrer`; on `/console/`, no framing.
+pub(crate) async fn security_headers(req: Request, next: Next) -> Response {
+    let console = req.uri().path() == "/console" || req.uri().path().starts_with("/console/");
+    let mut res = next.run(req).await;
+    let h = res.headers_mut();
+    h.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    h.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    if console {
+        h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+        h.insert(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static(CONSOLE_CSP),
+        );
+    }
+    res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_plain_static_paths_resolve() {
+        assert_eq!(relative(""), Some(PathBuf::from("index.html")));
+        assert_eq!(relative("app.js"), Some(PathBuf::from("app.js")));
+        assert_eq!(
+            relative("views/lock.js"),
+            Some(PathBuf::from("views/lock.js"))
+        );
+        assert_eq!(relative("fonts/"), Some(PathBuf::from("fonts/index.html")));
+        assert_eq!(
+            relative("pkg/haystash_db_wasm_bg.wasm"),
+            Some(PathBuf::from("pkg/haystash_db_wasm_bg.wasm"))
+        );
+        assert_eq!(relative("index.d.ts"), Some(PathBuf::from("index.d.ts")));
+        for bad in [
+            "../Cargo.toml",
+            "..%2fCargo.toml",
+            "%2e%2e/x.js",
+            "views/../app.js",
+            ".env",
+            ".git/config",
+            "dev-mock.mjs",
+            "test.mjs",
+            "shots/a.png",
+            "test/index.js",
+            "node_modules/x/y.js",
+            "README.md",
+            "views",
+            "a//b.js",
+            "a%00.js",
+            "a\\b.js",
+            "%zz.js",
+            "%c3%28.js",
+        ] {
+            assert_eq!(relative(bad), None, "{bad}");
+        }
+        assert_eq!(content_type("x.wasm"), Some("application/wasm"));
+    }
+}

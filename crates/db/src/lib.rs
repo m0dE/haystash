@@ -1,18 +1,24 @@
 //! Haystash DB: a Postgres database with locked columns. See `docs/db/SPEC.md`.
 //!
 //! One process is one project: stock Postgres plus this server, which embeds the Key Gate
-//! (`/gate`) and serves the data API (`/v1`).
+//! (`/gate`) and serves the data API (`/v1`), the admin API (`/admin`), the sealer and the
+//! console's static files.
 
 pub mod access;
+pub mod admin;
 pub mod auth;
 pub mod catalog;
 pub mod config;
 pub mod data;
 pub mod error;
+pub mod keys;
+pub mod lock;
 pub mod manifest;
 pub mod pg;
 pub mod query;
 pub mod schema;
+pub mod sealer;
+pub mod web;
 
 pub use access::Access;
 pub use auth::{Caller, ServiceKey};
@@ -60,6 +66,12 @@ pub struct AppState {
     /// Held by every schema change, lock step and reconciliation; take it with
     /// [`schema_guard`].
     pub(crate) schema_lock: tokio::sync::Mutex<()>,
+    /// The sealer's state (§5).
+    pub sealer: sealer::Sealer,
+    /// Failed admin-token attempts per address.
+    pub(crate) admin_guard: admin::AdminGuard,
+    /// Tables already warned about for altered policies, so the log says it once per table.
+    pub(crate) policy_warned: std::sync::Mutex<std::collections::HashSet<String>>,
 }
 
 /// A started server.
@@ -73,16 +85,22 @@ pub struct Running {
     pub state: Arc<AppState>,
     shutdown: Option<tokio::sync::oneshot::Sender<()>>,
     server: Option<tokio::task::JoinHandle<()>>,
+    sealer: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl Running {
-    /// Stop accepting connections, let requests in flight finish, and wait.
+    /// Stop accepting connections, let requests in flight finish, stop the sealer after its
+    /// current batch, and wait.
     pub async fn stop(mut self) {
         if let Some(tx) = self.shutdown.take() {
             let _ = tx.send(());
         }
+        self.state.sealer.shutdown();
         if let Some(server) = self.server.take() {
             let _ = server.await;
+        }
+        if let Some(sealer) = self.sealer.take() {
+            let _ = sealer.await;
         }
         self.state.pool.close();
     }
@@ -90,8 +108,12 @@ impl Running {
 
 impl Drop for Running {
     fn drop(&mut self) {
+        self.state.sealer.shutdown();
         if let Some(server) = self.server.take() {
             server.abort();
+        }
+        if let Some(sealer) = self.sealer.take() {
+            sealer.abort();
         }
     }
 }
@@ -149,6 +171,9 @@ pub async fn start(cfg: Config) -> anyhow::Result<Running> {
         manifest: RwLock::new(current),
         v1_limiter: RateLimiter::new(V1_RATE_PER_SEC, V1_BURST, ratelimit::DEFAULT_CAPACITY),
         schema_lock: tokio::sync::Mutex::new(()),
+        sealer: sealer::Sealer::new(cfg.sealer_interval),
+        admin_guard: admin::AdminGuard::default(),
+        policy_warned: Default::default(),
     });
     manifest::reconcile(&state)
         .await
@@ -159,6 +184,8 @@ pub async fn start(cfg: Config) -> anyhow::Result<Running> {
         .await
         .with_context(|| format!("cannot listen on {}:{}", cfg.bind, cfg.port))?;
     let addr = listener.local_addr()?;
+    // Seals what an earlier run left `locking`, then every interval (§5).
+    let sealer = tokio::spawn(sealer::run(state.clone()));
     let app = router(state.clone());
     let (shutdown, signal) = tokio::sync::oneshot::channel::<()>();
     let server = tokio::spawn(async move {
@@ -181,6 +208,7 @@ pub async fn start(cfg: Config) -> anyhow::Result<Running> {
         state,
         shutdown: Some(shutdown),
         server: Some(server),
+        sealer: Some(sealer),
     })
 }
 
@@ -192,6 +220,10 @@ pub async fn start(cfg: Config) -> anyhow::Result<Running> {
 pub fn router(st: Arc<AppState>) -> Router {
     let gate = st.gate.clone();
     let v1 = data::router(st.clone())
+        .layer(middleware::from_fn_with_state(
+            st.clone(),
+            seal_on_first_request,
+        ))
         .layer(middleware::from_fn_with_state(st.clone(), rate_limit))
         .layer(middleware::from_fn_with_state(st.clone(), manifest_header));
     Router::new()
@@ -200,7 +232,22 @@ pub fn router(st: Arc<AppState>) -> Router {
         .nest("/gate", gate.clone().router())
         // The client SDK calls the gate at `/gate/v1/…`, as every other Haystash app mounts it.
         .nest("/gate/v1", gate.router())
+        // Behind the admin token, outside the `/v1` limit, never with CORS headers (§1).
+        .nest("/admin", admin::router(st.clone()))
+        .merge(web::router(st.clone()))
         .layer(middleware::from_fn_with_state(st, cors))
+        .layer(middleware::from_fn(web::security_headers))
+}
+
+/// §5: a signed-in user's first `/v1` request after a lock started seals that user's Waiting
+/// cells first. Nothing but a manifest read when no column is `locking`.
+async fn seal_on_first_request(
+    State(st): State<Arc<AppState>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    sealer::on_v1_request(&st, req.headers()).await;
+    next.run(req).await
 }
 
 /// Requests per second per client address on `/v1`, and the burst allowed (§6).

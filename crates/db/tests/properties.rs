@@ -1,4 +1,4 @@
-//! Security properties L1, L2, L3 and L8 (`docs/db/SPEC.md` §11).
+//! Security properties L1, L2, L3, L4 and L8 (`docs/db/SPEC.md` §11).
 
 mod common;
 
@@ -638,4 +638,230 @@ fn encodings_find_a_marker_however_it_is_stored() {
     assert!(!forms
         .iter()
         .any(hay(b64(b"something else entirely").into_bytes())));
+}
+
+/// L4 (§5, §11): locking a populated column leaves no plaintext for users with keys, Waiting
+/// cells only for imported users who have not signed in yet, Sealed cells for them after they
+/// claim; every value of every allowed type opens to exactly what was stored; the manifest
+/// version goes up at each state change.
+#[tokio::test]
+async fn l4_lock_migration() {
+    use haystash_core::locked::{form, open, Origin, CHECK_LOCKED};
+    use haystash_db::sealer;
+
+    let s = start().await;
+    let (alice, _) = s.sign_up("alice@example.com").await;
+    s.import_user("imp_bob", "bob@example.com").await;
+    let marker = |who: &str| format!("L4-{who}-{}", base32(&crypto::random::<8>()));
+    let (alice_secret, bob_secret) = (marker("alice"), marker("bob"));
+    // (column, type, SQL value for alice, expected, SQL value for bob, expected)
+    let columns: Vec<(&str, &str, String, Value, String, Value)> = vec![
+        (
+            "t_text",
+            "text",
+            format!("'{alice_secret}'"),
+            json!(alice_secret),
+            format!("'{bob_secret}'"),
+            json!(bob_secret),
+        ),
+        (
+            "t_int",
+            "integer",
+            "42".into(),
+            json!(42),
+            "-7".into(),
+            json!(-7),
+        ),
+        (
+            "t_big",
+            "bigint",
+            "9007199254740993".into(),
+            json!("9007199254740993"),
+            "-1".into(),
+            json!("-1"),
+        ),
+        (
+            "t_num",
+            "numeric",
+            "3.14159265358979323846264338327950288".into(),
+            json!("3.14159265358979323846264338327950288"),
+            "-0.10".into(),
+            json!("-0.10"),
+        ),
+        (
+            "t_bool",
+            "boolean",
+            "true".into(),
+            json!(true),
+            "false".into(),
+            json!(false),
+        ),
+        (
+            "t_ts",
+            "timestamptz",
+            "'2025-06-01 12:00:00.5+02'".into(),
+            json!("2025-06-01T10:00:00.5+00:00"),
+            "'1999-12-31 23:59:59+00'".into(),
+            json!("1999-12-31T23:59:59+00:00"),
+        ),
+        (
+            "t_date",
+            "date",
+            "'2000-02-29'".into(),
+            json!("2000-02-29"),
+            "'1900-01-01'".into(),
+            json!("1900-01-01"),
+        ),
+        (
+            "t_json",
+            "jsonb",
+            r#"'{"k": [1, "two", null], "z": {"y": true}}'"#.into(),
+            json!({"k": [1, "two", null], "z": {"y": true}}),
+            r#"'["b", 2.5]'"#.into(),
+            json!(["b", 2.5]),
+        ),
+        (
+            "t_uuid",
+            "uuid",
+            "'6f9619ff-8b86-d011-b42d-00c04fc964ff'".into(),
+            json!("6f9619ff-8b86-d011-b42d-00c04fc964ff"),
+            "'00000000-0000-0000-0000-000000000001'".into(),
+            json!("00000000-0000-0000-0000-000000000001"),
+        ),
+        (
+            "t_dbl",
+            "double precision",
+            "-273.15".into(),
+            json!(-273.15),
+            "6.02214076e23".into(),
+            json!(6.02214076e23),
+        ),
+    ];
+    let spec: Vec<Value> = columns
+        .iter()
+        .map(|(c, ty, ..)| json!({ "name": c, "type": ty }))
+        .collect();
+    let r = s
+        .admin(
+            "POST",
+            "/admin/tables",
+            Some(json!({ "name": "profile", "access": "owner", "columns": spec })),
+        )
+        .await;
+    assert_eq!(r.status, 201, "{}", r.body);
+    let pg = s.pg().await;
+    for (owner, bob) in [(alice.user_id.as_str(), false), ("imp_bob", true)] {
+        let names: Vec<&str> = columns.iter().map(|c| c.0).collect();
+        let values: Vec<&str> = columns
+            .iter()
+            .map(|c| if bob { c.4.as_str() } else { c.2.as_str() })
+            .collect();
+        pg.execute(
+            &format!(
+                "INSERT INTO profile(owner, {}) VALUES ($1, {})",
+                names.join(", "),
+                values.join(", ")
+            ),
+            &[&owner],
+        )
+        .await
+        .unwrap();
+    }
+
+    let mut version = s.st().manifest_version();
+    for (c, ..) in &columns {
+        let r = s
+            .admin(
+                "POST",
+                &format!("/admin/tables/profile/columns/{c}/lock"),
+                Some(json!({})),
+            )
+            .await;
+        assert_eq!(r.status, 200, "{c}: {}", r.body);
+        assert_eq!(r.body["state"], "locking", "{c}");
+        assert_eq!(r.body["manifest_version"], version + 1, "{c}");
+        version += 1;
+    }
+    sealer::pass(s.st()).await.unwrap();
+
+    let row_of = |owner: &str| {
+        let owner = owner.to_string();
+        let pg = &pg;
+        async move {
+            pg.query_one(
+                "SELECT to_jsonb(p) FROM profile p WHERE owner = $1",
+                &[&owner],
+            )
+            .await
+            .unwrap()
+            .get::<_, Value>(0)
+        }
+    };
+    let project = s.st().project.clone();
+    let alice_row = row_of(&alice.user_id).await;
+    let bob_row = row_of("imp_bob").await;
+    for (c, _, _, want_alice, _, want_bob) in &columns {
+        let cell = alice_row[c].as_str().unwrap();
+        assert_eq!(form(cell), Some(Origin::Sealed), "{c}: {cell}");
+        let ctx = CellCtx {
+            project: &project,
+            table: "profile",
+            column: c,
+            owner: &alice.user_id,
+        };
+        assert_eq!(
+            open(alice.keys(), &ctx, cell).unwrap().0,
+            *want_alice,
+            "{c}"
+        );
+        // Bob has no keys yet: a Waiting cell holding his value as §2.2 encodes it.
+        let cell = bob_row[c].as_str().unwrap();
+        let json: Value = serde_json::from_str(cell.strip_prefix("hs0.").unwrap()).unwrap();
+        assert_eq!(json, *want_bob, "{c}");
+        assert_eq!(s.lock_of("profile", c).await["state"], "locking");
+    }
+    // No plaintext of a user with keys is left in the database.
+    let dump = std::process::Command::new(pg_dump())
+        .arg(&s.db.url)
+        .output()
+        .expect("pg_dump");
+    let dump = String::from_utf8_lossy(&dump.stdout);
+    assert!(
+        !dump.contains(&alice_secret),
+        "alice's value is in the dump"
+    );
+    assert!(dump.contains(&bob_secret), "bob's value waits for his keys");
+
+    // Bob claims his account; one sealer pass seals his cells and completes every lock.
+    let bob = s.claim("bob@example.com").await;
+    sealer::pass(s.st()).await.unwrap();
+    let bob_row = row_of("imp_bob").await;
+    let re = regex::Regex::new(CHECK_LOCKED).unwrap();
+    for (c, _, _, _, _, want_bob) in &columns {
+        let cell = bob_row[c].as_str().unwrap();
+        assert_eq!(form(cell), Some(Origin::Sealed), "{c}: {cell}");
+        let ctx = CellCtx {
+            project: &project,
+            table: "profile",
+            column: c,
+            owner: "imp_bob",
+        };
+        assert_eq!(open(bob.keys(), &ctx, cell).unwrap().0, *want_bob, "{c}");
+        assert_eq!(s.lock_of("profile", c).await["state"], "locked", "{c}");
+        let m = s.manifest();
+        let e = m.columns.iter().find(|e| e.column == *c).unwrap();
+        assert_eq!(e.state, "locked");
+    }
+    assert_eq!(s.st().manifest_version(), version + columns.len() as u64);
+    for row in [row_of(&alice.user_id).await, bob_row] {
+        for (c, ..) in &columns {
+            assert!(re.is_match(row[c].as_str().unwrap()), "{c}");
+        }
+    }
+    let dump = std::process::Command::new(pg_dump())
+        .arg(&s.db.url)
+        .output()
+        .expect("pg_dump");
+    let dump = String::from_utf8_lossy(&dump.stdout);
+    assert!(!dump.contains(&alice_secret) && !dump.contains(&bob_secret));
 }

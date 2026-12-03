@@ -139,6 +139,12 @@ impl From<tokio_postgres::Error> for ApiError {
             // The message would quote the value; it is deliberately not logged or returned.
             return ApiError::invalid_value(db.column());
         }
+        if *code == SqlState::DEPENDENT_OBJECTS_STILL_EXIST {
+            return ApiError::conflict(
+                "has_dependents",
+                "other objects (views, foreign keys, policies…) depend on this; drop them first",
+            );
+        }
         if *code == SqlState::LOCK_NOT_AVAILABLE {
             return ApiError::conflict(
                 "busy",

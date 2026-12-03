@@ -280,10 +280,15 @@ pub fn constraint_state(quoted: &str, def: &str) -> Option<LockState> {
 async fn load<C: GenericClient>(client: &C, name: Option<&str>) -> Result<Vec<Table>, ApiError> {
     let rows = client.query(CATALOG_SQL, &[&name]).await?;
     let mut out = Vec::with_capacity(rows.len());
+    // A schema change committed while the query ran can leave a definition it prints NULL
+    // (`pg_get_constraintdef` of a constraint just dropped): a retryable error, never a panic.
+    // Readers that must not race hold a lock on the table first ([`lock_table`]).
+    let changed =
+        |_| ApiError::conflict("busy", "a table changed while it was being read; try again");
     for row in rows {
-        let Json(raw): Json<Vec<RawColumn>> = row.get(2);
-        let Json(pk): Json<Vec<String>> = row.get(3);
-        let Json(locks): Json<Vec<RawLock>> = row.get(4);
+        let Json(raw): Json<Vec<RawColumn>> = row.try_get(2).map_err(changed)?;
+        let Json(pk): Json<Vec<String>> = row.try_get(3).map_err(changed)?;
+        let Json(locks): Json<Vec<RawLock>> = row.try_get(4).map_err(changed)?;
         let access: String = row.get(1);
         let registered = !access.is_empty();
         let access = if registered { access } else { "private".into() };
@@ -323,6 +328,56 @@ async fn load<C: GenericClient>(client: &C, name: Option<&str>) -> Result<Vec<Ta
         });
     }
     Ok(out)
+}
+
+/// Lock table `name` of `public` in `mode` (`"ACCESS SHARE"`, `"ACCESS EXCLUSIVE"`, …) for the
+/// rest of `tx`, so that no schema change can alter it between a catalog read and what follows.
+/// `false` (and `tx` aborted) when there is no such table. The caller has set a lock timeout.
+pub async fn lock_table(
+    tx: &tokio_postgres::Transaction<'_>,
+    name: &str,
+    mode: &str,
+) -> Result<bool, ApiError> {
+    match tx
+        .batch_execute(&format!(
+            "LOCK TABLE public.{} IN {mode} MODE",
+            quote_ident(name)
+        ))
+        .await
+    {
+        Ok(()) => Ok(true),
+        Err(e) if e.code() == Some(&tokio_postgres::error::SqlState::UNDEFINED_TABLE) => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Lock every table of `public` in `ACCESS SHARE` mode for the rest of `tx`, before reading all
+/// their definitions. A table dropped meanwhile gives `409 busy`. The caller has set a lock
+/// timeout.
+pub async fn lock_all_shared(tx: &tokio_postgres::Transaction<'_>) -> Result<(), ApiError> {
+    let names: Option<String> = tx
+        .query_one(
+            "SELECT string_agg(format('public.%I', c.relname), ', ')
+             FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+             WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p') AND NOT c.relispartition",
+            &[],
+        )
+        .await?
+        .get(0);
+    let Some(names) = names else { return Ok(()) };
+    match tx
+        .batch_execute(&format!("LOCK TABLE {names} IN ACCESS SHARE MODE"))
+        .await
+    {
+        Ok(()) => Ok(()),
+        Err(e) if e.code() == Some(&tokio_postgres::error::SqlState::UNDEFINED_TABLE) => {
+            Err(ApiError::conflict(
+                "busy",
+                "a table was dropped while the tables were read; try again",
+            ))
+        }
+        Err(e) => Err(e.into()),
+    }
 }
 
 /// One table of `public`, with the manifest applied, or `None` if there is no such table.

@@ -19,6 +19,10 @@ use std::process::Command;
 use std::sync::Arc;
 
 pub const PW: &str = "a long enough password";
+/// The password behind `IMPORTED_HASH`.
+pub const IMPORTED_PW: &str = "the imported password";
+/// bcrypt (cost 4) of `IMPORTED_PW`, as another system would have stored it.
+pub const IMPORTED_HASH: &str = "$2b$04$vZtATkZEmxM6xJEuqJMz0.SFZ9L1rzM4ezPZZONDfWdQNVlTNlcu2";
 
 fn repo() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -188,7 +192,13 @@ pub async fn start_configured(db: TestDb, adjust: impl FnOnce(&mut Config)) -> S
     let dir = temp_dir();
     let mut cfg = config(&db, &dir, &[]);
     adjust(&mut cfg);
-    let run = haystash_db::start(cfg).await.expect("server starts");
+    let run = match haystash_db::start(cfg).await {
+        Ok(run) => run,
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&dir);
+            panic!("server starts: {e:#}");
+        }
+    };
     run.state.gate.set_failure_floor_ms(0);
     let service_key = run
         .service_key
@@ -360,6 +370,87 @@ impl Server {
         )
         .await
         .unwrap();
+    }
+
+    /// An admin API call with the admin token.
+    pub async fn admin(&self, method: &str, path: &str, body: Option<Value>) -> Response {
+        let mut rb = self
+            .http
+            .request(
+                reqwest::Method::from_bytes(method.as_bytes()).unwrap(),
+                format!("{}{path}", self.base),
+            )
+            .header("x-admin-token", &self.admin_token);
+        if let Some(b) = body {
+            rb = rb.json(&b);
+        }
+        send(rb).await
+    }
+
+    /// Import one user with `IMPORTED_HASH` as their password hash.
+    pub async fn import_user(&self, id: &str, email: &str) {
+        let r = self
+            .admin(
+                "POST",
+                "/admin/import/users",
+                Some(json!([{ "id": id, "email": email, "password_hash": IMPORTED_HASH }])),
+            )
+            .await;
+        assert_eq!(r.body["imported"], 1, "{}", r.body);
+    }
+
+    /// Claim an imported account (§7.4): sign up with its email and imported password.
+    pub async fn claim(&self, email: &str) -> Account {
+        Account::sign_up(&self.platform, email, "Claimed", IMPORTED_PW, "test device")
+            .await
+            .expect("claim")
+            .0
+    }
+
+    /// Stop the server and start a new one on the same database and data directory, as a
+    /// restart (or a crash and restart) would.
+    pub async fn restart(&mut self) {
+        let run = self.run.take().expect("running");
+        let cfg = run.state.cfg.clone();
+        run.stop().await;
+        let run = haystash_db::start(cfg).await.expect("server restarts");
+        run.state.gate.set_failure_floor_ms(0);
+        self.base = run.base_url.clone();
+        self.platform = Platform::new(
+            &run.base_url,
+            Native::new(std::time::Duration::from_secs(30)),
+        );
+        self.run = Some(run);
+    }
+
+    /// The lock state of `table.column` as the admin API reports it (`null` when unlocked).
+    pub async fn lock_of(&self, table: &str, column: &str) -> Value {
+        let t = self
+            .admin("GET", &format!("/admin/tables/{table}"), None)
+            .await;
+        assert_eq!(t.status, 200, "{}", t.body);
+        t.body["columns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == column)
+            .unwrap_or_else(|| panic!("no column {column} in {}", t.body))["lock"]
+            .clone()
+    }
+
+    /// The stored cells of `table.column`, by owner, ordered by `id`.
+    pub async fn cells(&self, table: &str, column: &str) -> Vec<(String, Option<String>)> {
+        self.pg()
+            .await
+            .query(
+                &format!("SELECT owner, {column}::text FROM {table} ORDER BY id"),
+                &[],
+            )
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| (r.get(0), r.get(1)))
+            .collect()
     }
 
     pub async fn admin_post(&self, path: &str) -> Response {

@@ -139,11 +139,12 @@ async fn reachable(
             access.readable_by(who)
         }
     };
+    // Before anything that could wait on a lock, even on `haystash.tables`.
+    tx.batch_execute(pg::LOCK_TIMEOUT).await?;
     match catalog::access_of(tx, name).await? {
         Some((access, rls)) if mode_allows(access) && (rls || *who == Caller::Service) => {}
         _ => return Err(missing()),
     }
-    tx.batch_execute(pg::LOCK_TIMEOUT).await?;
     let lock = format!(
         "LOCK TABLE public.{} IN ACCESS SHARE MODE",
         quote_ident(name)
@@ -161,7 +162,29 @@ async fn reachable(
     }
     match catalog::table(tx, name, st.manifest_body().as_ref()).await? {
         Some(t) if visible(&t, who, write) => Ok(t),
-        _ => Err(missing()),
+        Some(t) => {
+            warn_if_policies_altered(st, &t);
+            Err(missing())
+        }
+        None => Err(missing()),
+    }
+}
+
+/// A table users should reach by its mode but do not, because its row-level security is off
+/// or its restrictive policies were altered (§4.3): say so in the log, once per table, until
+/// its policies are rebuilt (`PUT /admin/tables/{t}/access`, or a restart).
+fn warn_if_policies_altered(st: &AppState, t: &Table) {
+    if t.access == Access::Private || crate::admin::policies_intact(t) {
+        return;
+    }
+    if st.policy_warned.lock().unwrap().insert(t.name.clone()) {
+        tracing::warn!(
+            "table {:?} is {} but its row-level security policies are not the server's; users \
+             get 404 until they are rebuilt (PUT /admin/tables/{}/access with its mode)",
+            t.name,
+            t.access.as_str(),
+            t.name
+        );
     }
 }
 
@@ -290,6 +313,9 @@ async fn schema_inner(st: &AppState, headers: &HeaderMap) -> Result<Response, Ap
     let mut out = Map::new();
     for t in tables {
         if !visible(&t, &who, false) {
+            if t.access.readable_by(&who) {
+                warn_if_policies_altered(st, &t);
+            }
             continue;
         }
         let columns: Vec<Value> = t

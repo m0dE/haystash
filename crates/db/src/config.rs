@@ -20,6 +20,8 @@ pub struct Config {
     /// Behind a reverse proxy that sets `x-forwarded-for`: per-address limits use that header
     /// (`HAYSTASH_TRUST_PROXY=1`). Off by default.
     pub trust_proxy: bool,
+    /// How often the sealer runs while a column is `locking` (§5): 60 s. Tests shorten it.
+    pub sealer_interval: std::time::Duration,
 }
 
 /// Never prints the database URL, only what `describe_database` allows.
@@ -36,6 +38,7 @@ impl std::fmt::Debug for Config {
             .field("origins", &self.origins)
             .field("web_dir", &self.web_dir)
             .field("trust_proxy", &self.trust_proxy)
+            .field("sealer_interval", &self.sealer_interval)
             .finish()
     }
 }
@@ -114,6 +117,7 @@ impl Config {
             origins: Vec::new(),
             web_dir: default_web_dir(),
             trust_proxy: false,
+            sealer_interval: std::time::Duration::from_secs(60),
         }
     }
 

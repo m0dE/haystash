@@ -27,9 +27,12 @@ const RECYCLE_TIMEOUT: Duration = Duration::from_secs(2);
 /// every time they are handed out, so no role or `hs.uid` ever outlives its transaction. A
 /// reset that takes longer than `RECYCLE_TIMEOUT` discards the connection.
 pub fn pool(database_url: &str) -> anyhow::Result<Pool> {
-    let cfg: tokio_postgres::Config = database_url
-        .parse()
-        .context("DATABASE_URL is not a Postgres connection string")?;
+    // The parser's own message can quote part of the string, password included: not shown.
+    let cfg: tokio_postgres::Config = database_url.parse().map_err(|_| {
+        anyhow::anyhow!(
+            "DATABASE_URL is not a valid Postgres connection string (its text is not shown, as it may hold a password)"
+        )
+    })?;
     let mgr = Manager::from_config(
         cfg,
         NoTls,
@@ -123,6 +126,9 @@ pub async fn bootstrap(pool: &Pool) -> anyhow::Result<String> {
         tx.rollback().await?;
     }
     let tx = client.transaction().await?;
+    // Every statement below waits at most 5 s for a lock (a session holding schema `haystash`
+    // or one of its tables), then startup stops and says so.
+    tx.batch_execute(LOCK_TIMEOUT).await?;
     tx.batch_execute(
         "CREATE SCHEMA IF NOT EXISTS haystash;
          REVOKE ALL ON SCHEMA haystash FROM PUBLIC, hs_user, hs_anon;
@@ -131,12 +137,29 @@ pub async fn bootstrap(pool: &Pool) -> anyhow::Result<String> {
          CREATE TABLE IF NOT EXISTS haystash.meta(key text PRIMARY KEY, value jsonb NOT NULL);
          CREATE TABLE IF NOT EXISTS haystash.tables(name text PRIMARY KEY,
            access text NOT NULL CHECK (access IN ('private', 'owner', 'public_read')));
-         ALTER TABLE haystash.tables ADD COLUMN IF NOT EXISTS policies jsonb;
+         -- Added in a later version. Only altered when missing: ALTER TABLE takes ACCESS
+         -- EXCLUSIVE, which would queue every request behind it at each start.
+         DO $hs$ BEGIN
+           IF NOT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = 'haystash.tables'::regclass
+                          AND attname = 'policies' AND NOT attisdropped) THEN
+             ALTER TABLE haystash.tables ADD COLUMN policies jsonb;
+           END IF;
+         END $hs$;
          REVOKE ALL ON ALL TABLES IN SCHEMA haystash FROM PUBLIC, hs_user, hs_anon;
          INSERT INTO haystash.meta VALUES ('schema_version', '1') ON CONFLICT DO NOTHING;",
     )
     .await
-    .context("cannot create schema haystash: the database role must own the database")?;
+    .map_err(|e| {
+        if e.code() == Some(&tokio_postgres::error::SqlState::LOCK_NOT_AVAILABLE) {
+            anyhow::anyhow!(
+                "schema haystash or one of its tables stayed locked by another session for 5 s; \
+                 the server could not start. Find the session holding it (pg_locks) and retry"
+            )
+        } else {
+            anyhow::Error::new(e)
+                .context("cannot create schema haystash: the database role must own the database")
+        }
+    })?;
     let fresh = format!("p_{}", base32(&crypto::random::<10>()));
     tx.execute(
         "INSERT INTO haystash.meta VALUES ('project_id', to_jsonb($1::text)) ON CONFLICT DO NOTHING",
@@ -179,7 +202,20 @@ pub async fn act_as(tx: &Transaction<'_>, caller: &Caller) -> Result<(), ApiErro
 
 #[cfg(test)]
 mod tests {
-    use super::membership_sql;
+    use super::{membership_sql, pool};
+
+    #[test]
+    fn an_unparsable_database_url_is_not_echoed() {
+        for url in [
+            "postgres://u:s3cret@h:notaport/db",
+            "host=h password=s3cret port=notaport",
+            "postgres://u:s3cret@h/db?sslmode=bogus-s3cret",
+        ] {
+            let e = format!("{:#}", pool(url).map(|_| ()).expect_err("refused"));
+            assert!(!e.contains("s3cret") && !e.contains("notaport"), "{e}");
+            assert!(e.starts_with("DATABASE_URL is not a valid"), "{e}");
+        }
+    }
 
     #[test]
     fn postgres_16_grants_with_set() {
