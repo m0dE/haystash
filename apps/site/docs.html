@@ -1,0 +1,236 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Docs · Haystash</title>
+  <meta name="description" content="How to build on Haystash, an encrypted, local-first database network: quickstart, concepts, JavaScript, Rust and HTTP APIs, running a node, and the security model.">
+  <link rel="stylesheet" href="/fonts/fonts.css">
+  <link rel="stylesheet" href="/site.css">
+  <link rel="alternate" type="text/markdown" href="/docs.md" title="These docs as Markdown">
+</head>
+<body>
+<header class="wrap nav">
+  <a class="logo" href="/"><span class="logo-mark" aria-hidden="true"></span>Haystash</a>
+  <nav aria-label="Main">
+    <a href="/docs" aria-current="page">Docs</a>
+    <a href="/demos">Demos</a>
+    <a href="/network">Network</a>
+  </nav>
+</header>
+
+<div class="wrap docs">
+  <aside aria-label="Contents">
+    <div class="group">Start</div>
+    <a href="#quickstart">Quickstart</a>
+    <a href="#local">Run the network locally</a>
+    <a href="#hosted">Use a hosted network</a>
+    <div class="group">Concepts</div>
+    <a href="#streams">Streams and ops</a>
+    <a href="#documents">Documents and merges</a>
+    <a href="#vaults">Vaults or accounts</a>
+    <a href="#replication">Replication and quorum</a>
+    <a href="#regions">Regions and latency</a>
+    <div class="group">Reference</div>
+    <a href="#js">JavaScript API</a>
+    <a href="#rust">Rust API</a>
+    <a href="#http">Node HTTP API</a>
+    <div class="group">Operate</div>
+    <a href="#nodes">Running a node</a>
+    <a href="#security">Security model</a>
+    <a href="#limits">Limits and FAQ</a>
+  </aside>
+
+  <article>
+    <h1>Docs</h1>
+    <p style="margin-top:14px">Haystash is an encrypted, local-first database network. Apps keep working data on the device. The SDK encrypts and signs every change there, then writes it to independent storage nodes that hold only ciphertext. This page covers using it from an app, how it works, and running a node. The formal design, with its assumptions and proofs, is in <code>docs/DESIGN.md</code> in the repository.</p>
+    <p class="agent-note"><b>Using an AI agent?</b> Point it at <a href="/llms.txt">/llms.txt</a>. Everything here is also plain Markdown in one file: these docs at <a href="/docs.md">/docs.md</a>, and the demos with their sign-in details at <a href="/demos.md">/demos.md</a>.</p>
+
+    <h2 id="quickstart">Quickstart</h2>
+    <p>The quickest way to start is a <b>vault</b>: local-first data with no backend and no accounts. The <a href="/todo/">todo example</a> is a complete vault app in about 150 lines (<code>apps/todo/todo.js</code>).</p>
+    <h3>In the browser</h3>
+    <p>The browser SDK is the Rust SDK compiled to WebAssembly. Serve <code>packages/haystash-js/</code> and import it:</p>
+<pre><code>import { boot, openVault } from '/sdk/haystash.js';
+
+await boot();                                   // load the WebAssembly module once
+const registry = await (await fetch('/api/config')).json().then(c =&gt; c.registry);
+
+const vault = await openVault(registry);        // a new vault...
+const code = await vault.code();                // ...show this code to the user once
+// later, or on another device:
+const same = await openVault(registry, code);
+
+await vault.write('todos', [
+  { col: 'items', doc: 'a1', set: { title: 'Buy milk', done: false } },
+]);
+await vault.sync('todos');                      // push the outbox, pull what's new
+console.log(await vault.list('todos', 'items'));
+// [{ id: 'a1', title: 'Buy milk', done: false, _ver: …, _by: … }]</code></pre>
+    <p>The <b>registry</b> is the list of storage nodes and their public keys: <code>{ nodes: [{ url, key }], replicas, epoch_seed }</code>. The SDK checks each node’s receipts against the key pinned there, so a proxy or DNS hijack can’t impersonate a node. Hard-code the registry in your app or serve it from your own origin.</p>
+    <h3>From Rust</h3>
+<pre><code>use haystash_sdk::{Network, Vault, transport::native::Native};
+use haystash_core::DocChange;
+use serde_json::json;
+use std::time::Duration;
+
+let net = Network::from_registry(&amp;registry, Native::new(Duration::from_secs(10)))?;
+let mut vault = Vault::create(net);              // or Vault::open(net, &amp;code)?
+vault.write("todos", vec![DocChange::set("items", "a1",
+    [("title".into(), json!("Buy milk")), ("done".into(), json!(false))])])?;
+let (push, pull) = vault.sync("todos").await;
+assert!(push.durable &gt;= 1);</code></pre>
+    <p>Add <code>haystash-sdk = { path = "crates/sdk", features = ["native"] }</code> to your <code>Cargo.toml</code>. Native apps call the same protocol code as the browser.</p>
+    <h3>From the terminal</h3>
+    <p><code>apps/todo-cli</code> is the todo example as a native app, in about 200 lines. It uses the same vault format as the browser app, so one code opens the same list in both:</p>
+<pre><code>cargo build --release -p haystash-todo
+haystash-todo --network https://your-app.example new            # prints a new list's code
+haystash-todo --network https://your-app.example --code CODE add Buy milk
+haystash-todo --network https://your-app.example --code CODE watch   # live updates from other devices</code></pre>
+
+    <h2 id="local">Run the network locally</h2>
+<pre><code>./scripts/dev.sh        # builds everything, starts 5 nodes, a Key Gate and the demo
+# http://localhost:7300/           this site
+# http://localhost:7300/todo/      the todo example
+# http://localhost:7300/casefile/  a demo SaaS with accounts and teams</code></pre>
+    <p>The <a href="/demos">demos page</a> lists Casefile’s demo accounts and what to try in each app.</p>
+    <p>State lives in <code>.haystash/</code>; delete it to start over. <code>./scripts/test-all.sh</code> runs the unit, property and browser end-to-end tests; <code>cargo run --release -p haystash-stress</code> runs the load and chaos suite.</p>
+
+    <h2 id="hosted">Use a hosted network</h2>
+    <p>An app server started with <code>casefile --network network.json</code> doesn't run nodes of its own. It serves the registry of a real network, and browsers talk to those nodes directly over HTTPS. <code>deploy/digitalocean/</code> creates such a network: 4 nodes in two New York datacenters plus an app server, about $114 a month, with TLS, hardened services and firewalls.</p>
+<pre><code>./deploy/digitalocean/up.sh        # create or update (rolling restart, one node at a time)
+./deploy/digitalocean/loadtest.sh  # stress-test it from a temporary in-metro load generator
+./deploy/digitalocean/down.sh      # delete it</code></pre>
+    <p>The <a href="/network">network status page</a> polls every node's public <code>/v1/health</code> and <code>/v1/stats</code> from your browser, so you can watch writes arrive as you use the apps.</p>
+
+    <h2 id="streams">Streams and ops</h2>
+    <p>All data lives in <b>streams</b>. A stream is a set of <b>ops</b>, and its identity is its own keypair: the stream id is a hash of its public key. Every op is a <i>claim</i>, a signed envelope holding the encrypted change:</p>
+<pre><code>{ "kind": "op", "signer": "&lt;stream key id&gt;", "body": "&lt;base64: ciphertext, padded&gt;", "sig": "&lt;Ed25519 + ML-DSA-65&gt;" }</code></pre>
+    <p>Two rules give the security properties:</p>
+    <ul>
+      <li><b>Nodes</b> store an op if and only if it carries a valid signature by the stream’s key. A node can’t forge ops, and neither can a peer that gossips to it.</li>
+      <li><b>Readers</b> apply an op only if, in addition, it decrypts and authenticates under the stream’s content key, which nodes never have.</li>
+    </ul>
+    <p>Whoever has a stream’s keys can write to it. Sharing a stream means sealing its keys to a recipient’s public key. Removing someone means rotating to a new stream and re-sharing it with everyone who remains.</p>
+
+    <h2 id="documents">Documents and merges</h2>
+    <p>The SDK includes a document store on top of streams: <b>collections</b> of JSON documents addressed by <code>(collection, doc id)</code>. A change sets some fields or deletes a document:</p>
+<pre><code>{ col: 'items', doc: 'a1', set: { done: true } }   // set fields
+{ col: 'items', doc: 'a1', del: true }             // delete</code></pre>
+    <p>Each field is a last-writer-wins register ordered by a hybrid logical clock. Two devices that edit different fields offline both keep their edits. Two devices that edit the same field converge to the same value everywhere. Ops can arrive in any order, any number of times. Long streams compact into a snapshot, so a new device downloads a single op instead of the full history.</p>
+    <p>Streams don’t require this model. An op body is just bytes, so you can store a log, a different CRDT or files (large ones are erasure-coded across nodes).</p>
+
+    <h2 id="vaults">Vaults or accounts</h2>
+    <table>
+      <thead><tr><th></th><th>Vault</th><th>Accounts</th></tr></thead>
+      <tbody>
+        <tr><td>Backend</td><td>None</td><td>Your platform runs a Key Gate (<code>crates/gate</code>)</td></tr>
+        <tr><td>Sign-in</td><td>One code, typed once per device</td><td>Email and password, device approval, recovery code</td></tr>
+        <tr><td>Sharing</td><td>Anyone with the code</td><td>Spaces, members, roles, revocation by rotation</td></tr>
+        <tr><td>Admin</td><td>None</td><td>Policies, offboarding, time-limited support grants, a user-visible access log</td></tr>
+        <tr><td>Example</td><td><a href="/demos#todo">Todo</a></td><td><a href="/demos#casefile">Casefile</a>, with an admin console</td></tr>
+      </tbody>
+    </table>
+    <p style="margin-top:14px">With accounts, each user’s root key is stored only in wrapped form, and each wrap needs two factors held by different parties: a device secret plus the gate’s secret, a recovery code plus the gate’s recovery secret, or a recovery code plus the user’s password (the escape hatch, which works even if the platform is gone). The gate decides <i>whether</i> to unlock, but it never holds enough to unlock on its own. Public keys are published through a key-transparency log that the nodes cosign, so the platform can’t hand out a fake key for a user.</p>
+    <p style="margin-top:14px"><b>Lost or wiped devices.</b> Data is on the nodes as well as the device, so a lost device loses only edits it never synced. To get back in, the user needs one of: another signed-in device (it approves the new one), or the recovery code and password (enroll a new device, or use the escape hatch if the platform is gone). The password alone isn’t enough, and the platform can’t reset access, because it never holds the keys. A user who loses the recovery code but still has a device should replace it right away (<code>replaceRecoveryCode</code>): the old code then stops working, with the gate and on the nodes.</p>
+
+    <h2 id="replication">Replication and quorum</h2>
+    <p>Each stream is placed on <b>3 nodes</b>, chosen by rendezvous hashing of the stream id over the network’s registry. Every client and node computes the same answer, and there is no directory to consult. A write goes to all 3 in parallel and counts as <b>durable when 2 return signed receipts</b>. The third catches up by gossip, and nodes pull missing ops from each other continuously.</p>
+    <ul>
+      <li><b>One node down:</b> writes still reach 2. A node that comes back pulls what it missed.</li>
+      <li><b>Two nodes down:</b> the write stays in the device’s outbox and is retried. It is never lost, and the app keeps working locally.</li>
+      <li><b>A node that lies:</b> a receipt is a signed promise. If the node later can’t produce the op, or signs a statement saying it doesn’t hold it, the two signatures are evidence that anyone can check (<code>audit::check_evidence</code>). Clients audit nodes at random.</li>
+      <li><b>Reads</b> pull from every placement node and take the union. Since each op is signed, a node can withhold data but can’t alter it, and one honest node is enough.</li>
+    </ul>
+    <p>Nodes batch their commits: many concurrent writes share one fsync and one Merkle-root signature. Each client receives an inclusion proof for its own op. Latency under load therefore stays flat while throughput grows.</p>
+
+    <h2 id="regions">Regions and latency</h2>
+    <p>A durable write takes one round trip to the <b>second-closest</b> of a stream’s 3 nodes, plus the node’s commit. To keep writes under 200 ms, a network runs a node set per region, and a stream is placed within its home region. On the live network (two New York datacenters), durable-write p99 is 28 ms under sustained load. If a stream’s 3 replicas sit on 3 continents, its latency is set by physics (about 230 ms p99 in the simulation), so cross-region copies are better used as archives (erasure-coded shards) than as part of the write quorum.</p>
+    <p>Local reads and writes never wait on the network: the device applies the change first, and the UI updates at 0 ms.</p>
+
+    <h2 id="js">JavaScript API</h2>
+    <p><code>packages/haystash-js/haystash.js</code> wraps the WebAssembly build. It contains no cryptography and makes no protocol decisions: it supplies <code>fetch</code>, a timer, WebSocket pings and encrypted local storage.</p>
+    <h3><code>openVault(registry, code?)</code></h3>
+    <table>
+      <thead><tr><th>Method</th><th>What it does</th></tr></thead>
+      <tbody>
+        <tr><td><code>code()</code></td><td>The vault code (160 bits, grouped for typing).</td></tr>
+        <tr><td><code>write(stream, changes)</code></td><td>Apply locally and queue. Doesn’t touch the network.</td></tr>
+        <tr><td><code>sync(stream)</code></td><td>Push the outbox and pull new ops. Returns <code>{ durable, pending, applied, nodes_ok }</code>.</td></tr>
+        <tr><td><code>list(stream, col)</code></td><td>Documents in a collection, each with <code>id</code>, <code>_ver</code> and <code>_by</code>.</td></tr>
+        <tr><td><code>pending(stream)</code></td><td>Ops not yet durable.</td></tr>
+        <tr><td><code>exportState(stream)</code> / <code>importState(stream, s)</code></td><td>Persist the replica on the device. The state holds ciphertext and the outbox only.</td></tr>
+        <tr><td><code>subscribe(stream, fn)</code></td><td>Calls <code>fn</code> when any node sees a change. Pings carry no content; call <code>sync</code> to fetch the change.</td></tr>
+        <tr><td><code>serverView(stream)</code></td><td>The raw ops a storage node holds, useful for showing users what “encrypted” means.</td></tr>
+        <tr><td><code>state.offline</code></td><td>Set to <code>true</code> to simulate losing the network.</td></tr>
+      </tbody>
+    </table>
+    <h3><code>new Haystash(config)</code></h3>
+    <p>The account client used by Casefile: <code>signup</code>, <code>signIn</code>, <code>recover</code>, <code>replaceRecoveryCode</code>, <code>requestApproval</code>, <code>approveDevice</code>, <code>createSpace</code>, <code>addMember</code>, <code>removeMembers</code>, <code>write</code>, <code>list</code>, <code>sync</code>, <code>grant</code>, <code>accessLog</code>, <code>lookup</code> and <code>escape</code>. <code>devices</code> stores this device’s credentials encrypted under a non-extractable WebCrypto key, optionally locked with a passkey (WebAuthn PRF).</p>
+
+    <h2 id="rust">Rust API</h2>
+    <table>
+      <thead><tr><th>Item</th><th>What it is</th></tr></thead>
+      <tbody>
+        <tr><td><code>haystash_core</code></td><td>The trusted core: crypto, claims, stream rules, custody, key transparency, receipts and evidence, erasure coding, placement, documents. No I/O.</td></tr>
+        <tr><td><code>haystash_sdk::Network</code></td><td>Placement, quorum push, pull, audits and key-log witnesses over any <code>Transport</code>.</td></tr>
+        <tr><td><code>haystash_sdk::Vault</code></td><td><code>create</code>, <code>open</code>, <code>code</code>, <code>write</code>, <code>sync</code>, <code>export</code>, <code>import</code>, <code>stream</code>.</td></tr>
+        <tr><td><code>haystash_sdk::Session</code></td><td>Accounts: <code>signup</code>, <code>sign_in</code>, <code>recover</code>, <code>replace_recovery_code</code>, devices, spaces, members, sharing, rotation, grants, access log, KT lookups.</td></tr>
+        <tr><td><code>haystash_sdk::Escaped</code></td><td>Unlock with recovery code and password directly from the nodes, without the platform.</td></tr>
+      </tbody>
+    </table>
+
+    <h2 id="http">Node HTTP API</h2>
+    <table>
+      <thead><tr><th>Endpoint</th><th>What it does</th></tr></thead>
+      <tbody>
+        <tr><td><code>POST /v1/streams/:sid/ops</code></td><td>Write ops. Each must be signed by the stream key. Returns receipt proofs.</td></tr>
+        <tr><td><code>GET /v1/streams/:sid/ops?since=</code> or <code>?tail=N</code></td><td>Read ops from a cursor, or just the newest N. Needs a read claim signed by the stream key in <code>x-haystash-auth</code>.</td></tr>
+        <tr><td><code>GET /v1/streams/:sid/head</code></td><td>Op count and digest, for convergence checks.</td></tr>
+        <tr><td><code>GET /v1/streams/:sid/has/:op</code></td><td>A signed storage statement: the node holds the op, or names the snapshot that compacted it.</td></tr>
+        <tr><td><code>POST/GET /v1/streams/:sid/shards</code></td><td>Erasure-coded archive shards.</td></tr>
+        <tr><td><code>GET /v1/subscribe</code></td><td>WebSocket. Send read claims, receive content-free change pings.</td></tr>
+        <tr><td><code>POST /v1/witness</code></td><td>Cosign a key-transparency tree head if it is consistent with the last one.</td></tr>
+        <tr><td><code>GET /v1/health</code>, <code>/v1/stats</code></td><td>Node id, public key and counters.</td></tr>
+      </tbody>
+    </table>
+
+    <h2 id="nodes">Running a node</h2>
+<pre><code>cargo build --release -p haystash-node
+./target/release/haystash-node --name n1 --data ./n1 --listen 0.0.0.0:7401 \
+  --registry "&lt;id1&gt;,&lt;id2&gt;,&lt;id3&gt;,…" --replicas 3 --epoch-seed "&lt;network seed&gt;" \
+  --peers https://n2.example,https://n3.example --cluster-token "$TOKEN" \
+  --tls-cert cert.pem --tls-key key.pem --rate 200 --max-stream-mb 512</code></pre>
+    <ol>
+      <li>Start the node once and read its id and public key from <code>GET /v1/health</code>. The signing key is generated in the data directory, so back that directory up as if it were a private key.</li>
+      <li>Add the id to the network registry. Every node and client uses the same list, because placement is computed from it.</li>
+      <li>Restart the node with the full <code>--registry</code>. It stores only the streams placed on it and gossips with its peers.</li>
+    </ol>
+    <p>Every flag can also be set as an environment variable (<code>HAYSTASH_REGISTRY</code>, <code>HAYSTASH_PEERS</code>, …). <code>deploy/docker-compose.yml</code> runs a 3-node network, and <code>docs/OPERATORS.md</code> covers TLS, backups, quotas and what an operator can and can’t see.</p>
+    <p>Today the registry is static configuration. In the planned open network, nodes join by posting a USDC bond, and the evidence above (a receipt plus a contradicting statement) is enough to slash that bond. See <code>the project plan</code>.</p>
+
+    <h2 id="security">Security model</h2>
+    <table>
+      <thead><tr><th>A node, or someone who breaches one, sees</th><th>It never learns</th></tr></thead>
+      <tbody>
+        <tr><td>Random-looking stream ids</td><td>Which user, app or company a stream belongs to</td></tr>
+        <tr><td>When ops were written and read</td><td>Their content, field names or document ids</td></tr>
+        <tr><td>Sizes, padded to fixed buckets</td><td>Any key that decrypts anything</td></tr>
+      </tbody>
+    </table>
+    <p style="margin-top:14px">The guarantees rest on stated assumptions. AES-256-GCM is secure. SHA-256 is collision-resistant. At least one of Ed25519 and ML-DSA-65 is unforgeable, and at least one of X25519 and ML-KEM-768 is secure. Secrets stay on the device that made them. A majority of nodes is honest, which matters for availability only, never for secrecy. All primitives come from audited libraries (RustCrypto, dalek, libcrux). In the Rust core, secret key types can’t be serialized, so a key can leave a device only sealed or wrapped, and the compiler enforces it.</p>
+    <p>The custody, sharing and key-transparency protocols are modelled in ProVerif (<code>docs/proofs/haystash.pv</code>). The checker proves secrecy and authentication for each, and negative controls show it finds the attack whenever a defence is removed. <code>docs/THREAT_MODEL.md</code> lists what is out of scope, such as a compromised device or traffic analysis beyond padding.</p>
+
+    <h2 id="limits">Limits and FAQ</h2>
+    <h3>Can I query it with SQL?</h3>
+    <p>Not on the nodes: they can’t read the data. Queries run on the device over decrypted documents, which is the local-first model. For server-side processing, grant a service time-limited access to specific streams. The grant is shown in the user’s access log.</p>
+    <h3>What if a user loses every device?</h3>
+    <p>With accounts, they use their recovery code. With a vault, the code is the only key: lose it and the data is unrecoverable by design.</p>
+    <h3>How big can a stream be?</h3>
+    <p>Nodes enforce a per-stream quota (512 MB by default, set with <code>--max-stream-mb</code>) and a 32 MB request limit. Compaction keeps the op count small. Ops are padded to size buckets, so keep them small; put large blobs in erasure-coded archives.</p>
+    <h3>Is there a token?</h3>
+    <p>No. The roadmap uses USDC bonds for node operators, and the platform pays storage fees, so end users never touch crypto.</p>
+  </article>
+</div>
+<footer><div class="wrap">Haystash · Apache-2.0</div></footer>
+</body>
+</html>

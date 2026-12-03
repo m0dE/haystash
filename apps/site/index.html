@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Haystash: your servers can be hacked, your users’ data can’t</title>
+  <meta name="description" content="Haystash is an open-source sync and storage layer for apps that handle sensitive data. Each user’s data is encrypted on their own device, so a breach of your servers, database or storage exposes nothing readable.">
+  <link rel="stylesheet" href="/fonts/fonts.css">
+  <link rel="stylesheet" href="/site.css">
+</head>
+<body>
+<header class="wrap nav">
+  <a class="logo" href="/"><span class="logo-mark" aria-hidden="true"></span>Haystash</a>
+  <nav aria-label="Main">
+    <a href="/docs">Docs</a>
+    <a href="/demos">Demos</a>
+    <a href="/network">Network</a>
+  </nav>
+</header>
+
+<main>
+  <section class="wrap hero">
+    <div>
+      <h1><span>Your servers can be hacked.</span> <span>Your users’ data can’t.</span></h1>
+      <p class="lede">Haystash is an open-source sync and storage layer for apps that handle sensitive data. Each user’s data is encrypted on their own device, so a breach of your servers, your database or your storage exposes nothing readable.</p>
+      <div class="ctas">
+        <a class="btn" href="/docs#quickstart">Read the quickstart</a>
+        <a class="btn ghost" href="/demos">See the demos</a>
+      </div>
+    </div>
+    <figure style="margin:0">
+      <iframe class="demo-frame" src="/todo/?embed" title="Live todo example: your list on the left, what a storage node holds on the right" loading="lazy"></iframe>
+      <figcaption class="note" style="margin-top:10px">Live: add a todo. The left side is what you see. The right side is exactly what a storage node holds.</figcaption>
+    </figure>
+  </section>
+
+  <section class="band" id="why">
+    <div class="wrap">
+      <h2>One breach shouldn’t expose every user</h2>
+      <p class="lede-sm">Most apps keep every user’s data, and the keys to it, on the same servers. One bug, stolen password or insider exposes everyone at once, and AI tools find those bugs faster every year. Haystash makes getting in pointless: no server, storage node or company ever holds both the data and the keys.</p>
+      <div class="table-scroll" style="margin-top:24px"><table class="compare" aria-label="What a breach exposes, today and with Haystash">
+        <thead><tr><th>If this is breached</th><th>Today, the attacker gets</th><th>With Haystash, the attacker gets</th></tr></thead>
+        <tbody>
+          <tr><td>Your database, servers or staff</td><td class="bad">Every user’s data</td><td><span class="ok">No user data.</span> Only locked keys that still need each user’s device.</td></tr>
+          <tr><td>Your cloud or storage provider</td><td class="bad">Every user’s data, if the keys sit nearby</td><td><span class="ok">Ciphertext only.</span> Tampered data is rejected.</td></tr>
+          <tr><td>One user’s phone or laptop</td><td>That user’s data</td><td>That user’s data, <span class="ok">and no one else’s</span></td></tr>
+          <tr><td>Your company shuts down</td><td class="bad">Users lose access to their data</td><td><span class="ok">Users keep their data</span> with their recovery code</td></tr>
+        </tbody>
+      </table></div>
+    </div>
+  </section>
+
+  <section class="band">
+    <div class="wrap">
+      <h2>How it works</h2>
+      <ol class="steps">
+        <li><h3>Encrypted on the device</h3><p>The SDK encrypts and signs every change before it leaves the user’s device. Reads and writes happen locally, so your app works offline.</p></li>
+        <li><h3>Stored on nodes that can’t read it</h3><p>Each change is saved to independent storage nodes that hold only ciphertext. Any node can fail or lie without losing or altering data, and writes confirm in under 30 ms.</p></li>
+        <li><h3>Unlocked with two keys</h3><p>Opening a user’s data takes their device and your Key Gate. You decide who may unlock: suspend accounts, revoke a lost phone, remove someone from a team. You can never read a record.</p></li>
+      </ol>
+    </div>
+  </section>
+
+  <section class="band">
+    <div class="wrap grid2">
+      <div>
+        <h2>Use it like a database</h2>
+        <p style="margin-top:14px">Write JSON documents and read them back. The SDK handles encryption, syncing across devices, offline changes and conflicts. There are no tables or migrations, and a simple app needs no backend at all.</p>
+        <p>This is the whole data layer of the todo app above. For apps with sign-in, teams and admin controls, see the <a href="/demos#casefile">Casefile demo</a>.</p>
+        <p><a href="/docs#quickstart">Quickstart</a> · <a href="/docs#js">JavaScript API</a> · <a href="/docs#rust">Rust API</a></p>
+      </div>
+      <pre><code>import { boot, openVault } from '/sdk/haystash.js';
+
+await boot();
+const { registry } = await (await fetch('/api/config')).json();
+const vault = await openVault(registry, savedCode);
+
+await vault.write('todos', [
+  { col: 'items', doc: crypto.randomUUID(),
+    set: { title: 'Buy milk', done: false } },
+]);
+await vault.sync('todos');      // 2 of 3 nodes have it
+
+const items = await vault.list('todos', 'items');
+vault.subscribe('todos', () =&gt; vault.sync('todos'));</code></pre>
+    </div>
+  </section>
+
+  <section class="band">
+    <div class="wrap grid2">
+      <div>
+        <h2>Check the claims yourself</h2>
+        <p style="margin-top:14px">The node, the SDK and the Key Gate are open source (Apache-2.0). Encryption is hybrid post-quantum, and the protocol is machine-checked with ProVerif. These numbers come from the stress suite run against the <a href="/network">live network</a>.</p>
+        <p class="note">Haystash hasn’t had an external audit yet, and malware on a user’s own device can see what that user sees. The <a href="/docs#security">security model</a> lists every limit. Want to host data for others? <a href="/docs#nodes">Run a node</a>.</p>
+      </div>
+      <table aria-label="Stress test results">
+        <thead><tr><th>Scenario</th><th>Result</th></tr></thead>
+        <tbody>
+          <tr><td>Saved write, 64 concurrent writers</td><td>p50 <b>10 ms</b>, p99 <b>28 ms</b></td></tr>
+          <tr><td>Change on one device to screen on another</td><td>p50 <b>41 ms</b></td></tr>
+          <tr><td>Nodes killed during 15,000 writes</td><td><span class="ok">0</span> lost writes</td></tr>
+          <tr><td>Plaintext on any node’s disk</td><td><span class="ok">none</span> found</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <div class="wrap">Haystash is open source (Apache-2.0). This page, the docs, the todo example, the SDK and the node all live in one repository.</div>
+</footer>
+</body>
+</html>

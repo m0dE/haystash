@@ -1,0 +1,58 @@
+# Three Haystash nodes that replicate with each other.
+#
+#   export HAYSTASH_CLUSTER_TOKEN="$(openssl rand -hex 32)"
+#   docker compose -f deploy/docker-compose.yml up --build
+#
+# Nodes: http://localhost:7401, :7402, :7403. Peers talk over the internal compose network
+# with plain HTTP; put TLS in front of the published ports for anything beyond local testing
+# (see docs/OPERATORS.md). The node reads HAYSTASH_<FLAG> env vars for flags not given on the
+# command line (HAYSTASH_NAME = --name, HAYSTASH_PEERS = --peers, HAYSTASH_CLUSTER_TOKEN = --cluster-token).
+
+x-node: &node
+  build:
+    context: ..
+    dockerfile: Dockerfile.node
+  image: haystash-node:local
+  restart: unless-stopped
+  environment: &node-env
+    HAYSTASH_CLUSTER_TOKEN: ${HAYSTASH_CLUSTER_TOKEN:?set HAYSTASH_CLUSTER_TOKEN to a long random secret}
+    RUST_LOG: ${RUST_LOG:-info}
+
+services:
+  node1:
+    <<: *node
+    environment:
+      <<: *node-env
+      HAYSTASH_NAME: node1
+      HAYSTASH_PEERS: http://node2:7401,http://node3:7401
+    ports:
+      - "7401:7401"
+    volumes:
+      - node1:/data
+
+  node2:
+    <<: *node
+    environment:
+      <<: *node-env
+      HAYSTASH_NAME: node2
+      HAYSTASH_PEERS: http://node1:7401,http://node3:7401
+    ports:
+      - "7402:7401"
+    volumes:
+      - node2:/data
+
+  node3:
+    <<: *node
+    environment:
+      <<: *node-env
+      HAYSTASH_NAME: node3
+      HAYSTASH_PEERS: http://node1:7401,http://node2:7401
+    ports:
+      - "7403:7401"
+    volumes:
+      - node3:/data
+
+volumes:
+  node1:
+  node2:
+  node3:

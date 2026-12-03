@@ -1,0 +1,38 @@
+//! # haystash-sdk
+//!
+//! The one implementation of the Haystash client protocol. Native apps call it directly; browsers
+//! call the very same code compiled to WebAssembly (`crates/wasm`). Only the transport
+//! differs. See `docs/DESIGN.md` for the rules it follows.
+
+pub mod net;
+pub mod session;
+pub mod transport;
+pub mod vault;
+
+pub use net::{wait_converged, Audit, Network, Node, PullOutcome, PushOutcome};
+pub use session::{
+    DeviceCreds, Escaped, KeyEntry, NewRecoveryCode, Pending, Platform, Session, SignIn,
+};
+pub use transport::{Http, Response, Transport};
+pub use vault::Vault;
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("network: {0}")]
+    Network(String),
+    #[error("{1} (HTTP {0})")]
+    Api(u16, String),
+    #[error("{0}")]
+    Protocol(String),
+    #[error(transparent)]
+    Core(#[from] haystash_core::Error),
+}
+
+impl Error {
+    pub fn status(&self) -> Option<u16> {
+        match self {
+            Error::Api(s, _) => Some(*s),
+            _ => None,
+        }
+    }
+}

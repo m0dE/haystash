@@ -1,0 +1,29 @@
+# Haystash
+
+> Haystash is an encrypted, local-first database network. Apps keep working data on the device; the SDK encrypts and signs every change there and writes it to independent storage nodes that hold only ciphertext. A write is durable once 2 of a stream's 3 nodes return signed receipts. Open source (Apache-2.0), written in Rust, with a browser SDK compiled to WebAssembly.
+
+Why: a traditional platform keeps every user's data and keys behind one wall, so one breach exposes everyone and patching never ends. On Haystash every user's data shares one open network but is encrypted under that user's own keys, so a breach of the platform, a node or another user exposes no one else's data. With accounts, each user's master key needs two factors held by different parties (the device and the platform's Key Gate): the platform controls access (suspend, revoke, remove from teams) but can't read data, and an optional escape hatch (recovery code + password) lets users keep their data if the platform disappears.
+
+Every page below is plain Markdown. Links are relative to the site you fetched this file from. `/docs.md` alone covers the quickstart, concepts, APIs, running a node and the security model.
+
+Two ways to build on it:
+
+- **Vault:** no backend and no accounts. One code opens the same data on any device. Start here.
+- **Accounts:** for SaaS apps with sign-in, teams, sharing and admin controls. The platform runs a Key Gate but still can't read user data.
+
+## Docs
+
+- [Docs](/docs.md): everything on the docs page in one file. Quickstart (browser, Rust, CLI), running the network locally, streams, documents and merges, vaults vs accounts, replication, regions, JavaScript, Rust and node HTTP APIs, running a node, security model, limits.
+
+## Demos
+
+- [Demos](/demos.md): the two example apps, how to open them, the Casefile demo accounts and passwords, and what to try.
+
+## Live
+
+- [Network config](/api/config): JSON with the registry (storage node URLs and public keys) this site's apps use. Pass `registry` to `openVault`.
+- [Network status](/network): an HTML page that polls every node. Each node also serves `GET /v1/health` and `GET /v1/stats` as JSON.
+
+## Optional
+
+- [Docs as HTML](/docs): the same content as `/docs.md`.

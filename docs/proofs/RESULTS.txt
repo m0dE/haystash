@@ -1,0 +1,9 @@
+RESULT not attacker(rootP[]) is true.
+RESULT not attacker(rootD[]) is true.
+RESULT not attacker(note[]) is true.
+RESULT event(Accepted(m_1)) ==> event(Wrote(m_1)) is true.
+RESULT not attacker(afterRemoval[]) is true.
+RESULT not attacker(rootA[]) is true.
+RESULT not event(Accepted(note[])) is false.
+RESULT not attacker(rootBoth[]) is false.
+RESULT not attacker(rootNoCheck[]) is false.

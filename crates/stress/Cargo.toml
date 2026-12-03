@@ -1,0 +1,23 @@
+[package]
+name = "haystash-stress"
+description = "Stress and chaos tests for the Haystash network; writes docs/STRESS_REPORT.md."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "haystash-stress"
+path = "src/main.rs"
+
+[dependencies]
+haystash-core.workspace = true
+haystash-sdk = { workspace = true, features = ["native"] }
+casefile = { path = "../../apps/casefile" }
+haystash-node.workspace = true
+tokio.workspace = true
+serde_json.workspace = true
+futures.workspace = true
+reqwest.workspace = true
+tokio-tungstenite = { workspace = true, features = ["rustls-tls-webpki-roots"] }
+base64.workspace = true
+rustls = { version = "0.23", default-features = false, features = ["ring"] }

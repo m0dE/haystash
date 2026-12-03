@@ -1,0 +1,9 @@
+{
+  "name": "@haystash/sdk",
+  "version": "0.3.0",
+  "description": "Haystash for browsers: the Rust client protocol compiled to WebAssembly, with a thin fetch/WebSocket shell.",
+  "type": "module",
+  "main": "haystash.js",
+  "files": ["haystash.js", "pkg/"],
+  "license": "Apache-2.0"
+}

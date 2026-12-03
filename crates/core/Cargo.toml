@@ -1,0 +1,36 @@
+[package]
+name = "haystash-core"
+description = "Sans-IO core of the Haystash network: keys, encryption, signed op envelopes, CRDT document store, replica state."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+base64.workspace = true
+sha2.workspace = true
+hmac.workspace = true
+hkdf.workspace = true
+aes-gcm.workspace = true
+ed25519-dalek.workspace = true
+x25519-dalek.workspace = true
+getrandom.workspace = true
+reed-solomon-erasure.workspace = true
+argon2.workspace = true
+
+# Post-quantum primitives from libcrux (Cryspen), developed with formal verification.
+# Portable code everywhere; AVX2 code on x86-64, chosen at runtime.
+libcrux-ml-dsa = { version = "0.0.12", default-features = false, features = ["mldsa65"] }
+libcrux-ml-kem = { version = "0.0.12", default-features = false, features = ["mlkem768"] }
+
+[target.'cfg(target_arch = "x86_64")'.dependencies]
+libcrux-ml-dsa = { version = "0.0.12", default-features = false, features = ["mldsa65", "simd256"] }
+libcrux-ml-kem = { version = "0.0.12", default-features = false, features = ["mlkem768", "simd256"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom = { version = "0.2", features = ["js"] }
+
+[dev-dependencies]
+proptest.workspace = true

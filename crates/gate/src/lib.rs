@@ -1,0 +1,1818 @@
+//! # haystash-gate — the Key Gate
+//!
+//! The platform's share of each user's split key. A platform embeds this router in its own
+//! backend. It gives the platform **control** (who may unlock, from which device, under which
+//! policy) without **access** (it never holds anything that decrypts user data on its own).
+//!
+//! Holds: user accounts (for sign-in), per-device gate secrets (encrypted at rest under the
+//! gate master key — an HSM/KMS in production), *wrapped* user roots (useless without the
+//! device secret or recovery code), public keys, sealed key shares, consent grants, and a
+//! hash-chained, signed access log per user.
+
+use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
+use argon2::Argon2;
+use axum::extract::{Path, Query, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{delete, get, post, put};
+use axum::{Json, Router};
+use haystash_core::claim::Claim;
+use haystash_core::custody::{event_hash, LogHead, KIND_LOG_HEAD};
+use haystash_core::encoding::{b64, unb64};
+use haystash_core::kt::{self, Hash};
+
+pub mod custody;
+use custody::DeviceRecord;
+use haystash_core::{crypto, hlc::now_ms};
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+#[derive(Clone)]
+pub struct GateConfig {
+    pub db_path: PathBuf,
+    /// Encrypts gate secrets at rest. In production this lives in an HSM / cloud KMS.
+    pub master_key: [u8; 32],
+    pub admin_token: String,
+    /// Hybrid box public keys of platform services users may grant access to (e.g. "support").
+    pub services: Vec<(String, Vec<u8>)>,
+    /// Haystash nodes that witness (cosign) the key-transparency log.
+    pub witnesses: Vec<String>,
+    /// Per-IP requests per second (0 = no limit).
+    pub rate_per_sec: f64,
+    /// Take the client IP from `x-forwarded-for` (only when behind a proxy that sets it).
+    pub trust_forwarded: bool,
+}
+
+pub struct Gate {
+    db: Mutex<Connection>,
+    master: [u8; 32],
+    sign: crypto::SigningKey,
+    admin_token: String,
+    services: Vec<(String, Vec<u8>)>,
+    kt_leaves: Mutex<Vec<Hash>>,
+    kt_sth: Mutex<Option<Claim>>,
+    witnesses: Vec<String>,
+    witness_lock: tokio::sync::Mutex<()>,
+    http: reqwest::Client,
+    rate_per_sec: f64,
+    trust_forwarded: bool,
+    buckets: Mutex<std::collections::HashMap<std::net::IpAddr, (f64, std::time::Instant)>>,
+}
+
+#[derive(Debug)]
+pub struct ApiError(pub StatusCode, pub String);
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (self.0, Json(json!({ "error": self.1 }))).into_response()
+    }
+}
+
+impl From<rusqlite::Error> for ApiError {
+    fn from(e: rusqlite::Error) -> Self {
+        ApiError(StatusCode::INTERNAL_SERVER_ERROR, format!("database: {e}"))
+    }
+}
+
+pub type ApiResult<T> = Result<T, ApiError>;
+
+pub fn bad(m: impl Into<String>) -> ApiError {
+    ApiError(StatusCode::BAD_REQUEST, m.into())
+}
+pub fn unauthorized(m: impl Into<String>) -> ApiError {
+    ApiError(StatusCode::UNAUTHORIZED, m.into())
+}
+pub fn forbidden(m: impl Into<String>) -> ApiError {
+    ApiError(StatusCode::FORBIDDEN, m.into())
+}
+pub fn not_found(m: impl Into<String>) -> ApiError {
+    ApiError(StatusCode::NOT_FOUND, m.into())
+}
+
+fn key_of(s: &str, len: usize) -> Option<Vec<u8>> {
+    unb64(s).ok().filter(|k| k.len() == len)
+}
+
+fn new_id(prefix: &str) -> String {
+    format!("{prefix}_{}", b64(&crypto::random::<9>()))
+}
+
+#[derive(Clone, Debug, serde::Serialize, Deserialize)]
+pub struct Policy {
+    /// How long a device may keep the gate secret cached for offline use (0 = never).
+    pub offline_grace_minutes: u64,
+    pub max_unlocks_per_minute: i64,
+    pub max_recoveries_per_day: i64,
+    pub invite_only: bool,
+    pub session_hours: u64,
+    pub lock_after_failed_logins: i64,
+    /// Let users keep a platform-independent way in (recovery code + password, stored on
+    /// Haystash nodes), so they aren't locked out if this platform disappears.
+    #[serde(default = "yes")]
+    pub allow_escape_hatch: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+impl Default for Policy {
+    fn default() -> Self {
+        Policy {
+            offline_grace_minutes: 60,
+            max_unlocks_per_minute: 30,
+            max_recoveries_per_day: 5,
+            invite_only: false,
+            session_hours: 24 * 7,
+            lock_after_failed_logins: 8,
+            allow_escape_hatch: true,
+        }
+    }
+}
+
+pub struct Session {
+    pub user: String,
+}
+
+pub struct GrantRow {
+    pub id: String,
+    pub user: String,
+    pub grantee: String,
+    pub label: String,
+    pub stream: String,
+    pub sealed: String,
+    pub expires: i64,
+}
+
+impl Gate {
+    pub fn open(cfg: GateConfig) -> rusqlite::Result<Arc<Self>> {
+        let conn = Connection::open(&cfg.db_path)?;
+        schema_guard(&conn, 3, "Key Gate")?;
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000;
+             CREATE TABLE IF NOT EXISTS users(id TEXT PRIMARY KEY, email TEXT UNIQUE NOT NULL, name TEXT NOT NULL, pw TEXT NOT NULL, status TEXT NOT NULL,
+               created INTEGER NOT NULL, sign_pub TEXT NOT NULL, box_pub TEXT NOT NULL, entry TEXT NOT NULL, recovery_wrap TEXT, recovery_secret BLOB,
+               last_seen INTEGER, failed_logins INTEGER NOT NULL DEFAULT 0, locked_until INTEGER NOT NULL DEFAULT 0);
+             CREATE TABLE IF NOT EXISTS devices(id TEXT PRIMARY KEY, user_id TEXT NOT NULL, name TEXT NOT NULL, sign_pub TEXT NOT NULL, wrap TEXT, secret BLOB,
+               status TEXT NOT NULL, created INTEGER NOT NULL, last_unlock INTEGER, unlocks INTEGER NOT NULL DEFAULT 0);
+             CREATE INDEX IF NOT EXISTS devices_user ON devices(user_id);
+             CREATE TABLE IF NOT EXISTS sessions(hash BLOB PRIMARY KEY, user_id TEXT NOT NULL, created INTEGER NOT NULL, expires INTEGER NOT NULL);
+             CREATE INDEX IF NOT EXISTS sessions_user ON sessions(user_id);
+             CREATE TABLE IF NOT EXISTS pending(id TEXT PRIMARY KEY, user_id TEXT NOT NULL, name TEXT NOT NULL, sign_pub TEXT NOT NULL, box_pub TEXT NOT NULL,
+               code TEXT NOT NULL, sealed TEXT, status TEXT NOT NULL, created INTEGER NOT NULL);
+             CREATE TABLE IF NOT EXISTS mailbox(seq INTEGER PRIMARY KEY AUTOINCREMENT, to_user TEXT NOT NULL, from_user TEXT NOT NULL, kind TEXT NOT NULL, blob TEXT NOT NULL, created INTEGER NOT NULL);
+             CREATE INDEX IF NOT EXISTS mailbox_to ON mailbox(to_user, seq);
+             CREATE TABLE IF NOT EXISTS grants(id TEXT PRIMARY KEY, user_id TEXT NOT NULL, grantee TEXT NOT NULL, label TEXT NOT NULL, stream TEXT NOT NULL, sealed TEXT NOT NULL,
+               expires INTEGER NOT NULL, revoked INTEGER, created INTEGER NOT NULL, uses INTEGER NOT NULL DEFAULT 0);
+             CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY AUTOINCREMENT, user_id TEXT NOT NULL, kind TEXT NOT NULL, risk TEXT NOT NULL, detail TEXT NOT NULL, at INTEGER NOT NULL, hash TEXT NOT NULL);
+             CREATE INDEX IF NOT EXISTS events_user ON events(user_id, seq);
+             CREATE TABLE IF NOT EXISTS invites(code TEXT PRIMARY KEY, email TEXT NOT NULL, name TEXT NOT NULL, created INTEGER NOT NULL, used INTEGER);
+             CREATE TABLE IF NOT EXISTS policy(k TEXT PRIMARY KEY, v TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS kt(idx INTEGER PRIMARY KEY, user_id TEXT NOT NULL, entry BLOB NOT NULL, at INTEGER NOT NULL);",
+        )?;
+        let sign = crypto::SigningKey::from_seed(&crypto::hkdf32(&cfg.master_key, "gate-sign"));
+        let leaves: Vec<Hash> = {
+            let mut q = conn.prepare("SELECT entry FROM kt ORDER BY idx")?;
+            let rows = q
+                .query_map([], |r| r.get::<_, Vec<u8>>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            rows.iter().map(|e| kt::leaf_hash(e)).collect()
+        };
+        Ok(Arc::new(Gate {
+            db: Mutex::new(conn),
+            master: cfg.master_key,
+            sign,
+            admin_token: cfg.admin_token,
+            services: cfg.services,
+            kt_leaves: Mutex::new(leaves),
+            kt_sth: Mutex::new(None),
+            witnesses: cfg.witnesses,
+            witness_lock: tokio::sync::Mutex::new(()),
+            http: reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(5))
+                .build()
+                .unwrap(),
+            rate_per_sec: cfg.rate_per_sec,
+            trust_forwarded: cfg.trust_forwarded,
+            buckets: Mutex::new(Default::default()),
+        }))
+    }
+
+    // ---- key transparency ---------------------------------------------------------------
+
+    /// Verify-then-parse a tree head signed by this gate's log key.
+    fn head_of(&self, c: &Claim) -> Option<kt::TreeHead> {
+        kt::open_head(c, &crypto::VerifyKey::from_bytes(self.sign.public()).ok()?).ok()
+    }
+
+    /// Current signed tree head (re-signed only when the log grows).
+    pub fn sth(&self) -> Claim {
+        let leaves = self.kt_leaves.lock().unwrap();
+        let mut cached = self.kt_sth.lock().unwrap();
+        if let Some(c) = cached.as_ref() {
+            if self
+                .head_of(c)
+                .is_some_and(|h| h.size == leaves.len() as u64)
+            {
+                return c.clone();
+            }
+        }
+        let c = Claim::sign(&self.sign, kt::KIND_STH, &kt::tree_head(&leaves, now_ms()));
+        *cached = Some(c.clone());
+        c
+    }
+
+    fn kt_append(&self, db: &Connection, user: &str, entry: &Claim) -> rusqlite::Result<()> {
+        let leaf = kt::leaf(user, entry);
+        let mut leaves = self.kt_leaves.lock().unwrap();
+        db.execute(
+            "INSERT INTO kt(idx, user_id, entry, at) VALUES(?1, ?2, ?3, ?4)",
+            params![leaves.len() as i64, user, leaf, now_ms() as i64],
+        )?;
+        leaves.push(kt::leaf_hash(&leaf));
+        Ok(())
+    }
+
+    fn kt_proof_for(&self, user: &str) -> Option<Value> {
+        let idx: i64 = self
+            .db
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT idx FROM kt WHERE user_id=?1 ORDER BY idx DESC LIMIT 1",
+                params![user],
+                |r| r.get(0),
+            )
+            .ok()?;
+        let sth = self.sth();
+        let size = self.head_of(&sth)?.size as usize;
+        let leaves = self.kt_leaves.lock().unwrap();
+        Some(
+            json!({ "index": idx, "sth": sth, "inclusion": kt::encode_proof(&kt::inclusion_proof(idx as usize, &leaves[..size])) }),
+        )
+    }
+
+    pub fn kt_consistency(&self, from: u64, to: u64) -> Option<Vec<String>> {
+        let leaves = self.kt_leaves.lock().unwrap();
+        if from == 0 || from > to || to as usize > leaves.len() {
+            return None;
+        }
+        Some(kt::encode_proof(&kt::consistency_proof(
+            from as usize,
+            &leaves[..to as usize],
+        )))
+    }
+
+    /// Hand the latest tree head to every witness with a consistency proof from what each saw.
+    pub async fn sync_witnesses(&self) -> usize {
+        let _g = self.witness_lock.lock().await;
+        let sth = self.sth();
+        let Some(head) = self.head_of(&sth) else {
+            return 0;
+        };
+        if head.size == 0 {
+            return 0;
+        }
+        let log = crypto::key_id(self.sign.public());
+        let mut ok = 0;
+        for w in &self.witnesses {
+            let prev = match self.http.get(format!("{w}/v1/witness/{log}")).send().await {
+                Ok(r) => r
+                    .json::<Value>()
+                    .await
+                    .ok()
+                    .and_then(|v| serde_json::from_value::<Claim>(v["sth"].clone()).ok())
+                    .and_then(|c| self.head_of(&c)),
+                Err(_) => continue,
+            };
+            let proof = prev
+                .filter(|p| p.size > 0 && p.size < head.size)
+                .and_then(|p| self.kt_consistency(p.size, head.size))
+                .unwrap_or_default();
+            let body = json!({ "key": self.public_key(), "sth": sth, "proof": proof });
+            if self
+                .http
+                .post(format!("{w}/v1/witness"))
+                .json(&body)
+                .send()
+                .await
+                .is_ok_and(|r| r.status().is_success())
+            {
+                ok += 1;
+            }
+        }
+        ok
+    }
+
+    pub fn public_key(&self) -> String {
+        b64(self.sign.public())
+    }
+
+    fn enc_secret(&self, id: &str, secret: &[u8; 32]) -> Vec<u8> {
+        let (iv, ct) = crypto::seal(&self.master, secret, format!("gate-secret|{id}").as_bytes());
+        [iv.to_vec(), ct].concat()
+    }
+
+    fn dec_secret(&self, id: &str, blob: &[u8]) -> ApiResult<[u8; 32]> {
+        if blob.len() < 12 {
+            return Err(ApiError(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "corrupt secret".into(),
+            ));
+        }
+        let pt = crypto::open(
+            &self.master,
+            blob[..12].try_into().unwrap(),
+            &blob[12..],
+            format!("gate-secret|{id}").as_bytes(),
+        )
+        .map_err(|_| {
+            ApiError(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "secret failed authentication".into(),
+            )
+        })?;
+        pt.try_into()
+            .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "bad secret".into()))
+    }
+
+    pub fn policy(&self) -> Policy {
+        let db = self.db.lock().unwrap();
+        db.query_row("SELECT v FROM policy WHERE k='policy'", [], |r| {
+            r.get::<_, String>(0)
+        })
+        .optional()
+        .ok()
+        .flatten()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+    }
+
+    fn set_policy(&self, p: &Policy) -> ApiResult<()> {
+        self.db.lock().unwrap().execute(
+            "INSERT OR REPLACE INTO policy(k, v) VALUES('policy', ?1)",
+            params![serde_json::to_string(p).unwrap()],
+        )?;
+        Ok(())
+    }
+
+    /// Append to the user's hash-chained access log.
+    pub fn log(&self, user: &str, kind: &str, risk: &str, detail: Value) {
+        let db = self.db.lock().unwrap();
+        let _ = Self::log_in(&db, user, kind, risk, detail);
+    }
+
+    fn log_in(
+        db: &Connection,
+        user: &str,
+        kind: &str,
+        risk: &str,
+        detail: Value,
+    ) -> rusqlite::Result<()> {
+        let prev: String = db
+            .query_row(
+                "SELECT hash FROM events WHERE user_id=?1 ORDER BY seq DESC LIMIT 1",
+                params![user],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or_default();
+        let at = now_ms();
+        let detail = detail.to_string();
+        let hash = event_hash(&prev, user, kind, &detail, at);
+        db.execute("INSERT INTO events(user_id, kind, risk, detail, at, hash) VALUES(?1, ?2, ?3, ?4, ?5, ?6)", params![user, kind, risk, detail, at as i64, hash])?;
+        Ok(())
+    }
+
+    // ---- session / admin auth (also used by the host app) ---------------------
+
+    pub fn session(&self, headers: &HeaderMap) -> ApiResult<Session> {
+        let tok = headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .ok_or_else(|| unauthorized("sign in required"))?;
+        let hash = crypto::sha256(tok.as_bytes()).to_vec();
+        let db = self.db.lock().unwrap();
+        let row: Option<(String, i64, String)> = db
+            .query_row("SELECT s.user_id, s.expires, u.status FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.hash=?1", params![hash], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .optional()?;
+        match row {
+            Some((user, exp, status)) if exp as u64 > now_ms() => {
+                if status == "suspended" || status == "deleted" {
+                    return Err(forbidden(format!("account {status}")));
+                }
+                db.execute(
+                    "UPDATE users SET last_seen=?2 WHERE id=?1",
+                    params![user, now_ms() as i64],
+                )?;
+                Ok(Session { user })
+            }
+            _ => Err(unauthorized("session expired")),
+        }
+    }
+
+    pub fn require_admin(&self, headers: &HeaderMap) -> ApiResult<()> {
+        let given = headers
+            .get("x-admin-token")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        if !self.admin_token.is_empty()
+            && crypto::ct_eq(given.as_bytes(), self.admin_token.as_bytes())
+        {
+            Ok(())
+        } else {
+            Err(unauthorized("platform admin token required"))
+        }
+    }
+
+    fn new_session(&self, db: &Connection, user: &str) -> rusqlite::Result<String> {
+        let tok = b64(&crypto::random::<32>());
+        let exp = now_ms() + self.policy_in(db).session_hours * 3_600_000;
+        db.execute(
+            "INSERT INTO sessions(hash, user_id, created, expires) VALUES(?1, ?2, ?3, ?4)",
+            params![
+                crypto::sha256(tok.as_bytes()).to_vec(),
+                user,
+                now_ms() as i64,
+                exp as i64
+            ],
+        )?;
+        Ok(tok)
+    }
+
+    fn policy_in(&self, db: &Connection) -> Policy {
+        db.query_row("SELECT v FROM policy WHERE k='policy'", [], |r| {
+            r.get::<_, String>(0)
+        })
+        .optional()
+        .ok()
+        .flatten()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+    }
+
+    pub fn user_status(&self, user: &str) -> Option<String> {
+        self.db
+            .lock()
+            .unwrap()
+            .query_row("SELECT status FROM users WHERE id=?1", params![user], |r| {
+                r.get(0)
+            })
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    pub fn user_name(&self, user: &str) -> Option<(String, String)> {
+        self.db
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT name, email FROM users WHERE id=?1",
+                params![user],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    /// Active user id for an email (for host apps adding members by email).
+    pub fn find_user(&self, email: &str) -> Option<String> {
+        self.db
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT id FROM users WHERE email=?1 AND status='active'",
+                params![email.trim().to_lowercase()],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    pub fn active_grant(&self, id: &str) -> ApiResult<GrantRow> {
+        let db = self.db.lock().unwrap();
+        let g = db
+            .query_row("SELECT id, user_id, grantee, label, stream, sealed, expires, revoked FROM grants WHERE id=?1", params![id], |r| {
+                Ok((GrantRow { id: r.get(0)?, user: r.get(1)?, grantee: r.get(2)?, label: r.get(3)?, stream: r.get(4)?, sealed: r.get(5)?, expires: r.get(6)? }, r.get::<_, Option<i64>>(7)?))
+            })
+            .optional()?
+            .ok_or_else(|| not_found("no such grant"))?;
+        if g.1.is_some() {
+            return Err(forbidden("the user revoked this grant"));
+        }
+        if g.0.expires as u64 <= now_ms() {
+            return Err(forbidden("this grant has expired"));
+        }
+        db.execute("UPDATE grants SET uses = uses + 1 WHERE id=?1", params![id])?;
+        Self::log_in(
+            &db,
+            &g.0.user,
+            "grant_used",
+            "info",
+            json!({ "grant": id, "grantee": g.0.grantee, "label": g.0.label }),
+        )?;
+        Ok(g.0)
+    }
+
+    pub fn router(self: Arc<Self>) -> Router {
+        Router::new()
+            .route("/info", get(info))
+            .route("/signup", post(signup))
+            .route("/signup/complete", post(signup_complete))
+            .route("/login", post(login))
+            .route("/logout", post(logout))
+            .route("/me", get(me))
+            .route("/unlock", post(unlock))
+            .route("/recover", post(recover))
+            .route("/recovery/new", post(new_recovery_secret))
+            .route("/recovery", put(replace_recovery))
+            .route("/devices", post(register_device))
+            .route("/devices/:id/wrap", put(put_wrap))
+            .route("/devices/:id", delete(revoke_own_device))
+            .route("/pending", post(create_pending).get(list_pending))
+            .route("/pending/:id", get(get_pending))
+            .route("/pending/:id/approve", post(approve_pending))
+            .route("/events", get(my_events))
+            .route("/directory", get(directory))
+            .route("/kt/sth", get(kt_sth))
+            .route("/kt/consistency", get(kt_consistency_route))
+            .route("/mailbox", post(send_mail).get(read_mail))
+            .route("/grants", post(create_grant).get(my_grants))
+            .route("/grants/:id", delete(revoke_grant))
+            .route("/admin/overview", get(admin_overview))
+            .route("/admin/users", get(admin_users))
+            .route(
+                "/admin/users/:id",
+                get(admin_user).delete(admin_delete_user),
+            )
+            .route("/admin/users/:id/suspend", post(admin_suspend))
+            .route("/admin/users/:id/reactivate", post(admin_reactivate))
+            .route("/admin/users/:id/signout", post(admin_signout))
+            .route("/admin/devices/:id/revoke", post(admin_revoke_device))
+            .route("/admin/events", get(admin_events))
+            .route("/admin/policy", get(admin_get_policy).put(admin_put_policy))
+            .route("/admin/grants", get(admin_grants))
+            .route("/admin/invites", post(admin_invite).get(admin_invites))
+            .layer(axum::middleware::from_fn_with_state(
+                self.clone(),
+                gate_rate_limit,
+            ))
+            .with_state(self)
+    }
+}
+
+/// Per-IP token bucket for every gate endpoint (sign-in, unlock, recovery...).
+async fn gate_rate_limit(
+    State(g): G,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    if g.rate_per_sec > 0.0 {
+        let forwarded = g
+            .trust_forwarded
+            .then(|| {
+                req.headers()
+                    .get("x-forwarded-for")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| v.split(',').next()?.trim().parse().ok())
+            })
+            .flatten();
+        let ip = forwarded
+            .or_else(|| {
+                req.extensions()
+                    .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+                    .map(|c| c.0.ip())
+            })
+            .unwrap_or(std::net::IpAddr::from([0, 0, 0, 0]));
+        let now = std::time::Instant::now();
+        let burst = g.rate_per_sec * 2.0;
+        let mut b = g.buckets.lock().unwrap();
+        if b.len() > 100_000 {
+            b.retain(|_, (_, t)| now.duration_since(*t).as_secs() < 60);
+        }
+        let e = b.entry(ip).or_insert((burst, now));
+        e.0 = (e.0 + now.duration_since(e.1).as_secs_f64() * g.rate_per_sec).min(burst);
+        e.1 = now;
+        if e.0 < 1.0 {
+            return ApiError(
+                StatusCode::TOO_MANY_REQUESTS,
+                "too many requests; slow down".into(),
+            )
+            .into_response();
+        }
+        e.0 -= 1.0;
+    }
+    next.run(req).await
+}
+
+async fn kt_sth(State(g): G) -> Json<Claim> {
+    Json(g.sth())
+}
+
+#[derive(Deserialize)]
+struct ConsistencyQuery {
+    from: u64,
+    to: u64,
+}
+
+async fn kt_consistency_route(
+    State(g): G,
+    Query(q): Query<ConsistencyQuery>,
+) -> ApiResult<Json<Value>> {
+    let proof = g
+        .kt_consistency(q.from, q.to)
+        .ok_or_else(|| bad("no such tree sizes"))?;
+    Ok(Json(json!({ "from": q.from, "to": q.to, "proof": proof })))
+}
+
+type G = State<Arc<Gate>>;
+
+async fn info(State(g): G) -> Json<Value> {
+    let p = g.policy();
+    let services: serde_json::Map<String, Value> = g
+        .services
+        .iter()
+        .map(|(n, k)| (n.clone(), Value::String(b64(k))))
+        .collect();
+    Json(
+        json!({ "gate_key": g.public_key(), "kt_log": crypto::key_id(g.sign.public()), "witnesses": g.witnesses.len(), "services": services, "invite_only": p.invite_only,
+                 "offline_grace_minutes": p.offline_grace_minutes, "allow_escape_hatch": p.allow_escape_hatch }),
+    )
+}
+
+fn valid_email(e: &str) -> bool {
+    let e = e.trim();
+    e.len() <= 254
+        && e.contains('@')
+        && !e.starts_with('@')
+        && !e.ends_with('@')
+        && !e.contains(char::is_whitespace)
+}
+
+#[derive(Deserialize)]
+struct SignupDevice {
+    name: String,
+    key: String,
+}
+
+#[derive(Deserialize)]
+struct SignupReq {
+    email: String,
+    name: String,
+    password: String,
+    sign_pub: String,
+    box_pub: String,
+    entry: Claim,
+    device: SignupDevice,
+    invite: Option<String>,
+}
+
+async fn signup(State(g): G, Json(r): Json<SignupReq>) -> ApiResult<Json<Value>> {
+    let email = r.email.trim().to_lowercase();
+    if !valid_email(&email) {
+        return Err(bad("enter a valid email address"));
+    }
+    if r.password.len() < 10 {
+        return Err(bad("password must be at least 10 characters"));
+    }
+    let name = r.name.trim();
+    if name.is_empty() || name.len() > 80 || r.device.name.len() > 80 {
+        return Err(bad("name must be 1-80 characters"));
+    }
+    custody::check_signup(&email, &r.sign_pub, &r.box_pub, &r.entry).map_err(bad)?;
+    key_of(&r.device.key, crypto::SIGN_PUB_LEN).ok_or_else(|| bad("bad device key"))?;
+    let pw = r.password.clone();
+    let hash = tokio::task::spawn_blocking(move || {
+        Argon2::default()
+            .hash_password(
+                pw.as_bytes(),
+                &SaltString::encode_b64(&crypto::random::<16>()).unwrap(),
+            )
+            .map(|h| h.to_string())
+    })
+    .await
+    .map_err(|e| bad(e.to_string()))?
+    .map_err(|e| bad(e.to_string()))?;
+
+    let db = g.db.lock().unwrap();
+    let policy = g.policy_in(&db);
+    if policy.invite_only {
+        let code = r.invite.as_deref().unwrap_or("");
+        let ok: Option<String> = db
+            .query_row(
+                "SELECT email FROM invites WHERE code=?1 AND used IS NULL",
+                params![code],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if ok.as_deref().map(str::to_lowercase) != Some(email.clone()) {
+            return Err(forbidden(
+                "this platform is invite-only; use the invite code sent to this email",
+            ));
+        }
+        db.execute(
+            "UPDATE invites SET used=?2 WHERE code=?1",
+            params![code, now_ms() as i64],
+        )?;
+    }
+    if db
+        .query_row("SELECT 1 FROM users WHERE email=?1", params![email], |_| {
+            Ok(())
+        })
+        .optional()?
+        .is_some()
+    {
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            "an account with this email already exists".into(),
+        ));
+    }
+    let user = new_id("u");
+    let device = new_id("d");
+    let dsecret = crypto::random::<32>();
+    let rsecret = crypto::random::<32>();
+    let now = now_ms() as i64;
+    db.execute(
+        "INSERT INTO users(id, email, name, pw, status, created, sign_pub, box_pub, entry, recovery_secret) VALUES(?1, ?2, ?3, ?4, 'pending', ?5, ?6, ?7, ?8, ?9)",
+        params![user, email, name, hash, now, r.sign_pub, r.box_pub, serde_json::to_string(&r.entry).unwrap(), g.enc_secret(&format!("{user}/recovery"), &rsecret)],
+    )?;
+    db.execute("INSERT INTO devices(id, user_id, name, sign_pub, secret, status, created) VALUES(?1, ?2, ?3, ?4, ?5, 'active', ?6)", params![device, user, r.device.name, r.device.key, g.enc_secret(&device, &dsecret), now])?;
+    let session = g.new_session(&db, &user)?;
+    g.kt_append(&db, &user, &r.entry)?;
+    Gate::log_in(
+        &db,
+        &user,
+        "account_created",
+        "info",
+        json!({ "device": device, "device_name": r.device.name }),
+    )?;
+    drop(db);
+    let g2 = g.clone();
+    tokio::spawn(async move {
+        g2.sync_witnesses().await;
+    });
+    Ok(Json(
+        json!({ "user_id": user, "device_id": device, "session": session, "device_gate_secret": b64(&dsecret), "recovery_gate_secret": b64(&rsecret) }),
+    ))
+}
+
+#[derive(Deserialize)]
+struct CompleteReq {
+    device_id: String,
+    device_wrap: String,
+    recovery_wrap: String,
+}
+
+async fn signup_complete(
+    State(g): G,
+    h: HeaderMap,
+    Json(r): Json<CompleteReq>,
+) -> ApiResult<Json<Value>> {
+    let tok = h
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .ok_or_else(|| unauthorized("sign in required"))?;
+    let db = g.db.lock().unwrap();
+    let user: String = db
+        .query_row(
+            "SELECT user_id FROM sessions WHERE hash=?1 AND expires>?2",
+            params![crypto::sha256(tok.as_bytes()).to_vec(), now_ms() as i64],
+            |r| r.get(0),
+        )
+        .optional()?
+        .ok_or_else(|| unauthorized("session expired"))?;
+    unb64(&r.device_wrap).map_err(|_| bad("bad wrap"))?;
+    unb64(&r.recovery_wrap).map_err(|_| bad("bad wrap"))?;
+    let n = db.execute(
+        "UPDATE devices SET wrap=?3 WHERE id=?1 AND user_id=?2 AND wrap IS NULL",
+        params![r.device_id, user, r.device_wrap],
+    )?;
+    if n != 1 {
+        return Err(bad("device already set up"));
+    }
+    db.execute(
+        "UPDATE users SET recovery_wrap=?2, status='active' WHERE id=?1 AND status='pending'",
+        params![user, r.recovery_wrap],
+    )?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct LoginReq {
+    email: String,
+    password: String,
+}
+
+async fn login(State(g): G, Json(r): Json<LoginReq>) -> ApiResult<Json<Value>> {
+    let email = r.email.trim().to_lowercase();
+    let row: Option<(String, String, String, i64)> = {
+        let db = g.db.lock().unwrap();
+        db.query_row(
+            "SELECT id, pw, status, locked_until FROM users WHERE email=?1",
+            params![email],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?
+    };
+    let generic = || unauthorized("email or password is incorrect");
+    let Some((user, hash, status, locked)) = row else {
+        return Err(generic());
+    };
+    if locked as u64 > now_ms() {
+        return Err(ApiError(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many failed sign-ins; try again in a few minutes".into(),
+        ));
+    }
+    let pw = r.password.clone();
+    let ok = tokio::task::spawn_blocking(move || {
+        PasswordHash::new(&hash)
+            .map(|h| Argon2::default().verify_password(pw.as_bytes(), &h).is_ok())
+            .unwrap_or(false)
+    })
+    .await
+    .unwrap_or(false);
+    let db = g.db.lock().unwrap();
+    if !ok {
+        let policy = g.policy_in(&db);
+        let fails: i64 = db.query_row("UPDATE users SET failed_logins = failed_logins + 1 WHERE id=?1 RETURNING failed_logins", params![user], |r| r.get(0))?;
+        if fails >= policy.lock_after_failed_logins {
+            db.execute(
+                "UPDATE users SET locked_until=?2, failed_logins=0 WHERE id=?1",
+                params![user, (now_ms() + 10 * 60_000) as i64],
+            )?;
+            Gate::log_in(
+                &db,
+                &user,
+                "login_locked",
+                "high",
+                json!({ "failed_attempts": fails }),
+            )?;
+        } else {
+            Gate::log_in(&db, &user, "login_failed", "low", json!({}))?;
+        }
+        return Err(generic());
+    }
+    if status == "suspended" || status == "deleted" {
+        return Err(forbidden(format!(
+            "this account is {status}; contact the platform"
+        )));
+    }
+    db.execute(
+        "UPDATE users SET failed_logins=0 WHERE id=?1",
+        params![user],
+    )?;
+    let session = g.new_session(&db, &user)?;
+    Ok(Json(json!({ "user_id": user, "session": session })))
+}
+
+async fn logout(State(g): G, h: HeaderMap) -> ApiResult<Json<Value>> {
+    if let Some(tok) = h
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+    {
+        g.db.lock().unwrap().execute(
+            "DELETE FROM sessions WHERE hash=?1",
+            params![crypto::sha256(tok.as_bytes()).to_vec()],
+        )?;
+    }
+    Ok(Json(json!({ "ok": true })))
+}
+
+fn devices_json(db: &Connection, user: &str) -> rusqlite::Result<Vec<Value>> {
+    let mut st = db.prepare("SELECT id, name, status, created, last_unlock, unlocks, wrap IS NOT NULL FROM devices WHERE user_id=?1 ORDER BY created")?;
+    let rows = st.query_map(params![user], |r| {
+        Ok(json!({ "id": r.get::<_, String>(0)?, "name": r.get::<_, String>(1)?, "status": r.get::<_, String>(2)?, "created": r.get::<_, i64>(3)?,
+                   "last_unlock": r.get::<_, Option<i64>>(4)?, "unlocks": r.get::<_, i64>(5)?, "ready": r.get::<_, bool>(6)? }))
+    })?;
+    rows.collect()
+}
+
+async fn me(State(g): G, h: HeaderMap) -> ApiResult<Json<Value>> {
+    let s = g.session(&h)?;
+    let db = g.db.lock().unwrap();
+    let (email, name, status, created, sign_pub, box_pub): (
+        String,
+        String,
+        String,
+        i64,
+        String,
+        String,
+    ) = db.query_row(
+        "SELECT email, name, status, created, sign_pub, box_pub FROM users WHERE id=?1",
+        params![s.user],
+        |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+            ))
+        },
+    )?;
+    let policy = g.policy_in(&db);
+    Ok(Json(
+        json!({ "id": s.user, "email": email, "name": name, "status": status, "created": created, "sign_pub": sign_pub, "box_pub": box_pub,
+                    "devices": devices_json(&db, &s.user)?, "policy": { "offline_grace_minutes": policy.offline_grace_minutes } }),
+    ))
+}
+
+#[derive(Deserialize)]
+struct UnlockReq {
+    device_id: String,
+    proof: Claim,
+}
+
+/// HTTP around `custody::decide_unlock`, the one place the gate decides to release its factor.
+async fn unlock(State(g): G, h: HeaderMap, Json(r): Json<UnlockReq>) -> ApiResult<Json<Value>> {
+    let s = g.session(&h)?;
+    let db = g.db.lock().unwrap();
+    let policy = g.policy_in(&db);
+    let now = now_ms();
+    let dev: Option<DeviceRow> = db
+        .query_row(
+            "SELECT sign_pub, wrap, secret, status, name FROM devices WHERE id=?1 AND user_id=?2",
+            params![r.device_id, s.user],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .optional()?;
+    let recent: i64 = db.query_row(
+        "SELECT COUNT(*) FROM events WHERE user_id=?1 AND kind='unlock' AND at>?2",
+        params![s.user, (now - 60_000) as i64],
+        |r| r.get(0),
+    )?;
+    let record = dev.as_ref().map(|(k, w, sec, st, _)| DeviceRecord {
+        key: k,
+        active: st == "active",
+        ready: w.is_some() && sec.is_some(),
+    });
+    if let Err(d) = custody::decide_unlock(
+        record,
+        &r.proof,
+        &s.user,
+        &r.device_id,
+        now,
+        recent,
+        policy.max_unlocks_per_minute,
+    ) {
+        Gate::log_in(
+            &db,
+            &s.user,
+            "unlock_denied",
+            d.risk,
+            json!({ "reason": d.reason, "device": r.device_id, "device_name": dev.as_ref().map(|d| d.4.clone()) }),
+        )?;
+        let code = if d.reason == "rate limited" {
+            StatusCode::TOO_MANY_REQUESTS
+        } else {
+            StatusCode::FORBIDDEN
+        };
+        return Err(ApiError(code, format!("unlock refused: {}", d.reason)));
+    }
+    let (_, Some(wrap), Some(secret), _, name) = dev.unwrap() else {
+        unreachable!("decide_unlock checked readiness")
+    };
+    let gate_secret = g.dec_secret(&r.device_id, &secret)?;
+    db.execute(
+        "UPDATE devices SET last_unlock=?2, unlocks = unlocks + 1 WHERE id=?1",
+        params![r.device_id, now as i64],
+    )?;
+    Gate::log_in(
+        &db,
+        &s.user,
+        "unlock",
+        "info",
+        json!({ "device": r.device_id, "device_name": name }),
+    )?;
+    Ok(Json(
+        json!({ "gate_secret": b64(&gate_secret), "wrap": wrap, "offline_grace_minutes": policy.offline_grace_minutes }),
+    ))
+}
+
+async fn recover(State(g): G, h: HeaderMap) -> ApiResult<Json<Value>> {
+    let s = g.session(&h)?;
+    let db = g.db.lock().unwrap();
+    let policy = g.policy_in(&db);
+    let n: i64 = db.query_row(
+        "SELECT COUNT(*) FROM events WHERE user_id=?1 AND kind='recovery_started' AND at>?2",
+        params![s.user, (now_ms() - 86_400_000) as i64],
+        |r| r.get(0),
+    )?;
+    if n >= policy.max_recoveries_per_day {
+        Gate::log_in(
+            &db,
+            &s.user,
+            "recovery_denied",
+            "high",
+            json!({ "reason": "rate limited" }),
+        )?;
+        return Err(ApiError(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many recovery attempts today".into(),
+        ));
+    }
+    let (wrap, secret): (Option<String>, Option<Vec<u8>>) = db.query_row(
+        "SELECT recovery_wrap, recovery_secret FROM users WHERE id=?1",
+        params![s.user],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let (Some(wrap), Some(secret)) = (wrap, secret) else {
+        return Err(forbidden("recovery is not available for this account"));
+    };
+    let rs = g.dec_secret(&format!("{}/recovery", s.user), &secret)?;
+    Gate::log_in(&db, &s.user, "recovery_started", "medium", json!({}))?;
+    Ok(Json(
+        json!({ "recovery_gate_secret": b64(&rs), "recovery_wrap": wrap }),
+    ))
+}
+
+/// Replacing a recovery code, step 1: a fresh recovery gate secret, plus a ticket (the gate's own
+/// sealed copy, bound to this user) to hand back in step 2. Nothing changes yet: the current
+/// recovery code keeps working until step 2 succeeds.
+async fn new_recovery_secret(State(g): G, h: HeaderMap) -> ApiResult<Json<Value>> {
+    let s = g.session(&h)?;
+    let secret = crypto::random::<32>();
+    let ticket = g.enc_secret(&format!("{}/recovery", s.user), &secret);
+    Ok(Json(
+        json!({ "recovery_gate_secret": b64(&secret), "ticket": b64(&ticket) }),
+    ))
+}
+
+#[derive(Deserialize)]
+struct ReplaceRecoveryReq {
+    /// A `recovery` claim by the *user* key, carrying the new wrap and the step-1 ticket.
+    proof: Claim,
+}
+
+/// Replacing a recovery code, step 2: swap in the new wrap and secret. The old code stops
+/// working with the gate at this moment.
+async fn replace_recovery(
+    State(g): G,
+    h: HeaderMap,
+    Json(r): Json<ReplaceRecoveryReq>,
+) -> ApiResult<Json<Value>> {
+    let s = g.session(&h)?;
+    let db = g.db.lock().unwrap();
+    let user_pub: String = db.query_row(
+        "SELECT sign_pub FROM users WHERE id=?1",
+        params![s.user],
+        |r| r.get(0),
+    )?;
+    let Some((wrap, ticket)) =
+        custody::check_recovery_replace(&user_pub, &s.user, &r.proof, now_ms())
+    else {
+        Gate::log_in(
+            &db,
+            &s.user,
+            "recovery_replace_denied",
+            "high",
+            json!({ "reason": "invalid proof of key possession" }),
+        )?;
+        return Err(forbidden(
+            "only a device holding your keys can replace your recovery code",
+        ));
+    };
+    let ticket = unb64(&ticket).map_err(|_| bad("bad ticket"))?;
+    // The ticket must be a secret this gate sealed for this user (step 1).
+    g.dec_secret(&format!("{}/recovery", s.user), &ticket)
+        .map_err(|_| bad("bad ticket"))?;
+    let n = db.execute(
+        "UPDATE users SET recovery_wrap=?2, recovery_secret=?3 WHERE id=?1 AND status='active'",
+        params![s.user, wrap, ticket],
+    )?;
+    if n != 1 {
+        return Err(forbidden("this account can't change its recovery code"));
+    }
+    Gate::log_in(&db, &s.user, "recovery_replaced", "medium", json!({}))?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct RegisterDeviceReq {
+    name: String,
+    key: String,
+    /// A `device` claim by the *user* key: proves the caller holds the root.
+    proof: Claim,
+}
+
+async fn register_device(
+    State(g): G,
+    h: HeaderMap,
+    Json(r): Json<RegisterDeviceReq>,
+) -> ApiResult<Json<Value>> {
+    let s = g.session(&h)?;
+    if r.name.is_empty() || r.name.len() > 80 {
+        return Err(bad("device name must be 1-80 characters"));
+    }
+    let db = g.db.lock().unwrap();
+    let user_pub: String = db.query_row(
+        "SELECT sign_pub FROM users WHERE id=?1",
+        params![s.user],
+        |r| r.get(0),
+    )?;
+    if !custody::check_device(&user_pub, &s.user, &r.key, &r.proof) {
+        Gate::log_in(
+            &db,
+            &s.user,
+            "device_denied",
+            "high",
+            json!({ "reason": "invalid proof of key possession", "device_name": r.name }),
+        )?;
+        return Err(forbidden(
+            "only a device holding your keys can add a new device",
+        ));
+    }
+    let id = new_id("d");
+    let secret = crypto::random::<32>();
+    db.execute("INSERT INTO devices(id, user_id, name, sign_pub, secret, status, created) VALUES(?1, ?2, ?3, ?4, ?5, 'active', ?6)", params![id, s.user, r.name, r.key, g.enc_secret(&id, &secret), now_ms() as i64])?;
+    Gate::log_in(
+        &db,
+        &s.user,
+        "device_added",
+        "medium",
+        json!({ "device": id, "device_name": r.name }),
+    )?;
+    Ok(Json(
+        json!({ "device_id": id, "gate_secret": b64(&secret) }),
+    ))
+}
+
+#[derive(Deserialize)]
+struct WrapReq {
+    wrap: String,
+}
+
+async fn put_wrap(
+    State(g): G,
+    h: HeaderMap,
+    Path(id): Path<String>,
+    Json(r): Json<WrapReq>,
+) -> ApiResult<Json<Value>> {
+    let s = g.session(&h)?;
+    unb64(&r.wrap).map_err(|_| bad("bad wrap"))?;
+    let n = g.db.lock().unwrap().execute("UPDATE devices SET wrap=?3 WHERE id=?1 AND user_id=?2 AND wrap IS NULL AND status='active'", params![id, s.user, r.wrap])?;
+    if n != 1 {
+        return Err(bad("device not found or already set up"));
+    }
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn revoke_own_device(
+    State(g): G,
+    h: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    let s = g.session(&h)?;
+    let db = g.db.lock().unwrap();
+    let n = db.execute(
+        "UPDATE devices SET status='revoked', secret=NULL, wrap=NULL WHERE id=?1 AND user_id=?2",
+        params![id, s.user],
+    )?;
+    if n != 1 {
+        return Err(not_found("no such device"));
+    }
+    Gate::log_in(
+        &db,
+        &s.user,
+        "device_revoked",
+        "medium",
+        json!({ "device": id, "by": "user" }),
+    )?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+// ---- Device approval (existing device vouches for a new one) -------------------
+
+#[derive(Deserialize)]
+struct PendingReq {
+    name: String,
+    sign_pub: String,
+    box_pub: String,
+}
+
+async fn create_pending(
+    State(g): G,
+    h: HeaderMap,
+    Json(r): Json<PendingReq>,
+) -> ApiResult<Json<Value>> {
+    let s = g.session(&h)?;
+    let sp = key_of(&r.sign_pub, crypto::SIGN_PUB_LEN).ok_or_else(|| bad("bad key"))?;
+    let bp = key_of(&r.box_pub, crypto::BOX_PUB_LEN).ok_or_else(|| bad("bad key"))?;
+    if r.name.is_empty() || r.name.len() > 80 {
+        return Err(bad("device name must be 1-80 characters"));
+    }
+    let code = haystash_core::custody::approval_code(&sp, &bp);
+    let id = new_id("p");
+    let db = g.db.lock().unwrap();
+    db.execute("INSERT INTO pending(id, user_id, name, sign_pub, box_pub, code, status, created) VALUES(?1, ?2, ?3, ?4, ?5, ?6, 'waiting', ?7)", params![id, s.user, r.name, r.sign_pub, r.box_pub, code, now_ms() as i64])?;
+    Gate::log_in(
+        &db,
+        &s.user,
+        "device_approval_requested",
+        "medium",
+        json!({ "pending": id, "device_name": r.name }),
+    )?;
+    Ok(Json(json!({ "id": id, "code": code })))
+}
+
+async fn list_pending(State(g): G, h: HeaderMap) -> ApiResult<Json<Value>> {
+    let s = g.session(&h)?;
+    let db = g.db.lock().unwrap();
+    let mut st = db.prepare("SELECT id, name, sign_pub, box_pub, code, created FROM pending WHERE user_id=?1 AND status='waiting' AND created>?2")?;
+    let rows = st
+        .query_map(params![s.user, (now_ms() - 15 * 60_000) as i64], |r| {
+            Ok(json!({ "id": r.get::<_, String>(0)?, "name": r.get::<_, String>(1)?, "sign_pub": r.get::<_, String>(2)?, "box_pub": r.get::<_, String>(3)?, "code": r.get::<_, String>(4)?, "created": r.get::<_, i64>(5)? }))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(Json(json!({ "pending": rows })))
+}
+
+async fn get_pending(State(g): G, h: HeaderMap, Path(id): Path<String>) -> ApiResult<Json<Value>> {
+    let s = g.session(&h)?;
+    let db = g.db.lock().unwrap();
+    let row: Option<(String, Option<String>)> = db
+        .query_row(
+            "SELECT status, sealed FROM pending WHERE id=?1 AND user_id=?2",
+            params![id, s.user],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let (status, sealed) = row.ok_or_else(|| not_found("no such request"))?;
+    Ok(Json(json!({ "status": status, "sealed": sealed })))
+}
+
+#[derive(Deserialize)]
+struct ApproveReq {
+    sealed: String,
+    proof: Claim,
+}
+
+async fn approve_pending(
+    State(g): G,
+    h: HeaderMap,
+    Path(id): Path<String>,
+    Json(r): Json<ApproveReq>,
+) -> ApiResult<Json<Value>> {
+    let s = g.session(&h)?;
+    let db = g.db.lock().unwrap();
+    let (box_pub, name): (String, String) = db
+        .query_row(
+            "SELECT box_pub, name FROM pending WHERE id=?1 AND user_id=?2 AND status='waiting'",
+            params![id, s.user],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?
+        .ok_or_else(|| not_found("no such request"))?;
+    let user_pub: String = db.query_row(
+        "SELECT sign_pub FROM users WHERE id=?1",
+        params![s.user],
+        |r| r.get(0),
+    )?;
+    if !custody::check_approval(&user_pub, &id, &box_pub, &r.proof) {
+        return Err(forbidden("approval must be signed by one of your devices"));
+    }
+    unb64(&r.sealed).map_err(|_| bad("bad sealed key"))?;
+    db.execute(
+        "UPDATE pending SET status='approved', sealed=?2 WHERE id=?1",
+        params![id, r.sealed],
+    )?;
+    Gate::log_in(
+        &db,
+        &s.user,
+        "device_approved",
+        "medium",
+        json!({ "pending": id, "device_name": name }),
+    )?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+// ---- Access log -------------------------------------------------------------------
+
+fn events_json(db: &Connection, user: &str, limit: i64) -> rusqlite::Result<Vec<Value>> {
+    let mut st = db.prepare("SELECT seq, kind, risk, detail, at, hash FROM events WHERE user_id=?1 ORDER BY seq DESC LIMIT ?2")?;
+    let mut v = st
+        .query_map(params![user, limit], |r| {
+            Ok(json!({ "seq": r.get::<_, i64>(0)?, "kind": r.get::<_, String>(1)?, "risk": r.get::<_, String>(2)?,
+                       "detail": serde_json::from_str::<Value>(&r.get::<_, String>(3)?).unwrap_or_default(), "detail_raw": r.get::<_, String>(3)?, "at": r.get::<_, i64>(4)?, "hash": r.get::<_, String>(5)? }))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    v.reverse();
+    Ok(v)
+}
+
+/// The user's full chain + a gate signature over its head. Clients re-hash the chain and
+/// remember the head: any rewrite or deletion of history becomes detectable.
+async fn my_events(State(g): G, h: HeaderMap) -> ApiResult<Json<Value>> {
+    let s = g.session(&h)?;
+    let db = g.db.lock().unwrap();
+    let events = events_json(&db, &s.user, 1_000_000)?;
+    let head = events
+        .last()
+        .and_then(|e| e["hash"].as_str())
+        .unwrap_or("")
+        .to_string();
+    let head = Claim::sign(
+        &g.sign,
+        KIND_LOG_HEAD,
+        &LogHead {
+            user: s.user.clone(),
+            head,
+            count: events.len() as u64,
+        },
+    );
+    Ok(Json(
+        json!({ "user": s.user, "events": events, "head": head }),
+    ))
+}
+
+// ---- Directory, mailbox, grants ------------------------------------------------------
+
+#[derive(Deserialize)]
+struct DirQuery {
+    email: Option<String>,
+    id: Option<String>,
+}
+
+async fn directory(State(g): G, h: HeaderMap, Query(q): Query<DirQuery>) -> ApiResult<Json<Value>> {
+    g.session(&h)?;
+    let db = g.db.lock().unwrap();
+    let (col, val) = match (&q.email, &q.id) {
+        (Some(e), _) => ("email", e.trim().to_lowercase()),
+        (_, Some(i)) => ("id", i.clone()),
+        _ => return Err(bad("email or id required")),
+    };
+    let row: Option<(String, String, String, String, String, String)> = db
+        .query_row(&format!("SELECT id, email, name, sign_pub, box_pub, entry FROM users WHERE {col}=?1 AND status='active'"), params![val], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))
+        .optional()?;
+    let (id, email, name, sp, bp, entry) =
+        row.ok_or_else(|| not_found("no active user with that address"))?;
+    drop(db);
+    let kt = g.kt_proof_for(&id);
+    Ok(Json(
+        json!({ "id": id, "email": email, "name": name, "sign_pub": sp, "box_pub": bp, "entry": serde_json::from_str::<Value>(&entry).unwrap_or_default(), "kt": kt }),
+    ))
+}
+
+#[derive(Deserialize)]
+struct MailReq {
+    to: String,
+    kind: String,
+    blob: String,
+}
+
+async fn send_mail(State(g): G, h: HeaderMap, Json(r): Json<MailReq>) -> ApiResult<Json<Value>> {
+    let s = g.session(&h)?;
+    if r.blob.len() > 64 * 1024 || r.kind.len() > 40 {
+        return Err(bad("message too large"));
+    }
+    unb64(&r.blob).map_err(|_| bad("blob must be base64url (sealed)"))?;
+    let db = g.db.lock().unwrap();
+    if db
+        .query_row(
+            "SELECT 1 FROM users WHERE id=?1 AND status='active'",
+            params![r.to],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_none()
+    {
+        return Err(not_found("recipient not found"));
+    }
+    db.execute(
+        "INSERT INTO mailbox(to_user, from_user, kind, blob, created) VALUES(?1, ?2, ?3, ?4, ?5)",
+        params![r.to, s.user, r.kind, r.blob, now_ms() as i64],
+    )?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct SinceQuery {
+    #[serde(default)]
+    since: i64,
+}
+
+async fn read_mail(
+    State(g): G,
+    h: HeaderMap,
+    Query(q): Query<SinceQuery>,
+) -> ApiResult<Json<Value>> {
+    let s = g.session(&h)?;
+    let db = g.db.lock().unwrap();
+    let mut st = db.prepare("SELECT seq, from_user, kind, blob, created FROM mailbox WHERE to_user=?1 AND seq>?2 ORDER BY seq LIMIT 500")?;
+    let rows = st
+        .query_map(params![s.user, q.since], |r| Ok(json!({ "seq": r.get::<_, i64>(0)?, "from": r.get::<_, String>(1)?, "kind": r.get::<_, String>(2)?, "blob": r.get::<_, String>(3)?, "created": r.get::<_, i64>(4)? })))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(Json(json!({ "messages": rows })))
+}
+
+#[derive(Deserialize)]
+struct GrantReq {
+    grantee: String,
+    label: String,
+    stream: String,
+    sealed: String,
+    minutes: u64,
+}
+
+async fn create_grant(
+    State(g): G,
+    h: HeaderMap,
+    Json(r): Json<GrantReq>,
+) -> ApiResult<Json<Value>> {
+    let s = g.session(&h)?;
+    if !g.services.iter().any(|(n, _)| n == &r.grantee) {
+        return Err(bad("unknown service"));
+    }
+    if r.minutes == 0 || r.minutes > 7 * 24 * 60 {
+        return Err(bad("grant length must be between 1 minute and 7 days"));
+    }
+    if !haystash_core::stream::valid_stream_id(&r.stream) || r.label.len() > 120 {
+        return Err(bad("bad grant"));
+    }
+    unb64(&r.sealed).map_err(|_| bad("bad sealed key"))?;
+    let id = new_id("g");
+    let expires = now_ms() + r.minutes * 60_000;
+    let db = g.db.lock().unwrap();
+    db.execute("INSERT INTO grants(id, user_id, grantee, label, stream, sealed, expires, created) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)", params![id, s.user, r.grantee, r.label, r.stream, r.sealed, expires as i64, now_ms() as i64])?;
+    Gate::log_in(
+        &db,
+        &s.user,
+        "grant_created",
+        "info",
+        json!({ "grant": id, "grantee": r.grantee, "label": r.label, "minutes": r.minutes }),
+    )?;
+    Ok(Json(json!({ "id": id, "expires": expires })))
+}
+
+fn grants_json(db: &Connection, user: Option<&str>) -> rusqlite::Result<Vec<Value>> {
+    let sql = "SELECT g.id, g.user_id, u.name, u.email, g.grantee, g.label, g.stream, g.expires, g.revoked, g.created, g.uses FROM grants g JOIN users u ON u.id=g.user_id WHERE (?1 IS NULL OR g.user_id=?1) ORDER BY g.created DESC LIMIT 500";
+    let mut st = db.prepare(sql)?;
+    let now = now_ms() as i64;
+    let rows = st.query_map(params![user], |r| {
+        let expires: i64 = r.get(7)?;
+        let revoked: Option<i64> = r.get(8)?;
+        let state = if revoked.is_some() { "revoked" } else if expires <= now { "expired" } else { "active" };
+        Ok(json!({ "id": r.get::<_, String>(0)?, "user": r.get::<_, String>(1)?, "user_name": r.get::<_, String>(2)?, "user_email": r.get::<_, String>(3)?,
+                   "grantee": r.get::<_, String>(4)?, "label": r.get::<_, String>(5)?, "stream": r.get::<_, String>(6)?, "expires": expires,
+                   "state": state, "created": r.get::<_, i64>(9)?, "uses": r.get::<_, i64>(10)? }))
+    })?;
+    rows.collect()
+}
+
+async fn my_grants(State(g): G, h: HeaderMap) -> ApiResult<Json<Value>> {
+    let s = g.session(&h)?;
+    let db = g.db.lock().unwrap();
+    Ok(Json(json!({ "grants": grants_json(&db, Some(&s.user))? })))
+}
+
+async fn revoke_grant(State(g): G, h: HeaderMap, Path(id): Path<String>) -> ApiResult<Json<Value>> {
+    let s = g.session(&h)?;
+    let db = g.db.lock().unwrap();
+    let n = db.execute(
+        "UPDATE grants SET revoked=?3 WHERE id=?1 AND user_id=?2 AND revoked IS NULL",
+        params![id, s.user, now_ms() as i64],
+    )?;
+    if n != 1 {
+        return Err(not_found("no active grant with that id"));
+    }
+    Gate::log_in(
+        &db,
+        &s.user,
+        "grant_revoked",
+        "info",
+        json!({ "grant": id }),
+    )?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+// ---- Platform admin: manage users without access to their data ------------------------
+
+async fn admin_overview(State(g): G, h: HeaderMap) -> ApiResult<Json<Value>> {
+    g.require_admin(&h)?;
+    let db = g.db.lock().unwrap();
+    let q = |sql: &str| -> rusqlite::Result<i64> { db.query_row(sql, [], |r| r.get(0)) };
+    let day = (now_ms() - 86_400_000) as i64;
+    Ok(Json(json!({
+        "users": q("SELECT COUNT(*) FROM users WHERE status!='deleted'")?,
+        "active_users": q("SELECT COUNT(*) FROM users WHERE status='active'")?,
+        "suspended_users": q("SELECT COUNT(*) FROM users WHERE status='suspended'")?,
+        "devices": q("SELECT COUNT(*) FROM devices WHERE status='active'")?,
+        "unlocks_24h": db.query_row("SELECT COUNT(*) FROM events WHERE kind='unlock' AND at>?1", params![day], |r| r.get::<_, i64>(0))?,
+        "risk_events_24h": db.query_row("SELECT COUNT(*) FROM events WHERE risk IN ('medium','high') AND at>?1", params![day], |r| r.get::<_, i64>(0))?,
+        "active_grants": db.query_row("SELECT COUNT(*) FROM grants WHERE revoked IS NULL AND expires>?1", params![now_ms() as i64], |r| r.get::<_, i64>(0))?,
+    })))
+}
+
+#[derive(Deserialize)]
+struct UserQuery {
+    q: Option<String>,
+}
+
+async fn admin_users(
+    State(g): G,
+    h: HeaderMap,
+    Query(q): Query<UserQuery>,
+) -> ApiResult<Json<Value>> {
+    g.require_admin(&h)?;
+    let db = g.db.lock().unwrap();
+    let pat = format!("%{}%", q.q.unwrap_or_default().to_lowercase());
+    let mut st = db.prepare(
+        "SELECT u.id, u.email, u.name, u.status, u.created, u.last_seen,
+                (SELECT COUNT(*) FROM devices d WHERE d.user_id=u.id AND d.status='active'),
+                (SELECT COUNT(*) FROM events e WHERE e.user_id=u.id AND e.risk IN ('medium','high') AND e.at>?2)
+         FROM users u WHERE (lower(u.email) LIKE ?1 OR lower(u.name) LIKE ?1) ORDER BY u.created DESC LIMIT 500",
+    )?;
+    let rows = st
+        .query_map(params![pat, (now_ms() - 7 * 86_400_000) as i64], |r| {
+            Ok(json!({ "id": r.get::<_, String>(0)?, "email": r.get::<_, String>(1)?, "name": r.get::<_, String>(2)?, "status": r.get::<_, String>(3)?,
+                       "created": r.get::<_, i64>(4)?, "last_seen": r.get::<_, Option<i64>>(5)?, "devices": r.get::<_, i64>(6)?, "risk_7d": r.get::<_, i64>(7)? }))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(Json(json!({ "users": rows })))
+}
+
+async fn admin_user(State(g): G, h: HeaderMap, Path(id): Path<String>) -> ApiResult<Json<Value>> {
+    g.require_admin(&h)?;
+    let db = g.db.lock().unwrap();
+    let row: Option<(String, String, String, i64, Option<i64>)> = db
+        .query_row(
+            "SELECT email, name, status, created, last_seen FROM users WHERE id=?1",
+            params![id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .optional()?;
+    let (email, name, status, created, last_seen) = row.ok_or_else(|| not_found("no such user"))?;
+    let sessions: i64 = db.query_row(
+        "SELECT COUNT(*) FROM sessions WHERE user_id=?1 AND expires>?2",
+        params![id, now_ms() as i64],
+        |r| r.get(0),
+    )?;
+    Ok(Json(
+        json!({ "id": id, "email": email, "name": name, "status": status, "created": created, "last_seen": last_seen, "sessions": sessions,
+                    "devices": devices_json(&db, &id)?, "events": events_json(&db, &id, 200)?, "grants": grants_json(&db, Some(&id))? }),
+    ))
+}
+
+fn admin_set_status(
+    g: &Gate,
+    id: &str,
+    from: &[&str],
+    to: &str,
+    kind: &str,
+    risk: &str,
+) -> ApiResult<()> {
+    let db = g.db.lock().unwrap();
+    let status: String = db
+        .query_row("SELECT status FROM users WHERE id=?1", params![id], |r| {
+            r.get(0)
+        })
+        .optional()?
+        .ok_or_else(|| not_found("no such user"))?;
+    if !from.contains(&status.as_str()) {
+        return Err(bad(format!("user is {status}")));
+    }
+    db.execute("UPDATE users SET status=?2 WHERE id=?1", params![id, to])?;
+    if to != "active" {
+        db.execute("DELETE FROM sessions WHERE user_id=?1", params![id])?;
+    }
+    Gate::log_in(&db, id, kind, risk, json!({ "by": "platform" }))?;
+    Ok(())
+}
+
+async fn admin_suspend(
+    State(g): G,
+    h: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    g.require_admin(&h)?;
+    admin_set_status(
+        &g,
+        &id,
+        &["active", "pending"],
+        "suspended",
+        "account_suspended",
+        "high",
+    )?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn admin_reactivate(
+    State(g): G,
+    h: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    g.require_admin(&h)?;
+    admin_set_status(
+        &g,
+        &id,
+        &["suspended"],
+        "active",
+        "account_reactivated",
+        "medium",
+    )?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn admin_signout(
+    State(g): G,
+    h: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    g.require_admin(&h)?;
+    let db = g.db.lock().unwrap();
+    let n = db.execute("DELETE FROM sessions WHERE user_id=?1", params![id])?;
+    Gate::log_in(
+        &db,
+        &id,
+        "signed_out_everywhere",
+        "medium",
+        json!({ "by": "platform", "sessions": n }),
+    )?;
+    Ok(Json(json!({ "ok": true, "sessions_ended": n })))
+}
+
+/// Crypto-shredding: destroy every gate secret and wrapped root for the user. Without the
+/// gate share no device or recovery code can ever unwrap their root again, so every copy of
+/// their data on every node becomes permanently unreadable.
+async fn admin_delete_user(
+    State(g): G,
+    h: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    g.require_admin(&h)?;
+    let db = g.db.lock().unwrap();
+    let n = db.execute("UPDATE users SET status='deleted', recovery_secret=NULL, recovery_wrap=NULL, pw='!' WHERE id=?1 AND status!='deleted'", params![id])?;
+    if n != 1 {
+        return Err(not_found("no such user"));
+    }
+    let d = db.execute(
+        "UPDATE devices SET status='revoked', secret=NULL, wrap=NULL WHERE user_id=?1",
+        params![id],
+    )?;
+    db.execute("DELETE FROM sessions WHERE user_id=?1", params![id])?;
+    db.execute(
+        "UPDATE grants SET revoked=?2 WHERE user_id=?1 AND revoked IS NULL",
+        params![id, now_ms() as i64],
+    )?;
+    Gate::log_in(
+        &db,
+        &id,
+        "account_deleted",
+        "high",
+        json!({ "by": "platform", "devices_shredded": d }),
+    )?;
+    Ok(Json(json!({ "ok": true, "devices_shredded": d })))
+}
+
+async fn admin_revoke_device(
+    State(g): G,
+    h: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    g.require_admin(&h)?;
+    let db = g.db.lock().unwrap();
+    let user: String = db
+        .query_row(
+            "SELECT user_id FROM devices WHERE id=?1",
+            params![id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .ok_or_else(|| not_found("no such device"))?;
+    db.execute(
+        "UPDATE devices SET status='revoked', secret=NULL, wrap=NULL WHERE id=?1",
+        params![id],
+    )?;
+    Gate::log_in(
+        &db,
+        &user,
+        "device_revoked",
+        "high",
+        json!({ "device": id, "by": "platform" }),
+    )?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct EventQuery {
+    risk: Option<String>,
+    limit: Option<i64>,
+}
+
+async fn admin_events(
+    State(g): G,
+    h: HeaderMap,
+    Query(q): Query<EventQuery>,
+) -> ApiResult<Json<Value>> {
+    g.require_admin(&h)?;
+    let db = g.db.lock().unwrap();
+    let only_risky = q.risk.as_deref() == Some("elevated");
+    let mut st = db.prepare("SELECT e.seq, e.user_id, u.email, e.kind, e.risk, e.detail, e.at FROM events e LEFT JOIN users u ON u.id=e.user_id WHERE (?1 = 0 OR e.risk IN ('medium','high')) ORDER BY e.seq DESC LIMIT ?2")?;
+    let rows = st
+        .query_map(params![only_risky as i64, q.limit.unwrap_or(200).clamp(1, 2000)], |r| {
+            Ok(json!({ "seq": r.get::<_, i64>(0)?, "user": r.get::<_, String>(1)?, "email": r.get::<_, Option<String>>(2)?, "kind": r.get::<_, String>(3)?,
+                       "risk": r.get::<_, String>(4)?, "detail": serde_json::from_str::<Value>(&r.get::<_, String>(5)?).unwrap_or_default(), "at": r.get::<_, i64>(6)? }))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(Json(json!({ "events": rows })))
+}
+
+async fn admin_get_policy(State(g): G, h: HeaderMap) -> ApiResult<Json<Policy>> {
+    g.require_admin(&h)?;
+    Ok(Json(g.policy()))
+}
+
+async fn admin_put_policy(
+    State(g): G,
+    h: HeaderMap,
+    Json(p): Json<Policy>,
+) -> ApiResult<Json<Policy>> {
+    g.require_admin(&h)?;
+    if p.max_unlocks_per_minute < 1
+        || p.session_hours == 0
+        || p.lock_after_failed_logins < 1
+        || p.offline_grace_minutes > 60 * 24 * 30
+    {
+        return Err(bad("policy values out of range"));
+    }
+    g.set_policy(&p)?;
+    Ok(Json(p))
+}
+
+async fn admin_grants(State(g): G, h: HeaderMap) -> ApiResult<Json<Value>> {
+    g.require_admin(&h)?;
+    let db = g.db.lock().unwrap();
+    Ok(Json(json!({ "grants": grants_json(&db, None)? })))
+}
+
+#[derive(Deserialize)]
+struct InviteReq {
+    email: String,
+    name: String,
+}
+
+async fn admin_invite(
+    State(g): G,
+    h: HeaderMap,
+    Json(r): Json<InviteReq>,
+) -> ApiResult<Json<Value>> {
+    g.require_admin(&h)?;
+    let email = r.email.trim().to_lowercase();
+    if !valid_email(&email) {
+        return Err(bad("enter a valid email address"));
+    }
+    let code = haystash_core::encoding::base32(&crypto::random::<10>());
+    g.db.lock().unwrap().execute(
+        "INSERT INTO invites(code, email, name, created) VALUES(?1, ?2, ?3, ?4)",
+        params![code, email, r.name.trim(), now_ms() as i64],
+    )?;
+    Ok(Json(json!({ "code": code, "email": email })))
+}
+
+async fn admin_invites(State(g): G, h: HeaderMap) -> ApiResult<Json<Value>> {
+    g.require_admin(&h)?;
+    let db = g.db.lock().unwrap();
+    let mut st = db.prepare(
+        "SELECT code, email, name, created, used FROM invites ORDER BY created DESC LIMIT 200",
+    )?;
+    let rows = st
+        .query_map([], |r| Ok(json!({ "code": r.get::<_, String>(0)?, "email": r.get::<_, String>(1)?, "name": r.get::<_, String>(2)?, "created": r.get::<_, i64>(3)?, "used": r.get::<_, Option<i64>>(4)? })))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(Json(json!({ "invites": rows })))
+}
+
+/// Refuse to open a database written by an incompatible build, with a clear message instead of
+/// failing later with SQL errors. Fresh files are stamped with `version`.
+/// (sign_pub, wrap, secret, status, name) of a device row.
+type DeviceRow = (String, Option<String>, Option<Vec<u8>>, String, String);
+
+pub fn schema_guard(conn: &Connection, version: i32, what: &str) -> rusqlite::Result<()> {
+    let found: i32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    let tables: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='table'",
+        [],
+        |r| r.get(0),
+    )?;
+    if tables == 0 {
+        return conn.execute_batch(&format!("PRAGMA user_version={version}"));
+    }
+    if found != version {
+        let msg = format!("{what} database is schema v{found}, this build needs v{version}. This build is not compatible with that data: start from an empty data directory (or move the old one aside).");
+        return Err(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_MISMATCH),
+            Some(msg),
+        ));
+    }
+    Ok(())
+}

@@ -1,0 +1,478 @@
+//! Primitive wrappers. Only well-reviewed RustCrypto / dalek implementations are used.
+//!
+//! * AES-256-GCM  — content encryption and key wrapping
+//! * HKDF-SHA256  — key derivation
+//! * HMAC-SHA256  — opaque, keyed tokens
+//! * Ed25519      — signatures (stream write authority, users, nodes, gate)
+//! * X25519       — sealing keys to another party (sharing, device approval)
+
+use crate::error::{Error, Result};
+use aes_gcm::aead::{Aead, KeyInit, Payload};
+use aes_gcm::{Aes256Gcm, Nonce};
+use ed25519_dalek::Signer;
+use hkdf::Hkdf;
+use hmac::{Hmac, Mac};
+use sha2::{Digest, Sha256};
+
+pub fn random<const N: usize>() -> [u8; N] {
+    let mut b = [0u8; N];
+    getrandom::getrandom(&mut b).expect("OS randomness unavailable");
+    b
+}
+
+/// A 32-byte secret (stream secret, user root, device or gate secret).
+///
+/// Rule M4: it has no `Serialize`, `Debug` or `Display`. The only ways out are `seal_secret`
+/// (to a recipient's public key), `wrap` (under two factors), the AEAD of a stream
+/// (`stream::Replica::write_secret`), and the one named exception for a device's own
+/// storage (`export_for_device`).
+#[derive(Clone, PartialEq, Eq)]
+pub struct Secret([u8; 32]);
+
+impl Secret {
+    pub fn random() -> Self {
+        Secret(random())
+    }
+    pub fn derive(&self, label: &str) -> [u8; 32] {
+        hkdf32(&self.0, label)
+    }
+    pub fn derive_secret(&self, label: &str) -> Secret {
+        Secret(hkdf32(&self.0, label))
+    }
+    pub(crate) fn bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+    pub(crate) fn from_bytes(b: [u8; 32]) -> Self {
+        Secret(b)
+    }
+    /// Named exception: a *factor* (a device secret, never a stream secret or root) persisted
+    /// by the device that owns it.
+    pub fn export_factor(&self) -> String {
+        crate::encoding::b64(&self.0)
+    }
+    /// Importing is always safe; only exporting is restricted.
+    pub fn from_b64(s: &str) -> Result<Self> {
+        Ok(Secret(crate::encoding::unb64_fixed(s)?))
+    }
+}
+
+pub fn sha256(data: &[u8]) -> [u8; 32] {
+    Sha256::digest(data).into()
+}
+
+pub fn hkdf32(ikm: &[u8], info: &str) -> [u8; 32] {
+    let hk = Hkdf::<Sha256>::new(Some(b"haystash:v3"), ikm);
+    let mut out = [0u8; 32];
+    hk.expand(info.as_bytes(), &mut out)
+        .expect("32 bytes is a valid HKDF length");
+    out
+}
+
+pub fn hmac(key: &[u8; 32], data: &[u8]) -> [u8; 32] {
+    let mut m = <Hmac<Sha256> as Mac>::new_from_slice(key).expect("any key length");
+    m.update(data);
+    m.finalize().into_bytes().into()
+}
+
+pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+pub fn seal(key: &[u8; 32], plaintext: &[u8], aad: &[u8]) -> ([u8; 12], Vec<u8>) {
+    let iv = random::<12>();
+    let c = Aes256Gcm::new_from_slice(key).expect("32-byte key");
+    let ct = c
+        .encrypt(
+            Nonce::from_slice(&iv),
+            Payload {
+                msg: plaintext,
+                aad,
+            },
+        )
+        .expect("encryption cannot fail");
+    (iv, ct)
+}
+
+pub fn open(key: &[u8; 32], iv: &[u8; 12], ct: &[u8], aad: &[u8]) -> Result<Vec<u8>> {
+    let c = Aes256Gcm::new_from_slice(key).expect("32-byte key");
+    c.decrypt(Nonce::from_slice(iv), Payload { msg: ct, aad })
+        .map_err(|_| Error::Crypto("decryption failed (wrong key or tampered data)"))
+}
+
+// ---- Hybrid signatures: Ed25519 + ML-DSA-65 (FIPS 204) ----------------------------
+//
+// Public key = ed25519 (32) ‖ ML-DSA-65 verifying key (1952)
+// Signature  = ed25519 (64) ‖ ML-DSA-65 signature (3309)
+// A signature is valid only if BOTH verify: an attacker must break the classical *and*
+// the post-quantum scheme. Both halves are deterministic, so identical inputs give
+// identical signatures (nodes rely on this to recognise exact replays cheaply).
+
+use libcrux_ml_dsa::ml_dsa_65::{
+    self, MLDSA65Signature, MLDSA65SigningKey, MLDSA65VerificationKey,
+};
+use libcrux_ml_kem::mlkem768::{self, MlKem768Ciphertext, MlKem768PrivateKey, MlKem768PublicKey};
+use std::sync::Arc;
+
+pub const ED_PUB: usize = 32;
+pub const PQ_PUB: usize = 1952;
+pub const SIGN_PUB_LEN: usize = ED_PUB + PQ_PUB;
+pub const SIG_LEN: usize = 64 + 3309;
+pub const KEM_PUB: usize = 1184;
+pub const KEM_CT: usize = 1088;
+pub const BOX_PUB_LEN: usize = 32 + KEM_PUB;
+const MLDSA_CONTEXT: &[u8] = b"haystash:v3";
+
+#[derive(Clone)]
+pub struct SigningKey {
+    seed: [u8; 32],
+    ed: ed25519_dalek::SigningKey,
+    pq: Arc<MLDSA65SigningKey>,
+    public: Arc<Vec<u8>>,
+}
+
+impl SigningKey {
+    /// Both halves are derived from one 32-byte seed.
+    pub fn from_seed(seed: &[u8; 32]) -> Self {
+        let ed = ed25519_dalek::SigningKey::from_bytes(&hkdf32(seed, "sign/ed25519"));
+        let pq = ml_dsa_65::generate_key_pair(hkdf32(seed, "sign/ml-dsa-65"));
+        let mut public = Vec::with_capacity(SIGN_PUB_LEN);
+        public.extend_from_slice(&ed.verifying_key().to_bytes());
+        public.extend_from_slice(pq.verification_key.as_slice());
+        SigningKey {
+            seed: *seed,
+            ed,
+            pq: Arc::new(pq.signing_key),
+            public: Arc::new(public),
+        }
+    }
+    pub fn generate() -> Self {
+        Self::from_seed(&random())
+    }
+    pub fn public(&self) -> &[u8] {
+        &self.public
+    }
+    pub fn seed(&self) -> [u8; 32] {
+        self.seed
+    }
+    pub fn sign(&self, msg: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(SIG_LEN);
+        out.extend_from_slice(&self.ed.sign(msg).to_bytes());
+        // Deterministic variant (zero randomness): one message, one signature.
+        let pq =
+            ml_dsa_65::sign(&self.pq, msg, MLDSA_CONTEXT, [0u8; 32]).expect("context is short");
+        out.extend_from_slice(pq.as_slice());
+        out
+    }
+}
+
+/// A parsed hybrid public key, for verifying many signatures cheaply.
+#[derive(Clone)]
+pub struct VerifyKey {
+    ed: ed25519_dalek::VerifyingKey,
+    pq: Arc<MLDSA65VerificationKey>,
+    id: String,
+    public: Arc<Vec<u8>>,
+}
+
+impl VerifyKey {
+    pub fn id(&self) -> String {
+        self.id.clone()
+    }
+    pub fn public(&self) -> &[u8] {
+        &self.public
+    }
+    pub fn from_bytes(public: &[u8]) -> Result<Self> {
+        if public.len() != SIGN_PUB_LEN {
+            return Err(Error::Crypto("invalid public key length"));
+        }
+        let ed = ed25519_dalek::VerifyingKey::from_bytes(public[..ED_PUB].try_into().unwrap())
+            .map_err(|_| Error::Crypto("invalid public key"))?;
+        let pq = MLDSA65VerificationKey::new(
+            public[ED_PUB..]
+                .try_into()
+                .map_err(|_| Error::Crypto("invalid public key"))?,
+        );
+        Ok(VerifyKey {
+            ed,
+            pq: Arc::new(pq),
+            id: key_id(public),
+            public: Arc::new(public.to_vec()),
+        })
+    }
+    pub fn verify(&self, msg: &[u8], sig: &[u8]) -> Result<()> {
+        if sig.len() != SIG_LEN {
+            return Err(Error::Crypto("bad signature length"));
+        }
+        let ed_sig = ed25519_dalek::Signature::from_bytes(sig[..64].try_into().unwrap());
+        self.ed
+            .verify_strict(msg, &ed_sig)
+            .map_err(|_| Error::Crypto("bad signature"))?;
+        let pq_sig = MLDSA65Signature::new(
+            sig[64..]
+                .try_into()
+                .map_err(|_| Error::Crypto("bad signature"))?,
+        );
+        ml_dsa_65::verify(&self.pq, msg, MLDSA_CONTEXT, &pq_sig)
+            .map_err(|_| Error::Crypto("bad signature"))
+    }
+}
+
+pub fn verify(public: &[u8], msg: &[u8], sig: &[u8]) -> Result<()> {
+    VerifyKey::from_bytes(public)?.verify(msg, sig)
+}
+
+/// Short identifier of a public key. Claims name their signer by this id.
+pub fn key_id(public: &[u8]) -> String {
+    crate::encoding::b64(&sha256(public)[..18])
+}
+
+/// Seal a secret to a recipient's hybrid box key (rule M4, first exit).
+pub fn seal_secret(recipient: &[u8], secret: &Secret, context: &str) -> Result<Vec<u8>> {
+    box_seal(recipient, &secret.0, context)
+}
+
+pub fn open_secret(me: &BoxKey, sealed: &[u8], context: &str) -> Result<Secret> {
+    let pt = box_open(me, sealed, context)?;
+    Ok(Secret(pt.try_into().map_err(|_| {
+        Error::Crypto("sealed secret has wrong length")
+    })?))
+}
+
+/// Seal a secret together with non-secret metadata (e.g. a key share and its label).
+pub fn seal_secret_with(
+    recipient: &[u8],
+    secret: &Secret,
+    meta: &[u8],
+    context: &str,
+) -> Result<Vec<u8>> {
+    box_seal(recipient, &[&secret.0[..], meta].concat(), context)
+}
+
+pub fn open_secret_with(me: &BoxKey, sealed: &[u8], context: &str) -> Result<(Secret, Vec<u8>)> {
+    let pt = box_open(me, sealed, context)?;
+    if pt.len() < 32 {
+        return Err(Error::Crypto("sealed secret too short"));
+    }
+    Ok((Secret(pt[..32].try_into().unwrap()), pt[32..].to_vec()))
+}
+
+// ---- Hybrid sealed boxes: X25519 + ML-KEM-768 (FIPS 203) ----------------------------
+//
+// Public key = x25519 (32) ‖ ML-KEM-768 encapsulation key (1184)
+// Sealed     = ephemeral x25519 (32) ‖ ML-KEM ciphertext (1088) ‖ iv (12) ‖ AES-256-GCM
+// The content key is derived from BOTH shared secrets (plus the full transcript), so
+// recovering it requires breaking X25519 *and* ML-KEM. This is what defeats
+// "harvest now, decrypt later".
+
+#[derive(Clone)]
+pub struct BoxKey {
+    seed: [u8; 32],
+    x: x25519_dalek::StaticSecret,
+    kem: Arc<MlKem768PrivateKey>,
+    public: Arc<Vec<u8>>,
+}
+
+impl BoxKey {
+    pub fn from_seed(seed: &[u8; 32]) -> Self {
+        let x = x25519_dalek::StaticSecret::from(hkdf32(seed, "box/x25519"));
+        let mut kem_seed = [0u8; 64];
+        kem_seed[..32].copy_from_slice(&hkdf32(seed, "box/ml-kem-768/d"));
+        kem_seed[32..].copy_from_slice(&hkdf32(seed, "box/ml-kem-768/z"));
+        let kp = mlkem768::generate_key_pair(kem_seed);
+        let mut public = Vec::with_capacity(BOX_PUB_LEN);
+        public.extend_from_slice(x25519_dalek::PublicKey::from(&x).as_bytes());
+        public.extend_from_slice(kp.public_key().as_slice());
+        BoxKey {
+            seed: *seed,
+            x,
+            kem: Arc::new(kp.private_key().clone()),
+            public: Arc::new(public),
+        }
+    }
+    pub fn generate() -> Self {
+        Self::from_seed(&random())
+    }
+    pub fn public(&self) -> &[u8] {
+        &self.public
+    }
+    pub fn seed(&self) -> [u8; 32] {
+        self.seed
+    }
+}
+
+fn box_key(
+    ss_kem: &[u8],
+    ss_x: &[u8],
+    eph: &[u8],
+    kem_ct: &[u8],
+    recipient: &[u8],
+    context: &str,
+) -> [u8; 32] {
+    let mut t = crate::encoding::Transcript::new("haystash-box:v2");
+    t.field(ss_kem)
+        .field(ss_x)
+        .field(eph)
+        .field(kem_ct)
+        .field(recipient)
+        .str(context);
+    hkdf32(&t.into_bytes(), "box/key")
+}
+
+pub fn box_seal(recipient: &[u8], plaintext: &[u8], context: &str) -> Result<Vec<u8>> {
+    if recipient.len() != BOX_PUB_LEN {
+        return Err(Error::Crypto("invalid box public key"));
+    }
+    let rx: [u8; 32] = recipient[..32].try_into().unwrap();
+    let ek = MlKem768PublicKey::from(
+        <[u8; KEM_PUB]>::try_from(&recipient[32..])
+            .map_err(|_| Error::Crypto("invalid box public key"))?,
+    );
+    if !mlkem768::validate_public_key(&ek) {
+        return Err(Error::Crypto("invalid box public key"));
+    }
+    let eph = x25519_dalek::StaticSecret::from(random::<32>());
+    let eph_pub = x25519_dalek::PublicKey::from(&eph).to_bytes();
+    let ss_x = eph.diffie_hellman(&x25519_dalek::PublicKey::from(rx));
+    let (ct, ss_kem) = mlkem768::encapsulate(&ek, random::<32>());
+    let kem_ct = ct.as_slice();
+    let key = box_key(
+        &ss_kem,
+        ss_x.as_bytes(),
+        &eph_pub,
+        kem_ct,
+        recipient,
+        context,
+    );
+    let (iv, ct) = seal(&key, plaintext, context.as_bytes());
+    let mut out = Vec::with_capacity(32 + KEM_CT + 12 + ct.len());
+    out.extend_from_slice(&eph_pub);
+    out.extend_from_slice(kem_ct);
+    out.extend_from_slice(&iv);
+    out.extend_from_slice(&ct);
+    Ok(out)
+}
+
+pub fn box_open(me: &BoxKey, sealed: &[u8], context: &str) -> Result<Vec<u8>> {
+    if sealed.len() < 32 + KEM_CT + 12 + 16 {
+        return Err(Error::Crypto("sealed box too short"));
+    }
+    let eph: [u8; 32] = sealed[..32].try_into().unwrap();
+    let kem_ct = &sealed[32..32 + KEM_CT];
+    let iv: [u8; 12] = sealed[32 + KEM_CT..44 + KEM_CT].try_into().unwrap();
+    let ss_x = me.x.diffie_hellman(&x25519_dalek::PublicKey::from(eph));
+    if ss_x.as_bytes().iter().all(|&b| b == 0) {
+        return Err(Error::Crypto("degenerate key exchange"));
+    }
+    let ss_kem = mlkem768::decapsulate(
+        &me.kem,
+        &MlKem768Ciphertext::from(
+            <[u8; KEM_CT]>::try_from(kem_ct).map_err(|_| Error::Crypto("bad KEM ciphertext"))?,
+        ),
+    );
+    let key = box_key(&ss_kem, ss_x.as_bytes(), &eph, kem_ct, me.public(), context);
+    open(&key, &iv, &sealed[44 + KEM_CT..], context.as_bytes())
+}
+
+// ---- Size padding ----------------------------------------------------------
+
+/// Pad to fixed buckets so ciphertext length reveals little about content.
+/// Format: [u32 BE real length][data][zero padding].
+pub fn pad(data: &[u8]) -> Vec<u8> {
+    let need = data.len() + 4;
+    // 256 B, 1 KiB, 2 KiB, 4 KiB, then 4 KiB steps to 64 KiB, then 64 KiB steps.
+    let bucket = if need <= 256 {
+        256
+    } else if need <= 1024 {
+        1024
+    } else if need <= 2048 {
+        2048
+    } else if need <= 65536 {
+        need.div_ceil(4096) * 4096
+    } else {
+        need.div_ceil(65536) * 65536
+    };
+    let mut out = Vec::with_capacity(bucket);
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(data);
+    out.resize(bucket, 0);
+    out
+}
+
+pub fn unpad(padded: &[u8]) -> Result<&[u8]> {
+    if padded.len() < 4 {
+        return Err(Error::Crypto("bad padding"));
+    }
+    let n = u32::from_be_bytes(padded[..4].try_into().unwrap()) as usize;
+    padded.get(4..4 + n).ok_or(Error::Crypto("bad padding"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aead_detects_tampering_and_wrong_aad() {
+        let k = random::<32>();
+        let (iv, mut ct) = seal(&k, b"secret", b"aad");
+        assert_eq!(open(&k, &iv, &ct, b"aad").unwrap(), b"secret");
+        assert!(open(&k, &iv, &ct, b"other").is_err());
+        ct[0] ^= 1;
+        assert!(open(&k, &iv, &ct, b"aad").is_err());
+    }
+
+    #[test]
+    fn sealed_box_roundtrip_and_isolation() {
+        let alice = BoxKey::generate();
+        let eve = BoxKey::generate();
+        let s = box_seal(alice.public(), b"stream key", "share").unwrap();
+        assert_eq!(box_open(&alice, &s, "share").unwrap(), b"stream key");
+        assert!(box_open(&eve, &s, "share").is_err());
+        assert!(box_open(&alice, &s, "other-context").is_err());
+        assert_eq!(alice.public().len(), BOX_PUB_LEN);
+        // Tampering with either the classical or the post-quantum part breaks it.
+        for i in [5usize, 32 + 100] {
+            let mut t = s.clone();
+            t[i] ^= 1;
+            assert!(box_open(&alice, &t, "share").is_err());
+        }
+        assert_eq!(BoxKey::from_seed(&alice.seed()).public(), alice.public());
+    }
+
+    #[test]
+    fn signatures() {
+        let k = SigningKey::generate();
+        let sig = k.sign(b"m");
+        assert_eq!(sig.len(), SIG_LEN);
+        assert_eq!(k.public().len(), SIGN_PUB_LEN);
+        verify(k.public(), b"m", &sig).unwrap();
+        assert!(verify(k.public(), b"n", &sig).is_err());
+        assert_eq!(sig, k.sign(b"m"), "deterministic");
+        // Each half is necessary: breaking one scheme is not enough.
+        let other = SigningKey::generate().sign(b"m");
+        let mut mixed = sig.clone();
+        mixed[..64].copy_from_slice(&other[..64]);
+        assert!(
+            verify(k.public(), b"m", &mixed).is_err(),
+            "forged classical half"
+        );
+        let mut mixed = sig.clone();
+        mixed[64..].copy_from_slice(&other[64..]);
+        assert!(
+            verify(k.public(), b"m", &mixed).is_err(),
+            "forged post-quantum half"
+        );
+        assert_eq!(SigningKey::from_seed(&k.seed()).public(), k.public());
+    }
+
+    #[test]
+    fn padding_buckets_hide_size() {
+        assert_eq!(pad(b"a").len(), 256);
+        assert_eq!(pad(&[1u8; 200]).len(), 256);
+        assert_eq!(pad(&[1u8; 300]).len(), 1024);
+        assert_eq!(pad(&[1u8; 3000]).len(), 4096);
+        assert_eq!(pad(&[1u8; 9000]).len(), 12288);
+        assert_eq!(pad(&[1u8; 70000]).len(), 131072);
+        let d = vec![7u8; 5000];
+        assert_eq!(unpad(&pad(&d)).unwrap(), &d[..]);
+    }
+}

@@ -1,0 +1,6 @@
+target/
+.haystash/
+node_modules/
+**/node_modules/
+.git/
+*.log

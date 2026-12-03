@@ -1,0 +1,25 @@
+#!/bin/sh
+# The only things the operator's control key can do on a node. Installed as the forced command
+# for that key in root's authorized_keys (command="/usr/local/bin/haystash-node-ctl",restrict ...),
+# so whatever the client asks for, this script decides. Used by the stress suite's chaos and
+# disk-scan scenarios.
+set -eu
+set -- ${SSH_ORIGINAL_COMMAND:-}
+case "${1:-}" in
+  stop)
+    # A hard crash (no graceful shutdown). systemd restarts the node a second later.
+    systemctl kill --signal=SIGKILL haystash-node ;;
+  start)
+    systemctl start haystash-node ;;
+  scan)
+    # scan <base64 of newline-separated patterns>: count matches in every file the node stores.
+    case "${2:-}" in ''|*[!A-Za-z0-9+/=]*) echo "scan takes base64" >&2; exit 2 ;; esac
+    pat=$(mktemp)
+    printf '%s' "$2" | base64 -d > "$pat"
+    for f in /var/lib/haystash-node/*; do
+      printf '%s %s %s\n' "$(basename "$f")" "$(stat -c %s "$f")" "$(grep -a -c -F -f "$pat" "$f" || true)"
+    done
+    rm -f "$pat" ;;
+  *)
+    echo "allowed: stop | start | scan <base64 patterns>" >&2; exit 2 ;;
+esac

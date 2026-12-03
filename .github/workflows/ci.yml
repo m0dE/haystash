@@ -1,0 +1,176 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  lint:
+    name: fmt + clippy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: cargo fmt
+        run: cargo fmt --all --check
+      - name: cargo clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Markdown copies of the site for agents are up to date
+        run: node scripts/agent-docs.mjs --check
+
+  test:
+    name: cargo test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Unit, property and system tests
+        run: cargo test --workspace
+
+  wasm:
+    name: wasm build + committed pkg check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - name: Install wasm-bindgen-cli 0.2.100
+        run: cargo install wasm-bindgen-cli --version 0.2.100 --locked
+      - name: Build haystash-wasm
+        run: cargo build -p haystash-wasm --target wasm32-unknown-unknown --release
+      - name: Regenerate bindings and compare with packages/haystash-js/pkg
+        run: |
+          OUT="$(mktemp -d)"
+          wasm-bindgen --target web --no-typescript --out-dir "$OUT" \
+            target/wasm32-unknown-unknown/release/haystash_wasm.wasm
+          if ! diff -r "$OUT" packages/haystash-js/pkg; then
+            echo "::error::packages/haystash-js/pkg is out of date. Run ./scripts/build-wasm.sh and commit the result."
+            exit 1
+          fi
+
+  proofs:
+    name: protocol proofs (ProVerif)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install ProVerif
+        run: sudo apt-get update && sudo apt-get install -y proverif
+      - name: Every security query must hold, every negative control must find its attack
+        run: |
+          proverif docs/proofs/haystash.pv | grep '^RESULT' | tee results.txt
+          ! grep -E 'RESULT not attacker.* is false|==> .* is false' results.txt
+          test "$(grep -c 'is true' results.txt)" -eq 6
+          proverif docs/proofs/negative_controls.pv | grep '^RESULT' | tee neg.txt
+          test "$(grep -c 'is false' neg.txt)" -eq 2
+
+  stress:
+    name: stress (quick)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build --release -p haystash-stress
+      - name: Run quick stress suite
+        shell: bash
+        run: |
+          set +e
+          cargo run --release -p haystash-stress -- --quick --out /tmp/report.md
+          status=$?
+          set -e
+          if [ ! -f /tmp/report.md ]; then
+            echo "::error::stress suite did not produce a report (exit $status)"
+            exit 1
+          fi
+          cat /tmp/report.md >> "$GITHUB_STEP_SUMMARY"
+          # Correctness and security checks gate the build. Latency targets are reported but
+          # not gating: shared CI runners are too noisy to measure them meaningfully.
+          if grep -E '^\| .*\*\*FAIL\*\*' /tmp/report.md | grep -vi 'latency'; then
+            echo "::error::a correctness or security check failed in the stress suite"
+            exit 1
+          fi
+          if [ "$status" -ne 0 ]; then
+            echo "::warning::stress latency targets missed on this runner (not gating)"
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: stress-report
+          path: /tmp/report.md
+          if-no-files-found: ignore
+
+  e2e:
+    name: browser end-to-end
+    runs-on: ubuntu-latest
+    # Debian's chromium package is a real .deb (Ubuntu's is a snap shim), so run in Debian.
+    container: rust:1-bookworm
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Install Chromium
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends chromium curl
+      - name: Install playwright-core
+        working-directory: scripts
+        run: npm i --no-save --no-audit --no-fund playwright-core@1
+      - name: Build Casefile
+        run: cargo build --release -p casefile
+      - name: Start Casefile and a 3-node devnet
+        shell: bash
+        run: |
+          STATE_DIR="$(mktemp -d)"
+          nohup cargo run --release -p casefile -- --port 7399 --data "$STATE_DIR" --node-ports 7396,7397,7398 \
+            > /tmp/casefile.log 2>&1 &
+          for _ in $(seq 1 120); do
+            if curl -sf http://localhost:7399/api/config > /dev/null; then
+              echo "Casefile is up"
+              sleep 2
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "::error::Casefile did not start within 120 s"
+          cat /tmp/casefile.log
+          exit 1
+      - name: Run browser end-to-end test
+        env:
+          CHROME: /usr/bin/chromium
+        run: node scripts/e2e-browser.mjs http://localhost:7399
+      - name: Server log
+        if: always()
+        run: cat /tmp/casefile.log || true
+
+  audit:
+    name: cargo audit
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      checks: write
+      issues: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: rustsec/audit-check@v2.0.0
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
