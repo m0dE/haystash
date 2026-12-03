@@ -148,13 +148,27 @@ class DeviceConnection extends Connection {
   lockRows(table, rows) { return JSON.parse(this.wasm.lockRows(table, JSON.stringify(rows))); }
   version() { return this.wasm.manifestVersion(); }
 
-  /** The primary key, for settling, the first time a table with manifest columns is used. */
+  /** The primary key, for settling, the first time a table with manifest columns is used.
+   * Best effort (with no key known, nothing settles), except that a 401 is reported: the
+   * session ended, and the query must not go on without it. */
   async prepare(table) {
     if (!this.wasm.schemaWanted(table)) return;
+    let r;
     try {
-      const r = await this.send('GET', `${this.base}/v1/schema`, this.headers());
+      r = await this.send('GET', `${this.base}/v1/schema`, this.headers());
+    } catch {
+      return;
+    }
+    if (r.status === 401) {
+      throw new HaystashError({
+        code: typeof r.json?.error === 'string' ? r.json.error : 'unauthorized',
+        message: typeof r.json?.message === 'string' ? r.json.message : 'the session ended',
+        status: 401,
+      });
+    }
+    try {
       if (r.status === 200 && r.json) this.wasm.useSchema(JSON.stringify(r.json));
-    } catch { /* best effort: with no key known, nothing settles */ }
+    } catch { /* a schema that cannot be read names no key */ }
   }
 
   selectFor(table, columns) { return this.wasm.readSelect(table, columns); }

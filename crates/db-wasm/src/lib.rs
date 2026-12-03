@@ -1,6 +1,22 @@
 //! The device side of Haystash DB (`docs/db/SPEC.md` §3, §8): the account, the manifest the
 //! device has accepted, and the locking and opening of rows. JavaScript supplies `fetch`,
-//! storage and the query builder; every protocol decision is made here.
+//! storage and the query builder.
+//!
+//! Every decision about what may be sent or trusted is made here: all cryptography; whether a
+//! manifest is accepted, and the merge of the state tabs store (`merge_stored`); whether this
+//! client is behind that state and must refuse to write or filter (`check_current`); which
+//! columns a request may name, what each written row becomes (`lock_rows`), what a read asks
+//! for (`read_select`), and which rows are settled under which key (`open_rows`); the approval
+//! code, and whether a sealed root is accepted; which session is current and whether an auth
+//! call may still install an account (the generation).
+//!
+//! JavaScript still decides, and a reviewer should check it against the SPEC: when to fetch
+//! the manifest and the schema, and how often to retry (a refused `manifest_stale` write or
+//! settle is retried once; a stale header gets two refreshes); where values are stored, under
+//! which keys, and whether a Web Lock is taken; that a settle is sent only under the session
+//! its rows were opened with; which stored factors are offered at sign-in (those kept for the
+//! typed email) and the `refused` mark; and the order of auth calls (the `turn` queue, with
+//! the generation checked here again before anything is installed).
 //!
 //! [`Client`] is plain Rust so it can be tested natively against a real Key Gate. The
 //! `#[wasm_bindgen]` class in `wasm.rs` is a thin wrapper around it.

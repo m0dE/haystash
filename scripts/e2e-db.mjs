@@ -217,7 +217,7 @@ await step('Device B signs in, is asked for approval, and A approves it with the
   const shown = b.locator('[data-approval-code]');
   await shown.waitFor();
   const code = await shown.getAttribute('data-approval-code');
-  assert(/^[0-9A-Z]{4}(-[0-9A-Z]{4}){3}$/.test(code), `approval code shape: ${code}`);
+  assert(/^[0-9A-Z]{4}(-[0-9A-Z]{4}){5}$/.test(code), `approval code shape: ${code}`); // keys, then a secret part
   await shoot(b, '09-new-device');
 
   await a.locator('#devices .badge:not([hidden])').waitFor({ timeout: 15000 });

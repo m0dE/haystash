@@ -207,7 +207,8 @@ export class Connection {
   async ready() {}
   headers() { return {}; }
   checkColumns() {}
-  /** Called before rows of `table` are asked for or opened. Never throws. */
+  /** Called before rows of `table` are asked for or opened. Throws only when the session
+   * ended (401). */
   async prepare() {}
   /** The `select` to send for a read the app made with `columns`. */
   selectFor(table, columns) { return columns; }
@@ -280,7 +281,9 @@ export class Connection {
     // From here on a write was stored: say so on any error, so the app does not write it twice.
     const rows = r.json?.rows;
     if (!Array.isArray(rows)) throw new HaystashError({ code: 'bad_response', message: 'the server sent no rows', stored: q.isWrite });
-    if (q.isWrite) await this.prepare(q.table);
+    // Again after the response: a manifest learnt from it may make this table one to settle.
+    // Never fails the query: a write was stored by now.
+    await this.prepare(q.table).catch(() => {});
     try {
       const { rows: opened, hidden } = this.openRows(q.table, rows, q.isWrite ? undefined : q.columns);
       // `stored` is never the app's `data`: the service client opens nothing, so copy.
