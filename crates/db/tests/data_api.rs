@@ -1550,6 +1550,63 @@ async fn two_projects_on_one_cluster_share_no_role() {
     }
 }
 
+/// Column names that are also the aliases a statement might use for its rows or table: every
+/// verb and the admin row view still return the columns as they are.
+#[tokio::test]
+async fn columns_named_like_row_aliases_round_trip() {
+    let s = start().await;
+    let names = ["r", "t", "row", "rows", "x", "s"];
+    let columns: Vec<ColumnSpec> = names.iter().map(|n| col(n, "text")).collect();
+    create_table(s.st(), "odd", Access::Owner, &columns, false)
+        .await
+        .unwrap();
+    let (a, _) = s.sign_up("a@example.com").await;
+    let row = json!({ "r": "1", "t": "2", "row": "3", "rows": "4", "x": "5", "s": "6" });
+    let fields = |v: &Value| -> Vec<Value> { names.iter().map(|n| v[*n].clone()).collect() };
+    for who in [As::User(&a), As::Service] {
+        let mut row = row.clone();
+        if let As::Service = who {
+            row["owner"] = json!(a.user_id);
+        }
+        let r = s
+            .write("POST", "/v1/rows/odd", who, Some(row.clone()))
+            .await;
+        assert_eq!(r.status, 201, "{}", r.body);
+        assert_eq!(fields(&r.rows()[0]), fields(&row), "insert returns the row");
+        let r = s.get("/v1/rows/odd?t=eq.2&order=r.asc", who).await;
+        assert_eq!(r.status, 200, "{}", r.body);
+        assert_eq!(fields(&r.rows()[0]), fields(&row), "select");
+        let r = s.get("/v1/rows/odd?select=r,row,s", who).await;
+        assert_eq!(
+            r.rows()[0],
+            json!({ "r": "1", "row": "3", "s": "6" }),
+            "projection"
+        );
+        let r = s
+            .write(
+                "PATCH",
+                "/v1/rows/odd?x=eq.5",
+                who,
+                Some(json!({ "r": "9", "s": "7" })),
+            )
+            .await;
+        assert_eq!(r.status, 200, "{}", r.body);
+        assert_eq!(
+            (&r.rows()[0]["r"], &r.rows()[0]["s"]),
+            (&json!("9"), &json!("7"))
+        );
+        assert_eq!(r.rows()[0]["rows"], json!("4"), "update");
+        let view = s.admin("GET", "/admin/tables/odd/rows", None).await;
+        assert_eq!(view.status, 200, "{}", view.body);
+        assert_eq!(view.rows()[0]["r"], json!("9"), "admin row view");
+        assert_eq!(view.rows()[0]["row"], json!("3"), "admin row view");
+        let r = s.write("DELETE", "/v1/rows/odd?x=eq.5", who, None).await;
+        assert_eq!(r.status, 200, "{}", r.body);
+        assert_eq!(r.rows().len(), 1, "{}", r.body);
+        assert_eq!(r.rows()[0]["t"], json!("2"), "delete");
+    }
+}
+
 #[tokio::test]
 async fn reconcile_racing_create_table_never_retires_a_live_column() {
     let s = start().await;

@@ -904,8 +904,9 @@ async fn view_rows(State(st): St, Path(table): Path<String>, Query(p): Query<Pag
             let rows = tx
                 .query(
                     &format!(
-                        "SELECT to_json(r)::text FROM (SELECT * FROM {}{order} LIMIT $1 OFFSET $2) AS r",
-                        t.sql_name()
+                        "SELECT to_json({r})::text FROM (SELECT * FROM {}{order} LIMIT $1 OFFSET $2) AS {r}",
+                        t.sql_name(),
+                        r = t.row_alias()
                     ),
                     &[&limit, &offset],
                 )

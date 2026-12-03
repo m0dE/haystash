@@ -93,6 +93,16 @@ impl Table {
         format!("public.{}", quote_ident(&self.name))
     }
 
+    /// A name for a statement's rows (`to_json(<alias>)`) that is none of the table's columns:
+    /// inside `to_json(r)`, a column named `r` would be taken instead of the row.
+    pub fn row_alias(&self) -> String {
+        let mut alias = String::from("hs_row");
+        while self.column(&alias).is_some() {
+            alias.push('_');
+        }
+        alias
+    }
+
     /// The server manages this table's policies and grants (§4.3): it has a row in
     /// `haystash.tables` or a lock constraint. The server changes no other table.
     pub fn managed(&self) -> bool {

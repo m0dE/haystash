@@ -360,8 +360,9 @@ async fn select_inner(
         let mut sql = Sql::default();
         let filters = query::where_clause(t, &q.filters, "t", &mut sql);
         let (limit, offset) = (sql.bind(Param::Int(q.limit)), sql.bind(Param::Int(q.offset)));
+        let r = t.row_alias();
         sql.text = format!(
-            "SELECT to_json(r)::text FROM (SELECT {} FROM {} AS t{filters}{} LIMIT {limit}::int8 OFFSET {offset}::int8) AS r",
+            "SELECT to_json({r})::text FROM (SELECT {} FROM {} AS t{filters}{} LIMIT {limit}::int8 OFFSET {offset}::int8) AS {r}",
             query::projection(q.select.as_deref(), "t"),
             t.sql_name(),
             query::order_clause(&q.order, "t"),
@@ -441,7 +442,8 @@ async fn insert_inner(st: &AppState, name: &str, req: Request) -> Result<Respons
                 "INSERT INTO {table} ({cols}) SELECT {cols} FROM jsonb_populate_recordset(NULL::{table}, {p}::jsonb)"
             )
         };
-        sql.text = format!("WITH r AS ({insert} RETURNING *) SELECT to_json(r)::text FROM r");
+        let r = t.row_alias();
+        sql.text = format!("WITH {r} AS ({insert} RETURNING *) SELECT to_json({r})::text FROM {r}");
         Ok(sql)
     })
     .await?;
@@ -500,11 +502,11 @@ async fn update_inner(
             .map(|k| format!("{0} = s.{0}", quote_ident(k)))
             .collect::<Vec<_>>()
             .join(", ");
-        let table = t.sql_name();
+        let (table, r) = (t.sql_name(), t.row_alias());
         sql.text = format!(
             "WITH s AS (SELECT * FROM jsonb_populate_record(NULL::{table}, {p}::jsonb)), \
-             r AS (UPDATE {table} AS t SET {assignments} FROM s{filters} RETURNING t.*) \
-             SELECT to_json(r)::text FROM r"
+             {r} AS (UPDATE {table} AS t SET {assignments} FROM s{filters} RETURNING t.*) \
+             SELECT to_json({r})::text FROM {r}"
         );
         Ok(sql)
     })
@@ -535,8 +537,9 @@ async fn delete_inner(
         q.check(t)?;
         let mut sql = Sql::default();
         let filters = query::where_clause(t, &q.filters, "t", &mut sql);
+        let r = t.row_alias();
         sql.text = format!(
-            "WITH r AS (DELETE FROM {} AS t{filters} RETURNING t.*) SELECT to_json(r)::text FROM r",
+            "WITH {r} AS (DELETE FROM {} AS t{filters} RETURNING t.*) SELECT to_json({r})::text FROM {r}",
             t.sql_name()
         );
         Ok(sql)
