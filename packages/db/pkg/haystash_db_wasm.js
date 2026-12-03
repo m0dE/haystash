@@ -143,11 +143,11 @@ function takeFromExternrefTable0(idx) {
     return value;
 }
 function __wbg_adapter_28(arg0, arg1, arg2) {
-    wasm.closure94_externref_shim(arg0, arg1, arg2);
+    wasm.closure93_externref_shim(arg0, arg1, arg2);
 }
 
-function __wbg_adapter_86(arg0, arg1, arg2, arg3) {
-    wasm.closure184_externref_shim(arg0, arg1, arg2, arg3);
+function __wbg_adapter_89(arg0, arg1, arg2, arg3) {
+    wasm.closure183_externref_shim(arg0, arg1, arg2, arg3);
 }
 
 const DbClientFinalization = (typeof FinalizationRegistry === 'undefined')
@@ -179,6 +179,18 @@ export class DbClient {
         return ret >>> 0;
     }
     /**
+     * Use a `GET /v1/schema` response body.
+     * @param {string} json
+     */
+    useSchema(json) {
+        const ptr0 = passStringToWasm0(json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.dbclient_useSchema(this.__wbg_ptr, ptr0, len0);
+        if (ret[1]) {
+            throw takeFromExternrefTable0(ret[0]);
+        }
+    }
+    /**
      * End a stored session at the gate that could not be deleted here, best effort.
      * @param {string} session
      * @returns {Promise<any>}
@@ -190,7 +202,29 @@ export class DbClient {
         return ret;
     }
     /**
-     * Throws `locked_column` if any of `columns` (JSON array) is locked in `table`.
+     * The `select` to send for a read the app made with `select`.
+     * @param {string} table
+     * @param {string} select
+     * @returns {string}
+     */
+    readSelect(table, select) {
+        let deferred3_0;
+        let deferred3_1;
+        try {
+            const ptr0 = passStringToWasm0(table, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len0 = WASM_VECTOR_LEN;
+            const ptr1 = passStringToWasm0(select, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len1 = WASM_VECTOR_LEN;
+            const ret = wasm.dbclient_readSelect(this.__wbg_ptr, ptr0, len0, ptr1, len1);
+            deferred3_0 = ret[0];
+            deferred3_1 = ret[1];
+            return getStringFromWasm0(ret[0], ret[1]);
+        } finally {
+            wasm.__wbindgen_free(deferred3_0, deferred3_1, 1);
+        }
+    }
+    /**
+     * Throws `locked_column` if any of `columns` (JSON array) is a manifest column of `table`.
      * @param {string} table
      * @param {string} columns
      */
@@ -214,6 +248,17 @@ export class DbClient {
     pollApproval(generation, id) {
         const ret = wasm.dbclient_pollApproval(this.__wbg_ptr, generation, id);
         return ret;
+    }
+    /**
+     * Does a request on `table` need `GET /v1/schema` first (for its primary key)?
+     * @param {string} table
+     * @returns {boolean}
+     */
+    schemaWanted(table) {
+        const ptr0 = passStringToWasm0(table, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.dbclient_schemaWanted(this.__wbg_ptr, ptr0, len0);
+        return ret !== 0;
     }
     /**
      * The server answered 401 to a call made with `session`: if it is still this device's
@@ -485,31 +530,37 @@ export class DbClient {
         }
     }
     /**
-     * `{rows, settle: [{row, set}]}`: the rows opened, and the cells to settle by row index.
+     * `{rows, settle: [{pk, set}], hidden}`: the rows opened; the body of the settle request,
+     * to post exactly as it is (each row's primary key as the server sent it, and its Device
+     * cells); and a key this client asked for on its own and removed from `rows`, or null.
+     * `select`: the app's own `select` for a read, or undefined for a write.
      * @param {string} table
      * @param {string} rows
+     * @param {string | null} [select]
      * @returns {string}
      */
-    openRows(table, rows) {
-        let deferred4_0;
-        let deferred4_1;
+    openRows(table, rows, select) {
+        let deferred5_0;
+        let deferred5_1;
         try {
             const ptr0 = passStringToWasm0(table, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
             const len0 = WASM_VECTOR_LEN;
             const ptr1 = passStringToWasm0(rows, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
             const len1 = WASM_VECTOR_LEN;
-            const ret = wasm.dbclient_openRows(this.__wbg_ptr, ptr0, len0, ptr1, len1);
-            var ptr3 = ret[0];
-            var len3 = ret[1];
+            var ptr2 = isLikeNone(select) ? 0 : passStringToWasm0(select, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            var len2 = WASM_VECTOR_LEN;
+            const ret = wasm.dbclient_openRows(this.__wbg_ptr, ptr0, len0, ptr1, len1, ptr2, len2);
+            var ptr4 = ret[0];
+            var len4 = ret[1];
             if (ret[3]) {
-                ptr3 = 0; len3 = 0;
+                ptr4 = 0; len4 = 0;
                 throw takeFromExternrefTable0(ret[2]);
             }
-            deferred4_0 = ptr3;
-            deferred4_1 = len3;
-            return getStringFromWasm0(ptr3, len3);
+            deferred5_0 = ptr4;
+            deferred5_1 = len4;
+            return getStringFromWasm0(ptr4, len4);
         } finally {
-            wasm.__wbindgen_free(deferred4_0, deferred4_1, 1);
+            wasm.__wbindgen_free(deferred5_0, deferred5_1, 1);
         }
     }
 }
@@ -590,7 +641,7 @@ function __wbg_get_imports() {
                 const a = state0.a;
                 state0.a = 0;
                 try {
-                    return __wbg_adapter_86(a, state0.b, arg0, arg1);
+                    return __wbg_adapter_89(a, state0.b, arg0, arg1);
                 } finally {
                     state0.a = a;
                 }
@@ -703,8 +754,8 @@ function __wbg_get_imports() {
         const ret = false;
         return ret;
     };
-    imports.wbg.__wbindgen_closure_wrapper388 = function(arg0, arg1, arg2) {
-        const ret = makeMutClosure(arg0, arg1, 95, __wbg_adapter_28);
+    imports.wbg.__wbindgen_closure_wrapper412 = function(arg0, arg1, arg2) {
+        const ret = makeMutClosure(arg0, arg1, 94, __wbg_adapter_28);
         return ret;
     };
     imports.wbg.__wbindgen_init_externref_table = function() {

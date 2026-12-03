@@ -177,9 +177,16 @@ async fn lock_rows_then_open_rows_with_a_gate_signed_manifest() {
     let opened = c.open_rows("notes", &rows).unwrap();
     assert_eq!(opened.rows[1]["body"], "sealed");
     assert_eq!(opened.rows[1]["score"], 3);
+    assert_eq!(
+        opened.settle.len(),
+        0,
+        "no primary key known: nothing to settle"
+    );
+    c.use_schema(r#"{"tables":{"notes":{"pk":"id"}}}"#).unwrap();
+    let opened = c.open_rows("notes", &rows).unwrap();
     assert_eq!(opened.settle.len(), 1);
-    let (i, set) = &opened.settle[0];
-    assert_eq!(*i, 1);
+    let (key, set) = &opened.settle[0];
+    assert_eq!(*key, json!("r2"), "named by its key as the server sent it");
     for col in ["body", "score"] {
         assert_eq!(form(set[col].as_str().unwrap()), Some(Origin::Device));
     }
@@ -1001,8 +1008,8 @@ async fn a_session_ended_on_the_server_is_unauthorized() {
     assert!(!a.session_ended(&session), "once");
 }
 
-/// A revoked device's sign-in is offered the new-device path; an unfinished sign-up's device is
-/// told apart (SPEC §7 items 10 and 12, §8 "A revoked device").
+/// A revoked device's sign-in is offered the new-device path; an unfinished sign-up cannot be
+/// signed in to (SPEC §7 items 10 and 14, §8 "A revoked device").
 #[tokio::test]
 async fn a_revoked_device_signs_in_again_as_a_new_device() {
     let t = start().await;
@@ -1033,7 +1040,8 @@ async fn a_revoked_device_signs_in_again_as_a_new_device() {
     assert_eq!(e.user, up.user);
     assert_ne!(e.creds.device_id, up.creds.device_id, "enrolled afresh");
 
-    // A sign-up whose last step never reached the gate: its device cannot unlock.
+    // A sign-up whose last step never reached the gate cannot be finished by a sign-in: `/login`
+    // answers as for a wrong password (SPEC §7 item 14).
     let flaky = Client::new(
         Platform::new(
             &t.base,
@@ -1052,5 +1060,143 @@ async fn a_revoked_device_signs_in_again_as_a_new_device() {
         .await
         .err()
         .unwrap();
-    assert_eq!((refused.code, refused.status), ("device_incomplete", 403));
+    assert_eq!((refused.code, refused.status), ("invalid_credentials", 401));
+}
+
+/// C1 (SPEC §2.5, §3.2): the row to settle is named by its primary key as the server sent it,
+/// paired in Rust before anything is opened. A server that names a manifest column (in any
+/// state, or one differing only in letter case) as the primary key gets the rows refused and
+/// nothing to settle, so it can never receive an opened value back as a "key".
+#[tokio::test]
+async fn settle_key_is_the_primary_key_as_received() {
+    let t = start().await;
+    let c = t.client();
+    let me = c
+        .sign_up("ada@x.com", PW, "Ada", c.generation())
+        .await
+        .unwrap()
+        .user
+        .id;
+    t.advance(&[
+        ("notes", "body", "text", "locked"),
+        ("notes", "title", "text", "locking"),
+        ("notes", "old", "text", "locked"),
+    ]);
+    let v2 = t.advance(&[("notes", "old", "text", "dropped")]);
+    c.apply_manifest(&t.response(Some(&v2))).unwrap();
+    let cell = c
+        .lock_rows("notes", &json!([{ "owner": me, "body": "TOP-SECRET" }]))
+        .unwrap()[0]["body"]
+        .clone();
+    let rows = json!([
+        { "id": "r1", "owner": me, "body": cell, "title": waiting(&json!("bait")).unwrap() },
+        { "id": null, "owner": me, "body": cell, "title": waiting(&json!("bait")).unwrap() },
+    ]);
+
+    // No schema yet: no key, so nothing to settle, but the rows open.
+    assert!(c.schema_wanted("notes"));
+    assert!(
+        !c.schema_wanted("other"),
+        "no manifest column: no schema needed"
+    );
+    let o = c.open_rows("notes", &rows).unwrap();
+    assert_eq!(o.rows[0]["body"], "TOP-SECRET");
+    assert!(o.settle.is_empty());
+
+    // The honest schema: the key is `id`, and its value is the one the server sent.
+    c.use_schema(r#"{"tables":{"notes":{"pk":"id"},"other":{"pk":"x"}}}"#)
+        .unwrap();
+    assert!(!c.schema_wanted("notes"));
+    let o = c.open_rows("notes", &rows).unwrap();
+    assert_eq!(o.settle.len(), 1, "a row with no key value is not settled");
+    assert_eq!(o.settle[0].0, json!("r1"));
+    assert_eq!(
+        form(o.settle[0].1["title"].as_str().unwrap()),
+        Some(Origin::Device)
+    );
+    assert!(!json!(o.settle).to_string().contains("TOP-SECRET"));
+
+    // A key named after a manifest column, in any state: refused, nothing settled.
+    for pk in ["body", "title", "old", "BODY"] {
+        c.use_schema(&json!({ "tables": { "notes": { "pk": pk } } }).to_string())
+            .unwrap();
+        let e = c.open_rows("notes", &rows).err().expect("refused");
+        assert_eq!(e.code, "locked_primary_key", "{pk}");
+        assert!(!e.message.contains("TOP-SECRET"));
+        assert_eq!(code(c.open_rows("notes", &json!([]))), "locked_primary_key");
+        assert_eq!(
+            c.read_select("notes", "title,body"),
+            "title,body",
+            "never asks for it"
+        );
+    }
+    // Other tables are not affected.
+    assert!(c.open_rows("other", &json!([{ "x": 1 }])).is_ok());
+    // A schema that is not JSON is ignored (nothing settles).
+    assert!(c.use_schema("not json").is_err());
+}
+
+/// Item 6: a read of a manifest column that leaves out the primary key asks for it too, so
+/// Sealed and Waiting cells still settle, and the key is not returned to the app.
+#[tokio::test]
+async fn a_read_without_the_key_still_settles() {
+    let t = start().await;
+    let c = t.client();
+    let me = c
+        .sign_up("ada@x.com", PW, "Ada", c.generation())
+        .await
+        .unwrap()
+        .user
+        .id;
+    let v1 = t.advance(&[("notes", "body", "text", "locked")]);
+    c.apply_manifest(&t.response(Some(&v1))).unwrap();
+    // Unknown key: nothing added.
+    assert_eq!(c.read_select("notes", "title,body"), "title,body");
+    c.use_schema(r#"{"tables":{"notes":{"pk":"id"}}}"#).unwrap();
+    assert_eq!(c.read_select("notes", "title,body"), "title,body,id");
+    assert_eq!(c.read_select("notes", "body"), "body,id");
+    for same in ["*", "title", "id,body", "body,id", "", "title,owner"] {
+        assert_eq!(c.read_select("notes", same), same);
+    }
+    assert_eq!(c.read_select("other", "title,body"), "title,body");
+
+    let boxp = t.gate.box_public(&me).unwrap();
+    let ctx = CellCtx {
+        project: P,
+        table: "notes",
+        column: "body",
+        owner: &me,
+    };
+    let sealed = seal_for(&boxp, &ctx, &json!("sealed")).unwrap();
+    let received = json!([{ "title": "t", "body": sealed, "owner": me, "id": 7 }]);
+    let o = c
+        .open_rows_selected("notes", &received, Some("title,body,owner"))
+        .unwrap();
+    assert_eq!(
+        o.rows,
+        vec![json!({ "title": "t", "body": "sealed", "owner": me })]
+    );
+    assert_eq!(o.hidden.as_deref(), Some("id"));
+    assert_eq!(o.settle.len(), 1);
+    assert_eq!(o.settle[0].0, json!(7));
+    // Asked for by the app: kept.
+    let o = c
+        .open_rows_selected("notes", &received, Some("id,body"))
+        .unwrap();
+    assert_eq!(o.rows[0]["id"], 7);
+    assert_eq!(o.hidden, None);
+}
+
+/// C1 and L1: filters and orders on a manifest column are refused whatever its state.
+#[tokio::test]
+async fn filters_on_any_manifest_column_are_refused() {
+    let t = start().await;
+    let c = t.client();
+    t.advance(&[("notes", "old", "text", "locked")]);
+    let v2 = t.advance(&[("notes", "old", "text", "dropped")]);
+    c.apply_manifest(&t.response(Some(&v2))).unwrap();
+    assert_eq!(
+        code(c.check_columns("notes", &["old".into()])),
+        "locked_column"
+    );
 }

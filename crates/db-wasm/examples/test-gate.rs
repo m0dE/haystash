@@ -13,6 +13,9 @@
 //!   signed with the gate's own key.
 //! - `POST /test/import` `{"id", "email"}`: an imported user whose password is
 //!   "an imported password".
+//! - `POST /test/seal` `{"user", "table", "column", "value"}`: a Sealed cell of `value` for that
+//!   user's row (`owner` = `user`), as the server's sealer or a database administrator holding
+//!   the user's box public key could make one: `{"cell": "hs1.s.…"}`.
 //!
 //! The gate's admin token is `test-admin-token`, so tests can use `/gate/v1/admin/*` (for
 //! example to sign a user out everywhere).
@@ -28,7 +31,7 @@ use axum::{Json, Router};
 use haystash_core::claim::Claim;
 use haystash_core::crypto::{self, SigningKey, VerifyKey};
 use haystash_core::encoding::b64;
-use haystash_core::locked::{ManifestBody, ManifestColumn, KIND_MANIFEST};
+use haystash_core::locked::{seal_for, CellCtx, ManifestBody, ManifestColumn, KIND_MANIFEST};
 use haystash_gate::{Gate, GateConfig, ImportUser};
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -175,6 +178,24 @@ async fn import(State(t): S, Json(v): Json<Value>) -> Response {
     Json(json!({ "imported": report.imported })).into_response()
 }
 
+async fn seal(State(t): S, Json(v): Json<Value>) -> Response {
+    let s = |k: &str| v[k].as_str().unwrap_or("").to_string();
+    let (user, table, column) = (s("user"), s("table"), s("column"));
+    let Some(boxp) = t.gate.box_public(&user) else {
+        return (StatusCode::NOT_FOUND, "no such user").into_response();
+    };
+    let ctx = CellCtx {
+        project: PROJECT,
+        table: &table,
+        column: &column,
+        owner: &user,
+    };
+    match seal_for(&boxp, &ctx, &v["value"]) {
+        Ok(cell) => Json(json!({ "cell": cell })).into_response(),
+        Err(_) => (StatusCode::BAD_REQUEST, "cannot seal that value").into_response(),
+    }
+}
+
 /// Removes the data directory however the process ends.
 struct Cleanup(PathBuf);
 
@@ -220,6 +241,7 @@ async fn main() {
             .route("/test/advance", post(advance))
             .route("/test/serve", post(serve))
             .route("/test/import", post(import))
+            .route("/test/seal", post(seal))
             .with_state(t),
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")

@@ -127,12 +127,41 @@ export async function startGate() {
     },
     /** An imported user whose password is "an imported password". */
     importUser: (id, email) => control('/test/import', { id, email }),
+    /** A Sealed cell of `value` for `user`'s row, as a server holding their box key makes one. */
+    seal: async (user, table, column, value) => (await control('/test/seal', { user, table, column, value })).cell,
     stop: () => new Promise(resolve => {
       if (child.exitCode !== null) return resolve();
       child.once('exit', resolve);
       child.kill('SIGTERM');
     }),
   };
+}
+
+/**
+ * Every spelling a request could carry `marker` in: raw, URL-encoded, hex, and base64 and
+ * base64url at each of the three byte alignments (a marker inside a longer encoded value).
+ */
+export function spellings(marker) {
+  const m = Buffer.from(marker);
+  const out = new Set([marker, encodeURIComponent(marker), m.toString('hex'), m.toString('hex').toUpperCase()]);
+  for (let k = 0; k < 3; k++) {
+    const shifted = Buffer.concat([Buffer.alloc(k), m]);
+    const skip = Math.ceil((k * 4) / 3);
+    for (const enc of ['base64', 'base64url']) {
+      const s = shifted.toString(enc).replace(/=+$/, '');
+      out.add(s.slice(skip, s.length - 2));
+    }
+  }
+  return [...out];
+}
+
+/** The recorded requests whose URL, headers or body hold any spelling of any of `markers`. */
+export function leaks(calls, markers) {
+  const all = markers.flatMap(spellings);
+  return calls.filter(c => {
+    const text = `${c.url}\n${JSON.stringify(c.headers)}\n${JSON.stringify(c.body ?? null)}`;
+    return all.some(s => text.includes(s));
+  });
 }
 
 /** A storage that records every key it is asked about, around `inner`. */

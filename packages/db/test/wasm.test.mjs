@@ -172,7 +172,7 @@ test('settling pairs each cell with its own row, even if the app reorders data a
   assert.equal((await db.from('notes').select()).error, null);
   assert.equal(s.fetch.calls.filter(c => c.path === '/v1/schema').length, 1, 'the primary key is looked up once');
 
-  // Rows selected without their primary key are not settled.
+  // Rows that come back without a value for their primary key are not settled.
   s.rows = [{ owner: user.id, mood: 'hs0."unkeyed"' }];
   const n = settles.length;
   assert.equal(data(await db.from('notes').select('owner,mood'))[0].mood, 'unkeyed');
@@ -245,31 +245,25 @@ test('a settle goes out only under the session its cells were opened under', asy
   const s = rowServer();
   s.version = () => String(v);
   const settles = [];
-  let onSchema = async () => {};
   let onSettle = async () => null;
   s.extra = async req => {
-    if (req.path === '/v1/schema') { await onSchema(); return { body: { tables: { notes: { pk: 'id' } } } }; }
+    if (req.path === '/v1/schema') return { body: { tables: { notes: { pk: 'id' } } } };
     if (req.path === '/v1/settle/notes') { settles.push(req); return (await onSettle(req)) ?? { body: { settled: req.body.length } }; }
     return null;
   };
   const { db, user } = await signedUp(s);
 
-  // Another user signs in before the first send: nothing is sent.
-  let done;
-  const switched = new Promise(r => { done = r; });
-  onSchema = async () => {
-    onSchema = async () => {};
-    data(await db.auth.signUp({ email: email(), password: PW }));
-    done();
-  };
+  // Rust makes the settle as it opens the rows, and it goes out at once, under the session the
+  // rows were read and opened under.
   s.rows = [{ id: 'o1', owner: user.id, owned: 'hs0."first"' }];
   assert.equal(data(await db.from('notes').select())[0].owned, 'first');
-  await switched;
-  await new Promise(r => setTimeout(r, 100));
-  assert.equal(settles.length, 0, 'not sent under the other user\'s session');
+  await until(() => settles.length === 1);
+  const read = s.fetch.calls.filter(c => c.path === '/v1/rows/notes').at(-1);
+  assert.equal(settles[0].headers.authorization, read.headers.authorization);
+  settles.length = 0;
 
   // Signed out while the first send is refused as stale: the retry is not sent.
-  const second = db.auth.user;
+  const second = data(await db.auth.signUp({ email: email(), password: PW })).user;
   assert.notEqual(second.id, user.id);
   s.owner = second.id;
   s.rows = [{ id: 'o2', owner: second.id, owned: 'hs0."second"' }];
@@ -287,31 +281,30 @@ test('a settle goes out only under the session its cells were opened under', asy
 test('a background settle sends nothing once the client has refused a manifest', async () => {
   const s = rowServer();
   s.version = () => '3';
-  let release;
-  const held = new Promise(r => { release = r; });
   const settles = [];
   s.extra = async req => {
-    if (req.path === '/v1/schema') {
-      await held;
-      return { body: { tables: { notes: { pk: 'id' } } } };
+    if (req.path === '/v1/schema') return { body: { tables: { notes: { pk: 'id' } } } };
+    if (req.path === '/v1/settle/notes') {
+      settles.push(req);
+      // Stale: the client refreshes before its retry, and is shown a manifest it refuses.
+      await gate.serve('bad_signature');
+      return { status: 409, body: { error: 'manifest_stale', message: 'newer manifest' }, headers: { 'x-haystash-manifest': '99' } };
     }
-    if (req.path === '/v1/settle/notes') settles.push(req);
-    if (req.path === '/v1/rows/other') return { body: { rows: [] }, headers: { 'x-haystash-manifest': '99' } };
     return null;
   };
   const { db, user } = await signedUp(s);
-  s.rows = [{ id: 'w1', owner: user.id, mood: 'hs0."happy"' }];
-  data(await db.from('notes').select());           // the settle now waits for the schema
-  await gate.serve('bad_signature');
   try {
+    s.rows = [{ id: 'w1', owner: user.id, mood: 'hs0."happy"' }];
+    data(await db.from('notes').select());
+    await until(() => settles.length === 1);
+    await new Promise(r => setTimeout(r, 300));
+    const sent = s.fetch.calls.length;
     assert.equal((await db.from('other').select()).error.code, 'manifest_bad_signature');
+    assert.equal(s.fetch.calls.length, sent);
   } finally {
     await gate.serve('good');
   }
-  release();
-  await until(() => s.fetch.calls.some(c => c.path === '/v1/schema'));
-  await new Promise(r => setTimeout(r, 100));
-  assert.equal(settles.length, 0);
+  assert.equal(settles.length, 1, 'the retry is not sent');
 });
 
 test('a newer manifest is fetched before a response is used; a stale write is re-locked and retried', async () => {

@@ -57,8 +57,10 @@ export type ErrorCode =
   /** Unlocking this device's keys failed on this device. */
   | 'unlock_failed'
   // Queries
-  /** A filter or ordering on a locked column (status 0: refused before any request), or a server refusal of a locked value. */
+  /** A filter or ordering on a locked column, in any state (status 0: refused before any request), or a server refusal of a locked value. */
   | 'locked_column'
+  /** The server names a locked column as the table's primary key: its rows are refused and nothing is settled. Tell the operator. */
+  | 'locked_primary_key'
   /** A locked value read back could not be opened (not a cell, wrong key, damaged): nothing was returned. */
   | 'bad_cell'
   /** A value does not fit its column (a locked column's type, or the server's). */
@@ -277,7 +279,11 @@ export interface Auth {
  */
 export interface Query<T = Row[], WithStored extends boolean = false>
   extends PromiseLike<WithStored extends true ? ResultWithStored<T> : Result<T>> {
-  /** `'*'` (default), `'id,title'` or `['id', 'title']`. Reads only; writes return whole rows. */
+  /**
+   * `'*'` (default), `'id,title'` or `['id', 'title']`. Reads only; writes return whole rows.
+   * A read of a locked column that leaves out the primary key asks the server for the key too
+   * (to settle migrated cells) and leaves it out of `data` and `stored`.
+   */
   select(columns?: string | string[]): Query<T, WithStored>;
   /** One row or an array (up to 1000). Resolves to the inserted rows. */
   insert(rows: Row | Row[]): Query<Row[]>;

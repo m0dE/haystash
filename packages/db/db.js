@@ -109,7 +109,6 @@ class DeviceConnection extends Connection {
     super(base, fetch);
     this.wasm = wasm;
     this.store = store;
-    this.pks = new Map();
     this.refreshing = null;
     /** Told the session of every request answered 401 (see `Auth.ended`). */
     this.ended = () => {};
@@ -132,11 +131,22 @@ class DeviceConnection extends Connection {
   lockRows(table, rows) { return JSON.parse(this.wasm.lockRows(table, JSON.stringify(rows))); }
   version() { return this.wasm.manifestVersion(); }
 
-  openRows(table, rows) {
-    const { rows: opened, settle } = JSON.parse(this.wasm.openRows(table, JSON.stringify(rows)));
-    // Pair each cell with a private copy of its own row now, before the app can reorder `data`.
-    if (settle.length) this.settle(table, settle.map(s => ({ row: { ...opened[s.row] }, set: s.set })));
-    return opened;
+  /** The primary key, for settling, the first time a table with manifest columns is used. */
+  async prepare(table) {
+    if (!this.wasm.schemaWanted(table)) return;
+    try {
+      const r = await this.send('GET', `${this.base}/v1/schema`, this.headers());
+      if (r.status === 200 && r.json) this.wasm.useSchema(JSON.stringify(r.json));
+    } catch { /* best effort: with no key known, nothing settles */ }
+  }
+
+  selectFor(table, columns) { return this.wasm.readSelect(table, columns); }
+
+  /** Rust opens the rows and names each row to settle by its key as the server sent it. */
+  openRows(table, rows, select) {
+    const { rows: opened, settle, hidden } = JSON.parse(this.wasm.openRows(table, JSON.stringify(rows), select));
+    if (settle.length) this.settle(table, settle);
+    return { rows: opened, hidden };
   }
 
   /** Before a response is used: a newer manifest is fetched and checked first (§3.2). A
@@ -174,20 +184,16 @@ class DeviceConnection extends Connection {
   }
 
   /**
-   * Write Sealed and Waiting cells back as Device cells, in the background (§2.5). A settle is
-   * a write: refused as `manifest_stale`, it is retried once after a refresh (§3.2).
+   * Write Sealed and Waiting cells back as Device cells, in the background (§2.5). `entries` is
+   * the request body exactly as Rust made it; nothing here changes it. A settle is a write:
+   * refused as `manifest_stale`, it is retried once after a refresh (§3.2).
    */
-  settle(table, plan) {
+  settle(table, entries) {
     // The session the cells were opened under. Each send goes out under that session or not at
     // all: after a sign-out or another sign-in, this device's cells are not sent.
     const session = this.wasm.session();
     const same = () => { this.check(); return session && this.wasm.session() === session; };
     (async () => {
-      if (!same()) return;
-      const pk = await this.primaryKey(table);
-      if (!pk) return;
-      const entries = plan.filter(p => p.row[pk] != null).map(p => ({ pk: p.row[pk], set: p.set }));
-      if (!entries.length) return;
       const url = `${this.base}/v1/settle/${encodeURIComponent(table)}`;
       if (!same()) return;
       const r = await this.send('POST', url, this.writeHeaders(), entries);
@@ -196,15 +202,6 @@ class DeviceConnection extends Connection {
       if (!same()) return;
       await this.send('POST', url, this.writeHeaders(), entries);
     })().catch(() => {}); // best-effort: a failed settle never fails the read
-  }
-
-  async primaryKey(table) {
-    if (!this.pks.has(table)) {
-      const r = await this.send('GET', `${this.base}/v1/schema`, this.headers());
-      if (r.status !== 200) return null;
-      for (const [name, t] of Object.entries(r.json?.tables ?? {})) this.pks.set(name, t?.pk ?? null);
-    }
-    return this.pks.get(table) ?? null;
   }
 }
 

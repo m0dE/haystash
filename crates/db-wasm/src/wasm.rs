@@ -201,7 +201,7 @@ impl DbClient {
         self.c.is_stale(header)
     }
 
-    /// Throws `locked_column` if any of `columns` (JSON array) is locked in `table`.
+    /// Throws `locked_column` if any of `columns` (JSON array) is a manifest column of `table`.
     #[wasm_bindgen(js_name = checkColumns)]
     pub fn check_columns(&self, table: &str, columns: &str) -> Result<(), JsValue> {
         self.c.check().map_err(err)?;
@@ -217,18 +217,47 @@ impl DbClient {
         Ok(self.c.lock_rows(table, &rows).map_err(err)?.to_string())
     }
 
-    /// `{rows, settle: [{row, set}]}`: the rows opened, and the cells to settle by row index.
+    /// `{rows, settle: [{pk, set}], hidden}`: the rows opened; the body of the settle request,
+    /// to post exactly as it is (each row's primary key as the server sent it, and its Device
+    /// cells); and a key this client asked for on its own and removed from `rows`, or null.
+    /// `select`: the app's own `select` for a read, or undefined for a write.
     #[wasm_bindgen(js_name = openRows)]
-    pub fn open_rows(&self, table: &str, rows: &str) -> Result<String, JsValue> {
+    pub fn open_rows(
+        &self,
+        table: &str,
+        rows: &str,
+        select: Option<String>,
+    ) -> Result<String, JsValue> {
         self.c.check().map_err(err)?;
         let rows = parse(rows, "rows")?;
-        let o = self.c.open_rows(table, &rows).map_err(err)?;
+        let o = self
+            .c
+            .open_rows_selected(table, &rows, select.as_deref())
+            .map_err(err)?;
         let settle: Vec<Value> = o
             .settle
             .into_iter()
-            .map(|(row, set)| json!({ "row": row, "set": set }))
+            .map(|(pk, set)| json!({ "pk": pk, "set": set }))
             .collect();
-        Ok(json!({ "rows": o.rows, "settle": settle }).to_string())
+        Ok(json!({ "rows": o.rows, "settle": settle, "hidden": o.hidden }).to_string())
+    }
+
+    /// Does a request on `table` need `GET /v1/schema` first (for its primary key)?
+    #[wasm_bindgen(js_name = schemaWanted)]
+    pub fn schema_wanted(&self, table: &str) -> bool {
+        self.c.schema_wanted(table)
+    }
+
+    /// Use a `GET /v1/schema` response body.
+    #[wasm_bindgen(js_name = useSchema)]
+    pub fn use_schema(&self, json: &str) -> Result<(), JsValue> {
+        self.c.use_schema(json).map_err(err)
+    }
+
+    /// The `select` to send for a read the app made with `select`.
+    #[wasm_bindgen(js_name = readSelect)]
+    pub fn read_select(&self, table: &str, select: &str) -> String {
+        self.c.read_select(table, select)
     }
 
     /// `{id, email}` or null, as JSON.

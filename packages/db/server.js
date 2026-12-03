@@ -143,10 +143,10 @@ export class Query {
 
   get isWrite() { return this.method !== 'GET'; }
 
-  /** The request URL for `base`. */
-  url(base) {
+  /** The request URL for `base`; a read asks for `select` (by default the app's own). */
+  url(base, select = this.columns) {
     const q = [];
-    if (!this.isWrite) q.push(`select=${enc(this.columns)}`);
+    if (!this.isWrite) q.push(`select=${enc(select)}`);
     for (const [c, f] of this.filters) q.push(`${enc(c)}=${enc(f)}`);
     if (!this.isWrite) {
       if (this.orders.length) q.push(`order=${enc(this.orders.map(([c, d]) => `${c}.${d}`).join(','))}`);
@@ -205,8 +205,13 @@ export class Connection {
   check() {}
   headers() { return {}; }
   checkColumns() {}
+  /** Called before rows of `table` are asked for or opened. Never throws. */
+  async prepare() {}
+  /** The `select` to send for a read the app made with `columns`. */
+  selectFor(table, columns) { return columns; }
   lockRows(table, rows) { return rows; }
-  openRows(table, rows) { return rows; }
+  /** `{ rows, hidden }`: the rows for the app, and a column to leave out of `stored` too. */
+  openRows(table, rows) { return { rows, hidden: null }; }
   version() { return this.seen; }
   /** Called with each response's x-haystash-manifest before the response is used. */
   async observe(header) {
@@ -241,7 +246,10 @@ export class Connection {
   async execute(q) {
     this.check();
     this.checkColumns(q.table, q.usedColumns);
-    const url = q.url(this.base);
+    // A read may need the table's primary key to build its request; a write only to settle
+    // what it returns, so a write refused on this device makes no request at all.
+    if (!q.isWrite) await this.prepare(q.table);
+    const url = q.isWrite ? q.url(this.base) : q.url(this.base, this.selectFor(q.table, q.columns));
     const attempt = async () => {
       if (!q.isWrite) return this.send('GET', url, this.headers());
       const body = q.body === undefined ? undefined : this.lockBody(q.table, q.body);
@@ -269,10 +277,13 @@ export class Connection {
     // From here on a write was stored: say so on any error, so the app does not write it twice.
     const rows = r.json?.rows;
     if (!Array.isArray(rows)) throw new HaystashError({ code: 'bad_response', message: 'the server sent no rows', stored: q.isWrite });
+    if (q.isWrite) await this.prepare(q.table);
     try {
-      const opened = this.openRows(q.table, rows);
+      const { rows: opened, hidden } = this.openRows(q.table, rows, q.isWrite ? undefined : q.columns);
       // `stored` is never the app's `data`: the service client opens nothing, so copy.
-      return { rows: opened, received: opened === rows && q.withStored ? structuredClone(rows) : rows };
+      let received = opened === rows && q.withStored ? structuredClone(rows) : rows;
+      if (hidden !== null) received = rows.map(r => { const c = { ...r }; delete c[hidden]; return c; });
+      return { rows: opened, received };
     } catch (e) {
       throw q.isWrite ? new HaystashError({ ...errorOf(e), stored: true }) : e;
     }

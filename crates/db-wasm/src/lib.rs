@@ -15,6 +15,7 @@ use haystash_sdk::{DeviceCreds, Error, Pending, Platform, Unconfirmed};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::rc::Rc;
 
 #[cfg(target_arch = "wasm32")]
@@ -135,10 +136,15 @@ pub enum SignInOutcome {
     Unconfirmed(Enrolled),
 }
 
-/// Rows as the app sees them, and for each row (by index) the cells to settle (§2.5).
+/// Rows as the app sees them, and the settle request to send (§2.5): for each row with cells
+/// to settle, its primary key's value as the server sent it (taken before anything was opened)
+/// and the Device cells. JavaScript posts `settle` exactly as it is.
 pub struct Opened {
     pub rows: Vec<Value>,
-    pub settle: Vec<(usize, Map<String, Value>)>,
+    pub settle: Vec<(Value, Map<String, Value>)>,
+    /// A primary key this client asked for on its own (see [`Client::read_select`]) and so
+    /// removed from `rows`; remove it from anything else shown to the app too.
+    pub hidden: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -225,6 +231,9 @@ struct Inner {
     generation: u32,
     /// The id of the last new-device sign-in.
     sign_ins: u32,
+    /// Each table's primary key as `GET /v1/schema` named it (`None`: it has none). Only ever
+    /// used to name a row to settle, and refused when it is a manifest column (§2.5).
+    pks: BTreeMap<String, Option<String>>,
 }
 
 impl Inner {
@@ -289,6 +298,35 @@ impl Inner {
             .find(|c| c.column != name && c.column.to_lowercase() == lower)
     }
 
+    /// Is `name` a manifest column of `table`, in any state, or one differing only in case?
+    fn is_manifest_column(&self, table: &str, name: &str) -> bool {
+        self.columns(table).any(|c| c.column == name) || self.case_twin(table, name).is_some()
+    }
+
+    /// The primary key of `table` this client may use to settle, if the schema named one. A
+    /// key that is a manifest column is refused (§2.5): a server naming one would otherwise
+    /// be sent an opened value back as a "key".
+    fn settle_key(&self, table: &str) -> Result<Option<&str>, DbError> {
+        match self.pks.get(table).and_then(|k| k.as_deref()) {
+            Some(pk) if self.is_manifest_column(table, pk) => Err(local(
+                "locked_primary_key",
+                format!("the server names the locked column {table}.{pk} as the primary key; refusing its rows"),
+            )),
+            pk => Ok(pk),
+        }
+    }
+
+    /// The key a read of `select` must add so its cells can settle (item 6 of the fix plan):
+    /// the read names a manifest column but not the key.
+    fn added_key(&self, table: &str, select: &str) -> Option<String> {
+        let pk = self.settle_key(table).ok().flatten()?;
+        let names: Vec<&str> = select.split(',').collect();
+        let touches = names
+            .iter()
+            .any(|n| *n == "*" || self.is_manifest_column(table, n));
+        (touches && !names.iter().any(|n| *n == "*" || *n == pk)).then(|| pk.to_string())
+    }
+
     /// The keys, if any row touches a manifest column of `table` with a value.
     fn keys_for(
         &self,
@@ -351,6 +389,7 @@ impl Client {
                 poisoned: None,
                 generation: 0,
                 sign_ins: 0,
+                pks: BTreeMap::new(),
             })),
         }
     }
@@ -401,16 +440,14 @@ impl Client {
             .is_ok_and(|v| v > self.inner.borrow().manifest.version)
     }
 
-    /// Refuse a filter or ordering on a locked column before any request is made. A name that
-    /// differs from a manifest column only in letter case is refused too, rather than sent.
+    /// Refuse a filter or ordering on a manifest column, whatever its state, before any request
+    /// is made (§3.2). A name that differs from a manifest column only in letter case is
+    /// refused too, rather than sent.
     pub fn check_columns(&self, table: &str, columns: &[String]) -> Result<(), DbError> {
         let i = self.inner.borrow();
         i.check()?;
         for col in columns {
-            if let Some(c) = i
-                .columns(table)
-                .find(|c| c.column == *col && matches!(c.state.as_str(), "locking" | "locked"))
-            {
+            if let Some(c) = i.columns(table).find(|c| c.column == *col) {
                 return Err(local(
                     "locked_column",
                     format!(
@@ -430,6 +467,39 @@ impl Client {
             }
         }
         Ok(())
+    }
+
+    /// Does a request on `table` need the schema first? Only a table with manifest columns
+    /// does, and only until its primary key is known.
+    pub fn schema_wanted(&self, table: &str) -> bool {
+        let i = self.inner.borrow();
+        i.poisoned.is_none() && i.columns(table).next().is_some() && !i.pks.contains_key(table)
+    }
+
+    /// Use a `GET /v1/schema` response (§6.2): each table's primary key, for settling. A table
+    /// the response does not list stays unknown.
+    pub fn use_schema(&self, response: &str) -> Result<(), DbError> {
+        let v: Value = serde_json::from_str(response)
+            .map_err(|_| local("bad_response", "the schema is not JSON"))?;
+        let tables = v["tables"]
+            .as_object()
+            .ok_or_else(|| local("bad_response", "the schema lists no tables"))?;
+        let mut i = self.inner.borrow_mut();
+        for (name, t) in tables {
+            i.pks
+                .insert(name.clone(), t["pk"].as_str().map(str::to_string));
+        }
+        Ok(())
+    }
+
+    /// The `select` to send for a read the app made with `select` (`*` or a comma-separated
+    /// list): with the primary key added when the read names a manifest column but not the
+    /// key, so its Sealed and Waiting cells can settle. `open_rows_selected` removes it again.
+    pub fn read_select(&self, table: &str, select: &str) -> String {
+        match self.inner.borrow().added_key(table, select) {
+            Some(pk) => format!("{select},{pk}"),
+            None => select.to_string(),
+        }
     }
 
     /// Replace every locked value in `rows` (a JSON array of objects) with a Device cell (§3.2).
@@ -475,12 +545,35 @@ impl Client {
     /// Open every locked value in `rows` as returned by the server. A value that is not a cell,
     /// or does not open, fails the whole read: it is never returned as data (§3.2).
     pub fn open_rows(&self, table: &str, rows: &Value) -> Result<Opened, DbError> {
+        self.open_rows_selected(table, rows, None)
+    }
+
+    /// [`open_rows`](Client::open_rows) for a read the app made with `select`: a primary key
+    /// that [`read_select`](Client::read_select) added is removed from the rows (`hidden`).
+    ///
+    /// Each row's settle key is its primary key's value as received, taken before anything is
+    /// opened (§2.5). When the schema names a manifest column as the primary key, the rows are
+    /// refused (`locked_primary_key`) and nothing is settled.
+    pub fn open_rows_selected(
+        &self,
+        table: &str,
+        rows: &Value,
+        select: Option<&str>,
+    ) -> Result<Opened, DbError> {
         let i = self.inner.borrow();
         i.check()?;
         let mut rows = rows_of(rows)?;
+        let pk = i.settle_key(table)?;
+        let hidden = select.and_then(|s| i.added_key(table, s));
         let mut settle = Vec::new();
         if let Some(account) = i.keys_for(table, &rows, "read")? {
-            for (n, row) in rows.iter_mut().enumerate() {
+            for row in rows.iter_mut() {
+                // As the server sent it: the key column is never a manifest column, so it is
+                // never opened, and this is taken before anything else in the row is.
+                let key = pk
+                    .and_then(|k| row.get(k))
+                    .filter(|v| !v.is_null())
+                    .cloned();
                 // The row's own owner; a row selected without it is the caller's own (§4.3).
                 let owner = match row.get("owner") {
                     Some(Value::String(o)) => o.clone(),
@@ -488,14 +581,20 @@ impl Client {
                 };
                 let set = locked::open_row(account.keys(), &i.manifest, table, &owner, row)
                     .map_err(|e| local("bad_cell", e.to_string()))?;
-                if !set.is_empty() {
-                    settle.push((n, set));
+                if let (Some(key), false) = (key, set.is_empty()) {
+                    settle.push((key, set));
                 }
+            }
+        }
+        if let Some(h) = &hidden {
+            for row in &mut rows {
+                row.remove(h);
             }
         }
         Ok(Opened {
             rows: rows.into_iter().map(Value::Object).collect(),
             settle,
+            hidden,
         })
     }
 

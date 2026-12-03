@@ -200,7 +200,8 @@ users.
 | `session_refused`, `resume_failed` | `resume` was refused (the stored session is deleted), or could not finish. | Show sign-in; or retry `resume()`. |
 | `not_signed_in` | A locked value or an account call needs a signed-in user. | Show sign-in. |
 | `recovery_failed`, `approval_failed` | The recovery code, or the typed approval code, was not accepted. | Ask the person to check the code. |
-| `locked_column` | A filter or ordering on a locked column, or a server refusal of a locked value. | Fix the query: filter on other columns. |
+| `locked_column` | A filter or ordering on a locked column (in any state, dropped included), or a server refusal of a locked value. | Fix the query: filter on other columns. |
+| `locked_primary_key` | The server names a locked column as the table's primary key. Its rows are refused and nothing is settled, so no opened value can be sent back as a "key". | Stop and tell the operator: an honest server never does this. |
 | `bad_cell` | A locked value could not be opened: nothing is returned. | Report it; the data on the server is not what this user wrote. |
 | `invalid_value`, `invalid_rows`, `owner_mismatch` | A value does not fit its column; rows are not objects; a row with locked values belongs to someone else. | Fix the write. |
 | `account_not_active` | The account is suspended or not yet active. 403. | As `forbidden`. |
