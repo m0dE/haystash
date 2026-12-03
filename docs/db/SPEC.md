@@ -734,8 +734,8 @@ await db.from('notes').delete().eq('id', id)
   itself out: `db.auth.user` becomes `null`, the stored session is deleted and `onChange(null)`
   fires once. Every source of this (Key Gate or `/v1`) gives the same code.
 - **A revoked device** is not stuck: at the next `signIn` with the right password the client
-  discards the revoked device's stored factors and answers `new_device`, so the person can
-  recover or be approved again.
+  answers `new_device`, so the person can recover or be approved again. The stored factors are
+  kept until that has finished (see "A server's word alone never deletes a device's factors").
 - **Seeing what the server stores.** `select(...).includeStored()` adds `stored` to the result:
   the same rows, in the same order, exactly as the server sent them (cells unopened), from the
   same response. For showing users or developers what a breach would expose.
