@@ -5,10 +5,10 @@
 //! then, without the password, an imported email looks like an unknown email at `/login` and like
 //! an existing account at `/signup` (L7), and guesses are counted by the same lockout as sign-in.
 
-use crate::{ApiError, ApiResult, Gate, G};
+use crate::{not_found, ApiError, ApiResult, Gate, G};
 use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
 use argon2::Argon2;
-use axum::extract::State;
+use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
 use haystash_core::encoding::unb64;
@@ -51,11 +51,22 @@ pub enum AccountState {
 /// How long an email stays locked once it reaches `lock_after_failed_logins`.
 const LOCK_MS: u64 = 10 * 60_000;
 
+/// An attempts row whose lock has expired is forgotten this long after its last update.
+const ATTEMPT_TTL_MS: u64 = 24 * 3_600_000;
+
+/// The costliest imported hashes accepted (§7.2): verifying one must not take noticeably longer
+/// than the failure floor, or response time would show which emails are imported.
+const MAX_BCRYPT_COST: u32 = 12;
+const MAX_ARGON2_KIB: u32 = 64 * 1024;
+const MAX_ARGON2_PASSES: u32 = 4;
+
 /// An import row, as the claim flow needs it.
 pub(crate) struct Import {
     pub id: String,
+    /// `!` once the import is deleted: verifies against nothing.
     pub pw: String,
     pub name: Option<String>,
+    pub deleted: bool,
 }
 
 fn valid_id(id: &str) -> bool {
@@ -80,6 +91,20 @@ fn hash_kind(hash: &str) -> Option<HashKind> {
     let complete = h.salt.is_some() && h.hash.is_some() && argon2::Params::try_from(&h).is_ok();
     (complete && ["argon2id", "argon2i", "argon2d"].contains(&h.algorithm.as_str()))
         .then_some(HashKind::Argon2)
+}
+
+/// Is a recognised hash cheap enough to verify on every sign-in attempt?
+fn within_cost(hash: &str) -> bool {
+    match hash_kind(hash) {
+        Some(HashKind::Bcrypt) => {
+            bcrypt::HashParts::from_str(hash).is_ok_and(|h| h.get_cost() <= MAX_BCRYPT_COST)
+        }
+        Some(HashKind::Argon2) => PasswordHash::new(hash)
+            .ok()
+            .and_then(|h| argon2::Params::try_from(&h).ok())
+            .is_some_and(|p| p.m_cost() <= MAX_ARGON2_KIB && p.t_cost() <= MAX_ARGON2_PASSES),
+        None => false,
+    }
 }
 
 /// A hash of a random password, verified against when there is nothing to check, so that an
@@ -132,13 +157,14 @@ pub(crate) fn too_many_attempts() -> ApiError {
 
 pub(crate) fn import_for(db: &Connection, email: &str) -> rusqlite::Result<Option<Import>> {
     db.query_row(
-        "SELECT id, pw, name FROM imports WHERE email=?1",
+        "SELECT id, pw, name, deleted IS NOT NULL FROM imports WHERE email=?1",
         params![email],
         |r| {
             Ok(Import {
                 id: r.get(0)?,
                 pw: r.get(1)?,
                 name: r.get(2)?,
+                deleted: r.get(3)?,
             })
         },
     )
@@ -149,7 +175,7 @@ pub(crate) fn import_for(db: &Connection, email: &str) -> rusqlite::Result<Optio
 /// account left by an earlier attempt at the same claim is discarded. False if the id or email
 /// now belongs to some other account.
 pub(crate) fn begin_claim(db: &Connection, id: &str, email: &str) -> rusqlite::Result<bool> {
-    if import_for(db, email)?.is_none_or(|i| i.id != id) {
+    if import_for(db, email)?.is_none_or(|i| i.id != id || i.deleted) {
         return Ok(false);
     }
     let holders: Vec<(String, String)> = db
@@ -162,6 +188,21 @@ pub(crate) fn begin_claim(db: &Connection, id: &str, email: &str) -> rusqlite::R
         }
     }
     if !holders.is_empty() {
+        discard_unfinished(db, id)?;
+    }
+    Ok(true)
+}
+
+/// Remove the unfinished (pending) account a claim of import `id` left, if any.
+fn discard_unfinished(db: &Connection, id: &str) -> rusqlite::Result<()> {
+    let pending = db
+        .query_row(
+            "SELECT 1 FROM users WHERE id=?1 AND status='pending'",
+            params![id],
+            |_| Ok(()),
+        )
+        .optional()?;
+    if pending.is_some() {
         for sql in [
             "DELETE FROM sessions WHERE user_id=?1",
             "DELETE FROM devices WHERE user_id=?1",
@@ -172,7 +213,7 @@ pub(crate) fn begin_claim(db: &Connection, id: &str, email: &str) -> rusqlite::R
             db.execute(sql, params![id])?;
         }
     }
-    Ok(true)
+    Ok(())
 }
 
 impl Gate {
@@ -226,6 +267,11 @@ impl Gate {
         if hash_kind(&row.password_hash).is_none() {
             return Ok(Some("unrecognised password hash"));
         }
+        if !within_cost(&row.password_hash) {
+            return Ok(Some(
+                "password hash too costly to verify (bcrypt cost above 12, or Argon2 above 64 MiB or 4 passes)",
+            ));
+        }
         let exists = |sql: &str, v: &str| -> rusqlite::Result<bool> {
             Ok(db
                 .query_row(sql, params![v], |_| Ok(()))
@@ -245,6 +291,9 @@ impl Gate {
             return Ok(Some("email already imported"));
         }
         let name = row.name.as_deref().map(str::trim).filter(|n| !n.is_empty());
+        if name.is_some_and(|n| n.len() > 80) {
+            return Ok(Some("name longer than 80 bytes"));
+        }
         db.execute(
             "INSERT INTO imports(id, email, name, pw, created) VALUES(?1, ?2, ?3, ?4, ?5)",
             params![row.id, email, name, row.password_hash, now],
@@ -281,14 +330,19 @@ impl Gate {
         if status.as_deref() == Some("deleted") {
             return AccountState::Deleted;
         }
-        let imported = db
-            .query_row("SELECT 1 FROM imports WHERE id=?1", params![id], |_| Ok(()))
+        let import: Option<bool> = db
+            .query_row(
+                "SELECT deleted IS NOT NULL FROM imports WHERE id=?1",
+                params![id],
+                |r| r.get(0),
+            )
             .optional()
             .ok()
-            .flatten()
-            .is_some();
-        if imported {
-            return AccountState::Imported;
+            .flatten();
+        match import {
+            Some(true) => return AccountState::Deleted,
+            Some(false) => return AccountState::Imported,
+            None => {}
         }
         match status.as_deref() {
             Some("active") => AccountState::Active,
@@ -329,10 +383,16 @@ impl Gate {
         kind: &str,
     ) -> rusqlite::Result<()> {
         let key = self.email_key(email);
+        let now = now_ms() as i64;
+        // Opportunistic prune: forget expired locks and stale counts.
+        db.execute(
+            "DELETE FROM attempts WHERE locked_until<?1 AND updated<?2",
+            params![now, now - ATTEMPT_TTL_MS as i64],
+        )?;
         let fails: i64 = db.query_row(
-            "INSERT INTO attempts(email_hash, fails, locked_until) VALUES(?1, 1, 0)
-             ON CONFLICT(email_hash) DO UPDATE SET fails = fails + 1 RETURNING fails",
-            params![key],
+            "INSERT INTO attempts(email_hash, fails, locked_until, updated) VALUES(?1, 1, 0, ?2)
+             ON CONFLICT(email_hash) DO UPDATE SET fails = fails + 1, updated = ?2 RETURNING fails",
+            params![key, now],
             |r| r.get(0),
         )?;
         if fails >= self.policy_in(db).lock_after_failed_logins {
@@ -369,9 +429,13 @@ impl Gate {
 pub(crate) async fn admin_imports(State(g): G, h: HeaderMap) -> ApiResult<Json<Value>> {
     g.require_admin(&h)?;
     let db = g.db.lock().unwrap();
-    let count: i64 = db.query_row("SELECT COUNT(*) FROM imports", [], |r| r.get(0))?;
+    let count: i64 = db.query_row(
+        "SELECT COUNT(*) FROM imports WHERE deleted IS NULL",
+        [],
+        |r| r.get(0),
+    )?;
     let rows = db
-        .prepare("SELECT id, email, name, created FROM imports ORDER BY created, id LIMIT 200")?
+        .prepare("SELECT id, email, name, created FROM imports WHERE deleted IS NULL ORDER BY created, id LIMIT 200")?
         .query_map([], |r| {
             Ok(
                 json!({ "id": r.get::<_, String>(0)?, "email": r.get::<_, String>(1)?,
@@ -380,4 +444,43 @@ pub(crate) async fn admin_imports(State(g): G, h: HeaderMap) -> ApiResult<Json<V
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(Json(json!({ "count": count, "imports": rows })))
+}
+
+/// `DELETE /admin/imports/:id`: delete an import that was never claimed (SPEC §7.9). The stored
+/// hash is wiped and the row kept as a tombstone, so the id reports `Deleted` and neither the id
+/// nor the email can be claimed or imported again. An unfinished claim goes with it. Counts
+/// toward the deletion guard.
+pub(crate) async fn admin_delete_import(
+    State(g): G,
+    h: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    g.require_admin(&h)?;
+    let mut db = g.db.lock().unwrap();
+    let live = db
+        .query_row(
+            "SELECT 1 FROM imports WHERE id=?1 AND deleted IS NULL",
+            params![id],
+            |_| Ok(()),
+        )
+        .optional()?;
+    if live.is_none() {
+        return Err(not_found("no such import"));
+    }
+    g.deletion_allowed(&db, &id)?;
+    let tx = db.transaction()?;
+    tx.execute(
+        "UPDATE imports SET pw='!', deleted=?2 WHERE id=?1",
+        params![id, now_ms() as i64],
+    )?;
+    discard_unfinished(&tx, &id)?;
+    Gate::log_in(
+        &tx,
+        &id,
+        "account_deleted",
+        "high",
+        json!({ "by": "platform", "imported": true }),
+    )?;
+    tx.commit()?;
+    Ok(Json(json!({ "ok": true })))
 }

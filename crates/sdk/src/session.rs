@@ -538,6 +538,12 @@ impl Session {
                 Some(json!({ "email": email, "password": password })),
             )
             .await?;
+        if r["claim_required"] == json!(true) {
+            return Err(Error::Protocol(
+                "this account was imported and must be claimed first: sign in with Account::sign_in"
+                    .into(),
+            ));
+        }
         let (user, session) = (s(&r, "user_id")?, s(&r, "session")?);
         match creds.filter(|c| c.user_id == user) {
             Some(c) => Ok(SignIn::Unlocked(Box::new(

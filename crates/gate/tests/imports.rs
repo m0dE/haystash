@@ -40,6 +40,7 @@ fn config(dir: &std::path::Path, master: [u8; 32]) -> GateConfig {
         witnesses: vec![],
         rate_per_sec: 0.0,
         trust_forwarded: false,
+        max_deletes_ceiling: 20,
     }
 }
 
@@ -48,6 +49,8 @@ async fn start() -> TestGate {
     std::fs::create_dir_all(&dir).unwrap();
     let master = crypto::random::<32>();
     let gate = Gate::open(config(&dir, master)).unwrap();
+    // Only `l7_failed_attempts_take_the_same_time` measures the failure floor.
+    gate.set_failure_floor_ms(0);
     let app = axum::Router::new().nest("/gate/v1", gate.clone().router());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}/gate/v1", listener.local_addr().unwrap());
@@ -274,17 +277,45 @@ async fn import_rejects_bad_ids_and_unknown_hashes() {
             "$pbkdf2-sha256$i=1000$c2FsdA$aGFzaA".into(),
         ),
         import("x6", "not-an-email", good.clone()),
+        // Too costly to verify (§7.2): bcrypt above cost 12, Argon2 above 64 MiB or 4 passes.
+        import(
+            "x7",
+            "e10@x.com",
+            bcrypt_hash(PW, bcrypt::Version::TwoB).replacen("$04$", "$13$", 1),
+        ),
+        import("x8", "e11@x.com", good.replacen("m=19456", "m=131072", 1)),
+        import("x9", "e12@x.com", good.replacen("t=2", "t=5", 1)),
+        // A name longer than 80 bytes could never be claimed.
+        ImportUser {
+            name: Some("n".repeat(81)),
+            ..import("x10", "e13@x.com", good.clone())
+        },
+        import(
+            "y1",
+            "cap@x.com",
+            bcrypt_hash(PW, bcrypt::Version::TwoB).replacen("$04$", "$12$", 1),
+        ),
+        import(
+            "y2",
+            "cap2@x.com",
+            good.replacen("m=19456", "m=65536", 1)
+                .replacen("t=2", "t=4", 1),
+        ),
+        ImportUser {
+            name: Some("n".repeat(80)),
+            ..import("y3", "cap3@x.com", good.clone())
+        },
         import(&"b".repeat(64), "ok@x.com", good.clone()),
     ]);
-    assert_eq!(report.imported, 1, "{:?}", report.skipped);
-    assert_eq!(report.skipped.len(), 10);
+    assert_eq!(report.imported, 4, "{:?}", report.skipped);
+    assert_eq!(report.skipped.len(), 14);
     assert_eq!(t.gate.account_state("nope"), AccountState::Unknown);
     assert_eq!(t.gate.box_public("nope"), None);
     assert_eq!(
         t.gate.account_state(&"b".repeat(64)),
         AccountState::Imported
     );
-    for id in ["x1", "x2", "x3", "x4", "x5", "x6"] {
+    for id in ["x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10"] {
         assert_eq!(t.gate.account_state(id), AccountState::Unknown);
     }
     for (_, why) in &report.skipped {
@@ -388,6 +419,329 @@ async fn l7_lockout_counts_claims_and_unknown_emails() {
     assert_eq!(t.signup("second@x.com", PW).await.0, 429);
     assert_eq!(t.gate.account_state("imp1"), AccountState::Imported);
     assert_eq!(t.gate.account_state("imp2"), AccountState::Imported);
+
+    // At /signup a locked imported email and a locked existing account answer alike.
+    t.account("member@x.com", "the member's password").await;
+    for _ in 0..3 {
+        assert_eq!(t.login("member@x.com", "a guess").await.0, 401);
+    }
+    let existing = t.signup("member@x.com", "a long wrong password").await;
+    let imported = t.signup("imported@x.com", "a long wrong password").await;
+    assert_eq!(existing.0, 429, "{}", existing.1);
+    assert_eq!(
+        imported, existing,
+        "locked imported email looks like a locked account"
+    );
+}
+
+#[tokio::test]
+async fn lockout_counter_resets_on_success() {
+    let t = start().await;
+    t.set_policy(|p| p["lock_after_failed_logins"] = json!(3))
+        .await;
+    t.account("member@x.com", "the member's password").await;
+    for _ in 0..2 {
+        assert_eq!(t.login("member@x.com", "a guess").await.0, 401);
+    }
+    assert_eq!(
+        t.login("member@x.com", "the member's password").await.0,
+        200
+    );
+    for _ in 0..2 {
+        assert_eq!(t.login("member@x.com", "a guess").await.0, 401);
+    }
+    assert_eq!(
+        t.login("member@x.com", "the member's password").await.0,
+        200,
+        "a sign-in reset the count, so four failures in all never locked"
+    );
+
+    t.gate
+        .import_users(vec![import("imp1", "imported@x.com", argon2_hash(PW))]);
+    for _ in 0..2 {
+        assert_eq!(
+            t.signup("imported@x.com", "a long wrong password").await.0,
+            409
+        );
+    }
+    assert_eq!(
+        t.signup("imported@x.com", PW).await.0,
+        200,
+        "the claim succeeds"
+    );
+    for _ in 0..2 {
+        assert_eq!(t.login("imported@x.com", "a guess").await.0, 401);
+    }
+    assert_eq!(
+        t.login("imported@x.com", PW).await.1,
+        json!({ "claim_required": true }),
+        "the claim reset the count"
+    );
+}
+
+/// Put an import row straight into gate.db, as if the email had been taken after it was
+/// imported (`import_users` itself refuses such rows).
+fn raw_import(t: &TestGate, id: &str, email: &str) {
+    let db = rusqlite::Connection::open(t.dir.join("gate.db")).unwrap();
+    db.execute(
+        "INSERT INTO imports(id, email, name, pw, created) VALUES(?1, ?2, NULL, ?3, 0)",
+        rusqlite::params![id, email, argon2_hash(PW)],
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn claim_cannot_displace_another_account() {
+    let t = start().await;
+    // An active holder of the email.
+    let active = t.account("active@x.com", "the holder's password").await;
+    raw_import(&t, "imp-a", "active@x.com");
+    assert_eq!(t.signup("active@x.com", PW).await.0, 409);
+    assert_eq!(t.gate.account_state(&active), AccountState::Active);
+    assert_eq!(t.gate.account_state("imp-a"), AccountState::Imported);
+
+    // A suspended holder.
+    let suspended = t.account("suspended@x.com", "the holder's password").await;
+    assert_eq!(
+        t.call(
+            "POST",
+            &format!("/admin/users/{suspended}/suspend"),
+            None,
+            None
+        )
+        .await
+        .0,
+        200
+    );
+    raw_import(&t, "imp-s", "suspended@x.com");
+    assert_eq!(t.signup("suspended@x.com", PW).await.0, 409);
+    assert_eq!(t.gate.account_state(&suspended), AccountState::Suspended);
+
+    // A pending holder under another id.
+    let (st, r) = t.signup("pending@x.com", "the holder's password").await;
+    assert_eq!(st, 200);
+    let pending = r["user_id"].as_str().unwrap().to_string();
+    raw_import(&t, "imp-p", "pending@x.com");
+    assert_eq!(t.signup("pending@x.com", PW).await.0, 409);
+    assert_eq!(t.gate.account_state(&pending), AccountState::Pending);
+    assert_eq!(
+        t.complete(&r).await.0,
+        200,
+        "the holder's signup is untouched"
+    );
+}
+
+#[tokio::test]
+async fn unfinished_claim_cannot_be_suspended_or_reactivated() {
+    let t = start().await;
+    t.gate
+        .import_users(vec![import("imp1", "imported@x.com", argon2_hash(PW))]);
+    let (_, r) = t.signup("imported@x.com", PW).await;
+    assert_eq!(
+        t.call("POST", "/admin/users/imp1/suspend", None, None)
+            .await
+            .0,
+        409
+    );
+    assert_eq!(
+        t.call("POST", "/admin/users/imp1/reactivate", None, None)
+            .await
+            .0,
+        409
+    );
+    assert_eq!(t.gate.account_state("imp1"), AccountState::Imported);
+    assert_eq!(t.complete(&r).await.0, 200);
+    assert_eq!(
+        t.call("POST", "/admin/users/imp1/suspend", None, None)
+            .await
+            .0,
+        200
+    );
+    assert_eq!(
+        t.call("POST", "/admin/users/imp1/reactivate", None, None)
+            .await
+            .0,
+        200
+    );
+    assert_eq!(t.gate.account_state("imp1"), AccountState::Active);
+}
+
+#[tokio::test]
+async fn deleted_import_reports_deleted_and_cannot_be_claimed() {
+    let t = start().await;
+    t.set_policy(|p| p["max_deletes_per_hour"] = json!(2)).await;
+    t.gate.import_users(vec![
+        import("imp1", "imported@x.com", argon2_hash(PW)),
+        import("imp2", "other@x.com", argon2_hash(PW)),
+        import("imp3", "third@x.com", argon2_hash(PW)),
+    ]);
+    // An unfinished claim is discarded with the import.
+    let (_, r) = t.signup("imported@x.com", PW).await;
+    assert_eq!(
+        t.call("DELETE", "/admin/imports/imp1", None, None).await.0,
+        200
+    );
+    assert_eq!(t.gate.account_state("imp1"), AccountState::Deleted);
+    assert_eq!(
+        t.complete(&r).await.0,
+        401,
+        "the unfinished claim went with it"
+    );
+    assert_eq!(t.login("imported@x.com", PW).await.0, 401);
+    assert_eq!(t.signup("imported@x.com", PW).await.0, 409);
+    let again = t.gate.import_users(vec![
+        import("imp1", "fresh@x.com", argon2_hash(PW)),
+        import("new-id", "imported@x.com", argon2_hash(PW)),
+    ]);
+    assert_eq!(again.imported, 0, "{:?}", again.skipped);
+    let (_, list) = t.call("GET", "/admin/imports", None, None).await;
+    assert_eq!(list["count"], 2);
+    assert!(list["imports"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|i| i["id"] != "imp1"));
+    assert_eq!(
+        t.call("DELETE", "/admin/imports/imp1", None, None).await.0,
+        404
+    );
+    assert_eq!(
+        t.call("DELETE", "/admin/imports/nope", None, None).await.0,
+        404
+    );
+
+    // Import deletions count toward the deletion guard.
+    assert_eq!(
+        t.call("DELETE", "/admin/imports/imp2", None, None).await.0,
+        200
+    );
+    assert_eq!(
+        t.call("DELETE", "/admin/imports/imp3", None, None).await.0,
+        429
+    );
+    assert_eq!(t.gate.account_state("imp3"), AccountState::Imported);
+    let db = rusqlite::Connection::open(t.dir.join("gate.db")).unwrap();
+    let pw: String = db
+        .query_row("SELECT pw FROM imports WHERE id='imp1'", [], |r| r.get(0))
+        .unwrap();
+    assert!(!pw.starts_with('$'), "the stored hash is wiped");
+}
+
+#[tokio::test]
+async fn stale_attempts_are_pruned() {
+    let t = start().await;
+    assert_eq!(t.login("nobody@x.com", "a guess").await.0, 401);
+    let db = rusqlite::Connection::open(t.dir.join("gate.db")).unwrap();
+    let count = || -> i64 {
+        db.query_row("SELECT COUNT(*) FROM attempts", [], |r| r.get(0))
+            .unwrap()
+    };
+    assert_eq!(count(), 1);
+    db.execute("UPDATE attempts SET updated = updated - 25 * 3600000", [])
+        .unwrap();
+    assert_eq!(t.login("someone@x.com", "a guess").await.0, 401);
+    assert_eq!(count(), 1, "the day-old row is gone; the new one stays");
+}
+
+/// L7: failed sign-ins take the same time whether the email is imported (with a costlier hash
+/// than the gate's own) or unknown, and never less than the floor.
+#[tokio::test]
+async fn l7_failed_attempts_take_the_same_time() {
+    let t = start().await;
+    t.gate.set_failure_floor_ms(haystash_gate::FAILURE_FLOOR_MS);
+    t.set_policy(|p| p["lock_after_failed_logins"] = json!(1000))
+        .await;
+    let hash = bcrypt::hash_with_result(PW, 10)
+        .unwrap()
+        .format_for_version(bcrypt::Version::TwoB);
+    t.gate
+        .import_users(vec![import("imp1", "imported@x.com", hash)]);
+    let median = |mut v: Vec<u128>| {
+        v.sort();
+        v[v.len() / 2]
+    };
+    let mut imported = vec![];
+    let mut unknown = vec![];
+    for _ in 0..5 {
+        let at = std::time::Instant::now();
+        assert_eq!(t.login("imported@x.com", "a wrong password").await.0, 401);
+        imported.push(at.elapsed().as_millis());
+        let at = std::time::Instant::now();
+        assert_eq!(t.login("nobody@x.com", "a wrong password").await.0, 401);
+        unknown.push(at.elapsed().as_millis());
+    }
+    let (i, u) = (median(imported), median(unknown));
+    let floor = haystash_gate::FAILURE_FLOOR_MS as u128;
+    assert!(i >= floor && u >= floor, "imported {i} ms, unknown {u} ms");
+    assert!(i.abs_diff(u) < 100, "imported {i} ms, unknown {u} ms");
+    // claim_required is held too; a successful sign-in is not.
+    let at = std::time::Instant::now();
+    assert_eq!(
+        t.login("imported@x.com", PW).await.1,
+        json!({ "claim_required": true })
+    );
+    assert!(at.elapsed().as_millis() >= floor);
+}
+
+#[tokio::test]
+async fn deletion_guard_cannot_be_raised_past_the_ceiling() {
+    let t = start().await;
+    let (_, mut p) = t.call("GET", "/admin/policy", None, None).await;
+    p["max_deletes_per_hour"] = json!(21);
+    assert_eq!(
+        t.call("PUT", "/admin/policy", None, Some(p.clone()))
+            .await
+            .0,
+        400
+    );
+    p["max_deletes_per_hour"] = json!(-1);
+    assert_eq!(
+        t.call("PUT", "/admin/policy", None, Some(p.clone()))
+            .await
+            .0,
+        400
+    );
+    assert_eq!(
+        t.call("GET", "/admin/policy", None, None).await.1["max_deletes_per_hour"],
+        20
+    );
+    p["max_deletes_per_hour"] = json!(0);
+    p["session_hours"] = json!(12);
+    assert_eq!(t.call("PUT", "/admin/policy", None, Some(p)).await.0, 200);
+    let (_, ev) = t
+        .call("GET", "/admin/events?risk=elevated", None, None)
+        .await;
+    let change = ev["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["kind"] == "policy_changed")
+        .expect("a policy change is logged");
+    assert_eq!(change["risk"], "high");
+    assert_eq!(
+        change["detail"]["changed"],
+        json!(["max_deletes_per_hour", "session_hours"])
+    );
+    let id = t.account("user@x.com", "a long enough password").await;
+    assert_eq!(
+        t.call("DELETE", &format!("/admin/users/{id}"), None, None)
+            .await
+            .0,
+        429
+    );
+}
+
+#[tokio::test]
+async fn policy_update_without_the_field_keeps_it() {
+    let t = start().await;
+    t.set_policy(|p| p["max_deletes_per_hour"] = json!(2)).await;
+    let (_, mut p) = t.call("GET", "/admin/policy", None, None).await;
+    p.as_object_mut().unwrap().remove("max_deletes_per_hour");
+    p["invite_only"] = json!(true);
+    assert_eq!(t.call("PUT", "/admin/policy", None, Some(p)).await.0, 200);
+    let (_, now) = t.call("GET", "/admin/policy", None, None).await;
+    assert_eq!(now["max_deletes_per_hour"], 2);
+    assert_eq!(now["invite_only"], true);
 }
 
 #[tokio::test]

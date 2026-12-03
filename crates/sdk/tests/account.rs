@@ -35,8 +35,10 @@ async fn start() -> TestGate {
         witnesses: vec![],
         rate_per_sec: 0.0,
         trust_forwarded: false,
+        max_deletes_ceiling: 20,
     })
     .unwrap();
+    gate.set_failure_floor_ms(0);
     let app = axum::Router::new().nest("/gate/v1", gate.clone().router());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
@@ -324,4 +326,29 @@ async fn revoked_device_cannot_unlock() {
             .unwrap(),
     );
     assert!(same_keys(&laptop, &still));
+}
+
+#[tokio::test]
+async fn session_sign_in_points_imported_users_to_account() {
+    let t = start().await;
+    let hash = "$2b$04$29K3EsX8yZLgC9y8j57vJ.tG8GIC5EwnNiYwwx3Dp4OTnAMcg6LVW";
+    t.gate.import_users(vec![ImportUser {
+        id: "legacy-7".into(),
+        email: "old@x.com".into(),
+        name: None,
+        password_hash: hash.into(),
+    }]);
+    let net = haystash_sdk::Network::from_registry(
+        &serde_json::json!({ "nodes": [] }),
+        Native::new(std::time::Duration::from_secs(10)),
+    )
+    .unwrap();
+    let err = haystash_sdk::Session::sign_in(&t.p, &net, "old@x.com", "an imported password", None)
+        .await
+        .err()
+        .expect("an imported account can't sign in through Session");
+    match err {
+        haystash_sdk::Error::Protocol(m) => assert!(m.contains("Account::sign_in"), "{m}"),
+        other => panic!("expected a protocol error, got {other}"),
+    }
 }

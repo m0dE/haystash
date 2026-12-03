@@ -180,6 +180,7 @@ pub async fn start(cfg: Config) -> std::io::Result<Running> {
         witnesses: node_urls.clone(),
         rate_per_sec: cfg.gate_rate,
         trust_forwarded: cfg.trust_forwarded,
+        max_deletes_ceiling: 20,
     })
     .map_err(std::io::Error::other)?;
     gate.sync_witnesses().await;

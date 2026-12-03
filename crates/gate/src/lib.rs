@@ -47,7 +47,15 @@ pub struct GateConfig {
     pub rate_per_sec: f64,
     /// Take the client IP from `x-forwarded-for` (only when behind a proxy that sets it).
     pub trust_forwarded: bool,
+    /// The highest `max_deletes_per_hour` the admin API may set. Fixed by the operator at start,
+    /// so the admin token the deletion guard limits cannot lift its own limit.
+    pub max_deletes_ceiling: i64,
 }
+
+/// Minimum time, from the start of the request, before `/login` or `/signup` reports a failed
+/// or absent password check (including `claim_required`), so the cost of the hash checked does
+/// not show whether an email is imported (SPEC §7.2, L7).
+pub const FAILURE_FLOOR_MS: u64 = 500;
 
 pub struct Gate {
     db: Mutex<Connection>,
@@ -63,6 +71,8 @@ pub struct Gate {
     rate_per_sec: f64,
     trust_forwarded: bool,
     buckets: Mutex<std::collections::HashMap<std::net::IpAddr, (f64, std::time::Instant)>>,
+    max_deletes_ceiling: i64,
+    failure_floor_ms: std::sync::atomic::AtomicU64,
 }
 
 #[derive(Debug)]
@@ -183,10 +193,13 @@ impl Gate {
              CREATE TABLE IF NOT EXISTS invites(code TEXT PRIMARY KEY, email TEXT NOT NULL, name TEXT NOT NULL, created INTEGER NOT NULL, used INTEGER);
              CREATE TABLE IF NOT EXISTS policy(k TEXT PRIMARY KEY, v TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS kt(idx INTEGER PRIMARY KEY, user_id TEXT NOT NULL, entry BLOB NOT NULL, at INTEGER NOT NULL);
-             CREATE TABLE IF NOT EXISTS imports(id TEXT PRIMARY KEY, email TEXT UNIQUE NOT NULL, name TEXT, pw TEXT NOT NULL, created INTEGER NOT NULL);
-             CREATE TABLE IF NOT EXISTS attempts(email_hash BLOB PRIMARY KEY, fails INTEGER NOT NULL DEFAULT 0, locked_until INTEGER NOT NULL DEFAULT 0);
+             CREATE TABLE IF NOT EXISTS imports(id TEXT PRIMARY KEY, email TEXT UNIQUE NOT NULL, name TEXT, pw TEXT NOT NULL, created INTEGER NOT NULL, deleted INTEGER);
+             CREATE TABLE IF NOT EXISTS attempts(email_hash BLOB PRIMARY KEY, fails INTEGER NOT NULL DEFAULT 0, locked_until INTEGER NOT NULL DEFAULT 0, updated INTEGER NOT NULL DEFAULT 0);
              CREATE TABLE IF NOT EXISTS manifest(version INTEGER PRIMARY KEY, claim TEXT NOT NULL, created INTEGER NOT NULL);",
         )?;
+        // Columns added after these tables first shipped.
+        add_column(&conn, "imports", "deleted", "INTEGER")?;
+        add_column(&conn, "attempts", "updated", "INTEGER NOT NULL DEFAULT 0")?;
         let sign = crypto::SigningKey::from_seed(&crypto::hkdf32(&cfg.master_key, "gate-sign"));
         let leaves: Vec<Hash> = {
             let mut q = conn.prepare("SELECT entry FROM kt ORDER BY idx")?;
@@ -212,6 +225,8 @@ impl Gate {
             rate_per_sec: cfg.rate_per_sec,
             trust_forwarded: cfg.trust_forwarded,
             buckets: Mutex::new(Default::default()),
+            max_deletes_ceiling: cfg.max_deletes_ceiling,
+            failure_floor_ms: FAILURE_FLOOR_MS.into(),
         }))
     }
 
@@ -321,6 +336,49 @@ impl Gate {
         ok
     }
 
+    #[doc(hidden)]
+    /// Tests that don't measure the failure floor lower it to stay fast.
+    pub fn set_failure_floor_ms(&self, ms: u64) {
+        self.failure_floor_ms
+            .store(ms, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Hold a failed sign-in or signup until the failure floor has passed since `started`.
+    async fn hold_failure(&self, started: tokio::time::Instant) {
+        let ms = self
+            .failure_floor_ms
+            .load(std::sync::atomic::Ordering::Relaxed);
+        tokio::time::sleep_until(started + std::time::Duration::from_millis(ms)).await;
+    }
+
+    /// Deletion guard (SPEC §7.8): at most `max_deletes_per_hour` user or import deletions per
+    /// hour, never more than the operator's ceiling. A refusal is a high-risk event for `id`.
+    fn deletion_allowed(&self, db: &Connection, id: &str) -> ApiResult<()> {
+        let limit = self
+            .policy_in(db)
+            .max_deletes_per_hour
+            .min(self.max_deletes_ceiling);
+        let recent: i64 = db.query_row(
+            "SELECT COUNT(*) FROM events WHERE kind='account_deleted' AND at>?1",
+            params![(now_ms() - 3_600_000) as i64],
+            |r| r.get(0),
+        )?;
+        if recent < limit {
+            return Ok(());
+        }
+        Gate::log_in(
+            db,
+            id,
+            "account_delete_refused",
+            "high",
+            json!({ "by": "platform", "reason": "deletion limit reached", "max_deletes_per_hour": limit }),
+        )?;
+        Err(ApiError(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many account deletions in the last hour; try again later".into(),
+        ))
+    }
+
     pub fn public_key(&self) -> String {
         b64(self.sign.public())
     }
@@ -363,14 +421,6 @@ impl Gate {
         .flatten()
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_default()
-    }
-
-    fn set_policy(&self, p: &Policy) -> ApiResult<()> {
-        self.db.lock().unwrap().execute(
-            "INSERT OR REPLACE INTO policy(k, v) VALUES('policy', ?1)",
-            params![serde_json::to_string(p).unwrap()],
-        )?;
-        Ok(())
     }
 
     /// Append to the user's hash-chained access log.
@@ -575,6 +625,7 @@ impl Gate {
             .route("/admin/grants", get(admin_grants))
             .route("/admin/invites", post(admin_invite).get(admin_invites))
             .route("/admin/imports", get(imports::admin_imports))
+            .route("/admin/imports/:id", delete(imports::admin_delete_import))
             .layer(axum::middleware::from_fn_with_state(
                 self.clone(),
                 gate_rate_limit,
@@ -690,6 +741,18 @@ struct SignupReq {
 }
 
 async fn signup(State(g): G, Json(r): Json<SignupReq>) -> ApiResult<Json<Value>> {
+    let started = tokio::time::Instant::now();
+    let mut checked = false;
+    let out = signup_checked(&g, r, &mut checked).await;
+    if out.is_err() && checked {
+        g.hold_failure(started).await;
+    }
+    out
+}
+
+/// Signup proper. Sets `checked` once a password has been verified, after which every refusal
+/// is held to the failure floor by `signup`.
+async fn signup_checked(g: &Arc<Gate>, r: SignupReq, checked: &mut bool) -> ApiResult<Json<Value>> {
     let email = r.email.trim().to_lowercase();
     if !valid_email(&email) {
         return Err(bad("enter a valid email address"));
@@ -713,6 +776,7 @@ async fn signup(State(g): G, Json(r): Json<SignupReq>) -> ApiResult<Json<Value>>
     };
     let verified =
         imports::check_password(import.as_ref().map(|i| i.pw.clone()), r.password.clone()).await;
+    *checked = true;
     let taken = import.is_some() || holder.is_some();
     let claim = import.filter(|_| verified);
     if taken {
@@ -877,10 +941,12 @@ struct LoginReq {
 }
 
 async fn login(State(g): G, Json(r): Json<LoginReq>) -> ApiResult<Json<Value>> {
+    let started = tokio::time::Instant::now();
     let email = r.email.trim().to_lowercase();
-    // Attempts are counted per email whether or not it exists, and every sign-in does one hash
-    // verification, so an unknown or imported email answers like any other (SPEC §7.2-3, L7).
-    // An imported email is checked against its imported hash until its claim completes.
+    // Attempts are counted per email whether or not it exists, every sign-in does one hash
+    // verification, and every failure (and `claim_required`) is held to the failure floor, so an
+    // unknown or imported email answers like any other (SPEC §7.2-3, L7). An imported email is
+    // checked against its imported hash until its claim completes.
     type Target = (Option<String>, Option<String>, Option<String>, bool);
     let (user, hash, status, imported): Target = {
         let db = g.db.lock().unwrap();
@@ -900,13 +966,19 @@ async fn login(State(g): G, Json(r): Json<LoginReq>) -> ApiResult<Json<Value>> {
         }
     };
     let ok = imports::check_password(hash, r.password.clone()).await;
-    let db = g.db.lock().unwrap();
     if !ok {
-        g.attempt_failed(&db, &email, user.as_deref(), "login_failed")?;
+        g.attempt_failed(
+            &g.db.lock().unwrap(),
+            &email,
+            user.as_deref(),
+            "login_failed",
+        )?;
+        g.hold_failure(started).await;
         return Err(unauthorized("email or password is incorrect"));
     }
-    g.attempt_cleared(&db, &email)?;
+    g.attempt_cleared(&g.db.lock().unwrap(), &email)?;
     if imported {
+        g.hold_failure(started).await;
         return Ok(Json(json!({ "claim_required": true })));
     }
     let (Some(user), Some(status)) = (user, status) else {
@@ -917,7 +989,7 @@ async fn login(State(g): G, Json(r): Json<LoginReq>) -> ApiResult<Json<Value>> {
             "this account is {status}; contact the platform"
         )));
     }
-    let session = g.new_session(&db, &user)?;
+    let session = g.new_session(&g.db.lock().unwrap(), &user)?;
     Ok(Json(json!({ "user_id": user, "session": session })))
 }
 
@@ -1626,6 +1698,14 @@ fn admin_set_status(
         })
         .optional()?
         .ok_or_else(|| not_found("no such user"))?;
+    if status == "pending" {
+        // An unfinished signup or claim: it has no usable keys yet, and making it active here
+        // would bypass `/signup/complete` (and leave a claim's import behind).
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            "this account has not finished signing up".into(),
+        ));
+    }
     if !from.contains(&status.as_str()) {
         return Err(bad(format!("user is {status}")));
     }
@@ -1646,7 +1726,7 @@ async fn admin_suspend(
     admin_set_status(
         &g,
         &id,
-        &["active", "pending"],
+        &["active"],
         "suspended",
         "account_suspended",
         "high",
@@ -1709,26 +1789,7 @@ async fn admin_delete_user(
     if exists.is_none() {
         return Err(not_found("no such user"));
     }
-    // Deletion guard (SPEC §7.8): a stolen admin token can't shred every account at once.
-    let limit = g.policy_in(&db).max_deletes_per_hour;
-    let recent: i64 = db.query_row(
-        "SELECT COUNT(*) FROM events WHERE kind='account_deleted' AND at>?1",
-        params![(now_ms() - 3_600_000) as i64],
-        |r| r.get(0),
-    )?;
-    if recent >= limit {
-        Gate::log_in(
-            &db,
-            &id,
-            "account_delete_refused",
-            "high",
-            json!({ "by": "platform", "reason": "deletion limit reached", "max_deletes_per_hour": limit }),
-        )?;
-        return Err(ApiError(
-            StatusCode::TOO_MANY_REQUESTS,
-            "too many account deletions in the last hour; try again later".into(),
-        ));
-    }
+    g.deletion_allowed(&db, &id)?;
     let n = db.execute("UPDATE users SET status='deleted', recovery_secret=NULL, recovery_wrap=NULL, pw='!' WHERE id=?1 AND status!='deleted'", params![id])?;
     if n != 1 {
         return Err(not_found("no such user"));
@@ -1812,23 +1873,59 @@ async fn admin_get_policy(State(g): G, h: HeaderMap) -> ApiResult<Json<Policy>> 
     Ok(Json(g.policy()))
 }
 
+/// Replace the policy. A request without `max_deletes_per_hour` keeps the current value; the
+/// value can never exceed the operator's ceiling. Every change is a high-risk event.
 async fn admin_put_policy(
     State(g): G,
     h: HeaderMap,
-    Json(p): Json<Policy>,
+    Json(mut v): Json<Value>,
 ) -> ApiResult<Json<Policy>> {
     g.require_admin(&h)?;
+    let db = g.db.lock().unwrap();
+    let old = g.policy_in(&db);
+    let obj = v
+        .as_object_mut()
+        .ok_or_else(|| bad("policy must be an object"))?;
+    if !obj.contains_key("max_deletes_per_hour") {
+        let kept = old.max_deletes_per_hour.min(g.max_deletes_ceiling);
+        obj.insert("max_deletes_per_hour".into(), json!(kept));
+    }
+    let p: Policy = serde_json::from_value(v).map_err(|e| bad(format!("bad policy: {e}")))?;
     if p.max_unlocks_per_minute < 1
         || p.session_hours == 0
         || p.lock_after_failed_logins < 1
-        || p.max_deletes_per_hour < 0
+        || !(0..=g.max_deletes_ceiling).contains(&p.max_deletes_per_hour)
         || p.offline_grace_minutes > 60 * 24 * 30
     {
         return Err(bad("policy values out of range"));
     }
-    g.set_policy(&p)?;
+    let (before, after) = (json!(old), json!(p));
+    let mut changed: Vec<&String> = after
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(k, v)| before.get(k.as_str()) != Some(v))
+        .map(|(k, _)| k)
+        .collect();
+    changed.sort();
+    db.execute(
+        "INSERT OR REPLACE INTO policy(k, v) VALUES('policy', ?1)",
+        params![after.to_string()],
+    )?;
+    if !changed.is_empty() {
+        Gate::log_in(
+            &db,
+            POLICY_LOG,
+            "policy_changed",
+            "high",
+            json!({ "by": "platform", "changed": changed }),
+        )?;
+    }
     Ok(Json(p))
 }
+
+/// The access-log stream for platform-wide events. Not a valid user or import id.
+const POLICY_LOG: &str = "gate:policy";
 
 async fn admin_grants(State(g): G, h: HeaderMap) -> ApiResult<Json<Value>> {
     g.require_admin(&h)?;
@@ -1876,6 +1973,17 @@ async fn admin_invites(State(g): G, h: HeaderMap) -> ApiResult<Json<Value>> {
 /// failing later with SQL errors. Fresh files are stamped with `version`.
 /// (sign_pub, wrap, secret, status, name) of a device row.
 type DeviceRow = (String, Option<String>, Option<Vec<u8>>, String, String);
+
+/// Add a column to an existing table if it isn't there yet.
+fn add_column(conn: &Connection, table: &str, column: &str, decl: &str) -> rusqlite::Result<()> {
+    let present = conn
+        .prepare(&format!("SELECT {column} FROM {table} LIMIT 0"))
+        .is_ok();
+    if !present {
+        conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {decl}"))?;
+    }
+    Ok(())
+}
 
 pub fn schema_guard(conn: &Connection, version: i32, what: &str) -> rusqlite::Result<()> {
     let found: i32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
