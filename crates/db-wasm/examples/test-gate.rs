@@ -184,9 +184,10 @@ async fn serve(State(t): S, Json(v): Json<Value>) -> Response {
 async fn import(State(t): S, Json(v): Json<Value>) -> Response {
     let report = t.gate.import_users(vec![ImportUser {
         id: v["id"].as_str().unwrap_or("").into(),
-        email: v["email"].as_str().unwrap_or("").into(),
+        email: Some(v["email"].as_str().unwrap_or("").into()),
         name: None,
-        password_hash: IMPORTED_HASH.into(),
+        password_hash: Some(IMPORTED_HASH.into()),
+        ..Default::default()
     }]);
     Json(json!({ "imported": report.imported })).into_response()
 }

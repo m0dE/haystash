@@ -104,8 +104,17 @@ export type ErrorCode =
   | 'manifest_equivocation'
   /** A sign-in the server answered as a first sign-up, on a device that holds this email's factors: refused, nothing changed. */
   | 'claim_refused'
-  /** A sign-up the server answered with an account this device already holds factors for: refused, nothing stored. */
+  /** A sign-up the server answered with an account this device already holds factors for: refused, nothing stored. Also `signInWithTicket` when the server says the account has no keys yet, on a device that holds factors for that user. */
   | 'sign_up_refused'
+  /** `signInWithTicket` or `newRecoveryCode({ ticket })`: the server named another user than `userId` (or the signed-in user). Nobody was signed in, nothing stored. */
+  | 'wrong_user'
+  // service.auth.createTicket
+  /** `id` is not `[A-Za-z0-9_-]{1,64}`. 400. */
+  | 'invalid_id'
+  /** The user is suspended: no ticket. 403. */
+  | 'user_suspended'
+  /** The user was deleted (ids are not reused): no ticket. 409. */
+  | 'user_deleted'
   /** A `pinned` entry is not `"table.column"`. */
   | 'bad_pin'
   /** Something failed on this device that has no code of its own. */
@@ -207,7 +216,8 @@ export interface ClientOptions {
 
 export interface User {
   id: string;
-  email: string;
+  /** null for an account that signs in with tickets (`signInWithTicket`): the app knows its users' emails. */
+  email: string | null;
 }
 
 export interface PendingDevice {
@@ -248,10 +258,11 @@ export type SignInResult =
  * expired), the call that finds out returns `unauthorized` and the client signs itself out:
  * `user` becomes null, the stored session is deleted and `onChange(null)` fires once.
  *
- * Order of auth calls: `signUp`, `signIn`, `recover`, `requestApproval`, `resume` and
- * `newRecoveryCode` run one at a time, in the order called. `signOut` takes effect at once: it
+ * Order of auth calls: `signUp`, `signIn`, `signInWithTicket`, `recover`, `requestApproval`,
+ * `resume` and `newRecoveryCode` run one at a time, in the order called. `signOut` takes effect at once: it
  * clears the user and the stored session, and every auth call made before it ends with error
- * `cancelled` and signs nobody in. `signIn` and `signUp` first sign out whoever is signed in.
+ * `cancelled` and signs nobody in. `signIn`, `signInWithTicket` and `signUp` first sign out
+ * whoever is signed in.
  */
 export interface Auth {
   /** Creates the account and its keys on this device. Show `recoveryCode` to the user once,
@@ -262,6 +273,16 @@ export interface Auth {
    * when the server names another user), the right password answers `new_device`; the old
    * factors are kept until recovery or approval completes, and only then replaced. */
   signIn(credentials: { email: string; password: string }): Promise<ResultWithCode<SignInResult> | Unconfirmed>;
+  /**
+   * For an app with its own sign-in, in place of `signUp` and `signIn`: `ticket` is a one-time
+   * ticket the app's backend got for `userId` (`service.auth.createTicket`). Resolves as
+   * `signIn` does; `recoveryCode` is present when this device became the account's first (show
+   * it once, even when `error` is set). `user.email` is null. `wrong_user` if the server names
+   * anyone else. A ticket works once: after `device_revoked`, get a new ticket and call again
+   * (that call answers `new_device`). A stored session resumes as usual, so a ticket is needed
+   * only when there is none.
+   */
+  signInWithTicket(args: { userId: string; ticket: string }): Promise<ResultWithCode<SignInResult> | Unconfirmed>;
   /**
    * With `persistSession`: sign in again with the stored session, no password. `createClient`
    * already does this; call it to retry (`network`, `resume_failed`). While a user is signed
@@ -280,10 +301,11 @@ export interface Auth {
   /** Devices waiting for approval. Their codes are not listed: the user types them. */
   pendingDevices(): Promise<Result<PendingDevice[]>>;
   approveDevice(id: string, code: string): Promise<Result<null>>;
-  /** Needs the password. The old code stops working; show the new one to the user once. Once
+  /** Needs the password, or `{ ticket }` (a fresh ticket for this user) for an account that
+   * signs in with tickets. The old code stops working; show the new one to the user once. Once
    * the server has issued it, it is returned even if `signOut` was called meanwhile (the one
    * auth call that is not then `cancelled`). */
-  newRecoveryCode(password: string): Promise<Result<{ recoveryCode: string }>>;
+  newRecoveryCode(password: string | { ticket: string }): Promise<Result<{ recoveryCode: string }>>;
 }
 
 /**
@@ -350,8 +372,19 @@ export interface Client {
  */
 export function createClient(url: string, options?: ClientOptions): Promise<Client>;
 
+/** What the service key does for an app's own sign-in (SPEC §7 item 17). */
+export interface ServiceAuth {
+  /**
+   * A one-time sign-in ticket for a user your backend has signed in itself, to hand to that
+   * user's browser for `db.auth.signInWithTicket`. `id` is your app's user id
+   * (`[A-Za-z0-9_-]{1,64}`); `email` and `name` are for display only. It works once, for
+   * `expiresIn` seconds. Never log it.
+   */
+  createTicket(user: { id: string; email?: string; name?: string }): Promise<Result<{ ticket: string; expiresIn: number }>>;
+}
+
 /** The same query builder for backends. Locked values come back as cells; write only `null`. */
-export function createServiceClient(url: string, serviceKey: string, options?: { fetch?: typeof fetch; timeoutMs?: number }): { from(table: string): Query };
+export function createServiceClient(url: string, serviceKey: string, options?: { fetch?: typeof fetch; timeoutMs?: number }): { from(table: string): Query; auth: ServiceAuth };
 
 /** Is `value` a locked cell (what a service client reads in a locked column)? */
 export function isLocked(value: unknown): value is string;

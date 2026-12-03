@@ -277,9 +277,10 @@ async fn imported_user_first_sign_in_returns_recovery_code() {
     let hash = "$2b$04$29K3EsX8yZLgC9y8j57vJ.tG8GIC5EwnNiYwwx3Dp4OTnAMcg6LVW";
     let report = t.gate.import_users(vec![ImportUser {
         id: "legacy-7".into(),
-        email: "Old@X.com".into(),
+        email: Some("Old@X.com".into()),
         name: Some("Old Timer".into()),
-        password_hash: hash.into(),
+        password_hash: Some(hash.into()),
+        ..Default::default()
     }]);
     assert_eq!(report.imported, 1);
     let pw = "an imported password";
@@ -402,9 +403,10 @@ async fn session_sign_in_points_imported_users_to_account() {
     let hash = "$2b$04$29K3EsX8yZLgC9y8j57vJ.tG8GIC5EwnNiYwwx3Dp4OTnAMcg6LVW";
     t.gate.import_users(vec![ImportUser {
         id: "legacy-7".into(),
-        email: "old@x.com".into(),
+        email: Some("old@x.com".into()),
         name: None,
-        password_hash: hash.into(),
+        password_hash: Some(hash.into()),
+        ..Default::default()
     }]);
     let net = haystash_sdk::Network::from_registry(
         &serde_json::json!({ "nodes": [] }),
@@ -919,4 +921,258 @@ async fn an_approval_from_another_account_does_not_open() {
             .is_err(),
         "a root sealed for another user does not open"
     );
+}
+
+// ---- sign in with a ticket (SPEC §7 item 17, §8) -------------------------------------------
+
+/// Every request a platform sends, as `"METHOD /path"` (the gate prefix removed).
+type Sent = Arc<Mutex<Vec<String>>>;
+
+impl TestGate {
+    fn ticket(&self, id: &str) -> String {
+        self.gate.mint_ticket(id, None, None).unwrap().ticket
+    }
+
+    /// A platform on the same gate that records every request it sends.
+    fn recording(&self) -> (Platform, Sent) {
+        let sent: Sent = Arc::default();
+        let log = sent.clone();
+        let p = self.malicious(move |method, url, _| {
+            let path = url.split("/gate/v1").nth(1).unwrap_or(url);
+            log.lock().unwrap().push(format!("{method} {path}"));
+            Act::Pass
+        });
+        (p, sent)
+    }
+}
+
+fn sent_any(sent: &Sent, request: &str) -> bool {
+    sent.lock().unwrap().iter().any(|r| r == request)
+}
+
+async fn ticket_sign_in(
+    t: &TestGate,
+    user: &str,
+    kept: Vec<haystash_sdk::DeviceCreds>,
+    device: &str,
+) -> Result<SignIn, Error> {
+    Account::sign_in_ticket(&t.p, user, &t.ticket(user), kept, &[], device).await
+}
+
+#[tokio::test]
+async fn ticket_first_sign_in_enrols_and_gives_a_recovery_code() {
+    let t = start().await;
+    let (a, code) = signed_in(
+        ticket_sign_in(&t, "app-User_1", vec![], "laptop")
+            .await
+            .unwrap(),
+    );
+    assert!(code.is_some(), "the first device shows a recovery code");
+    assert_eq!(a.user_id, "app-User_1");
+    assert_eq!(a.creds.user_id, "app-User_1");
+    assert_eq!(a.email, "id:app-User_1", "the handle keeps the id as it is");
+    assert_eq!(t.gate.account_state("app-User_1"), AccountState::Active);
+    assert_eq!(
+        t.gate.box_public("app-User_1"),
+        Some(a.keys().boxk.public().to_vec())
+    );
+    // The session works, and the account has no password to sign in with.
+    t.p.gate("GET", "/me", Some(&a.session), None)
+        .await
+        .unwrap();
+    assert!(Account::sign_in(&t.p, "id:app-User_1", PW, None, "x")
+        .await
+        .is_err());
+}
+
+#[tokio::test]
+async fn ticket_second_sign_in_unlocks_with_the_stored_factors() {
+    let t = start().await;
+    let (a, _) = signed_in(ticket_sign_in(&t, "u1", vec![], "laptop").await.unwrap());
+    let (again, code) = signed_in(
+        ticket_sign_in(&t, "u1", vec![a.creds.clone()], "laptop")
+            .await
+            .unwrap(),
+    );
+    assert!(code.is_none());
+    assert!(same_keys(&a, &again));
+    assert_eq!(again.email, "id:u1");
+    assert_ne!(again.session, a.session);
+}
+
+#[tokio::test]
+async fn ticket_on_a_new_device_recovers_with_the_code() {
+    let t = start().await;
+    let (a, code) = signed_in(ticket_sign_in(&t, "u1", vec![], "laptop").await.unwrap());
+    let (user, session) = new_device(ticket_sign_in(&t, "u1", vec![], "phone").await.unwrap());
+    assert_eq!(user, "u1");
+    let phone = Account::recover(&t.p, &session, &user, "id:u1", &code.unwrap(), "phone")
+        .await
+        .unwrap();
+    assert!(same_keys(&a, &phone));
+    assert_eq!(phone.email, "id:u1");
+    let (again, _) = signed_in(
+        ticket_sign_in(&t, "u1", vec![phone.creds.clone()], "phone")
+            .await
+            .unwrap(),
+    );
+    assert!(same_keys(&a, &again));
+}
+
+#[tokio::test]
+async fn ticket_on_a_new_device_is_approved_by_the_first_device() {
+    let t = start().await;
+    let (a, _) = signed_in(ticket_sign_in(&t, "u1", vec![], "laptop").await.unwrap());
+    let (user, session) = new_device(ticket_sign_in(&t, "u1", vec![], "phone").await.unwrap());
+    let pending = Account::request_approval(&t.p, &session, "phone")
+        .await
+        .unwrap();
+    a.approve_device(&pending.id, &pending.code).await.unwrap();
+    let phone = Account::complete_approval(&t.p, &session, &user, "id:u1", &pending)
+        .await
+        .unwrap()
+        .expect("approved");
+    assert!(same_keys(&a, &phone));
+    assert_eq!(phone.user_id, "u1");
+}
+
+#[tokio::test]
+async fn a_ticket_for_someone_else_is_wrong_user() {
+    let t = start().await;
+    let (bob, _) = signed_in(ticket_sign_in(&t, "bob", vec![], "laptop").await.unwrap());
+    let (p, sent) = t.recording();
+    let wrong = Account::sign_in_ticket(&p, "alice", &t.ticket("bob"), vec![], &[], "laptop")
+        .await
+        .err()
+        .unwrap();
+    assert!(matches!(wrong, Error::WrongUser));
+    assert_eq!(wrong.code(), Some("wrong_user"));
+    // The session that came back for bob was ended, and bob's factors were not offered.
+    assert!(sent_any(&sent, "POST /logout"));
+    assert!(!sent_any(&sent, "POST /unlock"));
+
+    // An account without keys yet: nothing is enrolled for anyone.
+    let (p, sent) = t.recording();
+    let wrong = Account::sign_in_ticket(&p, "alice", &t.ticket("carol"), vec![], &[], "x")
+        .await
+        .err()
+        .unwrap();
+    assert!(matches!(wrong, Error::WrongUser));
+    assert!(!sent_any(&sent, "POST /enroll"));
+    assert_eq!(t.gate.account_state("carol"), AccountState::Imported);
+    drop(bob);
+}
+
+#[tokio::test]
+async fn enrolled_false_is_refused_on_a_device_that_holds_factors_for_the_user() {
+    let t = start().await;
+    // This device holds factors for u1 (kept for it, or held under any key).
+    let (other, _) = signed_in(ticket_sign_in(&t, "other", vec![], "laptop").await.unwrap());
+    let held_creds = haystash_sdk::DeviceCreds {
+        user_id: "u1".into(),
+        ..other.creds.clone()
+    };
+    let (p, sent) = t.recording();
+    for (kept, held) in [
+        (vec![held_creds.clone()], vec![]),
+        (vec![], vec!["u1".to_string()]),
+    ] {
+        let refused = Account::sign_in_ticket(&p, "u1", &t.ticket("u1"), kept, &held, "laptop")
+            .await
+            .err()
+            .unwrap();
+        assert!(matches!(refused, Error::SignUpRefused), "{refused}");
+    }
+    assert!(!sent_any(&sent, "POST /enroll"));
+    assert_eq!(t.gate.account_state("u1"), AccountState::Imported);
+    // A device without them enrols.
+    signed_in(ticket_sign_in(&t, "u1", vec![], "phone").await.unwrap());
+}
+
+#[tokio::test]
+async fn a_revoked_device_is_not_tried_and_the_same_ticket_continues_as_a_new_device() {
+    let t = start().await;
+    let (laptop, code) = signed_in(ticket_sign_in(&t, "u1", vec![], "laptop").await.unwrap());
+    let (user, session) = new_device(ticket_sign_in(&t, "u1", vec![], "phone").await.unwrap());
+    let phone = Account::recover(&t.p, &session, &user, "id:u1", &code.unwrap(), "phone")
+        .await
+        .unwrap();
+    t.p.gate(
+        "DELETE",
+        &format!("/devices/{}", laptop.creds.device_id),
+        Some(&phone.session),
+        None,
+    )
+    .await
+    .unwrap();
+
+    let (p, sent) = t.recording();
+    let r = Account::sign_in_ticket(
+        &p,
+        "u1",
+        &t.ticket("u1"),
+        vec![laptop.creds.clone()],
+        &[],
+        "laptop",
+    )
+    .await
+    .unwrap();
+    let (user, session) = new_device(r);
+    assert!(sent_any(&sent, "GET /me"));
+    assert!(
+        !sent_any(&sent, "POST /unlock"),
+        "a revoked device is not tried"
+    );
+    // The same session continues: approval from the phone.
+    let pending = Account::request_approval(&t.p, &session, "laptop")
+        .await
+        .unwrap();
+    phone
+        .approve_device(&pending.id, &pending.code)
+        .await
+        .unwrap();
+    let back = Account::complete_approval(&t.p, &session, &user, "id:u1", &pending)
+        .await
+        .unwrap()
+        .expect("approved");
+    assert!(same_keys(&phone, &back));
+}
+
+#[tokio::test]
+async fn new_recovery_code_with_a_ticket() {
+    let t = start().await;
+    let (a, old) = signed_in(ticket_sign_in(&t, "u1", vec![], "laptop").await.unwrap());
+    signed_in(ticket_sign_in(&t, "bob", vec![], "laptop").await.unwrap());
+
+    // A ticket for another user is refused, and its session ended.
+    let wrong = a
+        .new_recovery_code_with_ticket(&t.ticket("bob"))
+        .await
+        .err()
+        .unwrap();
+    assert!(matches!(wrong, Error::WrongUser));
+    // A ticket that does not redeem is the gate's refusal.
+    assert_eq!(
+        a.new_recovery_code_with_ticket("not a ticket")
+            .await
+            .err()
+            .and_then(|e| e.status()),
+        Some(401)
+    );
+
+    let fresh = a
+        .new_recovery_code_with_ticket(&t.ticket("u1"))
+        .await
+        .unwrap();
+    // The old code stops working; the new one recovers.
+    let (user, session) = new_device(ticket_sign_in(&t, "u1", vec![], "phone").await.unwrap());
+    assert!(
+        Account::recover(&t.p, &session, &user, "id:u1", &old.unwrap(), "phone")
+            .await
+            .is_err()
+    );
+    let phone = Account::recover(&t.p, &session, &user, "id:u1", &fresh.display(), "phone")
+        .await
+        .unwrap();
+    assert!(same_keys(&a, &phone));
 }

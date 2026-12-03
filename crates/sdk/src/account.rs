@@ -3,8 +3,8 @@
 //! user's keys for locked columns (`docs/db/SPEC.md` §7, §8).
 
 use crate::session::{
-    gate_approve, gate_approved_keys, gate_check_password, gate_enroll, gate_recovery_keys,
-    gate_signup, gate_unlock, s, NewAccount,
+    gate_approve, gate_approved_keys, gate_check_password, gate_enroll, gate_finish_first_device,
+    gate_recovery_keys, gate_signup, gate_unlock, s, FirstDevice, NewAccount,
 };
 use crate::{DeviceCreds, Error, Pending, Platform, Session};
 use haystash_core::claim::Claim;
@@ -32,6 +32,85 @@ pub enum SignIn {
     /// The password was right but this device is not enrolled: use a recovery code or ask an
     /// existing device to approve it.
     NewDevice { user_id: String, session: String },
+}
+
+/// What this client calls an account that signs in with tickets: `id:<user id>`, made from the
+/// id the app gave, never from anything the server sends. The directory entry names the account
+/// this way, and it takes the place of the email in [`Account::email`] (SPEC §7 item 17, §8).
+pub fn ticket_handle(user_id: &str) -> String {
+    format!("id:{user_id}")
+}
+
+/// An account's email as it is kept: trimmed and lower-cased. A [`ticket_handle`] keeps its user
+/// id exactly as it is (ids are case-sensitive).
+pub fn account_key(email: &str) -> String {
+    let email = email.trim();
+    match email.starts_with("id:") {
+        true => email.to_string(),
+        false => email.to_lowercase(),
+    }
+}
+
+/// What a redeemed ticket gives.
+enum Redeemed {
+    /// The account has keys: a session that belongs to no device yet.
+    Session(String),
+    /// The account has no keys yet: a one-time enrolment pass.
+    Enroll(String),
+}
+
+/// End a session nobody will use, best effort.
+async fn end_session(p: &Platform, session: &str) {
+    let _ = p.gate("POST", "/logout", Some(session), None).await;
+}
+
+/// `POST /ticket`, for `user_id` only. An answer for anyone else is [`Error::WrongUser`]; a
+/// session that came with an answer not used is ended at once.
+async fn redeem(p: &Platform, user_id: &str, ticket: &str) -> Result<Redeemed, Error> {
+    let r = p
+        .gate("POST", "/ticket", None, Some(json!({ "ticket": ticket })))
+        .await?;
+    let session = r["session"].as_str().map(String::from);
+    let answer = match (
+        r["user_id"].as_str() == Some(user_id),
+        r["enrolled"].as_bool(),
+    ) {
+        (false, _) => Err(Error::WrongUser),
+        (true, Some(true)) => match session {
+            Some(session) => return Ok(Redeemed::Session(session)),
+            None => Err(Error::Protocol("missing session".into())),
+        },
+        (true, Some(false)) => s(&r, "enroll").map(Redeemed::Enroll),
+        (true, None) => Err(Error::Protocol("missing enrolled".into())),
+    };
+    if let Some(session) = session {
+        end_session(p, &session).await;
+    }
+    answer
+}
+
+/// `POST /enroll`: the first device of `user_id`, an account without keys, as a sign-up makes
+/// it, the directory entry naming the account `id:<user id>`; then [`gate_finish_first_device`].
+async fn enroll_first(
+    p: &Platform,
+    user_id: &str,
+    pass: &str,
+    device_name: &str,
+    held: &[String],
+) -> Result<NewAccount, Error> {
+    let first = FirstDevice::new(&ticket_handle(user_id));
+    let mut body = first.body(device_name);
+    body.insert("enroll".into(), json!(pass));
+    let r = p
+        .gate("POST", "/enroll", None, Some(Value::Object(body)))
+        .await?;
+    if r["user_id"].as_str() != Some(user_id) {
+        if let Some(session) = r["session"].as_str() {
+            end_session(p, session).await;
+        }
+        return Err(Error::WrongUser);
+    }
+    gate_finish_first_device(p, first, &r, held).await
 }
 
 /// A display name for a claim, from the email's local part (the gate keeps the imported name
@@ -221,6 +300,107 @@ impl Account {
         unreachable!("the loop returns on the last record")
     }
 
+    /// Sign in with a ticket the app's backend obtained for `user_id` (SPEC §7 item 17, §8).
+    /// `kept` and `held` as for [`sign_in_kept`](Account::sign_in_kept), with the records kept
+    /// for `user_id`. The account is kept as [`ticket_handle`]`(user_id)`.
+    ///
+    /// A ticket answered for anyone else is [`Error::WrongUser`]. An account without keys yet
+    /// is enrolled here (`recovery_code` is then Some; [`Error::Unconfirmed`] as for `sign_up`),
+    /// unless this device holds factors for `user_id`: then [`Error::SignUpRefused`], and
+    /// no `/enroll` is sent. An account with keys is unlocked with the first kept record that
+    /// the gate lists as an active, ready device; with none, the same session continues as
+    /// a new device (a ticket works once). An unlock refused as `device_revoked` all the same
+    /// is returned as it is: the app gets a new ticket and calls again.
+    pub async fn sign_in_ticket(
+        p: &Platform,
+        user_id: &str,
+        ticket: &str,
+        kept: Vec<DeviceCreds>,
+        held: &[String],
+        device_name: &str,
+    ) -> Result<SignIn, Error> {
+        let session = match redeem(p, user_id, ticket).await? {
+            Redeemed::Session(session) => session,
+            Redeemed::Enroll(pass) => {
+                if held.iter().any(|h| h == user_id) || kept.iter().any(|c| c.user_id == user_id) {
+                    return Err(Error::SignUpRefused);
+                }
+                let NewAccount {
+                    session,
+                    keys,
+                    creds,
+                    code,
+                    ..
+                } = enroll_first(p, user_id, &pass, device_name, held).await?;
+                return Ok(SignIn::SignedIn {
+                    account: Box::new(Self::from_parts(
+                        p,
+                        ticket_handle(user_id),
+                        session,
+                        keys,
+                        creds,
+                    )),
+                    recovery_code: Some(code),
+                });
+            }
+        };
+        let mine: Vec<DeviceCreds> = kept.into_iter().filter(|c| c.user_id == user_id).collect();
+        if mine.is_empty() {
+            return Ok(SignIn::NewDevice {
+                user_id: user_id.into(),
+                session,
+            });
+        }
+        // A refused unlock of a revoked device ends the session, and there is no second sign-in
+        // with the same ticket: offer only the devices the gate lists as active and ready.
+        let me = match p.gate("GET", "/me", Some(&session), None).await {
+            Ok(me) => me,
+            Err(e) => {
+                end_session(p, &session).await;
+                return Err(e);
+            }
+        };
+        let usable: Vec<&str> = me["devices"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|d| d["status"] == "active" && d["ready"] == true)
+            .filter_map(|d| d["id"].as_str())
+            .collect();
+        let mut tries = mine
+            .into_iter()
+            .filter(|c| usable.contains(&c.device_id.as_str()))
+            .peekable();
+        // Other refusals leave the session as it was, so the next record uses it too. A refused
+        // record is left as it is: only the caller ever replaces stored factors.
+        while let Some(c) = tries.next() {
+            match gate_unlock(p, &session, &c, p.now()).await {
+                Ok(keys) => {
+                    return Ok(SignIn::SignedIn {
+                        account: Box::new(Self::from_parts(
+                            p,
+                            ticket_handle(user_id),
+                            session,
+                            keys,
+                            c,
+                        )),
+                        recovery_code: None,
+                    })
+                }
+                Err(e) if e.code() == Some("device_revoked") => return Err(e),
+                Err(e @ Error::Api(..)) if tries.peek().is_some() => drop(e),
+                Err(e) => {
+                    end_session(p, &session).await;
+                    return Err(e);
+                }
+            }
+        }
+        Ok(SignIn::NewDevice {
+            user_id: user_id.into(),
+            session,
+        })
+    }
+
     /// Stay signed in across a reload: unlock with a stored session and this device's stored
     /// factors, without the password. The Key Gate still has to agree, so a session that was
     /// signed out, a suspended or deleted account, or a revoked device is refused.
@@ -233,7 +413,7 @@ impl Account {
         let keys = gate_unlock(p, session, &creds, p.now()).await?;
         Ok(Self::from_parts(
             p,
-            email.trim().to_lowercase(),
+            account_key(email),
             session.into(),
             keys,
             creds,
@@ -255,7 +435,7 @@ impl Account {
         let creds = gate_enroll(p, session, user_id, &keys, device_name).await?;
         Ok(Self::from_parts(
             p,
-            email.trim().to_lowercase(),
+            account_key(email),
             session.into(),
             keys,
             creds,
@@ -288,7 +468,7 @@ impl Account {
         let creds = gate_enroll(p, session, user_id, &keys, pending.name()).await?;
         Ok(Some(Self::from_parts(
             p,
-            email.trim().to_lowercase(),
+            account_key(email),
             session.into(),
             keys,
             creds,
@@ -321,6 +501,22 @@ impl Account {
     /// works; show the new one to the user once.
     pub async fn new_recovery_code(&self, password: &str) -> Result<RecoveryCode, Error> {
         gate_check_password(&self.platform, &self.email, password).await?;
+        self.replace_recovery_code().await
+    }
+
+    /// [`new_recovery_code`](Account::new_recovery_code) for an account that signs in with
+    /// tickets: a fresh ticket for this account takes the place of the password (SPEC §7 item
+    /// 17). Its session is ended at once. A ticket answered for anyone else, or for an account
+    /// without keys, is [`Error::WrongUser`].
+    pub async fn new_recovery_code_with_ticket(&self, ticket: &str) -> Result<RecoveryCode, Error> {
+        match redeem(&self.platform, &self.user_id, ticket).await? {
+            Redeemed::Session(session) => end_session(&self.platform, &session).await,
+            Redeemed::Enroll(_) => return Err(Error::WrongUser),
+        }
+        self.replace_recovery_code().await
+    }
+
+    async fn replace_recovery_code(&self) -> Result<RecoveryCode, Error> {
         let code = RecoveryCode::generate();
         let r = self
             .platform

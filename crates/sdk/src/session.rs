@@ -204,16 +204,54 @@ pub(crate) struct NewAccount {
     pub(crate) code: RecoveryCode,
 }
 
+/// The first device of a new account, made on this device: the user's keys, the device's own,
+/// and the directory entry that names the account (SPEC §7 item 2).
+pub(crate) struct FirstDevice {
+    keys: UserKeys,
+    seed: Secret,
+    device_secret: Secret,
+    entry: Claim,
+}
+
+impl FirstDevice {
+    /// `email`: what the directory entry names the account as (an email, or `id:<user id>`).
+    pub(crate) fn new(email: &str) -> FirstDevice {
+        let keys = UserKeys::generate();
+        let entry = Claim::sign(
+            &keys.signing,
+            custody::KIND_DIRECTORY,
+            &DirectoryEntry {
+                email: email.into(),
+                sign_pub: keys.sign_public_b64(),
+                box_pub: keys.box_public_b64(),
+            },
+        );
+        FirstDevice {
+            keys,
+            seed: Secret::random(),
+            device_secret: Secret::random(),
+            entry,
+        }
+    }
+
+    /// What `/signup` and `/enroll` both carry: `sign_pub`, `box_pub`, `entry` and `device`.
+    pub(crate) fn body(&self, device_name: &str) -> Map<String, Value> {
+        let dk = device_keys(&self.seed);
+        obj(json!({
+            "sign_pub": self.keys.sign_public_b64(),
+            "box_pub": self.keys.box_public_b64(),
+            "entry": self.entry,
+            "device": { "name": device_name, "key": b64(dk.sign.public()) },
+        }))
+    }
+}
+
 /// Sign up (or claim an imported account) at the gate, enrolling this device. `email` is
 /// already trimmed and lower-cased.
 ///
-/// Once `/signup` has answered, a `/signup/complete` whose answer is lost (or a 5xx) is sent
-/// again, identically: the gate gives an identical repeat the same answer. If none is heard,
-/// the result is [`Error::Unconfirmed`], carrying the device's factors and the recovery code.
-/// A refusal (4xx) is returned as it is, unless an earlier attempt may have got through.
-///
 /// `held`: user ids this device already holds factors for. An answer naming one of them is
-/// [`Error::SignUpRefused`], before anything is finished or stored.
+/// [`Error::SignUpRefused`], before anything is finished or stored. The rest is
+/// [`gate_finish_first_device`].
 pub(crate) async fn gate_signup(
     p: &Platform,
     email: &str,
@@ -222,28 +260,46 @@ pub(crate) async fn gate_signup(
     device_name: &str,
     held: &[String],
 ) -> Result<NewAccount, Error> {
-    let keys = UserKeys::generate();
-    let (seed, device_secret) = (Secret::random(), Secret::random());
-    let dk = device_keys(&seed);
-    let entry = Claim::sign(
-        &keys.signing,
-        custody::KIND_DIRECTORY,
-        &DirectoryEntry {
-            email: email.into(),
-            sign_pub: keys.sign_public_b64(),
-            box_pub: keys.box_public_b64(),
-        },
-    );
+    let first = FirstDevice::new(email);
+    let mut body = first.body(device_name);
+    body.insert("email".into(), json!(email));
+    body.insert("name".into(), json!(name));
+    body.insert("password".into(), json!(password));
     let r = p
-        .gate("POST", "/signup", None, Some(json!({ "email": email, "name": name, "password": password, "entry": entry, "sign_pub": keys.sign_public_b64(), "box_pub": keys.box_public_b64(), "device": { "name": device_name, "key": b64(dk.sign.public()) } })))
+        .gate("POST", "/signup", None, Some(Value::Object(body)))
         .await?;
-    let (user, device, session) = (s(&r, "user_id")?, s(&r, "device_id")?, s(&r, "session")?);
+    gate_finish_first_device(p, first, &r, held).await
+}
+
+/// Finish a new account from the gate's answer to `/signup` or `/enroll`: seal the device and
+/// recovery wraps and send `/signup/complete`.
+///
+/// A `/signup/complete` whose answer is lost (or a 5xx) is sent again, identically: the gate
+/// gives an identical repeat the same answer. If none is heard, the result is
+/// [`Error::Unconfirmed`], carrying the device's factors and the recovery code. A refusal (4xx)
+/// is returned as it is, unless an earlier attempt may have got through.
+///
+/// `held`: an answer naming one of these user ids is [`Error::SignUpRefused`], before anything
+/// is finished or stored.
+pub(crate) async fn gate_finish_first_device(
+    p: &Platform,
+    first: FirstDevice,
+    r: &Value,
+    held: &[String],
+) -> Result<NewAccount, Error> {
+    let FirstDevice {
+        keys,
+        seed,
+        device_secret,
+        ..
+    } = first;
+    let (user, device, session) = (s(r, "user_id")?, s(r, "device_id")?, s(r, "session")?);
     if held.contains(&user) {
         return Err(Error::SignUpRefused);
     }
     let (dgs, rgs) = (
-        Secret::from_b64(&s(&r, "device_gate_secret")?)?,
-        Secret::from_b64(&s(&r, "recovery_gate_secret")?)?,
+        Secret::from_b64(&s(r, "device_gate_secret")?)?,
+        Secret::from_b64(&s(r, "recovery_gate_secret")?)?,
     );
     let code = RecoveryCode::generate();
     let device_wrap = Wrap::Device {

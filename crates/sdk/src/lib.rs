@@ -44,6 +44,10 @@ pub enum Error {
     /// refused before the sign-up is finished, so nothing is stored (SPEC §8).
     #[error("the server answered the sign-up with an account this device already holds: refused")]
     SignUpRefused,
+    /// A ticket (or the enrolment it led to) was answered for another user than the one the app
+    /// signed in: refused, and any session that came with it ended (SPEC §8, code `wrong_user`).
+    #[error("the server answered the ticket for another user than the one signing in: refused")]
+    WrongUser,
 }
 
 impl Error {
@@ -58,6 +62,7 @@ impl Error {
     pub fn code(&self) -> Option<&str> {
         match self {
             Error::Api(_, _, code) => code.as_deref(),
+            Error::WrongUser => Some("wrong_user"),
             _ => None,
         }
     }

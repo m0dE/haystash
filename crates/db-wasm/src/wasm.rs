@@ -101,6 +101,32 @@ fn enrolled(e: Enrolled) -> Value {
     json!({ "user": e.user, "creds": e.creds, "recoveryCode": e.recovery_code, "cancelled": e.cancelled, "unconfirmed": unconfirmed, "replaces": e.replaces })
 }
 
+/// `kept`: an array of factor records, current first; one record; or "".
+fn kept_factors(kept: &str) -> Vec<DeviceCreds> {
+    serde_json::from_str(kept)
+        .or_else(|_| serde_json::from_str::<DeviceCreds>(kept).map(|c| vec![c]))
+        .unwrap_or_default()
+}
+
+/// A sign-in's outcome, with its `status`.
+fn outcome(o: SignInOutcome) -> Value {
+    match o {
+        SignInOutcome::SignedIn(e) => {
+            let mut v = enrolled(e);
+            v["status"] = json!("signed_in");
+            v
+        }
+        SignInOutcome::NewDevice { user, refused } => {
+            json!({ "status": "new_device", "user": user, "refused": refused })
+        }
+        SignInOutcome::Unconfirmed(e) => {
+            let mut v = enrolled(e);
+            v["status"] = json!("unconfirmed");
+            v
+        }
+    }
+}
+
 /// The device client for one server. Every method that talks to the Key Gate returns a
 /// Promise of a JSON string.
 #[wasm_bindgen]
@@ -317,29 +343,33 @@ impl DbClient {
         generation: u32,
     ) -> Promise {
         promise!(self, |c| {
-            let kept: Vec<DeviceCreds> = serde_json::from_str(&creds)
-                .or_else(|_| serde_json::from_str::<DeviceCreds>(&creds).map(|c| vec![c]))
-                .unwrap_or_default();
             let held: Vec<String> = serde_json::from_str(&held).unwrap_or_default();
-            match c
-                .sign_in_kept(&email, &password, kept, &held, generation)
-                .await
-                .map_err(err)?
-            {
-                SignInOutcome::SignedIn(e) => {
-                    let mut v = enrolled(e);
-                    v["status"] = json!("signed_in");
-                    v
-                }
-                SignInOutcome::NewDevice { user, refused } => {
-                    json!({ "status": "new_device", "user": user, "refused": refused })
-                }
-                SignInOutcome::Unconfirmed(e) => {
-                    let mut v = enrolled(e);
-                    v["status"] = json!("unconfirmed");
-                    v
-                }
-            }
+            outcome(
+                c.sign_in_kept(&email, &password, kept_factors(&creds), &held, generation)
+                    .await
+                    .map_err(err)?,
+            )
+        })
+    }
+
+    /// Sign in with a ticket from the app's backend, for `user_id` (§8). `kept`: the factors
+    /// kept for `id:<user_id>`, as for `signIn`; `held` as for `signIn`. The same outcomes.
+    #[wasm_bindgen(js_name = signInWithTicket)]
+    pub fn sign_in_with_ticket(
+        &self,
+        user_id: String,
+        ticket: String,
+        kept: String,
+        held: String,
+        generation: u32,
+    ) -> Promise {
+        promise!(self, |c| {
+            let held: Vec<String> = serde_json::from_str(&held).unwrap_or_default();
+            outcome(
+                c.sign_in_ticket(&user_id, &ticket, kept_factors(&kept), &held, generation)
+                    .await
+                    .map_err(err)?,
+            )
         })
     }
 
@@ -414,6 +444,13 @@ impl DbClient {
     #[wasm_bindgen(js_name = newRecoveryCode)]
     pub fn new_recovery_code(&self, password: String) -> Promise {
         let call = self.c.new_recovery_code(&password);
+        later(async move { Ok(json!(call.await.map_err(err)?)) })
+    }
+
+    /// A new recovery code, with a fresh ticket in place of the password.
+    #[wasm_bindgen(js_name = newRecoveryCodeWithTicket)]
+    pub fn new_recovery_code_with_ticket(&self, ticket: String) -> Promise {
+        let call = self.c.new_recovery_code_with_ticket(&ticket);
         later(async move { Ok(json!(call.await.map_err(err)?)) })
     }
 

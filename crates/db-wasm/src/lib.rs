@@ -26,9 +26,9 @@
 
 use haystash_core::claim::Claim;
 use haystash_core::locked::{self, ManifestBody, ManifestError, ManifestState};
-use haystash_sdk::account::{Account, SignIn};
+use haystash_sdk::account::{account_key, ticket_handle, Account, SignIn};
 use haystash_sdk::{DeviceCreds, Error, Pending, Platform, Unconfirmed};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{json, Map, Value};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -127,13 +127,34 @@ fn gate_error(e: Error, other: &'static str) -> DbError {
             "claim_refused",
             "the server asks to create this account again, but this device holds its factors: refused, and they are kept",
         ),
+        Error::WrongUser => local(
+            "wrong_user",
+            "the server answered the ticket for another user than the one signing in: refused, and nobody was signed in",
+        ),
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct User {
     pub id: String,
+    /// The email the account is kept under; for an account that signs in with tickets, its
+    /// handle `id:<user id>`, which JavaScript sees as `null` (§8: the app knows the email).
+    #[serde(serialize_with = "shown_email")]
     pub email: String,
+}
+
+fn shown_email<S: Serializer>(email: &str, s: S) -> Result<S::Ok, S::Error> {
+    match email.starts_with("id:") {
+        true => s.serialize_none(),
+        false => s.serialize_str(email),
+    }
+}
+
+/// What a new recovery code is authorised with.
+enum Reauth {
+    Password(String),
+    /// A fresh ticket, for an account that signs in with tickets.
+    Ticket(String),
 }
 
 /// This device is enrolled. `creds` are the device's own factors, for the app's encrypted
@@ -803,7 +824,7 @@ impl Client {
         Enrolled {
             user: User {
                 id: u.user_id,
-                email: email.trim().to_lowercase(),
+                email: account_key(email),
             },
             creds: u.creds,
             recovery_code: Some(u.code.display()),
@@ -919,6 +940,41 @@ impl Client {
             }
             r => r,
         };
+        self.sign_in_outcome(&p, r, email, holding, generation)
+            .await
+    }
+
+    /// Sign in with a ticket the app's backend obtained for `user_id` (SPEC §7 item 17, §8), in
+    /// place of an email and password: the same outcomes, generation and new-device bookkeeping
+    /// as [`sign_in_kept`](Client::sign_in_kept), the account kept as `id:<user_id>`. `kept`:
+    /// every record of factors this device keeps for that handle, current first; `held`: every
+    /// user id this device holds factors for. `wrong_user` when the server names anyone else. A
+    /// revoked device is not retried here: a ticket works once (the app gets a new one).
+    pub async fn sign_in_ticket(
+        &self,
+        user_id: &str,
+        ticket: &str,
+        kept: Vec<DeviceCreds>,
+        held: &[String],
+        generation: u32,
+    ) -> Result<SignInOutcome, DbError> {
+        let (p, device) = self.start(generation)?;
+        let holding = !kept.is_empty();
+        let r = Account::sign_in_ticket(&p, user_id, ticket, kept, held, &device).await;
+        self.sign_in_outcome(&p, r, &ticket_handle(user_id), holding, generation)
+            .await
+    }
+
+    /// The outcome of a sign-in from a call made in `generation`. `email`: what the account is
+    /// kept under (the email typed, or the ticket handle); `holding`: factors were offered.
+    async fn sign_in_outcome(
+        &self,
+        p: &Platform,
+        r: Result<SignIn, Error>,
+        email: &str,
+        holding: bool,
+        generation: u32,
+    ) -> Result<SignInOutcome, DbError> {
         let r = match r {
             Ok(r) => r,
             Err(Error::Unconfirmed(u)) => {
@@ -949,12 +1005,12 @@ impl Client {
             }
             SignIn::NewDevice { user_id, session } => {
                 if !self.inner.borrow().may_install(generation, Source::Created) {
-                    end_session(&p, &session).await;
+                    end_session(p, &session).await;
                     return Err(cancelled());
                 }
                 let user = User {
                     id: user_id.clone(),
-                    email: email.trim().to_lowercase(),
+                    email: account_key(email),
                 };
                 let replaced = {
                     let mut i = self.inner.borrow_mut();
@@ -969,7 +1025,7 @@ impl Client {
                     })
                 };
                 if let Some(n) = replaced {
-                    end_session(&p, &n.session).await;
+                    end_session(p, &n.session).await;
                 }
                 Ok(SignInOutcome::NewDevice {
                     user,
@@ -1100,12 +1156,31 @@ impl Client {
         &self,
         password: &str,
     ) -> impl std::future::Future<Output = Result<String, DbError>> {
-        let (account, password) = (self.signed_in(), password.to_string());
+        self.replace_recovery_code(Reauth::Password(password.into()))
+    }
+
+    /// [`new_recovery_code`](Client::new_recovery_code) for an account that signs in with
+    /// tickets: a fresh ticket for this user takes the place of the password (`wrong_user` for
+    /// a ticket for anyone else).
+    pub fn new_recovery_code_with_ticket(
+        &self,
+        ticket: &str,
+    ) -> impl std::future::Future<Output = Result<String, DbError>> {
+        self.replace_recovery_code(Reauth::Ticket(ticket.into()))
+    }
+
+    fn replace_recovery_code(
+        &self,
+        reauth: Reauth,
+    ) -> impl std::future::Future<Output = Result<String, DbError>> {
+        let account = self.signed_in();
         async move {
-            let code = account?
-                .new_recovery_code(&password)
-                .await
-                .map_err(|e| gate_error(e, "gate_error"))?;
+            let account = account?;
+            let code = match &reauth {
+                Reauth::Password(password) => account.new_recovery_code(password).await,
+                Reauth::Ticket(ticket) => account.new_recovery_code_with_ticket(ticket).await,
+            }
+            .map_err(|e| gate_error(e, "gate_error"))?;
             Ok(code.display())
         }
     }

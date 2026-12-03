@@ -58,7 +58,8 @@ function need(args, ...names) {
 /**
  * This device's two records for one server: the manifest state, and one account record
  * `{ devices: { [email]: factors }, refused: { [email]: true }, kept: { [email]: [factors] },
- * session: { email, token } | null }`, so no email appears in a key name. `refused` marks
+ * session: { email, token } | null }`, so no email appears in a key name. An account that
+ * signs in with tickets is kept under `id:<user id>` in place of the email (`keyOf`). `refused` marks
  * factors the server last refused (§8: kept all the same); `kept` holds the factors that were
  * replaced, newest first (the five most recent), offered again at sign-in. Storage failures become coded errors.
  */
@@ -70,6 +71,13 @@ function sameFactors(a, b) {
   const canon = x => JSON.stringify(Object.keys(x).sort().map(k => [k, x[k]]));
   return canon(a) === canon(b);
 }
+
+/**
+ * What an account's records are kept under: its email, or `id:<user id>` for an account that
+ * signs in with tickets (Rust reports its email as null; its id is the one the app gave, which
+ * Rust checked against every answer).
+ */
+const keyOf = user => user.email ?? `id:${user.id}`;
 
 /** Every user id this device holds factors for, under any email (Rust refuses a sign-up that
  * names one: §8). */
@@ -302,8 +310,8 @@ const cancelled = () => new HaystashError({ code: 'cancelled', message: 'this de
 const result = (data, error) => ({ data, error: error ? errorOf(error) : null });
 
 /**
- * `db.auth`. Order of auth calls (§8): `signUp`, `signIn`, `recover`, `requestApproval`,
- * `resume` and `newRecoveryCode` run one at a time, in the order called, and everything one
+ * `db.auth`. Order of auth calls (§8): `signUp`, `signIn`, `signInWithTicket`, `recover`,
+ * `requestApproval`, `resume` and `newRecoveryCode` run one at a time, in the order called, and everything one
  * does (storage included) happens in its turn. `signOut` is not queued: it takes effect at
  * once and cancels every call made before it. The Rust client checks the same generation
  * again before it installs an account.
@@ -374,7 +382,7 @@ class Auth {
   async enrolled(r) {
     try {
       await this.store.updateAccount(a => {
-        const email = r.user.email;
+        const email = keyOf(r.user);
         const old = a.devices[email];
         if (r.replaces || !old) {
           // Factors replaced are set aside, never deleted (§8): every earlier record that
@@ -387,7 +395,7 @@ class Auth {
           delete a.refused[email];
         }
         const token = this.wasm.session();
-        a.session = this.persist && token ? { email: this.user.email, token } : null;
+        a.session = this.persist && token ? { email: keyOf(this.user), token } : null;
       });
     } catch (e) {
       if (!r.cancelled) return e;
@@ -488,29 +496,52 @@ class Auth {
       const a = await this.store.account();
       const kept = [a.devices[email], ...(a.kept[email] ?? [])].filter(Boolean);
       const r = await call(this.wasm, 'signIn', args.email, args.password, kept.length ? JSON.stringify(kept) : '', JSON.stringify(heldUsers(a)), g);
-      if (r.status === 'new_device') {
-        // The server refused the factors kept for this email (said the device is revoked, or
-        // named another user). Its word alone never deletes them (§8): they are kept, marked
-        // refused, still tried at the next sign-in, and replaced only when recovery or
-        // approval completes. The mark is best effort.
-        if (r.refused) {
-          await this.store.updateAccount(a => {
-            if (a.refused[email]) return false;
-            a.refused[email] = true;
-          }).catch(() => {});
-        }
-        return ok({
-          status: 'new_device',
-          user: r.user,
-          recover: recoveryCode => this.recover(recoveryCode),
-          requestApproval: () => this.requestApproval(),
-        });
-      }
-      const error = await this.enrolled(r);
-      if (r.status === 'unconfirmed') return result({ recoveryCode: r.recoveryCode }, error);
-      if (r.recoveryCode) return result({ status: 'signed_in', user: r.user, recoveryCode: r.recoveryCode }, error);
-      return error ? fail(error) : ok({ status: 'signed_in', user: r.user });
+      return this.signedIn(r, email);
     });
+  }
+
+  /**
+   * Sign in with a one-time ticket the app's backend got for `userId` (§7 item 17, §8), in
+   * place of `signUp` and `signIn`: the same results. This device's factors are kept under
+   * `id:<userId>`, never under anything the server sends; `wrong_user` if the server names
+   * anyone else.
+   */
+  async signInWithTicket(args) {
+    need(args, 'userId', 'ticket');
+    return this.turn(async g => {
+      await this.signOutFirst();
+      const key = `id:${args.userId}`;
+      const a = await this.store.account();
+      const kept = [a.devices[key], ...(a.kept[key] ?? [])].filter(Boolean);
+      const r = await call(this.wasm, 'signInWithTicket', args.userId, args.ticket, kept.length ? JSON.stringify(kept) : '', JSON.stringify(heldUsers(a)), g);
+      return this.signedIn(r, key);
+    });
+  }
+
+  /** A sign-in's result, `r` from Rust; `email` is what its records are kept under. */
+  async signedIn(r, email) {
+    if (r.status === 'new_device') {
+      // The server refused the factors kept for this email (said the device is revoked, or
+      // named another user). Its word alone never deletes them (§8): they are kept, marked
+      // refused, still tried at the next sign-in, and replaced only when recovery or
+      // approval completes. The mark is best effort.
+      if (r.refused) {
+        await this.store.updateAccount(a => {
+          if (a.refused[email]) return false;
+          a.refused[email] = true;
+        }).catch(() => {});
+      }
+      return ok({
+        status: 'new_device',
+        user: r.user,
+        recover: recoveryCode => this.recover(recoveryCode),
+        requestApproval: () => this.requestApproval(),
+      });
+    }
+    const error = await this.enrolled(r);
+    if (r.status === 'unconfirmed') return result({ recoveryCode: r.recoveryCode }, error);
+    if (r.recoveryCode) return result({ status: 'signed_in', user: r.user, recoveryCode: r.recoveryCode }, error);
+    return error ? fail(error) : ok({ status: 'signed_in', user: r.user });
   }
 
   async recover(recoveryCode) {
@@ -608,12 +639,17 @@ class Auth {
     }
   }
 
-  /** A new recovery code; the old one stops working. Show it to the user once. */
-  async newRecoveryCode(password) {
-    if (typeof password !== 'string') throw new TypeError('password is required');
+  /**
+   * A new recovery code; the old one stops working. Show it to the user once. `arg` is the
+   * password, or `{ ticket }`: a fresh ticket for this user, for an account without a password.
+   */
+  async newRecoveryCode(arg) {
+    const ticket = typeof arg === 'object' && arg !== null ? arg.ticket : undefined;
+    if (typeof arg !== 'string' && typeof ticket !== 'string') throw new TypeError('password or { ticket } is required');
+    const [method, secret] = typeof arg === 'string' ? ['newRecoveryCode', arg] : ['newRecoveryCodeWithTicket', ticket];
     // Final: once the server issued the code, the old one no longer works; it is returned
     // even if a signOut came meanwhile.
-    return this.turn(async () => ok({ recoveryCode: await this.withSession('newRecoveryCode', password) }), undefined, { final: true });
+    return this.turn(async () => ok({ recoveryCode: await this.withSession(method, secret) }), undefined, { final: true });
   }
 }
 

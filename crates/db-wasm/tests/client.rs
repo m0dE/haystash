@@ -572,9 +572,10 @@ async fn imported_user_gets_a_recovery_code_on_first_sign_in() {
     let hash = "$2b$04$29K3EsX8yZLgC9y8j57vJ.tG8GIC5EwnNiYwwx3Dp4OTnAMcg6LVW";
     let report = t.gate.import_users(vec![ImportUser {
         id: "u_old_1".into(),
-        email: "old@x.com".into(),
+        email: Some("old@x.com".into()),
         name: Some("Old".into()),
-        password_hash: hash.into(),
+        password_hash: Some(hash.into()),
+        ..Default::default()
     }]);
     assert_eq!(report.imported, 1);
     let c = t.client();
@@ -921,9 +922,10 @@ async fn an_unconfirmed_sign_up_signs_nobody_in() {
     // A claim: the same outcome from sign_in.
     t.gate.import_users(vec![ImportUser {
         id: "legacy-1".into(),
-        email: "old@x.com".into(),
+        email: Some("old@x.com".into()),
         name: None,
-        password_hash: "$2b$04$29K3EsX8yZLgC9y8j57vJ.tG8GIC5EwnNiYwwx3Dp4OTnAMcg6LVW".into(),
+        password_hash: Some("$2b$04$29K3EsX8yZLgC9y8j57vJ.tG8GIC5EwnNiYwwx3Dp4OTnAMcg6LVW".into()),
+        ..Default::default()
     }]);
     match flaky
         .sign_in("old@x.com", "an imported password", None, 0)
@@ -1455,4 +1457,108 @@ async fn tabs_merge_their_manifest_state() {
         "manifest_gate_key_changed"
     );
     assert_eq!(code(c.check()), "manifest_gate_key_changed");
+}
+
+#[tokio::test]
+async fn sign_in_with_a_ticket() {
+    let t = start().await;
+    let ticket = |id: &str| t.gate.mint_ticket(id, None, None).unwrap().ticket;
+    let a = t.client();
+    let first = signed_in(
+        a.sign_in_ticket("app_U1", &ticket("app_U1"), vec![], &[], a.generation())
+            .await
+            .unwrap(),
+    );
+    let code_a = first
+        .recovery_code
+        .clone()
+        .expect("the first device's code");
+    assert_eq!(first.user.id, "app_U1");
+    assert_eq!(first.user.email, "id:app_U1");
+    assert_eq!(a.user().unwrap(), first.user);
+    // JavaScript sees no email for an account that signs in with tickets.
+    assert_eq!(json!(first.user), json!({ "id": "app_U1", "email": null }));
+    let v1 = t.advance(&[("notes", "body", "text", "locked")]);
+    a.apply_manifest(&t.response(Some(&v1))).unwrap();
+    let row = a
+        .lock_rows("notes", &json!([{ "body": "from A" }]))
+        .unwrap();
+
+    // The same device, with its stored factors; then the stored session resumes.
+    let again = t.client();
+    let e = signed_in(
+        again
+            .sign_in_ticket(
+                "app_U1",
+                &ticket("app_U1"),
+                vec![first.creds.clone()],
+                &[],
+                again.generation(),
+            )
+            .await
+            .unwrap(),
+    );
+    assert!(e.recovery_code.is_none());
+    let resumed = t.client();
+    let r = resumed
+        .resume(
+            "id:app_U1",
+            &again.session().unwrap(),
+            first.creds.clone(),
+            resumed.generation(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.user, first.user);
+
+    // A new device recovers with the code, through the same ticket's session.
+    let b = t.client();
+    match b
+        .sign_in_ticket("app_U1", &ticket("app_U1"), vec![], &[], b.generation())
+        .await
+        .unwrap()
+    {
+        SignInOutcome::NewDevice { user, refused } => {
+            assert_eq!(user, first.user);
+            assert!(!refused);
+        }
+        _ => panic!("expected a new device"),
+    }
+    let enrolled = b.recover(&code_a, b.generation()).await.unwrap();
+    assert_eq!(enrolled.user, first.user);
+    b.apply_manifest(&t.response(Some(&v1))).unwrap();
+    assert_eq!(
+        b.open_rows("notes", &row).unwrap().rows[0]["body"],
+        "from A"
+    );
+
+    // A ticket for someone else: wrong_user, nobody signed in.
+    let c = t.client();
+    assert_eq!(
+        code(
+            c.sign_in_ticket("app_U1", &ticket("other"), vec![], &[], c.generation())
+                .await
+        ),
+        "wrong_user"
+    );
+    assert!(c.user().is_none());
+
+    // A new recovery code with a ticket; the old one stops working.
+    assert_eq!(
+        code(a.new_recovery_code_with_ticket(&ticket("other")).await),
+        "wrong_user"
+    );
+    let fresh = a
+        .new_recovery_code_with_ticket(&ticket("app_U1"))
+        .await
+        .unwrap();
+    let d = t.client();
+    d.sign_in_ticket("app_U1", &ticket("app_U1"), vec![], &[], d.generation())
+        .await
+        .unwrap();
+    assert_eq!(
+        code(d.recover(&code_a, d.generation()).await),
+        "recovery_failed"
+    );
+    assert!(d.recover(&fresh, d.generation()).await.is_ok());
 }

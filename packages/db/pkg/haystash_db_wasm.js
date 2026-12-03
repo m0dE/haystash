@@ -143,11 +143,11 @@ function takeFromExternrefTable0(idx) {
     return value;
 }
 function __wbg_adapter_28(arg0, arg1, arg2) {
-    wasm.closure93_externref_shim(arg0, arg1, arg2);
+    wasm.closure100_externref_shim(arg0, arg1, arg2);
 }
 
-function __wbg_adapter_90(arg0, arg1, arg2, arg3) {
-    wasm.closure182_externref_shim(arg0, arg1, arg2, arg3);
+function __wbg_adapter_92(arg0, arg1, arg2, arg3) {
+    wasm.closure191_externref_shim(arg0, arg1, arg2, arg3);
 }
 
 const DbClientFinalization = (typeof FinalizationRegistry === 'undefined')
@@ -374,6 +374,39 @@ export class DbClient {
         const ptr0 = passStringToWasm0(password, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
         const len0 = WASM_VECTOR_LEN;
         const ret = wasm.dbclient_newRecoveryCode(this.__wbg_ptr, ptr0, len0);
+        return ret;
+    }
+    /**
+     * Sign in with a ticket from the app's backend, for `user_id` (§8). `kept`: the factors
+     * kept for `id:<user_id>`, as for `signIn`; `held` as for `signIn`. The same outcomes.
+     * @param {string} user_id
+     * @param {string} ticket
+     * @param {string} kept
+     * @param {string} held
+     * @param {number} generation
+     * @returns {Promise<any>}
+     */
+    signInWithTicket(user_id, ticket, kept, held, generation) {
+        const ptr0 = passStringToWasm0(user_id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ptr1 = passStringToWasm0(ticket, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len1 = WASM_VECTOR_LEN;
+        const ptr2 = passStringToWasm0(kept, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len2 = WASM_VECTOR_LEN;
+        const ptr3 = passStringToWasm0(held, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len3 = WASM_VECTOR_LEN;
+        const ret = wasm.dbclient_signInWithTicket(this.__wbg_ptr, ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3, generation);
+        return ret;
+    }
+    /**
+     * A new recovery code, with a fresh ticket in place of the password.
+     * @param {string} ticket
+     * @returns {Promise<any>}
+     */
+    newRecoveryCodeWithTicket(ticket) {
+        const ptr0 = passStringToWasm0(ticket, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.dbclient_newRecoveryCodeWithTicket(this.__wbg_ptr, ptr0, len0);
         return ret;
     }
     /**
@@ -677,7 +710,7 @@ function __wbg_get_imports() {
                 const a = state0.a;
                 state0.a = 0;
                 try {
-                    return __wbg_adapter_90(a, state0.b, arg0, arg1);
+                    return __wbg_adapter_92(a, state0.b, arg0, arg1);
                 } finally {
                     state0.a = a;
                 }
@@ -790,8 +823,8 @@ function __wbg_get_imports() {
         const ret = false;
         return ret;
     };
-    imports.wbg.__wbindgen_closure_wrapper438 = function(arg0, arg1, arg2) {
-        const ret = makeMutClosure(arg0, arg1, 94, __wbg_adapter_28);
+    imports.wbg.__wbindgen_closure_wrapper473 = function(arg0, arg1, arg2) {
+        const ret = makeMutClosure(arg0, arg1, 101, __wbg_adapter_28);
         return ret;
     };
     imports.wbg.__wbindgen_init_externref_table = function() {
