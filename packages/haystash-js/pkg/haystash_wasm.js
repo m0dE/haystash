@@ -208,11 +208,11 @@ function takeFromExternrefTable0(idx) {
     return value;
 }
 function __wbg_adapter_30(arg0, arg1, arg2) {
-    wasm.closure202_externref_shim(arg0, arg1, arg2);
+    wasm.closure201_externref_shim(arg0, arg1, arg2);
 }
 
 function __wbg_adapter_104(arg0, arg1, arg2, arg3) {
-    wasm.closure359_externref_shim(arg0, arg1, arg2, arg3);
+    wasm.closure361_externref_shim(arg0, arg1, arg2, arg3);
 }
 
 const ClientFinalization = (typeof FinalizationRegistry === 'undefined')
@@ -919,8 +919,8 @@ function __wbg_get_imports() {
         const ret = false;
         return ret;
     };
-    imports.wbg.__wbindgen_closure_wrapper689 = function(arg0, arg1, arg2) {
-        const ret = makeMutClosure(arg0, arg1, 203, __wbg_adapter_30);
+    imports.wbg.__wbindgen_closure_wrapper704 = function(arg0, arg1, arg2) {
+        const ret = makeMutClosure(arg0, arg1, 202, __wbg_adapter_30);
         return ret;
     };
     imports.wbg.__wbindgen_debug_string = function(arg0, arg1) {
