@@ -89,6 +89,16 @@ function emailKey(email) {
 /** The ids `signInWithTicket` accepts, as the Key Gate does. */
 const USER_ID = /^[A-Za-z0-9_-]{1,64}$/;
 
+/**
+ * The records to keep aside, newest first: the five most recent, except that a record this
+ * device marked `unconfirmed` is never dropped for room (it may be the account's only real
+ * record, marked so by a server that lied about the last step; Rust allows at most three).
+ */
+function keepAside(records) {
+  let room = Math.max(KEPT_FACTORS - records.filter(k => k.unconfirmed === true).length, 0);
+  return records.filter(k => k.unconfirmed === true || room-- > 0);
+}
+
 /** Every user id this device holds factors for, under any email (Rust refuses a sign-up that
  * names one: §8). */
 function heldUsers(a) {
@@ -400,7 +410,7 @@ class Auth {
           // Factors replaced are set aside, never deleted (§8): every earlier record that
           // differs in any way, newest first, the five most recent.
           const aside = [old, ...(a.kept[email] ?? [])].filter(k => k && !sameFactors(k, r.creds));
-          const unique = aside.filter((k, i) => aside.findIndex(j => sameFactors(j, k)) === i).slice(0, KEPT_FACTORS);
+          const unique = keepAside(aside.filter((k, i) => aside.findIndex(j => sameFactors(j, k)) === i));
           if (unique.length) a.kept[email] = unique;
           else delete a.kept[email];
           a.devices[email] = r.creds;

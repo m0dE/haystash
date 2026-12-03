@@ -12,6 +12,12 @@ use haystash_core::claim::Claim;
 use haystash_core::crypto::Secret;
 use haystash_core::custody::{RecoveryCode, RecoveryProof, UserKeys, Wrap, KIND_RECOVERY};
 use serde_json::{json, Value};
+use std::collections::BTreeSet;
+
+/// The most records marked unconfirmed a device holds for one user: a ticket answered
+/// `enrolled: false` is refused once it holds this many (they all stay below the five records
+/// a device keeps per account, so none is ever pushed out by this path).
+pub const MAX_UNCONFIRMED: usize = 3;
 
 /// A signed-in, unlocked account on this device.
 pub struct Account {
@@ -324,10 +330,15 @@ impl Account {
             Redeemed::Session(session) => session,
             Redeemed::Enroll(pass) => {
                 // Only factors this device itself marked unconfirmed may be enrolled over: the
-                // account they were made for was never finished (SPEC §8).
+                // account they were made for was never finished (SPEC §8). At most
+                // MAX_UNCONFIRMED of them, so a server that keeps answering as if each enrolment
+                // failed cannot push a real record out of the device's kept records.
                 let mine: Vec<&DeviceCreds> =
                     kept.iter().filter(|c| c.user_id == user_id).collect();
-                let unfinished = !mine.is_empty() && mine.iter().all(|c| c.unconfirmed);
+                let marked: BTreeSet<&str> = mine.iter().map(|c| c.device_id.as_str()).collect();
+                let unfinished = !mine.is_empty()
+                    && mine.iter().all(|c| c.unconfirmed)
+                    && marked.len() < MAX_UNCONFIRMED;
                 if !unfinished && (!mine.is_empty() || held.iter().any(|h| h == user_id)) {
                     return Err(Error::SignUpRefused);
                 }

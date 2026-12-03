@@ -214,3 +214,27 @@ test('an enrolment the device could not confirm is enrolled again by the next ti
   const back = data(await third.auth.signInWithTicket({ userId: id, ticket: await ticketFor(id) }));
   assert.equal(back.recoveryCode, undefined);
 });
+
+test('repeated enrolments that are never confirmed stop at three, and the first record is kept', async () => {
+  const id = userId('again');
+  const storage = spyStorage(memoryStorage());
+  const lossy = (url, init) => (String(url).endsWith('/gate/v1/signup/complete') ? Promise.reject(new TypeError('fetch failed')) : fetch(url, init));
+  const db = await client({ storage, fetch: lossy });
+  const records = async () => {
+    const key = [...storage.keys].find(k => k.endsWith('/account'));
+    const a = JSON.parse(await storage.get(key));
+    return [a.devices[`id:${id}`], ...(a.kept[`id:${id}`] ?? [])].filter(Boolean);
+  };
+  let original;
+  for (let i = 0; i < 3; i++) {
+    const r = await db.auth.signInWithTicket({ userId: id, ticket: await ticketFor(id) });
+    assert.equal(r.error.code, 'unconfirmed');
+    original ??= (await records())[0].device_id;
+  }
+  const r = await db.auth.signInWithTicket({ userId: id, ticket: await ticketFor(id) });
+  assert.equal(r.error.code, 'sign_up_refused');
+  const kept = await records();
+  assert.equal(kept.length, 3);
+  assert.ok(kept.every(c => c.unconfirmed === true));
+  assert.ok(kept.some(c => c.device_id === original), 'the first record is still stored');
+});

@@ -1347,3 +1347,36 @@ async fn a_refused_first_device_ends_its_session() {
         "the sign-up's session is ended"
     );
 }
+
+#[tokio::test]
+async fn re_enrolment_stops_at_three_unconfirmed_records() {
+    let t = start().await;
+    // A server that never lets an enrolment be confirmed: each ticket answers enrolled:false.
+    let (lossy, _) = t.flaky(|_| Fate::Answer(503));
+    let mut marked: Vec<haystash_sdk::DeviceCreds> = vec![];
+    for _ in 0..haystash_sdk::account::MAX_UNCONFIRMED {
+        let held: Vec<String> = marked.iter().map(|c| c.user_id.clone()).collect();
+        let Err(Error::Unconfirmed(u)) =
+            Account::sign_in_ticket(&lossy, "u1", &t.ticket("u1"), marked.clone(), &held, "x")
+                .await
+        else {
+            panic!("expected an unconfirmed enrolment");
+        };
+        marked.insert(0, u.creds);
+    }
+    // The fourth is refused, before anything is sent to /enroll.
+    let (p, sent) = t.recording();
+    let refused = Account::sign_in_ticket(
+        &p,
+        "u1",
+        &t.ticket("u1"),
+        marked.clone(),
+        &["u1".to_string()],
+        "x",
+    )
+    .await
+    .err()
+    .unwrap();
+    assert!(matches!(refused, Error::SignUpRefused), "{refused}");
+    assert!(!sent_any(&sent, "POST /enroll"));
+}
