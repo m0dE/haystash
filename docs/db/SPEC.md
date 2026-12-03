@@ -176,12 +176,17 @@ manifest from the server it MUST refuse (L5), with a distinct error for each:
 
 1. **Bad signature:** the claim does not verify under the device's gate key. The gate key is
    the `gateKey` option if the app pinned one; otherwise the first key the device was shown
-   (`GET /gate/info`), stored and never replaced.
+   (`gate_key` in `GET /v1/manifest`), stored and never replaced.
 2. **Wrong project:** `project` differs from the stored project id.
 3. **Rollback:** `version` is lower than the highest version seen.
 4. **Downgrade:** a `(table, column)` the device has seen is missing.
 5. **Pin missing:** a `"table.column"` listed in the app's `pinned` option is missing or
    `dropped`.
+
+A response with `claim: null` (nothing locked yet) is not signed, so it is accepted only by a
+device that has never accepted a manifest and whose app pins no columns: otherwise it is a
+rollback (rule 3) or a missing pin (rule 5). The gate-key rule applies to it as to any other
+response, and the project id is not stored from it.
 
 The manifest state is keyed by the server's URL, not by user. It survives sign-out and is
 shared by every user of that browser profile. A client with no persistent storage (a script,
@@ -511,6 +516,17 @@ await db.from('notes').delete().eq('id', id)
   typed on a signed-in one; `done` resolves to the user once approved.
 - Device factors are stored encrypted under a non-extractable WebCrypto key kept in IndexedDB
   (browser), or in the supplied `storage`.
+- **Staying signed in.** With `persistSession: true` (the default in browsers; off elsewhere)
+  the session token is kept in the same encrypted storage, and `createClient` resumes it: the
+  device asks the Key Gate to unlock with its stored factors, with no password. The user's keys
+  are never stored; a resumed session still needs the Key Gate, so signing the user out,
+  suspending them or revoking the device from the server ends it. If the resume is refused the
+  stored session is deleted and `db.auth.user` is `null`. `signOut` deletes it.
+- `is(column, null)` sends `is.null`; `not(column, 'is', null)` sends `not.is.null` (the only
+  `not` form in this version). `in` values containing `,` `(` `)` or `"` are refused by the
+  client (`bad_filter`). `update` and `delete` without a filter are refused before any request.
+- A read that returns a value the device cannot open (not a cell, wrong key, damaged) fails as
+  a whole with `bad_cell`; no partial rows are returned.
 - `createServiceClient(url, serviceKey)` is the same builder for backends. Locked values come
   back as cell strings; `isLocked(value)` tests for one.
 - Ships `index.d.ts`.
