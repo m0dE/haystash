@@ -1304,6 +1304,23 @@ async fn sign_ups_per_hour_reach_the_key_gate() {
     assert!(third.is_err(), "a third sign-up within the hour is refused");
 }
 
+/// Device review L9: the Key Gate's user directory (anyone's public sealing key) is not served
+/// by haystash-db, under either gate prefix.
+#[tokio::test]
+async fn the_key_gate_directory_is_not_served() {
+    let s = start().await;
+    let (alice, _) = s.sign_up("alice@example.com").await;
+    for path in [
+        "/gate/v1/directory",
+        "/gate/directory",
+        "/gate/v1/directory?q=alice",
+    ] {
+        let r = s.get(path, As::User(&alice)).await;
+        assert_eq!(r.status, 404, "{path}: {}", r.body);
+    }
+    assert_eq!(s.get("/gate/v1/me", As::User(&alice)).await.status, 200);
+}
+
 /// `GET /admin/whoami` (§6.3): the project, for checking a token cheaply.
 #[tokio::test]
 async fn whoami_names_the_project() {
