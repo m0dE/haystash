@@ -100,6 +100,12 @@ pub struct DeviceCreds {
     pub device_id: String,
     pub device_secret: String,
     pub device_seed: String,
+    /// Set by this device on the factors of a sign-up, claim or enrolment whose last step it
+    /// could not confirm ([`Unconfirmed`]); cleared once they unlock, which proves the account
+    /// was finished. Never taken from anything the server sends. A ticket sign-in may enrol
+    /// again over factors that all carry it (SPEC §8).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unconfirmed: bool,
 }
 
 pub(crate) struct DeviceKeys {
@@ -287,6 +293,23 @@ pub(crate) async fn gate_finish_first_device(
     r: &Value,
     held: &[String],
 ) -> Result<NewAccount, Error> {
+    let finished = finish_first_device(p, first, r, held).await;
+    // Any failure but an unconfirmed one leaves the account unfinished: end its session (a
+    // repeat of an unconfirmed last step may still be on its way, so that one is left alone).
+    if let (Err(e), Some(session)) = (&finished, r["session"].as_str()) {
+        if !matches!(e, Error::Unconfirmed(_)) {
+            end_session(p, session).await;
+        }
+    }
+    finished
+}
+
+async fn finish_first_device(
+    p: &Platform,
+    first: FirstDevice,
+    r: &Value,
+    held: &[String],
+) -> Result<NewAccount, Error> {
     let FirstDevice {
         keys,
         seed,
@@ -322,6 +345,7 @@ pub(crate) async fn gate_finish_first_device(
         device_id: device,
         device_secret: device_secret.export_factor(),
         device_seed: seed.export_factor(),
+        unconfirmed: false,
     };
     let mut attempt = 1;
     loop {
@@ -344,7 +368,10 @@ pub(crate) async fn gate_finish_first_device(
         if !unheard || attempt == COMPLETE_ATTEMPTS {
             return Err(Error::Unconfirmed(Box::new(Unconfirmed {
                 user_id: user,
-                creds,
+                creds: DeviceCreds {
+                    unconfirmed: true,
+                    ..creds
+                },
                 code,
                 cause: e,
             })));
@@ -464,6 +491,7 @@ pub(crate) async fn gate_enroll(
         device_id: device,
         device_secret: device_secret.export_factor(),
         device_seed: seed.export_factor(),
+        unconfirmed: false,
     })
 }
 
@@ -549,6 +577,11 @@ pub(crate) async fn gate_approve(
     )
     .await?;
     Ok(())
+}
+
+/// End a session nobody will use, best effort.
+pub(crate) async fn end_session(p: &Platform, session: &str) {
+    let _ = p.gate("POST", "/logout", Some(session), None).await;
 }
 
 /// Check the account password with the gate (a sign-in whose session is ended at once).

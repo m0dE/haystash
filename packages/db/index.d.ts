@@ -252,7 +252,9 @@ export type SignInResult =
     };
 
 /**
- * Every method resolves to `{ data, error }`; only a missing argument throws (rejects).
+ * Every method resolves to `{ data, error }`; only a missing or malformed argument throws
+ * (rejects with a TypeError): an email that starts with `id:` (reserved), a `userId` that is not
+ * 1-64 of `A-Z a-z 0-9 _ -`.
  *
  * When the session ends on the server (signed out by an admin, suspended, this device revoked,
  * expired), the call that finds out returns `unauthorized` and the client signs itself out:
@@ -275,7 +277,9 @@ export interface Auth {
   signIn(credentials: { email: string; password: string }): Promise<ResultWithCode<SignInResult> | Unconfirmed>;
   /**
    * For an app with its own sign-in, in place of `signUp` and `signIn`: `ticket` is a one-time
-   * ticket the app's backend got for `userId` (`service.auth.createTicket`). Resolves as
+   * ticket the app's backend got for `userId` (`service.auth.createTicket`; 1-64 of
+   * `A-Z a-z 0-9 _ -`). Factors this device holds for that user under an email (an account
+   * that also has a password) are used too. Resolves as
    * `signIn` does; `recoveryCode` is present when this device became the account's first (show
    * it once, even when `error` is set). `user.email` is null. `wrong_user` if the server names
    * anyone else. A ticket works once: after `device_revoked`, get a new ticket and call again

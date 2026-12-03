@@ -59,7 +59,9 @@ function need(args, ...names) {
  * This device's two records for one server: the manifest state, and one account record
  * `{ devices: { [email]: factors }, refused: { [email]: true }, kept: { [email]: [factors] },
  * session: { email, token } | null }`, so no email appears in a key name. An account that
- * signs in with tickets is kept under `id:<user id>` in place of the email (`keyOf`). `refused` marks
+ * signs in with tickets is kept under `id:<user id>` in place of the email (`emailKey`). A
+ * record whose sign-up this device could not confirm carries `unconfirmed: true`, set by Rust
+ * and cleared once the record unlocks. `refused` marks
  * factors the server last refused (§8: kept all the same); `kept` holds the factors that were
  * replaced, newest first (the five most recent), offered again at sign-in. Storage failures become coded errors.
  */
@@ -68,16 +70,24 @@ const KEPT_FACTORS = 5;
 
 /** Two records of factors are the same if every stored field is. */
 function sameFactors(a, b) {
-  const canon = x => JSON.stringify(Object.keys(x).sort().map(k => [k, x[k]]));
+  // `unconfirmed` is this device's own mark on a record, not part of the factors.
+  const canon = x => JSON.stringify(Object.keys(x).filter(k => k !== 'unconfirmed').sort().map(k => [k, x[k]]));
   return canon(a) === canon(b);
 }
 
 /**
- * What an account's records are kept under: its email, or `id:<user id>` for an account that
- * signs in with tickets (Rust reports its email as null; its id is the one the app gave, which
- * Rust checked against every answer).
+ * What an account's records are kept under: the email typed (trimmed, lower-case), or
+ * `id:<userId>` for `signInWithTicket`. Always the one the call computed, never one derived from
+ * what Rust or the server returns; no email may start with `id:`.
  */
-const keyOf = user => user.email ?? `id:${user.id}`;
+function emailKey(email) {
+  const key = email.trim().toLowerCase();
+  if (key.startsWith('id:')) throw new TypeError('email must be an email address (id: is reserved)');
+  return key;
+}
+
+/** The ids `signInWithTicket` accepts, as the Key Gate does. */
+const USER_ID = /^[A-Za-z0-9_-]{1,64}$/;
 
 /** Every user id this device holds factors for, under any email (Rust refuses a sign-up that
  * names one: §8). */
@@ -324,6 +334,8 @@ class Auth {
     this.listeners = new Set();
     this.queue = Promise.resolve();
     this.told = 'null';
+    /** What the last sign-in that answered `new_device` keeps its records under. */
+    this.newDeviceKey = null;
   }
 
   /** The signed-in user, `{ id, email }`, or null. */
@@ -379,10 +391,10 @@ class Auth {
    * kept for this email only when Rust says so (`replaces`: a completed recovery or approval,
    * §8); otherwise those are kept as they are.
    */
-  async enrolled(r) {
+  async enrolled(r, key) {
     try {
       await this.store.updateAccount(a => {
-        const email = keyOf(r.user);
+        const email = key;
         const old = a.devices[email];
         if (r.replaces || !old) {
           // Factors replaced are set aside, never deleted (§8): every earlier record that
@@ -395,7 +407,7 @@ class Auth {
           delete a.refused[email];
         }
         const token = this.wasm.session();
-        a.session = this.persist && token ? { email: keyOf(this.user), token } : null;
+        a.session = this.persist && token ? { email: key, token } : null;
       });
     } catch (e) {
       if (!r.cancelled) return e;
@@ -476,11 +488,12 @@ class Auth {
    */
   async signUp(args) {
     need(args, 'email', 'password');
+    const key = emailKey(args.email);
     return this.turn(async g => {
       await this.signOutFirst();
       const held = heldUsers(await this.store.account());
       const r = await call(this.wasm, 'signUp', args.email, args.password, args.name ?? args.email.split('@')[0], JSON.stringify(held), g);
-      const error = await this.enrolled(r);
+      const error = await this.enrolled(r, key);
       if (r.unconfirmed) return result({ recoveryCode: r.recoveryCode }, error);
       return result({ user: r.user, recoveryCode: r.recoveryCode }, error);
     });
@@ -488,9 +501,9 @@ class Auth {
 
   async signIn(args) {
     need(args, 'email', 'password');
+    const email = emailKey(args.email);
     return this.turn(async g => {
       await this.signOutFirst();
-      const email = args.email.trim().toLowerCase();
       // Every record kept for this email, current first: Rust unlocks with the one whose user
       // id the sign-in names (§8).
       const a = await this.store.account();
@@ -504,15 +517,21 @@ class Auth {
    * Sign in with a one-time ticket the app's backend got for `userId` (§7 item 17, §8), in
    * place of `signUp` and `signIn`: the same results. This device's factors are kept under
    * `id:<userId>`, never under anything the server sends; `wrong_user` if the server names
-   * anyone else.
+   * anyone else. Every record this device holds for `userId` is offered, those kept under
+   * `id:<userId>` first, then those kept under an email (an account that also has a
+   * password); one that unlocks is then kept under `id:<userId>` too.
    */
   async signInWithTicket(args) {
     need(args, 'userId', 'ticket');
+    if (!USER_ID.test(args.userId)) throw new TypeError('userId must be 1-64 of A-Z a-z 0-9 _ -');
+    const key = `id:${args.userId}`;
     return this.turn(async g => {
       await this.signOutFirst();
-      const key = `id:${args.userId}`;
       const a = await this.store.account();
-      const kept = [a.devices[key], ...(a.kept[key] ?? [])].filter(Boolean);
+      const elsewhere = Object.keys(a.devices).concat(Object.keys(a.kept)).filter(k => k !== key);
+      const others = [...new Set(elsewhere)].flatMap(k => [a.devices[k], ...(a.kept[k] ?? [])]);
+      // Every record, not deduplicated: Rust enrols over them only if each one is marked.
+      const kept = [a.devices[key], ...(a.kept[key] ?? []), ...others.filter(c => c?.user_id === args.userId)].filter(Boolean);
       const r = await call(this.wasm, 'signInWithTicket', args.userId, args.ticket, kept.length ? JSON.stringify(kept) : '', JSON.stringify(heldUsers(a)), g);
       return this.signedIn(r, key);
     });
@@ -531,6 +550,8 @@ class Auth {
           a.refused[email] = true;
         }).catch(() => {});
       }
+      // Recovery or approval of this sign-in keeps the factors under the same key.
+      this.newDeviceKey = email;
       return ok({
         status: 'new_device',
         user: r.user,
@@ -538,7 +559,7 @@ class Auth {
         requestApproval: () => this.requestApproval(),
       });
     }
-    const error = await this.enrolled(r);
+    const error = await this.enrolled(r, email);
     if (r.status === 'unconfirmed') return result({ recoveryCode: r.recoveryCode }, error);
     if (r.recoveryCode) return result({ status: 'signed_in', user: r.user, recoveryCode: r.recoveryCode }, error);
     return error ? fail(error) : ok({ status: 'signed_in', user: r.user });
@@ -547,28 +568,31 @@ class Auth {
   async recover(recoveryCode) {
     if (typeof recoveryCode !== 'string') throw new TypeError('recoveryCode is required');
     return this.turn(async g => {
+      const key = this.newDeviceKey;
       const r = await call(this.wasm, 'recover', recoveryCode, g);
-      const error = await this.enrolled(r);
+      const error = await this.enrolled(r, key);
       return error ? fail(error) : ok({ user: r.user });
     });
   }
 
   async requestApproval() {
     return this.turn(async g => {
+      const key = this.newDeviceKey;
       const { code, id } = await call(this.wasm, 'requestApproval', g);
-      return ok({ code, done: this.approval(g, id) });
+      return ok({ code, done: this.approval(g, id, key) });
     });
   }
 
   /** Wait for approval outside the queue; each check takes a turn, so it installs in order.
-   * `id` names the new-device sign-in it belongs to: once that is replaced, it is cancelled. */
-  async approval(g, id) {
+   * `id` names the new-device sign-in it belongs to: once that is replaced, it is cancelled.
+   * `key`: what that sign-in's records are kept under. */
+  async approval(g, id, key) {
     for (;;) {
       await sleep(APPROVAL_POLL_MS);
       const r = await this.turn(async () => {
         const e = await call(this.wasm, 'pollApproval', g, id);
         if (!e) return null;
-        const error = await this.enrolled(e);
+        const error = await this.enrolled(e, key);
         return error ? fail(error) : ok({ user: e.user });
       }, g);
       if (r) return r;

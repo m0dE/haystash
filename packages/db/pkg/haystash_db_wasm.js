@@ -143,11 +143,11 @@ function takeFromExternrefTable0(idx) {
     return value;
 }
 function __wbg_adapter_28(arg0, arg1, arg2) {
-    wasm.closure100_externref_shim(arg0, arg1, arg2);
+    wasm.closure101_externref_shim(arg0, arg1, arg2);
 }
 
 function __wbg_adapter_92(arg0, arg1, arg2, arg3) {
-    wasm.closure191_externref_shim(arg0, arg1, arg2, arg3);
+    wasm.closure192_externref_shim(arg0, arg1, arg2, arg3);
 }
 
 const DbClientFinalization = (typeof FinalizationRegistry === 'undefined')
@@ -823,8 +823,8 @@ function __wbg_get_imports() {
         const ret = false;
         return ret;
     };
-    imports.wbg.__wbindgen_closure_wrapper473 = function(arg0, arg1, arg2) {
-        const ret = makeMutClosure(arg0, arg1, 101, __wbg_adapter_28);
+    imports.wbg.__wbindgen_closure_wrapper479 = function(arg0, arg1, arg2) {
+        const ret = makeMutClosure(arg0, arg1, 102, __wbg_adapter_28);
         return ret;
     };
     imports.wbg.__wbindgen_init_externref_table = function() {

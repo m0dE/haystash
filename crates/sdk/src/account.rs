@@ -3,8 +3,9 @@
 //! user's keys for locked columns (`docs/db/SPEC.md` §7, §8).
 
 use crate::session::{
-    gate_approve, gate_approved_keys, gate_check_password, gate_enroll, gate_finish_first_device,
-    gate_recovery_keys, gate_signup, gate_unlock, s, FirstDevice, NewAccount,
+    end_session, gate_approve, gate_approved_keys, gate_check_password, gate_enroll,
+    gate_finish_first_device, gate_recovery_keys, gate_signup, gate_unlock, s, FirstDevice,
+    NewAccount,
 };
 use crate::{DeviceCreds, Error, Pending, Platform, Session};
 use haystash_core::claim::Claim;
@@ -57,11 +58,6 @@ enum Redeemed {
     Session(String),
     /// The account has no keys yet: a one-time enrolment pass.
     Enroll(String),
-}
-
-/// End a session nobody will use, best effort.
-async fn end_session(p: &Platform, session: &str) {
-    let _ = p.gate("POST", "/logout", Some(session), None).await;
 }
 
 /// `POST /ticket`, for `user_id` only. An answer for anyone else is [`Error::WrongUser`]; a
@@ -133,8 +129,11 @@ impl Account {
         email: String,
         session: String,
         keys: UserKeys,
-        creds: DeviceCreds,
+        mut creds: DeviceCreds,
     ) -> Account {
+        // These factors opened the keys (or were just confirmed by the gate): the account is
+        // finished, whatever this device marked before.
+        creds.unconfirmed = false;
         Account {
             user_id: creds.user_id.clone(),
             email,
@@ -301,12 +300,14 @@ impl Account {
     }
 
     /// Sign in with a ticket the app's backend obtained for `user_id` (SPEC §7 item 17, §8).
-    /// `kept` and `held` as for [`sign_in_kept`](Account::sign_in_kept), with the records kept
-    /// for `user_id`. The account is kept as [`ticket_handle`]`(user_id)`.
+    /// `kept`: every record of factors this device holds for `user_id`, under any key, those
+    /// kept for [`ticket_handle`]`(user_id)` first (current, then newest first); `held`: every
+    /// user id this device holds factors for. The account is kept as the handle.
     ///
     /// A ticket answered for anyone else is [`Error::WrongUser`]. An account without keys yet
     /// is enrolled here (`recovery_code` is then Some; [`Error::Unconfirmed`] as for `sign_up`),
-    /// unless this device holds factors for `user_id`: then [`Error::SignUpRefused`], and
+    /// unless this device holds factors for `user_id` that it did not mark
+    /// [`unconfirmed`](DeviceCreds::unconfirmed): then [`Error::SignUpRefused`], and
     /// no `/enroll` is sent. An account with keys is unlocked with the first kept record that
     /// the gate lists as an active, ready device; with none, the same session continues as
     /// a new device (a ticket works once). An unlock refused as `device_revoked` all the same
@@ -322,16 +323,22 @@ impl Account {
         let session = match redeem(p, user_id, ticket).await? {
             Redeemed::Session(session) => session,
             Redeemed::Enroll(pass) => {
-                if held.iter().any(|h| h == user_id) || kept.iter().any(|c| c.user_id == user_id) {
+                // Only factors this device itself marked unconfirmed may be enrolled over: the
+                // account they were made for was never finished (SPEC §8).
+                let mine: Vec<&DeviceCreds> =
+                    kept.iter().filter(|c| c.user_id == user_id).collect();
+                let unfinished = !mine.is_empty() && mine.iter().all(|c| c.unconfirmed);
+                if !unfinished && (!mine.is_empty() || held.iter().any(|h| h == user_id)) {
                     return Err(Error::SignUpRefused);
                 }
+                let others: Vec<String> = held.iter().filter(|h| *h != user_id).cloned().collect();
                 let NewAccount {
                     session,
                     keys,
                     creds,
                     code,
                     ..
-                } = enroll_first(p, user_id, &pass, device_name, held).await?;
+                } = enroll_first(p, user_id, &pass, device_name, &others).await?;
                 return Ok(SignIn::SignedIn {
                     account: Box::new(Self::from_parts(
                         p,

@@ -658,6 +658,8 @@ enum Act {
     Pass,
     /// Answer it instead of the gate (200, this JSON).
     Answer(Value),
+    /// Answer it instead of the gate with this error status.
+    Refuse(u16),
     /// Send it to the gate with this `authorization` instead of the device's own.
     As(String),
 }
@@ -689,6 +691,12 @@ impl Transport for Malicious {
                 Ok(Response {
                     status: 200,
                     body: v.to_string().into_bytes(),
+                })
+            }),
+            Act::Refuse(status) => Box::pin(async move {
+                Ok(Response {
+                    status,
+                    body: br#"{"error":"refused"}"#.to_vec(),
                 })
             }),
             Act::As(auth) => {
@@ -935,12 +943,20 @@ impl TestGate {
 
     /// A platform on the same gate that records every request it sends.
     fn recording(&self) -> (Platform, Sent) {
+        self.scripted(|_, _| Act::Pass)
+    }
+
+    /// As [`recording`](TestGate::recording), with `act(method, path)` deciding each request.
+    fn scripted(
+        &self,
+        act: impl Fn(&str, &str) -> Act + Send + Sync + 'static,
+    ) -> (Platform, Sent) {
         let sent: Sent = Arc::default();
         let log = sent.clone();
         let p = self.malicious(move |method, url, _| {
             let path = url.split("/gate/v1").nth(1).unwrap_or(url);
             log.lock().unwrap().push(format!("{method} {path}"));
-            Act::Pass
+            act(method, path)
         });
         (p, sent)
     }
@@ -1141,16 +1157,24 @@ async fn a_revoked_device_is_not_tried_and_the_same_ticket_continues_as_a_new_de
 #[tokio::test]
 async fn new_recovery_code_with_a_ticket() {
     let t = start().await;
-    let (a, old) = signed_in(ticket_sign_in(&t, "u1", vec![], "laptop").await.unwrap());
+    let (p, sent) = t.recording();
+    let (a, old) = signed_in(
+        Account::sign_in_ticket(&p, "u1", &t.ticket("u1"), vec![], &[], "laptop")
+            .await
+            .unwrap(),
+    );
     signed_in(ticket_sign_in(&t, "bob", vec![], "laptop").await.unwrap());
 
     // A ticket for another user is refused, and its session ended.
+    let take = || std::mem::take(&mut *sent.lock().unwrap());
+    take();
     let wrong = a
         .new_recovery_code_with_ticket(&t.ticket("bob"))
         .await
         .err()
         .unwrap();
     assert!(matches!(wrong, Error::WrongUser));
+    assert_eq!(take(), ["POST /ticket", "POST /logout"]);
     // A ticket that does not redeem is the gate's refusal.
     assert_eq!(
         a.new_recovery_code_with_ticket("not a ticket")
@@ -1160,10 +1184,21 @@ async fn new_recovery_code_with_a_ticket() {
         Some(401)
     );
 
+    take();
     let fresh = a
         .new_recovery_code_with_ticket(&t.ticket("u1"))
         .await
         .unwrap();
+    // The ticket's session is ended at once, before the code is replaced.
+    assert_eq!(
+        take(),
+        [
+            "POST /ticket",
+            "POST /logout",
+            "POST /recovery/new",
+            "PUT /recovery"
+        ]
+    );
     // The old code stops working; the new one recovers.
     let (user, session) = new_device(ticket_sign_in(&t, "u1", vec![], "phone").await.unwrap());
     assert!(
@@ -1175,4 +1210,140 @@ async fn new_recovery_code_with_a_ticket() {
         .await
         .unwrap();
     assert!(same_keys(&a, &phone));
+}
+
+#[tokio::test]
+async fn an_enrol_answer_for_someone_else_is_wrong_user_and_finishes_nothing() {
+    let t = start().await;
+    let fake = json!({ "user_id": "mallory", "device_id": "d_x", "session": "s_x",
+        "device_gate_secret": b64(&crypto::random::<32>()), "recovery_gate_secret": b64(&crypto::random::<32>()) });
+    let (p, sent) = t.scripted(move |method, path| match (method, path) {
+        ("POST", "/enroll") => Act::Answer(fake.clone()),
+        _ => Act::Pass,
+    });
+    let wrong = Account::sign_in_ticket(&p, "u1", &t.ticket("u1"), vec![], &[], "laptop")
+        .await
+        .err()
+        .unwrap();
+    assert!(matches!(wrong, Error::WrongUser));
+    // The session it named was ended, and nothing was sealed or finished.
+    assert!(sent_any(&sent, "POST /logout"));
+    assert!(!sent_any(&sent, "POST /signup/complete"));
+    assert_eq!(t.gate.account_state("u1"), AccountState::Imported);
+}
+
+#[tokio::test]
+async fn a_forged_me_without_this_device_gives_a_new_device_and_keeps_the_factors() {
+    let t = start().await;
+    let (a, _) = signed_in(ticket_sign_in(&t, "u1", vec![], "laptop").await.unwrap());
+    let (p, sent) = t.scripted(|method, path| match (method, path) {
+        ("GET", "/me") => Act::Answer(json!({ "id": "u1", "devices": [] })),
+        _ => Act::Pass,
+    });
+    let r = Account::sign_in_ticket(
+        &p,
+        "u1",
+        &t.ticket("u1"),
+        vec![a.creds.clone()],
+        &[],
+        "laptop",
+    )
+    .await
+    .unwrap();
+    let (user, _) = new_device(r);
+    assert_eq!(user, "u1");
+    assert!(!sent_any(&sent, "POST /unlock"));
+    // The lie changed nothing: the same factors unlock with the next ticket.
+    let (again, _) = signed_in(
+        ticket_sign_in(&t, "u1", vec![a.creds.clone()], "laptop")
+            .await
+            .unwrap(),
+    );
+    assert!(same_keys(&a, &again));
+}
+
+#[tokio::test]
+async fn an_unconfirmed_enrolment_is_enrolled_again_by_the_next_ticket() {
+    let t = start().await;
+    // Every /signup/complete is lost on its way: the enrolment is never finished.
+    let (lossy, _) = t.flaky(|_| Fate::Answer(503));
+    let Err(Error::Unconfirmed(u)) =
+        Account::sign_in_ticket(&lossy, "u1", &t.ticket("u1"), vec![], &[], "laptop").await
+    else {
+        panic!("expected an unconfirmed enrolment");
+    };
+    assert!(
+        u.creds.unconfirmed,
+        "this device marks the factors it could not confirm"
+    );
+    assert_ne!(t.gate.account_state("u1"), AccountState::Active);
+
+    // A device with one record it did not mark is still refused.
+    let confirmed = haystash_sdk::DeviceCreds {
+        unconfirmed: false,
+        ..u.creds.clone()
+    };
+    let refused = Account::sign_in_ticket(
+        &t.p,
+        "u1",
+        &t.ticket("u1"),
+        vec![u.creds.clone(), confirmed],
+        &["u1".to_string()],
+        "laptop",
+    )
+    .await
+    .err()
+    .unwrap();
+    assert!(matches!(refused, Error::SignUpRefused), "{refused}");
+
+    // Every record for u1 is marked: the next ticket enrols again, and the account works.
+    let (a, code) = signed_in(
+        Account::sign_in_ticket(
+            &t.p,
+            "u1",
+            &t.ticket("u1"),
+            vec![u.creds.clone()],
+            &["u1".to_string()],
+            "laptop",
+        )
+        .await
+        .unwrap(),
+    );
+    assert!(code.is_some());
+    assert!(!a.creds.unconfirmed);
+    assert_eq!(t.gate.account_state("u1"), AccountState::Active);
+    let (again, _) = signed_in(
+        ticket_sign_in(&t, "u1", vec![a.creds.clone(), u.creds.clone()], "laptop")
+            .await
+            .unwrap(),
+    );
+    assert!(same_keys(&a, &again));
+}
+
+#[tokio::test]
+async fn a_refused_first_device_ends_its_session() {
+    let t = start().await;
+    let (p, sent) = t.scripted(|method, path| match (method, path) {
+        ("POST", "/signup/complete") => Act::Refuse(400),
+        _ => Act::Pass,
+    });
+    let e = Account::sign_in_ticket(&p, "u1", &t.ticket("u1"), vec![], &[], "laptop")
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(e.status(), Some(400));
+    assert!(
+        sent_any(&sent, "POST /logout"),
+        "the enrolment's session is ended"
+    );
+    sent.lock().unwrap().clear();
+    let e = Account::sign_up(&p, "alice@x.com", "Alice", PW, "laptop")
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(e.status(), Some(400));
+    assert!(
+        sent_any(&sent, "POST /logout"),
+        "the sign-up's session is ended"
+    );
 }

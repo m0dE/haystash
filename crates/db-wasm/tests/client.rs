@@ -1562,3 +1562,73 @@ async fn sign_in_with_a_ticket() {
     );
     assert!(d.recover(&fresh, d.generation()).await.is_ok());
 }
+
+/// Never delivers a `/signup/complete`: the gate never finishes the account.
+struct NeverCompletes(haystash_sdk::Http);
+
+impl haystash_sdk::Transport for NeverCompletes {
+    fn request(
+        &self,
+        method: &str,
+        url: &str,
+        headers: Vec<(String, String)>,
+        body: Option<Vec<u8>>,
+    ) -> haystash_sdk::transport::Fut<Result<haystash_sdk::Response, String>> {
+        if url.ends_with("/signup/complete") {
+            return Box::pin(async { Err("connection reset".into()) });
+        }
+        self.0.request(method, url, headers, body)
+    }
+    fn sleep(&self, ms: u64) -> haystash_sdk::transport::Fut<()> {
+        self.0.sleep(ms)
+    }
+    fn now(&self) -> u64 {
+        self.0.now()
+    }
+}
+
+#[tokio::test]
+async fn a_ticket_enrols_again_over_unconfirmed_factors_and_they_are_replaced() {
+    let t = start().await;
+    let ticket = |id: &str| t.gate.mint_ticket(id, None, None).unwrap().ticket;
+    let lossy = Client::new(
+        Platform::new(
+            &t.base,
+            Arc::new(NeverCompletes(Native::new(std::time::Duration::from_secs(
+                5,
+            )))),
+        ),
+        ManifestState::default(),
+        Options::default(),
+    );
+    let first = match lossy
+        .sign_in_ticket("u1", &ticket("u1"), vec![], &[], 0)
+        .await
+        .unwrap()
+    {
+        SignInOutcome::Unconfirmed(e) => e,
+        _ => panic!("expected an unconfirmed enrolment"),
+    };
+    assert!(first.creds.unconfirmed && first.replaces);
+    assert!(lossy.user().is_none());
+
+    let c = t.client();
+    let again = signed_in(
+        c.sign_in_ticket(
+            "u1",
+            &ticket("u1"),
+            vec![first.creds.clone()],
+            &["u1".to_string()],
+            c.generation(),
+        )
+        .await
+        .unwrap(),
+    );
+    assert!(again.recovery_code.is_some(), "enrolled again");
+    assert!(
+        again.replaces,
+        "the new factors are stored over the unconfirmed ones"
+    );
+    assert!(!again.creds.unconfirmed);
+    assert_ne!(again.creds.device_id, first.creds.device_id);
+}

@@ -8,6 +8,10 @@ import { createClient, createServiceClient, memoryStorage } from '../db.js';
 import { startServer } from './server.mjs';
 import { spyStorage } from './support.mjs';
 
+/** bcrypt (cost 4) of IMPORTED_PW, as another system would have stored it. */
+const IMPORTED_HASH = '$2b$04$vZtATkZEmxM6xJEuqJMz0.SFZ9L1rzM4ezPZZONDfWdQNVlTNlcu2';
+const IMPORTED_PW = 'the imported password';
+
 let srv, service;
 before(async () => {
   srv = await startServer({ ratePerSec: 10000 });
@@ -77,9 +81,14 @@ test('a user of an app with its own sign-in writes and reads a locked value', as
   assert.ok(!text.includes(secret));
   assert.equal(data(await db.from('tnotes').select().eq('id', row.id))[0].body, secret);
 
-  // Missing arguments are programming mistakes.
+  // Missing or malformed arguments are programming mistakes.
   await assert.rejects(db.auth.signInWithTicket({ userId: id }), TypeError);
+  await assert.rejects(db.auth.signInWithTicket({ userId: 'not an id', ticket: 'x' }), TypeError);
+  await assert.rejects(db.auth.signInWithTicket({ userId: 'a'.repeat(65), ticket: 'x' }), TypeError);
+  await assert.rejects(db.auth.signIn({ email: ' ID:x', password: 'a long enough password' }), TypeError);
+  await assert.rejects(db.auth.signUp({ email: 'id:x', password: 'a long enough password' }), TypeError);
   await assert.rejects(db.auth.newRecoveryCode({}), TypeError);
+  assert.deepEqual(db.auth.user, { id, email: null }, 'a refused argument changes nothing');
 });
 
 test('the second visit resumes the stored session; after signOut a new ticket signs in without a recovery code', async () => {
@@ -154,4 +163,54 @@ test('wrong userId is refused', async () => {
   // The account the ticket was for was not set up: its own sign-in still enrols.
   const own = data(await db.auth.signInWithTicket({ userId: id, ticket: await ticketFor(id) }));
   assert.equal(typeof own.recoveryCode, 'string');
+});
+
+test('a user who claimed by password signs in with a ticket on the same device, no new device', async () => {
+  const id = userId('both');
+  const email = `${id.toLowerCase()}@it.test`;
+  const imported = await admin('POST', '/admin/import/users', [{ id, email, password_hash: IMPORTED_HASH }], 200);
+  assert.equal(imported.imported, 1, JSON.stringify(imported));
+  const storage = spyStorage(memoryStorage());
+  const db = await client({ storage });
+  const claim = data(await db.auth.signIn({ email, password: IMPORTED_PW }));
+  assert.equal(typeof claim.recoveryCode, 'string');
+  data(await db.auth.signOut());
+
+  const r = data(await db.auth.signInWithTicket({ userId: id, ticket: await ticketFor(id) }));
+  assert.equal(r.status, 'signed_in');
+  assert.equal(r.recoveryCode, undefined);
+  assert.deepEqual(r.user, { id, email: null });
+  // The same device's factors, now also kept under id:<userId>; the email's record is left alone.
+  const key = [...storage.keys].find(k => k.endsWith('/account'));
+  const record = JSON.parse(await storage.get(key));
+  assert.equal(record.devices[`id:${id}`].device_id, record.devices[email].device_id);
+});
+
+test('an enrolment the device could not confirm is enrolled again by the next ticket', async () => {
+  const id = userId('lost');
+  const storage = spyStorage(memoryStorage());
+  // Every /signup/complete is lost before it reaches the server.
+  const lossy = (url, init) => (String(url).endsWith('/gate/v1/signup/complete') ? Promise.reject(new TypeError('fetch failed')) : fetch(url, init));
+  const first = await client({ storage, fetch: lossy });
+  const r = await first.auth.signInWithTicket({ userId: id, ticket: await ticketFor(id) });
+  assert.equal(r.error.code, 'unconfirmed');
+  assert.equal(typeof r.data.recoveryCode, 'string');
+  const key = [...storage.keys].find(k => k.endsWith('/account'));
+  const marked = JSON.parse(await storage.get(key)).devices[`id:${id}`];
+  assert.equal(marked.unconfirmed, true, 'the device marked the factors it could not confirm');
+
+  const second = await client({ storage });
+  const again = data(await second.auth.signInWithTicket({ userId: id, ticket: await ticketFor(id) }));
+  assert.equal(again.status, 'signed_in');
+  assert.equal(typeof again.recoveryCode, 'string', 'enrolled again');
+  const record = JSON.parse(await storage.get(key));
+  const current = record.devices[`id:${id}`];
+  assert.notEqual(current.device_id, marked.device_id, 'the new factors are stored');
+  assert.equal(current.unconfirmed, undefined);
+  assert.equal(record.kept[`id:${id}`][0].device_id, marked.device_id, 'the old ones are set aside');
+
+  // The stored factors work on the next visit.
+  const third = await client({ storage });
+  const back = data(await third.auth.signInWithTicket({ userId: id, ticket: await ticketFor(id) }));
+  assert.equal(back.recoveryCode, undefined);
 });

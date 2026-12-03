@@ -947,8 +947,10 @@ impl Client {
     /// Sign in with a ticket the app's backend obtained for `user_id` (SPEC §7 item 17, §8), in
     /// place of an email and password: the same outcomes, generation and new-device bookkeeping
     /// as [`sign_in_kept`](Client::sign_in_kept), the account kept as `id:<user_id>`. `kept`:
-    /// every record of factors this device keeps for that handle, current first; `held`: every
-    /// user id this device holds factors for. `wrong_user` when the server names anyone else. A
+    /// every record of factors this device holds for `user_id`, under any key, those kept for
+    /// the handle first (current, then newest first); `held`: every user id this device holds
+    /// factors for. An account without keys is enrolled over factors only if every record for
+    /// `user_id` is marked [`unconfirmed`](DeviceCreds::unconfirmed). `wrong_user` when the server names anyone else. A
     /// revoked device is not retried here: a ticket works once (the app gets a new one).
     pub async fn sign_in_ticket(
         &self,
@@ -961,8 +963,16 @@ impl Client {
         let (p, device) = self.start(generation)?;
         let holding = !kept.is_empty();
         let r = Account::sign_in_ticket(&p, user_id, ticket, kept, held, &device).await;
-        self.sign_in_outcome(&p, r, &ticket_handle(user_id), holding, generation)
-            .await
+        let mut o = self
+            .sign_in_outcome(&p, r, &ticket_handle(user_id), holding, generation)
+            .await?;
+        // Unlocked with factors given, or enrolled where every record this device holds for the
+        // user is one it marked unconfirmed (Rust refuses otherwise): the new factors become
+        // the current ones, and those replaced are set aside, never deleted.
+        if let SignInOutcome::SignedIn(e) | SignInOutcome::Unconfirmed(e) = &mut o {
+            e.replaces = true;
+        }
+        Ok(o)
     }
 
     /// The outcome of a sign-in from a call made in `generation`. `email`: what the account is
