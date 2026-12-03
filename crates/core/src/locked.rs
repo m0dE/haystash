@@ -724,13 +724,14 @@ mod tests {
             &[],
             ManifestError::BadSignature,
         );
+        let mut fresh = ManifestState::default();
         refuse(
-            &mut st,
+            &mut fresh,
             &sign(&v2),
             "not-a-key",
             None,
             &[],
-            ManifestError::GateKeyChanged,
+            ManifestError::BadSignature,
         );
         // GateKeyChanged: the server now offers another key than the stored one or the pinned one.
         refuse(
@@ -741,7 +742,6 @@ mod tests {
             &[],
             ManifestError::GateKeyChanged,
         );
-        let mut fresh = ManifestState::default();
         refuse(
             &mut fresh,
             &forged,
@@ -750,10 +750,23 @@ mod tests {
             &[],
             ManifestError::GateKeyChanged,
         );
-        // A pinned key that is offered is used (and the stored one is irrelevant).
+        refuse(
+            &mut st,
+            &sign(&v2),
+            &g.public,
+            Some(&g2.public),
+            &[],
+            ManifestError::GateKeyChanged,
+        );
+        // A pinned key that is offered is used, even over a different stored key.
         assert!(fresh
             .accept(&sign(&v1), &g.public, Some(&g.public), &[])
             .is_ok());
+        let mut repinned = st.clone();
+        assert!(repinned
+            .accept(&forged, &g2.public, Some(&g2.public), &[])
+            .is_ok());
+        assert_eq!(repinned.gate_key.as_deref(), Some(g.public.as_str()));
         // WrongProject.
         refuse(
             &mut st,
@@ -968,6 +981,12 @@ mod tests {
             ),
             ("date", json!("2026-12-03"), json!(20261203)),
             ("timestamptz", json!("2026-12-03T10:00:00+00:00"), json!([])),
+            // How `format_type` prints timestamptz (§4.4).
+            (
+                "timestamp with time zone",
+                json!("2026-12-03 10:00:00+00"),
+                json!(1),
+            ),
             ("integer", json!(-2147483648), json!(2147483648i64)),
             ("integer", json!(7), json!(1.5)),
             ("double precision", json!(1.5), json!("1.5")),
