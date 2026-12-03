@@ -168,7 +168,8 @@ const EMAIL_TAKEN: &str = "an account with this email already exists";
 const UNLOCK_REVOKED: &str = "unlock refused: device revoked";
 const UNLOCK_INCOMPLETE: &str = "unlock refused: device setup incomplete";
 const PASSWORD_SIGNIN_OFF: &str = "sign-in with a password is turned off on this platform";
-const CODES: [(StatusCode, &str, &str); 5] = [
+const DEVICE_REQUIRED: &str = "finish signing in on this device first";
+const CODES: [(StatusCode, &str, &str); 6] = [
     (StatusCode::UNAUTHORIZED, SESSION_EXPIRED, "session_expired"),
     (StatusCode::CONFLICT, EMAIL_TAKEN, "email_taken"),
     (StatusCode::FORBIDDEN, UNLOCK_REVOKED, "device_revoked"),
@@ -182,6 +183,7 @@ const CODES: [(StatusCode, &str, &str); 5] = [
         PASSWORD_SIGNIN_OFF,
         "password_signin_off",
     ),
+    (StatusCode::FORBIDDEN, DEVICE_REQUIRED, "device_required"),
 ];
 
 /// One session, one device (SPEC §7 item 11): a session that belongs to a device cannot unlock
@@ -277,6 +279,17 @@ fn session_in(db: &Connection, hash: &[u8]) -> ApiResult<(Session, Option<String
             Ok((Session { user }, device))
         }
         _ => Err(unauthorized(SESSION_EXPIRED)),
+    }
+}
+
+/// The live session of a request that belongs to a device, under the caller's hold of the
+/// database lock. A session that belongs to no device yet (after `/login` or `/ticket`, before
+/// an unlock or enrolment) cannot revoke devices or grants or send mail: `403 device_required`.
+fn device_session_in(db: &Connection, headers: &HeaderMap) -> ApiResult<Session> {
+    let hash = session_hash(headers).ok_or_else(|| unauthorized("sign in required"))?;
+    match session_in(db, &hash)? {
+        (s, Some(_)) => Ok(s),
+        (_, None) => Err(forbidden(DEVICE_REQUIRED)),
     }
 }
 
@@ -1142,9 +1155,10 @@ async fn signup(
     State(g): G,
     peer: Option<ConnectInfo<SocketAddr>>,
     h: HeaderMap,
-    Json(r): Json<SignupReq>,
+    body: axum::body::Bytes,
 ) -> ApiResult<Json<Value>> {
     g.password_signin_on()?;
+    let r: SignupReq = parse_body(&body)?;
     let ip = g.client_of(&h, peer);
     if !g.signups.allow(ip) {
         return Err(ApiError(
@@ -1168,6 +1182,15 @@ async fn signup(
         g.hold_failure(started).await;
     }
     out
+}
+
+/// A JSON body, parsed after the checks that come before it (`/signup` and `/login` answer
+/// `password_signin_off` whatever the body). Refused with the status and sentence axum's `Json`
+/// extractor gives.
+fn parse_body<T: serde::de::DeserializeOwned>(body: &[u8]) -> ApiResult<T> {
+    Json::<T>::from_bytes(body)
+        .map(|Json(r)| r)
+        .map_err(|e| ApiError(e.status(), e.body_text()))
 }
 
 fn internal(m: &str) -> ApiError {
@@ -1537,9 +1560,10 @@ async fn login(
     State(g): G,
     peer: Option<ConnectInfo<SocketAddr>>,
     h: HeaderMap,
-    Json(r): Json<LoginReq>,
+    body: axum::body::Bytes,
 ) -> ApiResult<Json<Value>> {
     g.password_signin_on()?;
+    let r: LoginReq = parse_body(&body)?;
     let check = g.password_check(g.client_of(&h, peer)).await?;
     // The failure floor counts from the moment this request's check starts (§7 item 15).
     let started = tokio::time::Instant::now();
@@ -1958,8 +1982,8 @@ async fn revoke_own_device(
     h: HeaderMap,
     Path(id): Path<String>,
 ) -> ApiResult<Json<Value>> {
-    let s = g.session(&h)?;
     let mut db = g.db.lock().unwrap();
+    let s = device_session_in(&db, &h)?;
     let tx = db.transaction()?;
     if !revoke_device(&tx, &id, Some(&s.user))? {
         return Err(not_found("no such device"));
@@ -2136,7 +2160,10 @@ async fn directory(State(g): G, h: HeaderMap, Query(q): Query<DirQuery>) -> ApiR
         _ => return Err(bad("email or id required")),
     };
     let row: Option<(String, String, String, String, String, String)> = db
-        .query_row(&format!("SELECT id, email, name, sign_pub, box_pub, entry FROM users WHERE {col}=?1 AND status='active'"), params![val], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))
+        // An email finds only an account that signs in with it: one without a password (made
+        // through tickets) shows an email for display only, which the app's backend sets, so
+        // it is found by id alone, the name its directory entry carries (SPEC §7 item 17).
+        .query_row(&format!("SELECT id, email, name, sign_pub, box_pub, entry FROM users WHERE {col}=?1 AND status='active' AND (?2 OR pw!='')"), params![val, col == "id"], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))
         .optional()?;
     let (id, email, name, sp, bp, entry) =
         row.ok_or_else(|| not_found("no active user with that address"))?;
@@ -2155,12 +2182,12 @@ struct MailReq {
 }
 
 async fn send_mail(State(g): G, h: HeaderMap, Json(r): Json<MailReq>) -> ApiResult<Json<Value>> {
-    let s = g.session(&h)?;
+    let db = g.db.lock().unwrap();
+    let s = device_session_in(&db, &h)?;
     if r.blob.len() > 64 * 1024 || r.kind.len() > 40 {
         return Err(bad("message too large"));
     }
     unb64(&r.blob).map_err(|_| bad("blob must be base64url (sealed)"))?;
-    let db = g.db.lock().unwrap();
     if db
         .query_row(
             "SELECT 1 FROM users WHERE id=?1 AND status='active'",
@@ -2260,8 +2287,8 @@ async fn my_grants(State(g): G, h: HeaderMap) -> ApiResult<Json<Value>> {
 }
 
 async fn revoke_grant(State(g): G, h: HeaderMap, Path(id): Path<String>) -> ApiResult<Json<Value>> {
-    let s = g.session(&h)?;
     let db = g.db.lock().unwrap();
+    let s = device_session_in(&db, &h)?;
     let n = db.execute(
         "UPDATE grants SET revoked=?3 WHERE id=?1 AND user_id=?2 AND revoked IS NULL",
         params![id, s.user, now_ms() as i64],
@@ -2468,7 +2495,13 @@ async fn admin_delete_user(
         return Err(not_found("no such user"));
     }
     g.deletion_allowed(&db, &id)?;
-    let n = db.execute("UPDATE users SET status='deleted', recovery_secret=NULL, recovery_wrap=NULL, pw='!' WHERE id=?1 AND status!='deleted'", params![id])?;
+    // An account without a password frees its display email (it never signed in with it).
+    let n = db.execute(
+        "UPDATE users SET status='deleted', recovery_secret=NULL, recovery_wrap=NULL, pw='!',
+                          email=CASE WHEN pw='' THEN 'id:' || id ELSE email END
+                        WHERE id=?1 AND status!='deleted'",
+        params![id],
+    )?;
     if n != 1 {
         return Err(not_found("no such user"));
     }
@@ -2715,6 +2748,7 @@ mod tests {
             forbidden(unlock_refusal(custody::DEVICE_REVOKED)),
             forbidden(unlock_refusal(custody::DEVICE_INCOMPLETE)),
             forbidden(PASSWORD_SIGNIN_OFF),
+            forbidden(DEVICE_REQUIRED),
         ];
         assert_eq!(raised.len(), CODES.len());
         for (status, sentence, code) in CODES {

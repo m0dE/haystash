@@ -365,8 +365,9 @@ pub(crate) async fn enroll(
     Ok(Json(answer))
 }
 
-/// Make way for the first device of `user`, as a claim does: an unfinished sign-up of the
-/// account is discarded; an account already set up is refused. Returns the email and name on
+/// Make way for the first device of `user`, as a claim does: an unfinished enrolment or claim
+/// of the account is discarded; an account already set up, or an ordinary password sign-up in
+/// progress, is refused (409). Returns the email and name on
 /// record (the import's, else the discarded sign-up's). The email falls back to `id:<user>` if
 /// another account now holds it.
 fn on_record(db: &Connection, user: &str) -> ApiResult<(String, Option<String>)> {
@@ -377,8 +378,15 @@ fn on_record(db: &Connection, user: &str) -> ApiResult<(String, Option<String>)>
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?;
+    // An ordinary password sign-up in progress (no import behind it) is never discarded.
+    let ordinary: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM users WHERE id=?1 AND pw!='')
+           AND NOT EXISTS(SELECT 1 FROM imports WHERE id=?1)",
+        params![user],
+        |r| r.get(0),
+    )?;
     let mut record = match row {
-        Some((status, email, name)) if status == "pending" => {
+        Some((status, email, name)) if status == "pending" && !ordinary => {
             discard_unfinished_signup(db, user)?;
             Some((email, Some(name)))
         }

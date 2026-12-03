@@ -236,6 +236,26 @@ impl TestGate {
     }
 
     async fn signup(&self, email: &str) -> (u16, Value) {
+        let (st, r, _, _) = self.signup_with_keys(email).await;
+        (st, r)
+    }
+
+    /// An ordinary password account, complete: its id and its first device.
+    async fn password_account(&self, email: &str) -> (String, Enrolled) {
+        let (st, answer, keys, device) = self.signup_with_keys(email).await;
+        assert_eq!(st, 200, "{answer}");
+        let e = Enrolled {
+            keys,
+            device,
+            device_id: answer["device_id"].as_str().unwrap().into(),
+            answer,
+        };
+        let (st, r) = self.complete(&e).await;
+        assert_eq!(st, 200, "{r}");
+        (e.answer["user_id"].as_str().unwrap().into(), e)
+    }
+
+    async fn signup_with_keys(&self, email: &str) -> (u16, Value, UserKeys, SigningKey) {
         let keys = UserKeys::generate();
         let entry = Claim::sign(
             &keys.signing,
@@ -247,17 +267,33 @@ impl TestGate {
             },
         );
         let device = SigningKey::generate();
-        self.call(
-            "POST",
-            "/signup",
-            None,
-            Some(
-                json!({ "email": email, "name": "Someone", "password": PW, "entry": entry,
+        let (st, r) = self
+            .call(
+                "POST",
+                "/signup",
+                None,
+                Some(
+                    json!({ "email": email, "name": "Someone", "password": PW, "entry": entry,
                          "sign_pub": keys.sign_public_b64(), "box_pub": keys.box_public_b64(),
                          "device": { "name": "laptop", "key": b64(device.public()) } }),
-            ),
-        )
-        .await
+                ),
+            )
+            .await;
+        (st, r, keys, device)
+    }
+
+    /// Send `body` as it is to `path`.
+    async fn raw(&self, path: &str, body: &'static str) -> (u16, Value) {
+        let r = self
+            .http
+            .post(format!("{}{path}", self.base))
+            .header("content-type", "application/json")
+            .body(body)
+            .send()
+            .await
+            .unwrap();
+        let status = r.status().as_u16();
+        (status, r.json().await.unwrap_or(Value::Null))
     }
 
     async fn login(&self, email: &str, password: &str) -> (u16, Value) {
@@ -717,7 +753,17 @@ async fn password_signin_off_refuses_signup_and_login() {
     .await;
     let off = json!({ "error": "sign-in with a password is turned off on this platform", "code": "password_signin_off" });
     assert_eq!(t.signup("ada@x.com").await, (403, off.clone()));
-    assert_eq!(t.login("ada@x.com", PW).await, (403, off));
+    assert_eq!(t.login("ada@x.com", PW).await, (403, off.clone()));
+    // Whatever the body.
+    for path in ["/signup", "/login"] {
+        for body in ["not json", "{}", ""] {
+            assert_eq!(
+                t.raw(path, body).await,
+                (403, off.clone()),
+                "{path} {body:?}"
+            );
+        }
+    }
     assert_eq!(
         t.count("SELECT COUNT(*) FROM attempts WHERE ?1=?1", ""),
         0,
@@ -787,4 +833,223 @@ async fn redemptions_are_limited_per_address() {
     assert_eq!(answers[30], 429);
     let (body, _, _) = enroll_body("nonsense", "x");
     assert_eq!(t.call("POST", "/enroll", None, Some(body)).await.0, 429);
+}
+
+#[tokio::test]
+async fn a_display_email_is_not_a_directory_key() {
+    let t = start().await;
+    t.mint_with("alice", Some("alice@corp.com"), None);
+    let alice = t.ticket_account("alice").await;
+    let (bob, _) = t.password_account("bob@x.com").await;
+    let session = alice.answer["session"].as_str().unwrap();
+    let t = &t;
+    let look = |q: String| async move {
+        t.call("GET", &format!("/directory?{q}"), Some(session), None)
+            .await
+    };
+    let unknown = look("email=nobody@x.com".into()).await;
+    assert_eq!(unknown.0, 404);
+    assert_eq!(look("email=alice@corp.com".into()).await, unknown);
+    assert_eq!(look("email=id:alice".into()).await, unknown);
+    let (st, r) = look("id=alice".into()).await;
+    assert_eq!((st, r["id"].as_str()), (200, Some("alice")), "{r}");
+    let (st, r) = look("email=bob@x.com".into()).await;
+    assert_eq!((st, r["id"].as_str()), (200, Some(bob.as_str())), "{r}");
+}
+
+#[tokio::test]
+async fn a_session_without_a_device_cannot_revoke_devices_or_grants_or_send_mail() {
+    let t = start().await;
+    let required =
+        json!({ "error": "finish signing in on this device first", "code": "device_required" });
+    let alice = t.ticket_account("alice").await;
+    let (bob, bob_device) = t.password_account("bob@x.com").await;
+    let by_ticket = {
+        let (st, r) = t.redeem(&t.mint("alice")).await;
+        assert_eq!(st, 200, "{r}");
+        r["session"].as_str().unwrap().to_string()
+    };
+    let by_password = {
+        let (st, r) = t.login("bob@x.com", PW).await;
+        assert_eq!(st, 200, "{r}");
+        r["session"].as_str().unwrap().to_string()
+    };
+    for (user, other, device, session) in [
+        ("alice", bob.as_str(), &alice, &by_ticket),
+        (bob.as_str(), "alice", &bob_device, &by_password),
+    ] {
+        let grant = format!("g_{user}");
+        t.db()
+            .execute(
+                "INSERT INTO grants(id, user_id, grantee, label, stream, sealed, expires, created)
+                 VALUES(?1, ?2, 'support', 'help', 's', 'x', ?3, 0)",
+                rusqlite::params![grant, user, (now_ms() + 3_600_000) as i64],
+            )
+            .unwrap();
+        let mail = json!({ "to": other, "kind": "key", "blob": b64(b"sealed") });
+        let revoke = format!("/devices/{}", device.device_id);
+        let grants = format!("/grants/{grant}");
+        let calls = |session: String| {
+            let (mail, revoke, grants) = (mail.clone(), revoke.clone(), grants.clone());
+            let t = &t;
+            async move {
+                [
+                    t.call("POST", "/mailbox", Some(&session), Some(mail)).await,
+                    t.call("DELETE", &grants, Some(&session), None).await,
+                    t.call("DELETE", &revoke, Some(&session), None).await,
+                ]
+            }
+        };
+        for answer in calls(session.clone()).await {
+            assert_eq!(answer, (403, required.clone()), "{user}");
+        }
+        // Nothing happened.
+        assert_eq!(
+            t.count("SELECT COUNT(*) FROM mailbox WHERE from_user=?1", user),
+            0
+        );
+        assert_eq!(
+            t.count(
+                "SELECT COUNT(*) FROM grants WHERE user_id=?1 AND revoked IS NULL",
+                user
+            ),
+            1
+        );
+        // Once the session has unlocked its device, the same calls work.
+        let (st, r) = t.unlock(user, device, session).await;
+        assert_eq!(st, 200, "{r}");
+        for (st, r) in calls(session.clone()).await {
+            assert_eq!(st, 200, "{user}: {r}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn enrolment_never_discards_a_password_signup_in_progress() {
+    let t = start().await;
+    let (st, started) = t.signup("carol@x.com").await;
+    assert_eq!(st, 200, "{started}");
+    let carol = started["user_id"].as_str().unwrap();
+    let pass = t.pass(carol).await;
+    let (body, _, _) = enroll_body(&pass, carol);
+    let (st, r) = t.call("POST", "/enroll", None, Some(body)).await;
+    assert_eq!(st, 409, "{r}");
+    assert_eq!(t.user_row(carol).0, "carol@x.com");
+    assert_eq!(t.gate.account_state(carol), AccountState::Pending);
+    // Her own sign-up still finishes.
+    let (st, r) = t
+        .call(
+            "POST",
+            "/signup/complete",
+            started["session"].as_str(),
+            Some(json!({ "device_id": started["device_id"], "device_wrap": b64(b"w"), "recovery_wrap": b64(b"r") })),
+        )
+        .await;
+    assert_eq!(st, 200, "{r}");
+    assert_eq!(t.gate.account_state(carol), AccountState::Active);
+}
+
+#[tokio::test]
+async fn deleting_an_account_without_a_password_frees_its_email() {
+    let t = start().await;
+    t.mint_with("dee", Some("dee@x.com"), None);
+    t.ticket_account("dee").await;
+    t.mint_with("wai", Some("wai@x.com"), None);
+    let (bob, _) = t.password_account("bob@x.com").await;
+    for path in ["/admin/users/dee", "/admin/imports/wai"] {
+        let (st, r) = t.call("DELETE", path, None, None).await;
+        assert_eq!(st, 200, "{path}: {r}");
+    }
+    let (st, r) = t
+        .call("DELETE", &format!("/admin/users/{bob}"), None, None)
+        .await;
+    assert_eq!(st, 200, "{r}");
+    assert_eq!(t.user_row("dee").0, "id:dee");
+    assert_eq!(t.import_row("wai").0, "id:wai");
+    assert_eq!(
+        t.user_row(&bob).0,
+        "bob@x.com",
+        "a password account's email stays"
+    );
+    t.mint_with("dee2", Some("dee@x.com"), None);
+    t.mint_with("wai2", Some("wai@x.com"), None);
+    assert_eq!(t.import_row("dee2").0, "dee@x.com");
+    assert_eq!(t.import_row("wai2").0, "wai@x.com");
+}
+
+#[tokio::test]
+async fn nobody_can_sign_up_with_the_reserved_form() {
+    let t = start().await;
+    t.ticket_account("alice").await;
+    for email in ["id:alice", "id:nobody"] {
+        let (st, r) = t.signup(email).await;
+        assert_eq!(st, 400, "{email}: {r}");
+    }
+}
+
+#[tokio::test]
+async fn an_account_with_a_password_can_sign_in_with_a_ticket() {
+    let t = start().await;
+    let (bob, device) = t.password_account("bob@x.com").await;
+    let ticket = t.mint_with(&bob, Some("other@x.com"), Some("Other"));
+    let (st, r) = t.redeem(&ticket).await;
+    assert_eq!(st, 200, "{r}");
+    assert_eq!(
+        r,
+        json!({ "user_id": bob, "enrolled": true, "session": r["session"] })
+    );
+    let (st, u) = t
+        .unlock(&bob, &device, r["session"].as_str().unwrap())
+        .await;
+    assert_eq!(st, 200, "{u}");
+    assert_eq!(t.user_row(&bob).0, "bob@x.com", "the mint changed nothing");
+    assert_eq!(
+        t.login("bob@x.com", PW).await.0,
+        200,
+        "the password still works"
+    );
+}
+
+#[tokio::test]
+async fn the_tickets_table_holds_only_the_hash() {
+    let t = start().await;
+    let ticket = t.mint("hash-only");
+    let rows = || -> Vec<(Vec<u8>, String, String)> {
+        let db = t.db();
+        let mut q = db
+            .prepare("SELECT hash, user_id, kind FROM tickets")
+            .unwrap();
+        q.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    };
+    assert_eq!(
+        rows(),
+        [(
+            crypto::sha256(ticket.as_bytes()).to_vec(),
+            "hash-only".to_string(),
+            "signin".to_string()
+        )]
+    );
+    // The pass too.
+    let (_, r) = t.redeem(&ticket).await;
+    let pass = r["enroll"].as_str().unwrap();
+    assert_eq!(
+        rows(),
+        [(
+            crypto::sha256(pass.as_bytes()).to_vec(),
+            "hash-only".to_string(),
+            "enroll".to_string()
+        )]
+    );
+    let file = std::fs::read(t.dir.join("gate.db")).unwrap();
+    let wal = std::fs::read(t.dir.join("gate.db-wal")).unwrap_or_default();
+    for secret in [ticket.as_str(), pass] {
+        let found = |hay: &[u8]| hay.windows(secret.len()).any(|w| w == secret.as_bytes());
+        assert!(
+            !found(&file) && !found(&wal),
+            "the secret itself is not stored"
+        );
+    }
 }

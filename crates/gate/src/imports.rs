@@ -725,7 +725,8 @@ pub(crate) async fn admin_delete_import(
     g.deletion_allowed(&db, &id)?;
     let tx = db.transaction()?;
     tx.execute(
-        "UPDATE imports SET pw='!', deleted=?2 WHERE id=?1",
+        // An import without a password frees its display email (SPEC §7 item 17).
+        "UPDATE imports SET pw='!', deleted=?2, email=CASE WHEN pw='' THEN 'id:' || id ELSE email END WHERE id=?1",
         params![id, now_ms() as i64],
     )?;
     discard_unfinished(&tx, &id)?;
