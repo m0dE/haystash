@@ -37,8 +37,8 @@ Configuration, by flag or environment variable:
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `DATABASE_URL` | required | Postgres 15+ connection string. `sslmode=require` (or `verify-full`) in it makes the server use TLS to Postgres, checking the certificate against the system's trusted roots; hosted Postgres needs it. Without an `sslmode` (or with `disable`, `allow`, `prefer`) the connection is not encrypted, which is meant for a database on the same machine or private network. At start the server waits up to 60 s for Postgres to accept connections. The role must own the database and be able to create roles. |
-| `HAYSTASH_DATA_DIR` | `.haystash-db` | Holds `gate.db`, `gate.master.key`, `admin.token`, `service.key.hash`. Created with mode 0700; secrets 0600. |
+| `DATABASE_URL` | required | Postgres 15+ connection string. `sslmode=require` (or `verify-ca`, `verify-full`) in it makes the server use TLS to Postgres, checking the certificate against the system's trusted roots, or against the PEM file named by `sslrootcert` when that is given; hosted Postgres needs it. Without an `sslmode` (or with `disable`, `allow`, `prefer`) the connection is not encrypted, which is meant for a database on the same machine or private network. At start the server waits up to 60 s for Postgres to accept connections. The role must own the database and be able to create roles. |
+| `HAYSTASH_DATA_DIR` | `.haystash-db` | Holds `gate.db` (with its `-wal` and `-shm` companions while running), `gate.master.key`, `admin.token`, `service.key.hash`. Back up the whole directory, with the server stopped, together with Postgres. Created with mode 0700; secrets 0600. |
 | `PORT` | `7400` | Listen port. |
 | `HAYSTASH_BIND` | `127.0.0.1` | Listen address. |
 | `HAYSTASH_ORIGINS` | none | Comma-separated browser origins allowed to call `/v1` and `/gate` (CORS). `*` allows any. `/admin` never sends CORS headers. |
@@ -229,7 +229,8 @@ A request runs in one transaction:
 | No credentials | `SET LOCAL ROLE hs_anon` |
 | Service key | owner role, no `SET ROLE` (row-level security does not apply to the owner) |
 
-`statement_timeout` is 10 s for `hs_user` and 3 s for `hs_anon`. The server's role must be
+`statement_timeout` is 10 s for `hs_user`, 3 s for `hs_anon` and 60 s for requests made with
+the service key. At start the server also revokes `CREATE` on schema `public` from `PUBLIC`. The server's role must be
 able to `SET ROLE` to both; on Postgres 16 and later that needs `GRANT … WITH SET TRUE`, which
 the server issues itself. The server MUST work when its role is an ordinary database owner
 with `CREATEROLE`, not a superuser.
@@ -396,7 +397,7 @@ the Key Gate. No credentials needed. `claim` is `null` until the first column is
 | `select` | `*` (default) or a comma-separated column list |
 | a column name | `<op>.<value>` with `op` in `eq neq gt gte lt lte like ilike`; `in.(a,b,c)`; `is.null`; `not.is.null`. Repeatable. |
 | `order` | `col.asc` or `col.desc`, comma-separated |
-| `limit` | default 100, maximum 1000 |
+| `limit` | default 100; a larger value than 1000 is lowered to 1000 |
 | `offset` | default 0 |
 
 Returns `{"rows": [...]}`. Filtering or ordering on a locked column is `400 locked_column`.
@@ -507,7 +508,7 @@ The Key Gate's own admin routes stay under `/gate/admin/*`.
    200).
 8. **Deletion guard.** A policy value `max_deletes_per_hour` (default 20). Admin deletion of
    users or imports beyond it answers 429 and logs a high-risk event. The admin API can set it
-   only between 0 and `GateConfig::max_deletes_ceiling`, which the operator fixes at start, so
+   only between 0 and `GateConfig::max_deletes_ceiling`, which is fixed at start (`haystash-db` sets it to 20), so
    a stolen admin token cannot lift its own limit. Every policy change is logged as high-risk.
 9. **Deleting an import.** `DELETE /admin/imports/:id` wipes the stored hash and marks the
    import deleted: `account_state` then reports `Deleted`, and the id and email cannot be

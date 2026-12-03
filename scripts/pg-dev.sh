@@ -75,7 +75,7 @@ if [[ -z "$bin" ]]; then
   fi
 fi
 if [[ -z "$bin" || ! -x "$bin/pg_ctl" ]]; then
-  echo "pg-dev: Postgres binaries not found. Install Postgres 14+ or set HAYSTASH_PG_BIN." >&2
+  echo "pg-dev: Postgres binaries not found. Install Postgres 15+ or set HAYSTASH_PG_BIN." >&2
   exit 1
 fi
 

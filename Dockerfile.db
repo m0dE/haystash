@@ -7,7 +7,7 @@
 # It needs Postgres 15+, reached as a role that owns its database and has CREATEROLE (it does not
 # need to be a superuser). deploy/docker-compose.db.yml runs both. By hand:
 #   docker run -v haystash-db:/data -p 127.0.0.1:7400:7400 \
-#     -e DATABASE_URL=postgres://haystash:PASSWORD@db-host:5432/haystash haystash-db
+#     -e DATABASE_URL=postgres://haystash_server:PASSWORD@db-host:5432/haystash haystash-db
 #
 # /data holds the Key Gate's database and master key. If it is lost, every user is locked out of
 # their locked data for good: keep it on a volume and back it up together with Postgres.
