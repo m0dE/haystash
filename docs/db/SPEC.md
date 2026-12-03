@@ -29,7 +29,7 @@ One running `haystash-db` process is one project. It serves:
 | `/admin/*` | Admin API (§6.3) |
 | `/console/` | Console |
 | `/sdk/` | The contents of `packages/db` (`db.js`, `server.js`, `storage.js`, `index.d.ts`, `pkg/`), so a page can `import` it with no build step. Sent with `access-control-allow-origin: *` (public files, no credentials), so an app on another origin can import it too. |
-| `/journal/` | Example app |
+| `/journal/` | Example app, served only when `HAYSTASH_EXAMPLES=1` (it shares the console's origin, so it is off unless asked for). Sent with the same content security policy headers as the console. |
 | `/health` | `{"ok":true}` |
 | `/` | Redirects to `/console/` |
 
@@ -43,6 +43,7 @@ Configuration, by flag or environment variable:
 | `HAYSTASH_BIND` | `127.0.0.1` | Listen address. |
 | `HAYSTASH_ORIGINS` | none | Comma-separated browser origins allowed to call `/v1` and `/gate` (CORS). `*` allows any. `/admin` never sends CORS headers. |
 | `HAYSTASH_WEB_DIR` | repo root | Where `apps/` and `packages/` are found for static files. |
+| `HAYSTASH_EXAMPLES` | off | `1` serves the example app at `/journal/`. For trying the product, not for production. |
 | `HAYSTASH_TRUST_PROXY` | off | Set to `1` only behind a reverse proxy that sets `x-forwarded-for`: the per-address request limits then use the last address in that header (the one the proxy added; earlier entries are chosen by the client). IPv6 clients are counted per /64. |
 | `HAYSTASH_RATE_PER_SEC` | unset | Requests per second allowed from one client address, for `/v1` and for the Key Gate alike, with a burst of twice that. Unset: 50 for `/v1` (burst 100) and the Key Gate's own default of 20. Must be above 0: the limit can be raised, not switched off. |
 
@@ -225,8 +226,28 @@ not in JavaScript.
 
 ### 4.1 Roles
 
-Created at startup if missing: `hs_user` and `hs_anon`, both `NOLOGIN`, with `USAGE` on schema
-`public` and nothing on schema `haystash`. The server's own role is the owner.
+Created at startup if missing: this project's two API roles, `hs_user_<id>` and
+`hs_anon_<id>`, where `<id>` is the 16 characters of the project id in lower case; both
+`NOLOGIN`, with `USAGE` on schema `public` and nothing on schema `haystash`. The rest of this
+document calls them `hs_user` and `hs_anon`. The server's own role is the owner. Roles are
+shared by a whole Postgres cluster, so the names carry the project id: two projects on one
+cluster never share an API role.
+
+At startup the server also MUST:
+
+- `REVOKE CONNECT, TEMPORARY ON DATABASE <this one> FROM PUBLIC`, so no other role on the
+  cluster can connect to it unless the operator grants that;
+- refuse to start when any role other than its own is a member of its API roles (the message
+  names the role);
+- take a Postgres advisory lock for the project on a connection it keeps, and refuse to start
+  when another server already holds it: one server per database, enforced;
+- move a database from the earlier shared names (`hs_user`, `hs_anon`) to its own roles:
+  policies and grants are rebuilt for every managed table and the old roles lose their grants
+  here.
+
+On Postgres 15 a role with `CREATEROLE` can alter any non-superuser role on the cluster,
+including this server's; the docs say not to share a Postgres 15 cluster with another such
+role. From Postgres 16 this is no longer so.
 
 A request runs in one transaction:
 
@@ -287,6 +308,17 @@ column of any other type cannot be locked (a §5 blocker: "convert it to a suppo
 first"). The server records the original logical type as the SQL `COMMENT` on the
 `hs_lock_` constraint, so an interrupted lock can be finished at startup (§5); every lock
 constraint is created through one function that does both.
+
+**A missing constraint is shown and stops schema changes.** Someone with direct access to
+Postgres can drop an `hs_lock_` constraint. The manifest still lists the column, so the server
+goes on refusing readable writes through the API, and it MUST also: build the access policies
+from the columns the manifest lists as well as from the constraints it finds; report it
+(`lock.constraint_ok: false` on the column and `policies_intact: false` on the table, §6.3);
+and refuse every schema change on that table with `409 manifest_mismatch` until the constraint
+is back (`POST /admin/tables/{t}/policies/repair` puts it back when every value in the column
+is a cell or null, and otherwise says how many are not). When reconciling, the server adds to
+the manifest only `hs_lock_` constraints on tables it manages (a row in `haystash.tables`); one
+on any other table is logged and left alone.
 
 The constraint is the last line of defence, not the first: the server checks every value bound
 for a locked column itself and refuses a bad one before any SQL runs, for every caller, so that
@@ -367,6 +399,11 @@ versions that still hold plaintext from the table file. Backups and write-ahead 
 outside the server's reach; the console and docs say so. A row version that another open
 transaction can still see survives a scrub, so it may need to be run again.
 
+Planner statistics are a copy too: when a lock starts, the column's statistics target is set
+to 0 in the same `ALTER`, so Postgres keeps no sample values of it, and scrub is
+`VACUUM (FULL, ANALYZE)`. A purge sets to `NULL` only the cells of the owners it looked up and
+decided to remove; a user who gets keys while a purge runs keeps their values.
+
 ## 6. HTTP API
 
 JSON in and out. Errors are `{"error": "<code>", "message": "<sentence>"}` with a fitting
@@ -377,7 +414,17 @@ Limits, so one caller cannot stall the rest: at most 50 filters per request and 
 an `in` list (`400 too_many_filters`); a response larger than 32 MiB is refused
 (`400 response_too_large`, "select fewer rows or columns"); a request that waits more than 5 s
 for a database connection gets `503 busy`; `/v1` allows 50 requests per second per client
-address with a burst of 100 (`429 rate_limited`).
+address with a burst of 100, and at most 8 `/v1` requests in flight at once per client address
+(both `429 rate_limited`). `/v1` uses a pool of 16 database connections; the admin API and the
+sealer have 4 of their own, so a busy data API cannot stall them. A table given `owner` or
+`public_read` access gets an index on its `owner` column (`hs_owner_<table>`, skipped when
+one already leads with `owner`).
+
+A unique, primary-key or foreign-key violation answers a signed-in or anonymous caller with
+`409 conflict` and a sentence that names neither the constraint nor the value (the service key
+and the admin API keep the detailed form). A signed-in caller cannot change a row's primary
+key (`400 immutable_column`). Such constraints still tell a caller that some row, possibly
+another user's, holds a value; the docs say so and recommend uniqueness per owner.
 
 ### 6.1 Callers
 
@@ -430,7 +477,7 @@ timestamptz date jsonb uuid double precision`.
 | Route | Purpose |
 |---|---|
 | `GET /admin/overview` | project id, Postgres version, counts of tables, locked and locking columns, Waiting cells, users, imported users not yet claimed, current manifest version |
-| `GET /admin/tables` | every table in `public`: name, access, primary key, exact row count, columns (name, type, nullable, default, `lock`: `null` or `{state, since, waiting_rows, sealed_rows, device_rows}`) |
+| `GET /admin/tables` | every table in `public`: name, access, primary key, exact row count, columns (name, type, nullable, default, `lock`: `null` or `{state, since, waiting_rows, sealed_rows, device_rows, constraint_ok}`) |
 | `POST /admin/tables` | `{name, access?, columns: [{name, type, nullable?, locked?}], bare?}`. Unless `bare`, adds `id uuid primary key default gen_random_uuid()`, `owner text not null`, `created_at timestamptz not null default now()`. With `bare`, columns may also carry `primary_key: true`. |
 | `GET /admin/tables/{t}` | one table, same shape |
 | `DELETE /admin/tables/{t}` | body `{"confirm": "<name>"}`. Locked columns become `dropped` in the manifest and the table name is retired. |
@@ -558,6 +605,18 @@ email at `/login` and like an existing account at `/signup` (L7).
 14. **An unfinished sign-up cannot be finished by a later sign-in.** `/login` refuses an
     account whose sign-up was never completed with the same answer as a wrong password, so
     only the session that `/signup` (or a restart of it, item 10) issued can complete it.
+15. **Password checks are limited and their timing does not depend on load.** At most one
+    password check per CPU core runs at a time; further checks wait in a queue of at most 8 per
+    core, and a request that finds the queue full answers `429` whatever the email. An
+    unknown email, and a wrong guess at an ordinary account, are checked against a dummy hash
+    of the same algorithm and cost as the costliest imported hash on record (the default
+    Argon2 dummy when there are no imports). The 500 ms floor of item 2 is counted from the
+    moment a request's check starts, not from its arrival, so time spent queueing is the same
+    for every kind of email. This is what keeps L7 true while someone is loading the server.
+16. **Unfinished sign-ups do not pile up.** An account whose sign-up was never completed is
+    removed after 24 hours with its device and sessions. Nothing is added to the transparency
+    log before `/signup/complete`. One client address may start at most 100 sign-ups per hour
+    (`429`). There is no email verification in this version; the docs say so.
 
 ## 8. JavaScript client (`@haystash/db`)
 
