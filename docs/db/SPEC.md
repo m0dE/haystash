@@ -47,6 +47,7 @@ Configuration, by flag or environment variable:
 | `HAYSTASH_TRUST_PROXY` | off | Set to `1` only behind a reverse proxy that sets `x-forwarded-for`: the per-address request limits then use the last address in that header (the one the proxy added; earlier entries are chosen by the client). IPv6 clients are counted per /64. |
 | `HAYSTASH_RATE_PER_SEC` | unset | Requests per second allowed from one client address, for `/v1` and for the Key Gate alike, with a burst of twice that. Unset: 50 for `/v1` (burst 100) and the Key Gate's own default of 20. Must be above 0: the limit can be raised, not switched off. |
 | `HAYSTASH_SIGNUPS_PER_HOUR` | 100 | Sign-ups one client address may start per hour (1 to 100000). |
+| `HAYSTASH_PASSWORD_SIGNIN` | on | `off` when the app has its own sign-in and uses tickets (§7 item 17): `/gate/v1/signup` and `/gate/v1/login` then answer `403` with code `password_signin_off`. |
 
 ## 2. Cells
 
@@ -498,6 +499,8 @@ Writes to locked columns: a value MUST be `null` or a Device cell from a session
 server answers `409 manifest_stale` otherwise, before running any SQL. A service-key caller may write only `null` to a
 locked column (`403 locked_column`). The `owner` column cannot be changed by a session caller.
 
+`POST /v1/auth/ticket` (service key only): §7 item 17.
+
 `POST /v1/settle/{table}`: `[{"pk": <value>, "set": {"<column>": "<Device cell>"}}]`, session
 callers only. For each entry the server updates the row only if it belongs to the caller and
 the stored cell is Sealed or Waiting. Returns `{"settled": <count>}`.
@@ -659,6 +662,48 @@ email at `/login` and like an existing account at `/signup` (L7).
     log before `/signup/complete`. One client address may start at most 100 sign-ups per hour
     (`429`; `HAYSTASH_SIGNUPS_PER_HOUR`, 1 to 100000, changes it: many people behind one
     shared address may need more). There is no email verification in this version; the docs say so.
+17. **Sign-in by the app (tickets).** An app that has its own sign-in keeps it. The Key Gate
+    then does not check a password; it accepts a **ticket** that the app's backend obtained
+    for a user it has signed in itself. A ticket says who the user is and nothing more: it
+    never releases or replaces a key. Devices, approval of a new device and the recovery code
+    work exactly as with a password.
+    - **Mint.** `POST /v1/auth/ticket` with the service key, body `{id, email?, name?}` →
+      `201 {ticket, expires_in: 60}`. `id` is the app's own user id (`[A-Za-z0-9_-]{1,64}`)
+      and is the Haystash user id (the value in `owner` columns). An id the Key Gate has never
+      seen is recorded as a user who has no keys yet (exactly an imported user without a
+      password: a known owner whose values wait). `email` and `name` are for display only:
+      optional, never used to sign in, updated when a later mint gives different ones;
+      `409 email_taken` when the email belongs to another account. `400 invalid_id`;
+      `403 user_suspended`; `409 user_deleted` for an id that was deleted (ids are not
+      reused). A ticket is 256 random bits, kept only as a SHA-256 hash, good for 60 seconds
+      and for one use; at most 5 unused tickets per user (the oldest is dropped).
+    - **Redeem.** `POST /gate/v1/ticket {ticket}` → `{user_id, session, enrolled}`. The
+      session is an ordinary one that belongs to no device yet, as after `/login`. Unknown,
+      used or expired tickets all answer the same `401`; redemption is limited per client
+      address like `/login`, and takes the same time whether or not the ticket exists.
+    - **First device.** When `enrolled` is `false` the account has no keys: the device makes
+      the root key and enrols as the account's first device with the same exchange as
+      sign-up (the device's keys and wraps, the recovery code shown once), authorised by that
+      session in place of a password. For an imported user this is the claim (item 4): the
+      import row is consumed and its password hash, if any, discarded. An unfinished
+      enrolment can be started again with a fresh ticket.
+    - **Later sign-ins.** When `enrolled` is `true`: unlock with the device's stored factors,
+      or the new-device path (approval or recovery code), as after `/login`.
+    - **Where a password was asked again** (a new recovery code, and any other call that
+      re-checks the password): an account without a password is asked for a fresh ticket
+      instead.
+    - **Passwords.** An account made through tickets has no password; `/login` answers it as
+      an unknown email. An account that has a password can also be signed in with a ticket.
+      `HAYSTASH_PASSWORD_SIGNIN=off` turns `/signup` and `/login` off altogether.
+    - **Importing such users.** `POST /admin/import/users` accepts `{id, email?, name?}`
+      without `password_hash` when the row carries `"external": true`.
+    - **What the platform can and cannot do with this.** The backend can mint a ticket for
+      any user, so it can act as any user for readable data (it already can, with the service
+      key), enrol the first device of a user who has never signed in (that user then finds
+      the account taken and cannot get in: visible, not silent), and start a request for
+      approval that the real user would have to approve by typing a code. It cannot unlock a
+      device's keys without that device, cannot open a recovery wrap without the code, and
+      so cannot read anything a user's own device has locked. The docs state this.
 
 ## 8. JavaScript client (`@haystash/db`)
 
@@ -715,6 +760,16 @@ await db.from('notes').delete().eq('id', id)
   limit range single maybeSingle`.
 - `requestApproval()` resolves to `{ code, done }`: `code` is shown on the new device and
   typed on a signed-in one; `done` resolves to the user once approved.
+- **Signing in with the app's own sign-in.**
+  `db.auth.signInWithTicket({ userId, ticket })` takes the place of `signUp` and `signIn`
+  (§7 item 17). `userId` is the app's id for the person it signed in; the client refuses
+  (`wrong_user`) when the server names anyone else, and keeps this device's factors under that
+  id. It resolves like `signIn`: `{ data: { user, recoveryCode? } }` (`recoveryCode` is present
+  the first time, when this device became the account's first) or
+  `{ data: { status: 'new_device', requestApproval(), recover(code) } }`. `user` is
+  `{ id, email?, name? }`. `newRecoveryCode({ ticket })` for accounts without a password. A
+  stored session resumes as usual, so a ticket is needed only when there is none. On the
+  backend: `service.auth.createTicket({ id, email?, name? })` → `{ data: { ticket }, error }`.
 - **The approval code is made on the new device and half of it is a secret.** It is the
   80-bit code computed from the new device's own public keys, followed by 40 random bits the
   server never sees (six groups of four characters in all). The new device never shows a code
@@ -799,6 +854,8 @@ Rules the importer follows:
 - **`import users --where <sql>`** (Postgres source) **or `--filter <json>`** (MongoDB source)
   limits which accounts are read, for example to leave out erased accounts or accounts that
   use a second factor the Key Gate cannot check at claim time.
+- **`import users --external`** imports accounts without password hashes, for apps that sign
+  users in themselves (§7 item 17): every row is kept, and none needs a hash.
 - A source database URL may also come from `HAYSTASH_SOURCE_URL` or `--source-url-file`, so a
   password need not appear in the process list; `--where` runs as a single statement; the tool
   never follows a redirect; names from a source are printed with control characters escaped.
