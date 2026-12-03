@@ -57,11 +57,20 @@ function need(args, ...names) {
 
 /**
  * This device's two records for one server: the manifest state, and one account record
- * `{ devices: { [email]: factors }, refused: { [email]: true }, previous: { [email]: factors },
+ * `{ devices: { [email]: factors }, refused: { [email]: true }, kept: { [email]: [factors] },
  * session: { email, token } | null }`, so no email appears in a key name. `refused` marks
- * factors the server last refused (§8: kept all the same); `previous` holds the factors a
- * sign-up replaced (the last ones only). Storage failures become coded errors.
+ * factors the server last refused (§8: kept all the same); `kept` holds the factors that were
+ * replaced, newest first (the five most recent), offered again at sign-in. Storage failures become coded errors.
  */
+/** How many replaced records of factors are kept per email (§8). */
+const KEPT_FACTORS = 5;
+
+/** Two records of factors are the same if every stored field is. */
+function sameFactors(a, b) {
+  const canon = x => JSON.stringify(Object.keys(x).sort().map(k => [k, x[k]]));
+  return canon(a) === canon(b);
+}
+
 class Store {
   constructor(storage, base) {
     this.storage = storage;
@@ -100,10 +109,10 @@ class Store {
 
   async account() {
     const raw = await this.use(() => this.storage.get(this.accountKey));
-    if (raw === null) return { devices: {}, refused: {}, previous: {}, session: null };
+    if (raw === null) return { devices: {}, refused: {}, kept: {}, session: null };
     try {
       const a = JSON.parse(raw);
-      return { devices: a.devices ?? {}, refused: a.refused ?? {}, previous: a.previous ?? {}, session: a.session ?? null };
+      return { devices: a.devices ?? {}, refused: a.refused ?? {}, kept: a.kept ?? {}, session: a.session ?? null };
     } catch {
       throw new HaystashError({ code: 'storage_unreadable', message: 'a value this device stored can no longer be read' });
     }
@@ -361,8 +370,12 @@ class Auth {
         const email = r.user.email;
         const old = a.devices[email];
         if (r.replaces || !old) {
-          // A sign-up sets the factors it replaces aside (the last ones only), never deletes them.
-          if (r.keepsPrevious && old && old.device_id !== r.creds.device_id) a.previous[email] = old;
+          // Factors replaced are set aside, never deleted (§8): every earlier record that
+          // differs in any way, newest first, the five most recent.
+          const aside = [old, ...(a.kept[email] ?? [])].filter(k => k && !sameFactors(k, r.creds));
+          const unique = aside.filter((k, i) => aside.findIndex(j => sameFactors(j, k)) === i).slice(0, KEPT_FACTORS);
+          if (unique.length) a.kept[email] = unique;
+          else delete a.kept[email];
           a.devices[email] = r.creds;
           delete a.refused[email];
         }
@@ -462,8 +475,11 @@ class Auth {
     return this.turn(async g => {
       await this.signOutFirst();
       const email = args.email.trim().toLowerCase();
-      const creds = (await this.store.account()).devices[email];
-      const r = await call(this.wasm, 'signIn', args.email, args.password, creds ? JSON.stringify(creds) : '', g);
+      // Every record kept for this email, current first: Rust unlocks with the one whose user
+      // id the sign-in names (§8).
+      const a = await this.store.account();
+      const kept = [a.devices[email], ...(a.kept[email] ?? [])].filter(Boolean);
+      const r = await call(this.wasm, 'signIn', args.email, args.password, kept.length ? JSON.stringify(kept) : '', g);
       if (r.status === 'new_device') {
         // The server refused the factors kept for this email (said the device is revoked, or
         // named another user). Its word alone never deletes them (§8): they are kept, marked

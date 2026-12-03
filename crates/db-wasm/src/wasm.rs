@@ -98,7 +98,7 @@ fn enrolled(e: Enrolled) -> Value {
     let unconfirmed = e
         .unconfirmed
         .map(|u| json!({ "code": u.code, "message": u.message, "status": u.status }));
-    json!({ "user": e.user, "creds": e.creds, "recoveryCode": e.recovery_code, "cancelled": e.cancelled, "unconfirmed": unconfirmed, "replaces": e.replaces, "keepsPrevious": e.keeps_previous })
+    json!({ "user": e.user, "creds": e.creds, "recoveryCode": e.recovery_code, "cancelled": e.cancelled, "unconfirmed": unconfirmed, "replaces": e.replaces })
 }
 
 /// The device client for one server. Every method that talks to the Key Gate returns a
@@ -299,7 +299,8 @@ impl DbClient {
         ))
     }
 
-    /// `creds`: the stored device factors for this email (JSON), or "".
+    /// `creds`: the device factors kept for this email (JSON): an array, current first, then
+    /// the ones set aside, newest first; one record; or "".
     #[wasm_bindgen(js_name = signIn)]
     pub fn sign_in(
         &self,
@@ -309,9 +310,11 @@ impl DbClient {
         generation: u32,
     ) -> Promise {
         promise!(self, |c| {
-            let creds: Option<DeviceCreds> = serde_json::from_str(&creds).ok();
+            let kept: Vec<DeviceCreds> = serde_json::from_str(&creds)
+                .or_else(|_| serde_json::from_str::<DeviceCreds>(&creds).map(|c| vec![c]))
+                .unwrap_or_default();
             match c
-                .sign_in(&email, &password, creds, generation)
+                .sign_in_kept(&email, &password, kept, generation)
                 .await
                 .map_err(err)?
             {

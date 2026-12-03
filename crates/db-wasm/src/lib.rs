@@ -146,8 +146,8 @@ pub struct User {
 /// `replaces`: these factors may replace factors already stored for this email. Only a
 /// completed recovery or approval, or a sign-up the app asked for, may (§8, "A server's word
 /// alone never deletes a device's factors"); otherwise `creds` are stored only where none are.
-/// `keeps_previous`: the factors replaced are kept aside (the last ones only), not deleted:
-/// set for a sign-up.
+/// Factors replaced are never deleted: the caller sets them aside (the five most recent),
+/// and offers them again at sign-in ([`sign_in_kept`](Client::sign_in_kept)).
 pub struct Enrolled {
     pub user: User,
     pub creds: DeviceCreds,
@@ -155,7 +155,6 @@ pub struct Enrolled {
     pub cancelled: bool,
     pub unconfirmed: Option<DbError>,
     pub replaces: bool,
-    pub keeps_previous: bool,
 }
 
 pub enum SignInOutcome {
@@ -282,12 +281,8 @@ struct Inner {
 }
 
 impl Inner {
-    /// Not refused. A device whose state records an equivocation (two different signed lists
-    /// at one version, seen by any tab) refuses everything, in every tab.
+    /// Not refused.
     fn check(&self) -> Result<(), DbError> {
-        if self.state.equivocated {
-            return Err(manifest_error(ManifestError::Equivocation));
-        }
         match &self.poisoned {
             Some(e) => Err(e.clone()),
             None => Ok(()),
@@ -505,8 +500,8 @@ impl Client {
     /// does. `ahead` is true whenever the held manifest does not cover the merged state (a
     /// lower version, a column missing, or one in an earlier state).
     ///
-    /// It works on a stopped client too: what a refusal taught it (an equivocation) must still
-    /// be stored for the other tabs.
+    /// It works on a stopped client too: what a refusal taught it (the columns of a second
+    /// list at one version, rule 7) must still be stored for the other tabs.
     pub fn merge_stored(&self, stored: Option<&str>) -> Result<Merged, DbError> {
         let mut i = self.inner.borrow_mut();
         let stored = match stored {
@@ -769,7 +764,6 @@ impl Client {
             cancelled: false,
             unconfirmed: None,
             replaces: matches!(from, Source::NewDevice(_)),
-            keeps_previous: false,
         };
         let (p, refused, dropped) = {
             let mut i = self.inner.borrow_mut();
@@ -812,7 +806,6 @@ impl Client {
             cancelled: self.generation() != generation,
             unconfirmed: Some(unconfirmed()),
             replaces: false,
-            keeps_previous: false,
         }
     }
 
@@ -833,7 +826,6 @@ impl Client {
                 // The app asked for a new account under this email: its factors are the
                 // current ones now; factors kept from before are set aside, not deleted.
                 e.replaces = true;
-                e.keeps_previous = true;
                 Ok(e)
             }
             Err(Error::Unconfirmed(u)) => Ok(self.unconfirmed(*u, email, generation)),
@@ -877,12 +869,27 @@ impl Client {
         creds: Option<DeviceCreds>,
         generation: u32,
     ) -> Result<SignInOutcome, DbError> {
+        self.sign_in_kept(email, password, creds.into_iter().collect(), generation)
+            .await
+    }
+
+    /// `kept`: every record of factors this device keeps for this email, current first, then
+    /// the ones a sign-up set aside, newest first. The one whose user id the sign-in names is
+    /// used (§8).
+    pub async fn sign_in_kept(
+        &self,
+        email: &str,
+        password: &str,
+        kept: Vec<DeviceCreds>,
+        generation: u32,
+    ) -> Result<SignInOutcome, DbError> {
         let (p, device) = self.start(generation)?;
-        let r = match Account::sign_in(&p, email, password, creds.clone(), &device).await {
+        let holding = !kept.is_empty();
+        let r = match Account::sign_in_kept(&p, email, password, kept, &device).await {
             // The server says this device was revoked, and that sign-in's session is ended. Sign
             // in again as a new device (§8, "A revoked device"); the factors are reported as
             // refused, not dropped: the server's word alone never deletes them.
-            Err(e) if creds.is_some() && e.code() == Some("device_revoked") => {
+            Err(e) if holding && e.code() == Some("device_revoked") => {
                 Account::sign_in_holding(&p, email, password, &device).await
             }
             r => r,
@@ -941,7 +948,7 @@ impl Client {
                 }
                 Ok(SignInOutcome::NewDevice {
                     user,
-                    refused: creds.is_some(),
+                    refused: holding,
                 })
             }
         }

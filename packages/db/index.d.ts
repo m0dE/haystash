@@ -100,7 +100,7 @@ export type ErrorCode =
   | 'manifest_malformed'
   /** A column the device has seen is moved back to an earlier state, or into one it does not know. */
   | 'manifest_state_backwards'
-  /** The server signed two different lists at one version. Every tab of this browser stops, for good. */
+  /** The server signed two different lists at one version. The client has stopped until reloaded. */
   | 'manifest_equivocation'
   /** A sign-in the server answered as a first sign-up, on a device that holds this email's factors: refused, nothing changed. */
   | 'claim_refused'

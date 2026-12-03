@@ -93,8 +93,9 @@ The server keeps a signed list of locked columns. The client checks it, remember
 seen, and stops (every call returns the same `manifest_…` error) if the list is forged, for
 another project, older than one it has seen, no longer lists a column it has seen or you
 pinned, or moves a column back to an earlier state (`locked` back to `locking`, say). Two
-different signed lists with one version number (`manifest_equivocation`) stop every tab of
-the browser for good, since only a dishonest signer makes them. Pin your
+different signed lists with one version number (`manifest_equivocation`) stop that client
+too, until it is reloaded; the columns the refused list names are remembered, and a later,
+higher version that covers everything seen is accepted as usual. Pin your
 locked columns with `pinned`, so that even a brand-new device notices if a compromised server
 claims a column is not locked.
 
@@ -146,7 +147,8 @@ lied) until recovery or approval completes, which replaces them. The same holds 
 server names another user for this email. Recovery stores the new factors under the email the
 person typed, never one the server sends. A `signUp` the app makes for an email whose factors
 this device already holds (the account was deleted and made again) stores the new factors and
-keeps the old ones aside; a sign-in the server answers as a first sign-up is refused
+keeps the earlier ones aside (the five most recent), and a sign-in uses whichever record
+belongs to the account the server names, so the old account stays reachable too; a sign-in the server answers as a first sign-up is refused
 (`claim_refused`) and changes nothing.
 
 The name the other device sees in `pendingDevices()` is `deviceName`, by default the browser

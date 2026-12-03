@@ -143,11 +143,11 @@ function takeFromExternrefTable0(idx) {
     return value;
 }
 function __wbg_adapter_28(arg0, arg1, arg2) {
-    wasm.closure94_externref_shim(arg0, arg1, arg2);
+    wasm.closure93_externref_shim(arg0, arg1, arg2);
 }
 
 function __wbg_adapter_90(arg0, arg1, arg2, arg3) {
-    wasm.closure183_externref_shim(arg0, arg1, arg2, arg3);
+    wasm.closure182_externref_shim(arg0, arg1, arg2, arg3);
 }
 
 const DbClientFinalization = (typeof FinalizationRegistry === 'undefined')
@@ -474,7 +474,8 @@ export class DbClient {
         return v1;
     }
     /**
-     * `creds`: the stored device factors for this email (JSON), or "".
+     * `creds`: the device factors kept for this email (JSON): an array, current first, then
+     * the ones set aside, newest first; one record; or "".
      * @param {string} email
      * @param {string} password
      * @param {string} creds
@@ -781,8 +782,8 @@ function __wbg_get_imports() {
         const ret = false;
         return ret;
     };
-    imports.wbg.__wbindgen_closure_wrapper431 = function(arg0, arg1, arg2) {
-        const ret = makeMutClosure(arg0, arg1, 95, __wbg_adapter_28);
+    imports.wbg.__wbindgen_closure_wrapper434 = function(arg0, arg1, arg2) {
+        const ret = makeMutClosure(arg0, arg1, 94, __wbg_adapter_28);
         return ret;
     };
     imports.wbg.__wbindgen_init_externref_table = function() {

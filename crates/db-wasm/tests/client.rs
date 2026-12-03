@@ -1305,12 +1305,13 @@ async fn a_planted_root_abandons_the_approval() {
 /// H2 (SPEC §3.1): tabs share one stored manifest state and merge it, never overwrite it. A tab
 /// whose merged state is ahead of its manifest sends nothing until it holds one that new; one
 /// shown an older manifest than another tab saw calls it a rollback.
-/// Review fix-d I1: the server signs two different lists at one version. Tab B holds the
-/// short one; tab A, on the same storage, is shown the other: it refuses it and stores the
-/// equivocation, and tab B then sends nothing. And a tab whose manifest lacks a column the
+/// Rule 7 (§3.1), and review fix-d I1: the server signs two different lists at one version.
+/// Tab B holds the short one; tab A, on the same storage, is shown the other: it refuses it and
+/// stores only the columns it names, so tab B is behind and sends nothing. No lasting mark: a
+/// fresh tab accepts the next covering version. And a tab whose manifest lacks a column the
 /// state has seen, at an equal version, is behind.
 #[tokio::test]
-async fn one_version_with_two_lists_stops_every_tab() {
+async fn rule_7_two_lists_at_one_version_leave_no_lasting_mark() {
     let t = start().await;
     t.advance(&[("notes", "a", "text", "locked")]);
     let mut short = t.current();
@@ -1329,15 +1330,31 @@ async fn one_version_with_two_lists_stops_every_tab() {
         "manifest_equivocation"
     );
     let m = a.merge_stored(Some(&stored)).unwrap();
-    assert!(m.write, "the refusal is stored, for the other tabs");
+    assert!(
+        m.write,
+        "the columns it learnt are stored, for the other tabs"
+    );
     let stored = serde_json::to_string(&a.manifest_state()).unwrap();
 
-    b.merge_stored(Some(&stored)).unwrap();
+    // Tab B is behind now: it sends nothing until it holds a list that covers `body`, and the
+    // short list it is shown again is refused.
+    assert!(b.merge_stored(Some(&stored)).unwrap().ahead);
     assert_eq!(
         code(b.lock_rows("notes", &json!([{ "body": "plain" }]))),
-        "manifest_equivocation"
+        "manifest_refresh_failed"
     );
-    assert_eq!(code(b.check_columns("notes", &[])), "manifest_equivocation");
+    assert_eq!(
+        code(b.check_columns("notes", &[])),
+        "manifest_refresh_failed"
+    );
+    assert!(b.apply_manifest(&t.response(Some(&short))).is_err());
+
+    // No lasting mark: a fresh tab on this storage accepts the next, covering version.
+    let v3 = t.advance(&[("notes", "mood", "text", "locking")]);
+    let d = t.client();
+    d.merge_stored(Some(&stored)).unwrap();
+    assert_eq!(d.apply_manifest(&t.response(Some(&v3))).unwrap(), 3);
+    assert!(!d.merge_stored(Some(&stored)).unwrap().ahead);
 
     // Coverage, without any equivocation: a state that has seen `body` at version 2, and a
     // tab holding a version-2 manifest without it, is behind.

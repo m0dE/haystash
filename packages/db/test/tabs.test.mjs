@@ -119,7 +119,7 @@ for (const [variant, makeLocks] of [['without Web Locks', null], ['with Web Lock
     }
   });
 
-  test(`i1 (${variant}): two signed lists at one version: no readable body leaves the device`, async () => {
+  test(`i1 / rule 7 (${variant}): two signed lists at one version: no readable body leaves the device, and no lasting mark`, async () => {
     const locks = makeLocks?.();
     useLocks(locks);
     const gate = await startGate();
@@ -137,11 +137,22 @@ for (const [variant, makeLocks] of [['without Web Locks', null], ['with Web Lock
       const fA = cannedFetch(handler, gate.url);
       await assert.rejects(createClient(gate.url, { fetch: fA, storage }), e => e.code === 'manifest_equivocation');
 
+      // Tab B learns of `body` from what tab A stored; shown its short list again, it refuses.
+      await gate.serve('backwards');
       const r = await tabB.from('notes').insert({ title: 't', body: 'PLAINTEXT-BODY-EQUIV' });
-      assert.equal(r.error?.code, 'manifest_equivocation', 'tab B stops too');
+      assert.match(r.error?.code ?? '', /^manifest_/, 'tab B stops');
       assert.equal(posted.length, 0, 'nothing was sent');
       assert.deepEqual(leaks([...fA.calls, ...fB.calls], ['PLAINTEXT-BODY-EQUIV']).map(x => `${x.method} ${x.path}`), []);
-      assert.equal((await stateOf(storage, gate)).equivocated, true);
+
+      // Rule 7 leaves no lasting mark: a fresh tab on this profile accepts the next version that
+      // covers everything seen, and writes `body` locked.
+      await gate.serve('good');
+      await gate.advance([['notes', 'mood', 'text', 'locking']]); // v3
+      const fC = cannedFetch(dataServer(() => '3').handler, gate.url);
+      const tabC = await createClient(gate.url, { fetch: fC, storage });
+      assert.equal(tabC.auth.user, null);
+      assert.equal((await stateOf(storage, gate)).version, 3);
+      assert.equal((await stateOf(storage, gate)).equivocated, undefined);
     } finally {
       await gate.stop();
       useLocks(null);

@@ -96,8 +96,21 @@ impl Account {
         creds: Option<DeviceCreds>,
         device_name: &str,
     ) -> Result<SignIn, Error> {
-        let holding = creds.is_some();
-        Self::sign_in_inner(p, email, password, creds, holding, device_name).await
+        Self::sign_in_kept(p, email, password, creds.into_iter().collect(), device_name).await
+    }
+
+    /// As [`sign_in`](Account::sign_in), with every record of factors this device keeps for
+    /// this email, current first, then the kept ones newest first: it unlocks with the first
+    /// whose user id is the one `/login` names (SPEC §8).
+    pub async fn sign_in_kept(
+        p: &Platform,
+        email: &str,
+        password: &str,
+        kept: Vec<DeviceCreds>,
+        device_name: &str,
+    ) -> Result<SignIn, Error> {
+        let holding = !kept.is_empty();
+        Self::sign_in_inner(p, email, password, kept, holding, device_name).await
     }
 
     /// Sign in without offering factors, on a device that still holds factors for this email
@@ -109,14 +122,14 @@ impl Account {
         password: &str,
         device_name: &str,
     ) -> Result<SignIn, Error> {
-        Self::sign_in_inner(p, email, password, None, true, device_name).await
+        Self::sign_in_inner(p, email, password, Vec::new(), true, device_name).await
     }
 
     async fn sign_in_inner(
         p: &Platform,
         email: &str,
         password: &str,
-        creds: Option<DeviceCreds>,
+        kept: Vec<DeviceCreds>,
         holding: bool,
         device_name: &str,
     ) -> Result<SignIn, Error> {
@@ -142,7 +155,7 @@ impl Account {
             });
         }
         let (user, session) = (s(&r, "user_id")?, s(&r, "session")?);
-        match creds.filter(|c| c.user_id == user) {
+        match kept.into_iter().find(|c| c.user_id == user) {
             Some(c) => {
                 let keys = gate_unlock(p, &session, &c, p.now()).await?;
                 Ok(SignIn::SignedIn {

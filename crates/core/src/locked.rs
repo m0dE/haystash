@@ -217,8 +217,7 @@ impl ManifestBody {
 /// next manifest accepted.
 ///
 /// `digest` is the [`ManifestBody::digest`] of the manifest accepted at `version` (absent in
-/// states stored before it was kept). Two different signed manifests at one version are proof
-/// that the signer equivocates: `equivocated` then records it for every tab, for good.
+/// states stored before it was kept): what rule 7 (two lists at one version) compares.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct ManifestState {
     pub gate_key: Option<String>,
@@ -228,12 +227,6 @@ pub struct ManifestState {
     pub seen: BTreeMap<(String, String), Option<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub digest: Option<String>,
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub equivocated: bool,
-}
-
-fn is_false(b: &bool) -> bool {
-    !*b
 }
 
 /// `seen` as a list of `[table, column]` or `[table, column, state]`.
@@ -302,7 +295,9 @@ pub enum ManifestError {
     Malformed,
     #[error("the manifest moves {table}.{column} back to an earlier state, or to one this device does not know")]
     StateBackwards { table: String, column: String },
-    #[error("the server signed two different lists of locked columns with one version number")]
+    #[error(
+        "the server signed two different lists of locked columns with one version number (rule 7)"
+    )]
     Equivocation,
 }
 
@@ -342,15 +337,7 @@ impl ManifestState {
         if body.version < self.version {
             return Err(ManifestError::Rollback);
         }
-        // Two different signed lists at one version: the one state change made on a refusal,
-        // so that every tab of this device learns of it (see `merge`).
         let digest = body.digest();
-        if body.version == self.version && self.digest.as_ref().is_some_and(|d| *d != digest) {
-            self.equivocated = true;
-        }
-        if self.equivocated {
-            return Err(ManifestError::Equivocation);
-        }
         if let Some((table, column)) = self.seen.keys().find(|(t, c)| body.column(t, c).is_none()) {
             return Err(ManifestError::Downgrade {
                 table: table.clone(),
@@ -382,6 +369,20 @@ impl ManifestState {
             if !live {
                 return Err(ManifestError::PinMissing { pin: pin.clone() });
             }
+        }
+        // Rule 7: two lists at one version. Refused, and no mark is left: but the columns this
+        // gate-signed list names are learnt, each at its furthest state (it passed rules 4 and
+        // 6), so a tab holding the other list is behind and refuses to send them readable
+        // (§3.1). A later, higher version that covers them is accepted as usual.
+        if body.version == self.version && self.digest.as_ref().is_some_and(|d| *d != digest) {
+            for c in &body.columns {
+                let mine = self
+                    .seen
+                    .entry((c.table.clone(), c.column.clone()))
+                    .or_default();
+                *mine = furthest(mine, &Some(c.state.clone()));
+            }
+            return Err(ManifestError::Equivocation);
         }
         if self.gate_key.is_none() {
             self.gate_key = Some(offered_gate_key.to_string());
@@ -418,17 +419,11 @@ impl ManifestState {
         let project = same(&self.project, &other.project, ManifestError::WrongProject)?;
         self.gate_key = gate_key;
         self.project = project;
-        // An equivocation either side knows of, or one the two sides show between them, is
-        // kept (not an error here: it must be stored so every tab stops).
-        self.equivocated |= other.equivocated;
-        match self.version.cmp(&other.version) {
-            std::cmp::Ordering::Less => self.digest = other.digest.clone(),
-            std::cmp::Ordering::Equal => match (&self.digest, &other.digest) {
-                (Some(a), Some(b)) if a != b => self.equivocated = true,
-                (None, b) => self.digest = b.clone(),
-                _ => {}
-            },
-            std::cmp::Ordering::Greater => {}
+        // The digest of the higher version. At one version with two digests (two tabs each
+        // accepted one of two lists), either is kept: the union of the columns below makes the
+        // tab holding the shorter list behind, and it then refuses (rules 4, 6 and 7).
+        if self.version < other.version || self.digest.is_none() && self.version == other.version {
+            self.digest = other.digest.clone();
         }
         self.version = self.version.max(other.version);
         for (key, state) in &other.seen {
@@ -1160,11 +1155,12 @@ mod tests {
         }
     }
 
-    /// Review fix-d I1: two different signed lists at one version are refused, and the
-    /// refusal is kept in the state (and spreads by merging) so that every tab stops. The
-    /// same list signed again is not an equivocation.
+    /// Rule 7 (§3.1): two different signed lists at one version are refused, with no lasting
+    /// mark: the refused list's columns are learnt (so the tab holding the other list is
+    /// behind), and a later, higher version that covers everything is accepted. The same list
+    /// signed again is not a second list.
     #[test]
-    fn one_version_with_two_lists_is_an_equivocation() {
+    fn rule_7_two_lists_at_one_version() {
         let (g, _) = gate();
         let sign = |b: &ManifestBody| Claim::sign(&g.key, KIND_MANIFEST, b);
         let v2_short = body("p_ONE", 2, vec![col("notes", "a", "text", "locking")]);
@@ -1183,29 +1179,42 @@ mod tests {
         resigned.at += 60;
         assert!(b.accept(&sign(&resigned), &g.public, None, &[]).is_ok());
 
-        // Tab A, on the same storage, is shown the other v2: refused, and recorded.
+        // Tab A, on the same storage, is shown the other v2: refused; it learns its columns,
+        // and nothing else.
         let mut a = b.clone();
         assert_eq!(
             a.accept(&sign(&v2), &g.public, None, &[]),
             Err(ManifestError::Equivocation)
         );
-        assert!(a.equivocated);
+        assert_eq!((a.version, &a.digest), (b.version, &b.digest));
         assert_eq!(
-            a.accept(&sign(&v2_short), &g.public, None, &[]),
-            Err(ManifestError::Equivocation),
-            "for good"
+            a.seen[&("notes".into(), "body".into())].as_deref(),
+            Some("locked")
         );
+        // Tab B merges that in: its own list no longer covers what the device has seen, and
+        // the short list is refused from now on.
         let mut b2 = b.clone();
         b2.merge(&a).unwrap();
-        assert!(b2.equivocated, "tab B learns of it by merging");
+        assert!(!b2.covered_by(&v2_short));
+        assert!(matches!(
+            b2.clone().accept(&sign(&v2_short), &g.public, None, &[]),
+            Err(ManifestError::Downgrade { .. } | ManifestError::StateBackwards { .. })
+        ));
+        // A later, higher version that covers everything is accepted as usual.
+        let mut v3 = v2.clone();
+        v3.version = 3;
+        let mut fresh = b2.clone();
+        assert!(fresh.accept(&sign(&v3), &g.public, None, &[]).is_ok());
+        assert!(fresh.covered_by(&v3));
 
-        // Two tabs that each accepted one of the two lists: merging finds it too.
+        // Two tabs that each accepted one of the two lists: the union makes the short one
+        // behind.
         let mut x = ManifestState::default();
         x.accept(&sign(&v2), &g.public, None, &[]).unwrap();
         let mut y = ManifestState::default();
         y.accept(&sign(&v2_short), &g.public, None, &[]).unwrap();
-        x.merge(&y).unwrap();
-        assert!(x.equivocated);
+        y.merge(&x).unwrap();
+        assert!(!y.covered_by(&v2_short));
 
         // A state without a digest (stored before it was kept) takes the other's.
         let mut old = b.clone();
