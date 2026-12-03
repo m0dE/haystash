@@ -1,0 +1,8 @@
+Fonts in this directory are licensed under the SIL Open Font License, Version 1.1
+(https://openfontlicense.org). They are the same Latin-subset files the console uses
+(apps/console/fonts).
+
+instrument-sans-var.woff2   Instrument Sans, Copyright 2022 The Instrument Sans Project Authors
+                            (https://github.com/Instrument/instrument-sans)
+jetbrains-mono-var.woff2    JetBrains Mono, Copyright 2020 The JetBrains Mono Project Authors
+                            (https://github.com/JetBrains/JetBrainsMono)

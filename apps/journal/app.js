@@ -1,0 +1,747 @@
+// A private journal on Haystash DB: the example app (docs/db/SPEC.md §1).
+//
+// Entries live in the table `entries`: `title` is an ordinary column, `body` is locked, so it is
+// encrypted in this browser before it is sent and decrypted here when read. The right-hand side,
+// "What the server stores", shows the very response the client received for the list, before it
+// decrypted anything: this page hands the client a `fetch` that keeps a copy of the response
+// body of `GET /v1/rows/entries`. Nothing else is fetched, and no key or token is read.
+//
+// No framework and no build step. Every request goes to this page's own origin.
+
+import { createClient } from '/sdk/db.js';
+
+const TABLE = 'entries';
+const THEME_KEY = 'haystash.journal.theme';
+const root = document.getElementById('app');
+
+// ---- DOM helpers ---------------------------------------------------------------------------
+function h(tag, attrs, ...children) {
+  const svg = tag === 'svg' || tag === 'path';
+  const el = svg ? document.createElementNS('http://www.w3.org/2000/svg', tag) : document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (v == null || v === false) continue;
+    if (k.startsWith('on') && typeof v === 'function') el.addEventListener(k.slice(2), v);
+    else if (k === 'class') el.setAttribute('class', Array.isArray(v) ? v.filter(Boolean).join(' ') : v);
+    else if (k === 'value' && 'value' in el) el.value = v;
+    else el.setAttribute(k, v === true ? '' : v);
+  }
+  append(el, children);
+  return el;
+}
+function append(el, children) {
+  for (const c of children.flat(Infinity)) {
+    if (c == null || c === false || c === true) continue;
+    el.append(c instanceof Node ? c : String(c));
+  }
+}
+function mount(el, ...children) { el.replaceChildren(); append(el, children); return el; }
+
+const PATHS = {
+  lock: 'M4.75 7.25V5.5a3.25 3.25 0 0 1 6.5 0v1.75M3.75 7.25h8.5c.41 0 .75.34.75.75v5c0 .41-.34.75-.75.75h-8.5a.75.75 0 0 1-.75-.75V8c0-.41.34-.75.75-.75Z',
+  open: 'M4.75 7.25V5.5a3.25 3.25 0 0 1 6.32-1.06M3.75 7.25h8.5c.41 0 .75.34.75.75v5c0 .41-.34.75-.75.75h-8.5a.75.75 0 0 1-.75-.75V8c0-.41.34-.75.75-.75Z',
+  copy: 'M5.5 5.5V3.25c0-.41.34-.75.75-.75h6.5c.41 0 .75.34.75.75v6.5c0 .41-.34.75-.75.75H10.5M3.25 5.5h6.5c.41 0 .75.34.75.75v6.5c0 .41-.34.75-.75.75h-6.5a.75.75 0 0 1-.75-.75v-6.5c0-.41.34-.75.75-.75Z',
+  check: 'M3.5 8.5l3 3 6-7',
+  close: 'M4 4l8 8M12 4l-8 8',
+  alert: 'M8 5.5v3.25M8 11v.01M7.13 2.5 1.8 11.75A1 1 0 0 0 2.67 13.25h10.66a1 1 0 0 0 .87-1.5L8.87 2.5a1 1 0 0 0-1.74 0Z',
+  device: 'M5 2.5h6c.41 0 .75.34.75.75v9.5c0 .41-.34.75-.75.75H5a.75.75 0 0 1-.75-.75v-9.5c0-.41.34-.75.75-.75ZM7.25 11h1.5',
+  key: 'M10.25 2.75a3 3 0 1 1-2.6 4.5L3 11.9v1.6h1.6v-1.1h1.1v-1.1h1.1l1.4-1.4a3 3 0 0 1 2.05-7.15ZM10.75 5.25v.01',
+  theme: 'M8 2a6 6 0 1 0 0 12A6 6 0 0 0 8 2Zm0 0v12',
+  pen: 'M10.5 3 13 5.5 6 12.5H3.5V10L10.5 3Z',
+  trash: 'M3 4.5h10M6.5 4.5V3h3v1.5M4.5 4.5l.6 8.4c.03.4.37.6.75.6h4.3c.38 0 .72-.2.75-.6l.6-8.4',
+};
+function icon(name, cls) {
+  return h('svg', { class: ['icon', cls], viewBox: '0 0 16 16', 'aria-hidden': 'true', fill: 'none', stroke: 'currentColor', 'stroke-width': '1.5', 'stroke-linecap': 'round', 'stroke-linejoin': 'round' },
+    h('path', { d: PATHS[name] }));
+}
+function mark() { return h('span', { class: 'mark', 'aria-hidden': 'true' }, h('span'), h('span')); }
+
+let toastRegion;
+function toast(message, kind = 'ok') {
+  if (!toastRegion) { toastRegion = h('div', { class: 'toasts', role: 'status', 'aria-live': 'polite' }); document.body.append(toastRegion); }
+  const t = h('div', { class: ['toast', kind] }, icon(kind === 'error' ? 'alert' : 'check'), h('span', null, message));
+  toastRegion.append(t);
+  setTimeout(() => { t.classList.add('leaving'); setTimeout(() => t.remove(), 300); }, kind === 'error' ? 6000 : 3200);
+}
+
+async function copyText(text, what) {
+  try { await navigator.clipboard.writeText(text); toast(`${what} copied`); }
+  catch { toast('The clipboard is not available here. Select the text and copy it.', 'error'); }
+}
+
+/** A modal sheet on <dialog>. `render(close)` returns its content. */
+function sheet(label, render, onClose) {
+  const d = h('dialog', { class: 'sheet', 'aria-label': label });
+  const close = () => d.close();
+  d.addEventListener('close', () => { onClose?.(); d.remove(); });
+  d.addEventListener('mousedown', e => { if (e.target === d) close(); });
+  d.append(render(close));
+  document.body.append(d);
+  d.showModal();
+  d.querySelector('[autofocus]')?.focus();
+  return close;
+}
+function sheetHead(title, close) {
+  return h('header', { class: 'sheet-head' }, h('h2', null, title),
+    h('button', { class: 'icon-btn', type: 'button', 'aria-label': 'Close', onclick: close }, icon('close')));
+}
+
+/** Mark a button busy with `label` while `fn` runs. */
+async function busy(btn, label, fn) {
+  const was = btn.textContent;
+  btn.disabled = true; btn.classList.add('busy'); btn.textContent = label;
+  try { return await fn(); } finally { btn.disabled = false; btn.classList.remove('busy'); btn.textContent = was; }
+}
+
+// ---- Formatting ----------------------------------------------------------------------------
+const DAY = new Intl.DateTimeFormat('en-GB', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' });
+const TIME = new Intl.DateTimeFormat('en-GB', { hour: '2-digit', minute: '2-digit' });
+const STAMP = new Intl.DateTimeFormat('en-GB', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+function ago(ms) {
+  const s = Math.max(0, (Date.now() - ms) / 1000);
+  if (s < 60) return 'just now';
+  if (s < 3600) return `${Math.floor(s / 60)} min ago`;
+  return `${Math.floor(s / 3600)} h ago`;
+}
+
+// ---- Theme: follows the system unless the reader picks one ---------------------------------
+function applyTheme(t) {
+  if (t === 'light' || t === 'dark') document.documentElement.dataset.theme = t;
+  else delete document.documentElement.dataset.theme;
+}
+applyTheme(localStorage.getItem(THEME_KEY));
+function themeButton() {
+  const names = { system: 'System theme', light: 'Light theme', dark: 'Dark theme' };
+  const order = ['system', 'light', 'dark'];
+  const current = () => localStorage.getItem(THEME_KEY) || 'system';
+  const label = h('span', { class: 'theme-label' }, names[current()]);
+  return h('button', { class: 'btn quiet small theme-btn', type: 'button', title: 'Switch between system, light and dark',
+    onclick: () => {
+      const next = order[(order.indexOf(current()) + 1) % 3];
+      if (next === 'system') localStorage.removeItem(THEME_KEY); else localStorage.setItem(THEME_KEY, next);
+      applyTheme(next);
+      label.textContent = names[next];
+    } }, icon('theme'), label);
+}
+
+// ---- What the server sent ------------------------------------------------------------------
+// The client is given this fetch. For the list request it keeps a copy of the response body as
+// it arrived (ciphertext and all); everything else passes through untouched.
+let rawArrival = null;
+const raw = { text: null, rows: [], at: 0 };
+async function tap(url, init) {
+  const r = await fetch(url, init);
+  const u = new URL(url, location.href);
+  if ((init?.method ?? 'GET') === 'GET' && u.pathname === `/v1/rows/${TABLE}` && r.ok) {
+    rawArrival = r.clone().text().then(text => {
+      raw.text = text;
+      raw.rows = JSON.parse(text).rows ?? [];
+      raw.at = Date.now();
+    }).catch(() => {});
+  }
+  return r;
+}
+
+function deviceName() {
+  const ua = navigator.userAgent;
+  const browser = /Edg\//.test(ua) ? 'Edge' : /Firefox\//.test(ua) ? 'Firefox' : /Chrome\//.test(ua) ? 'Chrome' : /Safari\//.test(ua) ? 'Safari' : 'Web browser';
+  const os = /Android/.test(ua) ? 'Android' : /iPhone|iPad/.test(ua) ? 'iOS' : /Mac OS X/.test(ua) ? 'macOS' : /Windows/.test(ua) ? 'Windows' : /Linux/.test(ua) ? 'Linux' : '';
+  return os ? `${browser} on ${os}` : browser;
+}
+
+// ---- Start ---------------------------------------------------------------------------------
+let db = null;
+let stopPolling = () => {};
+
+async function start() {
+  loading('Opening your journal');
+  try {
+    db = await createClient(location.origin, { pinned: [`${TABLE}.body`], fetch: tap, deviceName: deviceName() });
+  } catch (e) {
+    return e?.code === 'manifest_pin_missing' ? setupScreen() : startError(e);
+  }
+  if (db.auth.user) journal();
+  else authScreen({ mode: 'signin' });
+}
+
+function loading(what) {
+  mount(root, h('main', { class: 'center-screen', 'aria-busy': 'true' },
+    h('div', { class: 'brand' }, mark(), h('span', null, 'Journal')),
+    h('p', { class: 'loading' }, what, h('span', { class: 'dots', 'aria-hidden': 'true' }))));
+}
+
+/** A screen of its own for a problem the person cannot fix by trying again here. */
+function problemScreen({ title, body, code, actions }) {
+  stopPolling();
+  mount(root, h('main', { class: 'problem' },
+    h('div', { class: 'brand' }, mark(), h('span', null, 'Journal')),
+    h('h1', null, title),
+    h('div', { class: 'prose' }, body),
+    code && h('p', { class: 'error-code' }, 'Error code ', h('code', null, code)),
+    h('div', { class: 'actions' }, actions ?? h('button', { class: 'btn primary', type: 'button', onclick: () => location.reload() }, 'Reload'))));
+}
+
+function startError(e) {
+  const code = e?.code ?? 'unexpected';
+  if (code === 'network' || code.startsWith('http_')) {
+    return problemScreen({ title: 'The server did not answer', code,
+      body: [h('p', null, 'The journal could not reach its server, so nothing was read or sent.'),
+        h('p', null, 'Check that the server is running and your connection works, then try again.')],
+      actions: h('button', { class: 'btn primary', type: 'button', onclick: start }, 'Try again') });
+  }
+  if (code === 'storage_unreadable') {
+    return problemScreen({ title: 'This browser’s saved keys cannot be read', code,
+      body: [h('p', null, 'The journal keeps this device’s keys in the browser, encrypted. They are there but can no longer be opened, so the journal stops rather than guess.'),
+        h('p', null, 'Clear this site’s data in the browser’s settings and reload. Then sign in: this browser counts as a new device, so approve it from another device or use your recovery code.')] });
+  }
+  if (code.startsWith('manifest_')) {
+    const why = {
+      manifest_bad_signature: 'The list is not signed by the key this browser trusts for this server.',
+      manifest_gate_key_changed: 'The server now signs with a different key than the one this browser first saw.',
+      manifest_wrong_project: 'The list belongs to a different project than the one this browser saw here before.',
+      manifest_rollback: 'The list is older than one this browser has already seen.',
+      manifest_downgrade: 'A column this browser has seen locked is missing from the list.',
+      manifest_malformed: 'The list could not be read.',
+    }[code] ?? 'The list breaks one of the rules this browser checks.';
+    return problemScreen({ title: 'This browser refused the server’s list of locked columns', code,
+      body: [h('p', null, why, ' Until that is resolved the journal reads and sends nothing, so that no entry is ever sent unencrypted.'),
+        h('p', null, 'If you reset or replaced the development server at this address, this browser still remembers the old one: clear this site’s data and reload. If you did not, treat the server as untrusted and tell whoever runs it.')] });
+  }
+  return problemScreen({ title: 'The journal could not start', code, body: h('p', null, e?.message ?? 'Something went wrong in this browser.') });
+}
+
+function setupScreen() {
+  problemScreen({
+    title: 'Set up the journal’s table',
+    body: [
+      h('p', null, 'The journal keeps entries in a table named ', h('code', null, 'entries'), ' whose ', h('code', null, 'body'), ' column is locked. This server does not list ', h('code', null, 'entries.body'), ' as locked, so the journal will not send anything to it.'),
+      h('ol', { class: 'steps' },
+        h('li', null, 'Open the ', h('a', { href: '/console/' }, 'console'), ' on this server and sign in with the admin token that ', h('code', null, 'scripts/db-dev.sh'), ' printed.'),
+        h('li', null, 'In Tables, create a table named ', h('code', null, 'entries'), ' with access Owner, a column ', h('code', null, 'title'), ' of type text, and a column ', h('code', null, 'body'), ' of type text with Locked checked.'),
+        h('li', null, 'Reload this page.')),
+      h('p', { class: 'caution' }, icon('alert'), h('span', null, 'If ', h('code', null, 'entries.body'), ' was locked on this server before, do not set it up again: a server that stops listing a locked column is misconfigured or not to be trusted.')),
+    ],
+  });
+}
+
+// ---- Sign in and create an account ---------------------------------------------------------
+const SPECIMEN_CELL = 'hs1.k.1.Xq3VhZk9mT2xQeW1Yc0JnTnRSd2FLdUhpRWpDeVpMbW9WcFFzY0dGdE5oWWJ4UmtJYU1lU3pkVHVXb2Z5QmNuR2xQaUtvRWJYZFh0';
+
+function authScreen({ mode, email = '', notice = null }) {
+  stopPolling();
+  const signup = mode === 'signup';
+  const err = h('p', { class: 'form-error', role: 'alert' });
+  const emailIn = h('input', { class: 'field', id: 'email', name: 'email', type: 'email', autocomplete: 'email', required: true, value: email, autofocus: !email });
+  const pwIn = h('input', { class: 'field', id: 'password', name: 'password', type: 'password', autocomplete: signup ? 'new-password' : 'current-password', required: true, minlength: signup ? '10' : null, autofocus: !!email });
+  const submit = h('button', { class: 'btn primary wide', type: 'submit' }, signup ? 'Create account' : 'Sign in');
+
+  const form = h('form', { class: 'auth-form', novalidate: true, onsubmit: async e => {
+    e.preventDefault();
+    err.textContent = '';
+    const creds = { email: emailIn.value.trim(), password: pwIn.value };
+    if (!creds.email || !creds.password) { err.textContent = 'Enter your email and password.'; return; }
+    if (signup && creds.password.length < 10) { err.textContent = 'Use at least 10 characters for the password.'; return; }
+    const r = await busy(submit, signup ? 'Making your keys' : 'Signing in', () => (signup ? db.auth.signUp(creds) : db.auth.signIn(creds)));
+    if (r.data?.recoveryCode) {
+      const kind = r.error ? r.error.code : signup ? 'signup' : 'imported';
+      return codeScreen({ kind, code: r.data.recoveryCode, email: creds.email });
+    }
+    if (r.error) { err.textContent = authMessage(r.error, signup); return; }
+    if (r.data.status === 'new_device') return newDeviceScreen(r.data, creds.email);
+    journal();
+  } },
+    h('div', { class: 'field-row' }, h('label', { class: 'label', for: 'email' }, 'Email'), emailIn),
+    h('div', { class: 'field-row' }, h('label', { class: 'label', for: 'password' }, 'Password'), pwIn,
+      signup && h('p', { class: 'help' }, 'At least 10 characters.')),
+    err, submit);
+
+  mount(root, h('main', { class: 'auth' },
+    h('section', { class: 'auth-side' },
+      h('div', { class: 'brand' }, mark(), h('span', null, 'Journal')),
+      h('h1', null, signup ? 'Start a private journal' : 'Sign in to your journal'),
+      h('p', { class: 'auth-lede' }, signup
+        ? 'Your keys are made in this browser when you create the account. Entries are encrypted here before they leave.'
+        : 'Your entries are opened in this browser with keys that never reach the server.'),
+      notice && h('p', { class: ['notice', notice.kind] }, icon(notice.kind === 'ok' ? 'check' : 'alert'), h('span', null, notice.text)),
+      form,
+      h('p', { class: 'switch' }, signup ? 'Already have an account? ' : 'New here? ',
+        h('button', { class: 'link', type: 'button', onclick: () => authScreen({ mode: signup ? 'signin' : 'signup', email: emailIn.value.trim() }) },
+          signup ? 'Sign in' : 'Create an account'))),
+    h('aside', { class: 'specimen', 'aria-label': 'What the server stores for an entry' },
+      h('figure', null,
+        h('div', { class: 'spec-row' }, h('p', { class: 'spec-who' }, 'What you write'),
+          h('p', { class: 'spec-plain' }, 'Second interview on Friday. Not telling the team yet.')),
+        h('div', { class: 'spec-row' }, h('p', { class: 'spec-who' }, 'What the server stores'),
+          h('p', { class: 'spec-cipher mono' }, h('span', { class: 'cell-prefix' }, 'hs1.k.1.'), SPECIMEN_CELL.slice(8))),
+        h('figcaption', null, 'An example. The key that opens it stays on your devices, so the server, its database and its backups hold only text like this.')))));
+}
+
+function authMessage(e, signup) {
+  switch (e.code) {
+    case 'invalid_credentials': return 'That email and password do not match an account.';
+    case 'conflict': return signup ? 'An account with this email already exists. Sign in instead.' : e.message;
+    case 'too_many_attempts': return 'Too many attempts for this email. Wait a few minutes, then try again.';
+    case 'network': return 'Could not reach the server. Check your connection and try again.';
+    case 'forbidden': return /revoked/i.test(e.message)
+      ? 'This browser was removed from your account. To use it again, clear this site’s data in the browser’s settings, then sign in.'
+      : `The server refused: ${e.message}.`;
+    case 'bad_request': return `The server refused: ${e.message}.`;
+    default: return `${e.message} (${e.code}).`;
+  }
+}
+
+// ---- The recovery code, shown once ---------------------------------------------------------
+function codeScreen({ kind, code, email }) {
+  stopPolling();
+  const signedIn = kind === 'signup' || kind === 'imported';
+  const notes = {
+    unconfirmed: 'The server did not confirm the last step of creating your account, even after retrying. Save the code, then sign in with the same email and password to finish. If that sign-in is refused, create the account again with the same password.',
+    storage_failed: 'Your account exists, but this browser could not save its keys (its storage is full or blocked). Save the code, then sign in again.',
+    cancelled: 'You signed out while the account was being set up. The account exists. Save the code, then sign in.',
+  };
+  const title = kind === 'imported' ? 'Your account is ready on this device' : signedIn ? 'Save your recovery code' : 'Save your recovery code, then sign in';
+  const groups = code.split('-');
+  const saved = h('input', { type: 'checkbox', id: 'saved' });
+  const next = h('button', { class: 'btn primary', type: 'button', disabled: true, onclick: () => {
+    if (signedIn && db.auth.user) journal();
+    else authScreen({ mode: 'signin', email, notice: { kind: 'ok', text: 'Sign in to finish. This browser keeps what it needs.' } });
+  } }, signedIn ? 'Open my journal' : 'Continue to sign in');
+  saved.addEventListener('change', () => { next.disabled = !saved.checked; });
+
+  mount(root, h('main', { class: 'code-screen' },
+    h('div', { class: 'brand' }, mark(), h('span', null, 'Journal')),
+    h('h1', null, title),
+    kind === 'imported' && h('p', { class: 'lede' }, 'This is your first sign-in since your account moved here, so your keys were just made in this browser.'),
+    notes[kind] && h('p', { class: 'notice warn' }, icon('alert'), h('span', null, notes[kind])),
+    h('p', { class: 'lede' }, 'If you ever lose every device you use the journal on, this code is the only way back to your entries. Nobody else has a copy: not the server and not the people who run it. It is shown only now.'),
+    h('figure', { class: 'recovery', 'data-code': code },
+      h('figcaption', { class: 'sr-only' }, 'Recovery code'),
+      h('div', { class: 'groups mono' }, groups.map(g => h('span', null, g))),
+      h('button', { class: 'btn secondary small', type: 'button', onclick: () => copyText(code, 'Recovery code') }, icon('copy'), 'Copy')),
+    h('p', { class: 'help' }, 'Keep it in a password manager or write it down. Anyone with this code and your password can read your journal.'),
+    h('div', { class: 'code-confirm' },
+      h('label', { class: 'check', for: 'saved' }, saved, 'I have saved my recovery code'),
+      next)));
+}
+
+// ---- A browser the account has not used before ---------------------------------------------
+function newDeviceScreen(nd, email) {
+  stopPolling();
+  let waiting = false;
+  const approveSlot = h('div', { class: 'option-body' });
+  const approveErr = h('p', { class: 'form-error', role: 'alert' });
+  const ask = h('button', { class: 'btn secondary', type: 'button', onclick: async () => {
+    approveErr.textContent = '';
+    const r = await busy(ask, 'Asking', () => nd.requestApproval());
+    if (r.error) { approveErr.textContent = authMessage(r.error); return; }
+    waiting = true;
+    mount(approveSlot,
+      h('p', { class: 'approval-code mono', 'data-approval-code': r.data.code, 'aria-label': `Approval code ${r.data.code}` }, r.data.code),
+      h('p', { class: 'waiting' }, h('span', { class: 'pulse', 'aria-hidden': 'true' }), 'Waiting for approval. Keep this page open.'));
+    const done = await r.data.done;
+    if (!waiting) return;
+    if (done.error) {
+      if (done.error.code === 'cancelled') return;
+      mount(approveSlot, ask);
+      approveErr.textContent = authMessage(done.error);
+      return;
+    }
+    toast('This browser is approved');
+    journal();
+  } }, 'Show the approval code');
+  approveSlot.append(ask);
+
+  const codeIn = h('input', { class: 'field mono', id: 'recovery-code', autocomplete: 'off', spellcheck: 'false', placeholder: 'XXXX-XXXX-…' });
+  const recErr = h('p', { class: 'form-error', role: 'alert' });
+  const use = h('button', { class: 'btn secondary', type: 'submit' }, 'Use recovery code');
+  const recover = h('form', { class: 'option-body', novalidate: true, onsubmit: async e => {
+    e.preventDefault();
+    recErr.textContent = '';
+    const typed = codeIn.value.replace(/\s+/g, '');
+    if (!typed) { recErr.textContent = 'Enter the recovery code you saved when you created the account.'; return; }
+    const r = await busy(use, 'Checking', () => nd.recover(typed));
+    if (r.error) {
+      recErr.textContent = r.error.code === 'cancelled' ? '' : r.error.code === 'network' ? authMessage(r.error) : 'That recovery code was not accepted. Check it and try again.';
+      return;
+    }
+    waiting = false;
+    toast('This browser can now open your journal');
+    journal();
+  } }, h('label', { class: 'label', for: 'recovery-code' }, 'Recovery code'), codeIn, recErr, use);
+
+  mount(root, h('main', { class: 'new-device' },
+    h('div', { class: 'brand' }, mark(), h('span', null, 'Journal')),
+    h('h1', null, 'This browser is new to your account'),
+    h('p', { class: 'lede' }, `Your password is right. Your entries are encrypted with keys that live on your devices, so this browser needs them before it can open anything. Choose one way to give it them.`),
+    h('div', { class: 'options' },
+      h('section', { class: 'option', 'aria-labelledby': 'opt-approve' },
+        h('h2', { id: 'opt-approve' }, icon('device'), 'Approve from another device'),
+        h('p', null, 'On a device where you are signed in, open the journal, choose Devices, and type the code shown here.'),
+        approveSlot, approveErr),
+      h('section', { class: 'option', 'aria-labelledby': 'opt-recover' },
+        h('h2', { id: 'opt-recover' }, icon('key'), 'Use your recovery code'),
+        h('p', null, 'The code you saved when you created the account.'),
+        recover)),
+    h('p', { class: 'switch' }, `Signing in as ${email}. `,
+      h('button', { class: 'link', type: 'button', onclick: async () => { waiting = false; await db.auth.signOut(); authScreen({ mode: 'signin' }); } }, 'Use another account'))));
+}
+
+// ---- The journal ---------------------------------------------------------------------------
+const view = { entries: [], status: 'loading', error: null, editing: null, fresh: null, tab: 'journal', pending: [] };
+
+async function sessionEnded() {
+  await db.auth.signOut();
+  authScreen({ mode: 'signin', notice: { kind: 'warn', text: 'Your session ended: you were signed out from another place or by the administrator. Sign in again.' } });
+}
+
+/** Handles the errors every journal call can meet. Returns true if it took over the screen. */
+async function fatal(error) {
+  if (error.status === 401) { await sessionEnded(); return true; }
+  if (error.code.startsWith('manifest_') && error.code !== 'manifest_refresh_failed') { startError(error); return true; }
+  return false;
+}
+
+function journal() {
+  const user = db.auth.user;
+  if (!user) return authScreen({ mode: 'signin' });
+  view.status = 'loading';
+  view.entries = [];
+  view.editing = null;
+  view.fresh = null;
+  raw.text = null; raw.rows = [];
+
+  const devicesBtn = h('button', { class: 'btn quiet small', type: 'button', id: 'devices', onclick: devicesSheet }, icon('device'), 'Devices', h('span', { class: 'badge', hidden: true }));
+  const page = h('div', { class: 'spread', 'data-tab': view.tab },
+    h('section', { class: 'side journal-side', 'aria-label': 'Your journal' },
+      h('header', { class: 'topbar' },
+        h('div', { class: 'brand' }, mark(), h('span', null, 'Journal')),
+        h('div', { class: 'account' },
+          h('span', { class: 'who', title: user.email }, user.email),
+          devicesBtn, themeButton(),
+          h('button', { class: 'btn quiet small', type: 'button', id: 'sign-out', onclick: async () => { await db.auth.signOut(); authScreen({ mode: 'signin', notice: { kind: 'ok', text: 'Signed out. This browser stays approved for your account.' } }); } }, 'Sign out'))),
+      h('nav', { class: 'tabs', 'aria-label': 'View' },
+        tabButton('journal', 'Your journal'), tabButton('stored', 'What the server stores')),
+      h('div', { class: 'journal-body' }, composer(), h('div', { id: 'entries', 'aria-live': 'polite' }))),
+    h('aside', { class: 'side stored-side', id: 'stored', 'aria-label': 'What the server stores' }));
+  mount(root, page);
+  renderEntries();
+  renderStored();
+  load();
+  startPolling(devicesBtn);
+}
+
+function tabButton(tab, label) {
+  return h('button', { type: 'button', class: 'tab', 'aria-pressed': String(view.tab === tab), 'data-for': tab, onclick: () => {
+    view.tab = tab;
+    root.querySelector('.spread').dataset.tab = tab;
+    for (const b of root.querySelectorAll('.tab')) b.setAttribute('aria-pressed', String(b.dataset.for === tab));
+  } }, label);
+}
+
+async function load() {
+  rawArrival = null;
+  const r = await db.from(TABLE).select('*').order('created_at', { ascending: false }).limit(100);
+  await rawArrival;
+  if (r.error) {
+    if (await fatal(r.error)) return;
+    view.status = 'error';
+    view.error = r.error;
+  } else {
+    view.status = 'ready';
+    view.entries = r.data;
+  }
+  renderEntries();
+  renderStored();
+}
+
+function composer() {
+  const title = h('input', { class: 'compose-title', id: 'new-title', placeholder: 'Title', 'aria-label': 'Title', maxlength: '200', autocomplete: 'off' });
+  const body = h('textarea', { class: 'compose-body', id: 'new-body', placeholder: 'Write something only you should read.', 'aria-label': 'Entry', rows: '4' });
+  const save = h('button', { class: 'btn primary', type: 'submit', id: 'save' }, 'Save entry');
+  const err = h('p', { class: 'form-error', role: 'alert' });
+  autosize(body);
+  return h('form', { class: 'composer', novalidate: true, onsubmit: async e => {
+    e.preventDefault();
+    err.textContent = '';
+    if (!body.value.trim() && !title.value.trim()) { err.textContent = 'Write a title or some text first.'; return; }
+    // The row's id is chosen here, so a save that has to be sent again cannot make a copy.
+    const id = crypto.randomUUID();
+    const r = await busy(save, 'Encrypting and saving', () => db.from(TABLE).insert({ id, title: title.value.trim() || null, body: body.value || null }));
+    if (r.error && !r.error.stored) {
+      if (await fatal(r.error)) return;
+      err.textContent = writeMessage(r.error);
+      return;
+    }
+    title.value = ''; body.value = ''; body.style.height = '';
+    view.fresh = id;
+    toast('Entry saved');
+    await load();
+  } },
+    title, body,
+    h('div', { class: 'compose-foot' },
+      h('p', { class: 'compose-note' }, icon('lock'), h('span', null, 'What you write here is encrypted in this browser before it is sent. The title is not.')),
+      save),
+    err);
+}
+
+function autosize(t) {
+  const fit = () => { t.style.height = 'auto'; t.style.height = `${t.scrollHeight + 2}px`; };
+  t.addEventListener('input', fit);
+}
+
+function writeMessage(e) {
+  if (e.code === 'network') return 'Not saved: the server could not be reached. Try again; it will not be saved twice.';
+  if (e.code === 'locked_column') return `Not saved: ${e.message}.`;
+  return `Not saved: ${e.message} (${e.code}).`;
+}
+
+function renderEntries() {
+  const slot = root.querySelector('#entries');
+  if (!slot) return;
+  if (view.status === 'loading') return mount(slot, h('p', { class: 'loading' }, 'Opening your entries', h('span', { class: 'dots', 'aria-hidden': 'true' })));
+  if (view.status === 'error') {
+    const e = view.error;
+    const text = e.code === 'bad_cell'
+      ? 'One of your entries could not be opened in this browser, so none are shown rather than a partial list. The stored rows are on the right.'
+      : e.code === 'network' ? 'The server could not be reached.' : `${e.message} (${e.code}).`;
+    return mount(slot, h('div', { class: 'notice error' }, icon('alert'),
+      h('div', null, h('p', null, text), h('button', { class: 'btn secondary small', type: 'button', onclick: () => { view.status = 'loading'; renderEntries(); load(); } }, 'Try again'))));
+  }
+  if (!view.entries.length) {
+    return mount(slot, h('div', { class: 'empty' },
+      h('p', { class: 'empty-title' }, 'No entries yet'),
+      h('p', null, 'Write the first one above. As soon as it is saved, the other side of this page shows the row exactly as the server stores it.')));
+  }
+  let lastDay = '';
+  mount(slot, h('ol', { class: 'entries' }, view.entries.map(e => {
+    const when = new Date(e.created_at);
+    const day = DAY.format(when);
+    const head = day !== lastDay ? h('li', { class: 'day' }, h('h2', null, day)) : null;
+    lastDay = day;
+    return [head, view.editing === e.id ? editEntry(e) : entryItem(e, when)];
+  })));
+}
+
+function entryItem(e, when) {
+  return h('li', { class: ['entry', view.fresh === e.id && 'fresh'], 'data-id': e.id, tabindex: '-1',
+    onmouseenter: () => link(e.id, true), onmouseleave: () => link(e.id, false), onfocusin: () => link(e.id, true), onfocusout: () => link(e.id, false) },
+    h('div', { class: 'entry-head' },
+      h('h3', null, e.title || h('span', { class: 'muted' }, 'Untitled')),
+      h('time', { datetime: e.created_at }, TIME.format(when))),
+    e.body ? h('p', { class: 'entry-body' }, e.body) : h('p', { class: 'entry-body muted' }, 'No text.'),
+    h('div', { class: 'entry-actions' },
+      h('button', { class: 'btn quiet small', type: 'button', onclick: () => { view.editing = e.id; renderEntries(); root.querySelector('.edit-title')?.focus(); } }, icon('pen'), 'Edit'),
+      h('button', { class: 'btn quiet small danger-quiet', type: 'button', onclick: () => confirmDelete(e) }, icon('trash'), 'Delete')));
+}
+
+function editEntry(e) {
+  const title = h('input', { class: 'field edit-title', value: e.title ?? '', 'aria-label': 'Title', maxlength: '200' });
+  const body = h('textarea', { class: 'field edit-body', 'aria-label': 'Entry', rows: '5' });
+  body.value = e.body ?? '';
+  autosize(body);
+  const save = h('button', { class: 'btn primary small', type: 'submit' }, 'Save changes');
+  const err = h('p', { class: 'form-error', role: 'alert' });
+  return h('li', { class: 'entry editing', 'data-id': e.id },
+    h('form', { novalidate: true, onsubmit: async ev => {
+      ev.preventDefault();
+      const r = await busy(save, 'Saving', () => db.from(TABLE).update({ title: title.value.trim() || null, body: body.value || null }).eq('id', e.id));
+      if (r.error && !r.error.stored) {
+        if (await fatal(r.error)) return;
+        err.textContent = writeMessage(r.error);
+        return;
+      }
+      view.editing = null;
+      view.fresh = e.id;
+      toast('Changes saved');
+      await load();
+    } },
+      title, body, err,
+      h('div', { class: 'edit-actions' },
+        h('button', { class: 'btn quiet small', type: 'button', onclick: () => { view.editing = null; renderEntries(); } }, 'Cancel'), save)));
+}
+
+function confirmDelete(e) {
+  sheet('Delete this entry', close => {
+    const del = h('button', { class: 'btn danger', type: 'button', autofocus: true, onclick: async () => {
+      const r = await busy(del, 'Deleting', () => db.from(TABLE).delete().eq('id', e.id));
+      if (r.error) {
+        close();
+        if (await fatal(r.error)) return;
+        toast(`Not deleted: ${r.error.message}`, 'error');
+        return;
+      }
+      close();
+      toast('Entry deleted');
+      await load();
+    } }, 'Delete entry');
+    return h('div', null, sheetHead('Delete this entry?', close),
+      h('div', { class: 'sheet-body' },
+        h('p', null, h('strong', null, e.title || 'Untitled'), ' is removed from the database. Backups made before now still hold its row; the text in them stays encrypted.'),
+        h('footer', { class: 'sheet-foot' }, h('button', { class: 'btn quiet', type: 'button', onclick: close }, 'Keep it'), del)));
+  });
+}
+
+/** Highlight an entry's stored row, and the other way round. */
+function link(id, on) {
+  for (const el of root.querySelectorAll(`[data-id="${CSS.escape(id)}"]`)) el.classList.toggle('linked', on);
+}
+
+// ---- What the server stores ----------------------------------------------------------------
+const FORMS = {
+  device: { name: 'Locked on your device', line: 'Encrypted in your browser before it was sent. Only your devices hold the key.' },
+  sealed: { name: 'Sealed by the server', line: 'Sealed to you when the column was locked. Your browser re-encrypts it the next time you read it.' },
+  waiting: { name: 'Waiting, still readable', line: 'Kept readable until you sign in once; then it is sealed.' },
+};
+function cellForm(v) {
+  if (typeof v !== 'string') return null;
+  if (/^hs1\.k\.\d+\./.test(v)) return 'device';
+  if (/^hs1\.s\.\d+\./.test(v)) return 'sealed';
+  if (v.startsWith('hs0.')) return 'waiting';
+  return null;
+}
+function cellParts(v) {
+  const m = /^(hs1\.[ks]\.\d+\.)(.*)$/s.exec(v) || /^(hs0\.)(.*)$/s.exec(v);
+  return m ? [m[1], m[2]] : ['', v];
+}
+
+function renderStored() {
+  const side = root.querySelector('#stored');
+  if (!side) return;
+  const rows = raw.rows;
+  const forms = new Set(rows.map(r => cellForm(r.body)).filter(Boolean));
+  mount(side,
+    h('div', { class: 'stored-inner' },
+      h('header', { class: 'stored-head' },
+        h('h2', null, 'What the server stores'),
+        h('p', null, 'Your entries as the server sent them to this browser, before this browser decrypted them. The database, its backups and anyone who copies them hold the same.')),
+      h('ul', { class: 'legend' },
+        h('li', null, h('span', { class: 'sample plain' }, 'Aa'), h('span', null, h('strong', null, 'Readable. '), 'Stored as you typed it. Anyone with access to the database can read it.')),
+        h('li', null, h('span', { class: 'sample device mono' }, 'hs1.k'), h('span', null, h('strong', null, `${FORMS.device.name}. `), FORMS.device.line)),
+        forms.has('sealed') && h('li', null, h('span', { class: 'sample device mono' }, 'hs1.s'), h('span', null, h('strong', null, `${FORMS.sealed.name}. `), FORMS.sealed.line)),
+        forms.has('waiting') && h('li', null, h('span', { class: 'sample waiting mono' }, 'hs0.'), h('span', null, h('strong', null, `${FORMS.waiting.name}. `), FORMS.waiting.line))),
+      storedRows(rows),
+      raw.text && h('details', { class: 'raw' },
+        h('summary', null, 'The response as received, ', h('code', null, `GET /v1/rows/${TABLE}`)),
+        h('pre', { class: 'mono' }, prettyRaw(raw.text)),
+        h('p', { class: 'help' }, `Received ${STAMP.format(raw.at)}. Indented for reading; the values are exactly as sent.`)),
+      breach()));
+}
+
+function prettyRaw(text) {
+  try { return JSON.stringify(JSON.parse(text), null, 2); } catch { return text; }
+}
+
+function storedRows(rows) {
+  if (view.status === 'loading' && !raw.text) return h('p', { class: 'loading' }, 'Waiting for the server', h('span', { class: 'dots', 'aria-hidden': 'true' }));
+  if (!raw.text) return h('p', { class: 'stored-empty' }, 'Nothing received yet.');
+  if (!rows.length) return h('p', { class: 'stored-empty' }, 'No rows yet. Save an entry and its row appears here.');
+  return h('ol', { class: 'records' }, rows.map(r => h('li', { class: ['record', view.fresh === r.id && 'fresh'], 'data-id': r.id,
+    onmouseenter: () => link(r.id, true), onmouseleave: () => link(r.id, false) },
+    h('dl', null,
+      field('title', r.title, 'Readable'),
+      field('body', r.body, null),
+      field('created_at', r.created_at, 'Readable'),
+      field('owner', r.owner, 'Your account id'),
+      field('id', r.id, 'Row id')))));
+}
+
+function field(name, value, note) {
+  const form = cellForm(value);
+  let shown;
+  if (value === null || value === undefined) shown = h('span', { class: 'null mono' }, 'NULL');
+  else if (form) {
+    const [prefix, rest] = cellParts(value);
+    shown = h('span', { class: ['cell', form, 'mono'], title: `${value.length} characters` },
+      h('span', { class: 'cell-text' }, h('span', { class: 'cell-prefix' }, prefix), h('span', { class: 'cell-rest' }, rest)));
+  } else shown = h('span', { class: 'plain' }, String(value));
+  const label = form ? FORMS[form].name : value === null ? 'Empty' : note;
+  return [h('dt', { class: 'mono' }, name),
+    h('dd', null, shown, label && h('span', { class: ['form-name', form ?? 'open'] }, form && icon(form === 'waiting' ? 'open' : 'lock'), label))];
+}
+
+function breach() {
+  return h('section', { class: 'breach', 'aria-labelledby': 'breach-title' },
+    h('h3', { id: 'breach-title' }, 'If someone copies this database'),
+    h('div', { class: 'breach-cols' },
+      h('div', null, h('p', { class: 'breach-label' }, 'They can read'),
+        h('ul', null, h('li', null, 'every title'), h('li', null, 'when each entry was written'), h('li', null, 'your account id and how many entries you have'), h('li', null, 'roughly how long each entry is'))),
+      h('div', null, h('p', { class: 'breach-label' }, 'They cannot read'),
+        h('ul', null, h('li', null, 'what you wrote in any entry'), h('li', null, 'the key that opens it, which is never sent')))),
+    h('p', { class: 'breach-limit' }, 'The server cannot read your entries, but it could delete them or swap one of your encrypted entries for another of yours.'));
+}
+
+// ---- Approving another device --------------------------------------------------------------
+function startPolling(btn) {
+  stopPolling();
+  let timer = null, stopped = false;
+  const tick = async () => {
+    if (stopped || !db.auth.user) return;
+    if (document.visibilityState === 'visible') {
+      const r = await db.auth.pendingDevices();
+      if (stopped) return;
+      if (r.error?.status === 401) return sessionEnded();
+      if (!r.error) {
+        view.pending = r.data;
+        const badge = btn.querySelector('.badge');
+        badge.hidden = !r.data.length;
+        badge.textContent = String(r.data.length);
+        btn.setAttribute('aria-label', r.data.length ? `Devices, ${r.data.length} waiting for approval` : 'Devices');
+        refreshDevices?.();
+      }
+    }
+    timer = setTimeout(tick, refreshDevices ? 2500 : 5000);
+  };
+  tick();
+  stopPolling = () => { stopped = true; clearTimeout(timer); };
+}
+
+let refreshDevices = null;
+function devicesSheet() {
+  sheet('Devices', close => {
+    const list = h('div', { class: 'pending' });
+    const drafts = new Map();
+    refreshDevices = () => {
+      const p = view.pending;
+      if (!p.length) {
+        mount(list, h('div', { class: 'empty small' },
+          h('p', { class: 'empty-title' }, 'No device is waiting'),
+          h('p', null, 'To add one, sign in to the journal on it. It shows a code; type that code here to approve it.')));
+        return;
+      }
+      if (list.dataset.ids === p.map(d => d.id).join()) return; // keep what is being typed
+      list.dataset.ids = p.map(d => d.id).join();
+      mount(list, h('ul', { class: 'pending-list' }, p.map(d => {
+        const input = h('input', { class: 'field mono', id: `code-${d.id}`, autocomplete: 'off', spellcheck: 'false', placeholder: 'XXXX-XXXX-XXXX-XXXX', value: drafts.get(d.id) ?? '' });
+        input.addEventListener('input', () => drafts.set(d.id, input.value));
+        const err = h('p', { class: 'form-error', role: 'alert' });
+        const approve = h('button', { class: 'btn primary', type: 'submit' }, 'Approve');
+        return h('li', null, h('form', { novalidate: true, onsubmit: async e => {
+          e.preventDefault();
+          err.textContent = '';
+          if (!input.value.trim()) { err.textContent = 'Type the code the new device shows.'; return; }
+          const r = await busy(approve, 'Approving', () => db.auth.approveDevice(d.id, input.value.trim()));
+          if (r.error) {
+            if (r.error.status === 401) { close(); return sessionEnded(); }
+            err.textContent = r.error.code === 'approval_failed'
+              ? 'That code does not match the one on the new device. Check it again; if you are not holding that device, do not approve it.'
+              : `${r.error.message} (${r.error.code}).`;
+            return;
+          }
+          toast(`Approved. ${d.name} can now open your journal.`);
+          view.pending = view.pending.filter(x => x.id !== d.id);
+          list.dataset.ids = '';
+          refreshDevices();
+        } },
+          h('div', { class: 'pending-head' }, icon('device'), h('span', { class: 'pending-name' }, d.name), h('span', { class: 'muted' }, `asked ${ago(d.created)}`)),
+          h('label', { class: 'label', for: `code-${d.id}` }, 'Code shown on that device'),
+          h('div', { class: 'pending-row' }, input, approve), err));
+      })));
+    };
+    refreshDevices();
+    return h('div', null, sheetHead('Devices', close),
+      h('div', { class: 'sheet-body' },
+        h('p', { class: 'help' }, 'A device you approve gets your keys, so it can read every entry. Approve only devices you are holding.'),
+        list));
+  }, () => { refreshDevices = null; });
+}
+
+start();
