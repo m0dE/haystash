@@ -604,3 +604,27 @@ test('a 401 for an earlier session, after a newer sign-in, changes nothing', asy
   assert.equal((await record(storage)).session.email, ub.email, 'the stored session is kept');
   assert.equal((await db.auth.pendingDevices()).error, null);
 });
+
+test('a session ended on the server signs out at once, without the query waiting on storage', async () => {
+  const f = cannedFetch(req => {
+    if (req.path === '/v1/rows/notes') return { status: 401, body: { error: 'unauthorized', message: 'sign in again: the session is not valid' } };
+    return { body: { rows: [] } };
+  }, gate.url);
+  const inner = memoryStorage();
+  let hang = false;
+  const never = new Promise(() => {});
+  const storage = {
+    get: k => (hang ? never : inner.get(k)),
+    set: (k, v) => (hang ? never : inner.set(k, v)),
+    delete: k => (hang ? never : inner.delete(k)),
+  };
+  const db = await createClient(gate.url, { fetch: f, storage, persistSession: true });
+  const seen = watch(db);
+  const u = data(await db.auth.signUp({ email: email(), password: PW })).user;
+  hang = true; // from here on, storage never answers
+  const r = await Promise.race([db.from('notes').select(), new Promise(res => setTimeout(() => res('waited on storage'), 2000))]);
+  assert.notEqual(r, 'waited on storage');
+  assert.deepEqual(r.error && { code: r.error.code, status: r.error.status }, { code: 'unauthorized', status: 401 });
+  assert.equal(db.auth.user, null);
+  assert.deepEqual(seen, [u.id, null]);
+});

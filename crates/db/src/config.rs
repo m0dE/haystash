@@ -20,6 +20,9 @@ pub struct Config {
     /// Behind a reverse proxy that sets `x-forwarded-for`: per-address limits use that header
     /// (`HAYSTASH_TRUST_PROXY=1`). Off by default.
     pub trust_proxy: bool,
+    /// Requests per second each client address may send to `/v1` and to the Key Gate, bursts
+    /// of twice that (`HAYSTASH_RATE_PER_SEC`). `None`: 50 for `/v1` and 20 for the Key Gate.
+    pub rate_per_sec: Option<f64>,
     /// How often the sealer runs while a column is `locking` (§5): 60 s. Tests shorten it.
     pub sealer_interval: std::time::Duration,
     /// How long startup waits for Postgres to accept connections (§1): 60 s.
@@ -43,6 +46,7 @@ impl std::fmt::Debug for Config {
             .field("origins", &self.origins)
             .field("web_dir", &self.web_dir)
             .field("trust_proxy", &self.trust_proxy)
+            .field("rate_per_sec", &self.rate_per_sec)
             .field("sealer_interval", &self.sealer_interval)
             .field("startup_wait", &self.startup_wait)
             .field("admin_count_budget", &self.admin_count_budget)
@@ -106,7 +110,7 @@ pub fn describe_database(url: &str) -> Option<String> {
 }
 
 /// Flags and environment variables, flag first: `--database-url`/`DATABASE_URL` and so on.
-const SETTINGS: [(&str, &str); 7] = [
+const SETTINGS: [(&str, &str); 8] = [
     ("--database-url", "DATABASE_URL"),
     ("--data-dir", "HAYSTASH_DATA_DIR"),
     ("--port", "PORT"),
@@ -114,6 +118,7 @@ const SETTINGS: [(&str, &str); 7] = [
     ("--origins", "HAYSTASH_ORIGINS"),
     ("--web-dir", "HAYSTASH_WEB_DIR"),
     ("--trust-proxy", "HAYSTASH_TRUST_PROXY"),
+    ("--rate-per-sec", "HAYSTASH_RATE_PER_SEC"),
 ];
 
 impl Config {
@@ -127,6 +132,7 @@ impl Config {
             origins: Vec::new(),
             web_dir: default_web_dir(),
             trust_proxy: false,
+            rate_per_sec: None,
             sealer_interval: std::time::Duration::from_secs(60),
             startup_wait: std::time::Duration::from_secs(60),
             admin_count_budget: std::time::Duration::from_secs(10),
@@ -197,6 +203,12 @@ impl Config {
                 "0" | "false" | "no" | "off" => false,
                 _ => bail!("HAYSTASH_TRUST_PROXY {t:?} must be 1 or 0"),
             };
+        }
+        if let Some(r) = get("--rate-per-sec", "HAYSTASH_RATE_PER_SEC") {
+            let rate = r.parse::<f64>().ok().filter(|v| v.is_finite() && *v > 0.0);
+            cfg.rate_per_sec = Some(rate.with_context(|| {
+                format!("HAYSTASH_RATE_PER_SEC {r:?} must be a number above 0")
+            })?);
         }
         Ok(cfg)
     }
@@ -442,5 +454,26 @@ mod tests {
             assert_eq!(mode(&dir), 0o700);
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_rate_limit_is_the_default_unless_set_to_a_positive_rate() {
+        let e = |v: &'static str| {
+            env(&[
+                ("DATABASE_URL", "postgres://x/y"),
+                ("HAYSTASH_RATE_PER_SEC", v),
+            ])
+        };
+        assert_eq!(Config::new("x").rate_per_sec, None);
+        let c = Config::from_args_and_env(args(&[]), e("500")).unwrap();
+        assert_eq!(c.rate_per_sec, Some(500.0));
+        let c = Config::from_args_and_env(args(&["--rate-per-sec", "2.5"]), e("500")).unwrap();
+        assert_eq!(c.rate_per_sec, Some(2.5));
+        for bad in ["0", "-1", "NaN", "inf", "lots"] {
+            assert!(
+                Config::from_args_and_env(args(&[]), e(bad)).is_err(),
+                "{bad}"
+            );
+        }
     }
 }

@@ -268,6 +268,20 @@ test('service client: same builder, apikey, no WebAssembly', async () => {
   assert.deepEqual(f.calls.slice(2).map(c => c.headers['x-haystash-manifest']), ['0', '4']);
 });
 
+test('service client: includeStored gives the rows as sent, never the same objects as data', async () => {
+  const f = cannedFetch(() => ({ body: { rows: [{ id: 1, body: 'hs1.k.1.AAAA', tags: ['a'] }] } }));
+  const db = createServiceClient(URL_, 'hsk_test', { fetch: f });
+  const r = await db.from('notes').select().includeStored();
+  assert.deepEqual(r.stored, r.data);
+  assert.notEqual(r.stored, r.data);
+  r.data[0].body = 'changed by the app';
+  r.data[0].tags.push('b');
+  assert.deepEqual(r.stored, [{ id: 1, body: 'hs1.k.1.AAAA', tags: ['a'] }], 'stored is unchanged');
+  const one = await db.from('notes').select().single().includeStored();
+  assert.notEqual(one.stored, one.data);
+  assert.equal(f.calls.length, 2, 'no extra request');
+});
+
 test('isLocked recognises cells only', () => {
   for (const v of ['hs1.k.1.AbC-_9', 'hs1.s.12.xyz', 'hs0."waiting"', 'hs0.{"a":1}']) assert.equal(isLocked(v), true, v);
   for (const v of ['hello', 'hs1.x.1.aa', 'hs1.k.1.', 'hs1.k.01a.aa', 'hs1.k.1.a b', null, 3, { a: 1 }, undefined]) {

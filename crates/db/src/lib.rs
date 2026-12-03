@@ -154,7 +154,7 @@ pub async fn start(cfg: Config) -> anyhow::Result<Running> {
         admin_token: admin_token.clone(),
         services: vec![],
         witnesses: vec![],
-        rate_per_sec: GATE_RATE_PER_SEC,
+        rate_per_sec: cfg.rate_per_sec.unwrap_or(GATE_RATE_PER_SEC),
         trust_forwarded: cfg.trust_proxy,
         max_deletes_ceiling: 20,
     })
@@ -171,7 +171,10 @@ pub async fn start(cfg: Config) -> anyhow::Result<Running> {
         admin_token: admin_token.clone(),
         service_key: RwLock::new(service_key),
         manifest: RwLock::new(current),
-        v1_limiter: RateLimiter::new(V1_RATE_PER_SEC, V1_BURST, ratelimit::DEFAULT_CAPACITY),
+        v1_limiter: match cfg.rate_per_sec {
+            Some(rate) => RateLimiter::new(rate, rate * 2.0, ratelimit::DEFAULT_CAPACITY),
+            None => RateLimiter::new(V1_RATE_PER_SEC, V1_BURST, ratelimit::DEFAULT_CAPACITY),
+        },
         schema_lock: tokio::sync::Mutex::new(()),
         sealer: sealer::Sealer::new(cfg.sealer_interval),
         admin_guard: admin::AdminGuard::default(),
@@ -252,7 +255,8 @@ async fn seal_on_first_request(
     next.run(req).await
 }
 
-/// Requests per second per client address on `/v1`, and the burst allowed (§6).
+/// Requests per second per client address on `/v1`, and the burst allowed (§6), unless
+/// `HAYSTASH_RATE_PER_SEC` sets the rate (bursts of twice that).
 const V1_RATE_PER_SEC: f64 = 50.0;
 const V1_BURST: f64 = 100.0;
 

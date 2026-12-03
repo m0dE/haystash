@@ -66,9 +66,11 @@ process.once('SIGTERM', () => process.exit(143));
 
 /**
  * Start a server. Resolves to `{ url, adminToken, serviceKey, admin, stop }`; `admin(method,
- * path, body)` calls the admin API and resolves to `{ status, body }`.
+ * path, body)` calls the admin API and resolves to `{ status, body }`. `ratePerSec` sets
+ * HAYSTASH_RATE_PER_SEC (the per-address limit on `/v1` and the Key Gate); without it the
+ * server's own defaults apply.
  */
-export async function startServer({ origins } = {}) {
+export async function startServer({ origins, ratePerSec } = {}) {
   const bin = serverBinary();
   const db = `hs_it_${randomBytes(6).toString('hex')}`;
   psql(`CREATE DATABASE ${db}`);
@@ -81,6 +83,7 @@ export async function startServer({ origins } = {}) {
       HAYSTASH_BIND: '127.0.0.1',
       PORT: '0',
       ...(origins ? { HAYSTASH_ORIGINS: origins } : {}),
+      ...(ratePerSec ? { HAYSTASH_RATE_PER_SEC: String(ratePerSec) } : {}),
       RUST_LOG: 'info',
       NO_COLOR: '1',
     },

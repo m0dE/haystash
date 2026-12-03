@@ -14,7 +14,10 @@ const IMPORTED_PW = 'the imported password';
 
 let srv;
 before(async () => {
-  srv = await startServer();
+  // Every request here comes from one address, faster than the default per-address limits
+  // allow (§6): this server's limit is raised so that no test ever sees a 429. The limits as
+  // shipped are tested on a server of their own, at the end.
+  srv = await startServer({ ratePerSec: 10000 });
   await table('entries', [{ name: 'title', type: 'text' }, { name: 'body', type: 'text', locked: true }]);
 });
 after(() => srv?.stop());
@@ -29,23 +32,8 @@ function data(r) {
   return r.data;
 }
 
-/**
- * The Key Gate allows each address 20 requests a second (bursts of 40), and every request here
- * comes from one address: when it says to slow down, wait and send again. Any other answer,
- * including a lockout for failed sign-ins, is returned as it is.
- */
-async function patient(send) {
-  for (let tries = 1; ; tries++) {
-    const r = await send();
-    const slowDown = r.status === 429 && /slow down/.test(typeof r.text === 'string' ? r.text : await r.clone().text());
-    if (!slowDown || tries === 10) return r;
-    await sleep(500);
-  }
-}
-const patientFetch = (url, init) => patient(() => fetch(url, init));
-
 async function admin(method, path, body, status) {
-  const r = await patient(() => srv.admin(method, path, body));
+  const r = await srv.admin(method, path, body);
   if (status !== undefined) assert.equal(r.status, status, `${method} ${path}: ${r.text}`);
   return r.body;
 }
@@ -72,7 +60,7 @@ async function until(check, what, ms = 15000) {
   }
 }
 
-const client = (opts = {}) => createClient(srv.url, { storage: memoryStorage(), fetch: patientFetch, ...opts });
+const client = (opts = {}) => createClient(srv.url, { storage: memoryStorage(), ...opts });
 
 async function signedUp(opts) {
   const db = await client(opts);
@@ -163,7 +151,7 @@ test('a user cannot read or change another user\'s rows through the client', asy
 test('filtering or ordering on a locked column is refused, by the client and by the server', async () => {
   const { db } = await signedUp();
   let requests = 0;
-  const counting = await client({ fetch: (u, i) => { requests += 1; return patientFetch(u, i); } });
+  const counting = await client({ fetch: (u, i) => { requests += 1; return fetch(u, i); } });
   data(await counting.auth.signUp({ email: email('filter'), password: PW }));
   const sent = requests;
   for (const q of [counting.from('entries').select().eq('body', 'x'), counting.from('entries').select().order('body')]) {
@@ -323,7 +311,7 @@ test('sign-up with a taken email says so', async () => {
 
 test('includeStored: the rows exactly as the server sent them, from the same response', async () => {
   let requests = 0;
-  const db = await client({ fetch: (u, i) => { requests += 1; return patientFetch(u, i); } });
+  const db = await client({ fetch: (u, i) => { requests += 1; return fetch(u, i); } });
   const { user } = data(await db.auth.signUp({ email: email('stored'), password: PW }));
   const secrets = [marker('one'), marker('two')];
   for (const [i, body] of secrets.entries()) data(await db.from('entries').insert({ title: `T${i}`, body }));
@@ -438,4 +426,26 @@ test('locking a populated column: a signed-up user reads at once, an imported us
   assert.equal(done.waiting_rows, 0);
   assert.equal(data(await a.from('diary').select().eq('id', rowA.id))[0].body, mine);
   assert.ok(ua.id !== importedId);
+});
+
+test('the per-address limits as shipped: a burst beyond them is refused with 429, not served', async () => {
+  const shipped = await startServer(); // no HAYSTASH_RATE_PER_SEC: the defaults
+  try {
+    const burst = async (path, n) => {
+      const answers = await Promise.all(Array.from({ length: n }, () => fetch(`${shipped.url}${path}`)));
+      const refused = answers.filter(r => r.status === 429);
+      const bodies = await Promise.all(refused.map(r => r.json()));
+      return { served: answers.length - refused.length, refused: refused.length, bodies };
+    };
+    // The Key Gate: 20 a second, bursts of 40.
+    const gate = await burst('/gate/v1/me', 80);
+    assert.ok(gate.refused > 0 && gate.served >= 40 && gate.served < 80, JSON.stringify(gate));
+    assert.ok(gate.bodies.every(b => /slow down/.test(b.error)), JSON.stringify(gate.bodies[0]));
+    // `/v1`: 50 a second, bursts of 100.
+    const v1 = await burst('/v1/manifest', 200);
+    assert.ok(v1.refused > 0 && v1.served >= 100 && v1.served < 200, JSON.stringify(v1));
+    assert.ok(v1.bodies.every(b => b.error === 'rate_limited'), JSON.stringify(v1.bodies[0]));
+  } finally {
+    await shipped.stop();
+  }
 });

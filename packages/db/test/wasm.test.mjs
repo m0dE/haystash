@@ -212,6 +212,78 @@ test('a settle refused as manifest_stale is retried once, after a refresh', asyn
   assert.equal(settles.length, 2, 'retried once only');
 });
 
+test('includeStored: settling still happens; an error result has no stored', async () => {
+  const v = await gate.advance([['notes', 'kept', 'text', 'locking']]);
+  const s = rowServer();
+  s.version = () => String(v);
+  const settles = [];
+  s.extra = req => {
+    if (req.path === '/v1/schema') return { body: { tables: { notes: { pk: 'id' } } } };
+    if (req.path === '/v1/settle/notes') { settles.push(req); return { body: { settled: req.body.length } }; }
+    return null;
+  };
+  const { db, user } = await signedUp(s);
+  s.rows = [{ id: 'k1', owner: user.id, kept: 'hs0."as typed"' }];
+  const r = await db.from('notes').select().includeStored();
+  assert.deepEqual(r, { data: [{ id: 'k1', owner: user.id, kept: 'as typed' }], error: null, stored: [{ id: 'k1', owner: user.id, kept: 'hs0."as typed"' }] });
+  await until(() => settles.length === 1);
+  assert.deepEqual(settles[0].body.map(e => e.pk), ['k1']);
+  assert.ok(settles[0].body[0].set.kept.startsWith('hs1.k.1.'), 'settled as a Device cell');
+
+  // A read that fails, here or at the server, has no `stored`.
+  s.rows = [{ id: 'k2', owner: user.id, kept: 'not a cell' }];
+  const bad = await db.from('notes').select().includeStored();
+  assert.equal(bad.error.code, 'bad_cell');
+  assert.equal('stored' in bad, false);
+  const missing = await db.from('elsewhere').select().includeStored();
+  assert.equal(missing.error.code, 'not_found');
+  assert.equal('stored' in missing, false);
+});
+
+test('a settle goes out only under the session its cells were opened under', async () => {
+  const v = await gate.advance([['notes', 'owned', 'text', 'locking']]);
+  const s = rowServer();
+  s.version = () => String(v);
+  const settles = [];
+  let onSchema = async () => {};
+  let onSettle = async () => null;
+  s.extra = async req => {
+    if (req.path === '/v1/schema') { await onSchema(); return { body: { tables: { notes: { pk: 'id' } } } }; }
+    if (req.path === '/v1/settle/notes') { settles.push(req); return (await onSettle(req)) ?? { body: { settled: req.body.length } }; }
+    return null;
+  };
+  const { db, user } = await signedUp(s);
+
+  // Another user signs in before the first send: nothing is sent.
+  let done;
+  const switched = new Promise(r => { done = r; });
+  onSchema = async () => {
+    onSchema = async () => {};
+    data(await db.auth.signUp({ email: email(), password: PW }));
+    done();
+  };
+  s.rows = [{ id: 'o1', owner: user.id, owned: 'hs0."first"' }];
+  assert.equal(data(await db.from('notes').select())[0].owned, 'first');
+  await switched;
+  await new Promise(r => setTimeout(r, 100));
+  assert.equal(settles.length, 0, 'not sent under the other user\'s session');
+
+  // Signed out while the first send is refused as stale: the retry is not sent.
+  const second = db.auth.user;
+  assert.notEqual(second.id, user.id);
+  s.owner = second.id;
+  s.rows = [{ id: 'o2', owner: second.id, owned: 'hs0."second"' }];
+  onSettle = async () => {
+    await db.auth.signOut();
+    return { status: 409, body: { error: 'manifest_stale', message: 'newer manifest' }, headers: { 'x-haystash-manifest': s.version() } };
+  };
+  assert.equal(data(await db.from('notes').select())[0].owned, 'second');
+  await until(() => settles.length === 1);
+  await until(() => db.auth.user === null);
+  await new Promise(r => setTimeout(r, 150));
+  assert.equal(settles.length, 1, 'no retry once signed out');
+});
+
 test('a background settle sends nothing once the client has refused a manifest', async () => {
   const s = rowServer();
   s.version = () => '3';

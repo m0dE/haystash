@@ -270,7 +270,9 @@ export class Connection {
     const rows = r.json?.rows;
     if (!Array.isArray(rows)) throw new HaystashError({ code: 'bad_response', message: 'the server sent no rows', stored: q.isWrite });
     try {
-      return { rows: this.openRows(q.table, rows), received: rows };
+      const opened = this.openRows(q.table, rows);
+      // `stored` is never the app's `data`: the service client opens nothing, so copy.
+      return { rows: opened, received: opened === rows && q.withStored ? structuredClone(rows) : rows };
     } catch (e) {
       throw q.isWrite ? new HaystashError({ ...errorOf(e), stored: true }) : e;
     }

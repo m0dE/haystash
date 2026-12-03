@@ -112,14 +112,14 @@ class DeviceConnection extends Connection {
     this.pks = new Map();
     this.refreshing = null;
     /** Told the session of every request answered 401 (see `Auth.ended`). */
-    this.ended = async () => {};
+    this.ended = () => {};
   }
 
   /** A 401 to a request made with this device's session ends it here too (§8). */
   async send(method, url, headers, body) {
     const r = await super.send(method, url, headers, body);
     const auth = headers?.authorization;
-    if (r.status === 401 && auth) await this.ended(auth.slice('Bearer '.length));
+    if (r.status === 401 && auth) this.ended(auth.slice('Bearer '.length));
     return r;
   }
 
@@ -178,18 +178,22 @@ class DeviceConnection extends Connection {
    * a write: refused as `manifest_stale`, it is retried once after a refresh (§3.2).
    */
   settle(table, plan) {
+    // The session the cells were opened under. Each send goes out under that session or not at
+    // all: after a sign-out or another sign-in, this device's cells are not sent.
+    const session = this.wasm.session();
+    const same = () => { this.check(); return session && this.wasm.session() === session; };
     (async () => {
-      this.check();
+      if (!same()) return;
       const pk = await this.primaryKey(table);
       if (!pk) return;
       const entries = plan.filter(p => p.row[pk] != null).map(p => ({ pk: p.row[pk], set: p.set }));
       if (!entries.length) return;
       const url = `${this.base}/v1/settle/${encodeURIComponent(table)}`;
-      this.check();
+      if (!same()) return;
       const r = await this.send('POST', url, this.writeHeaders(), entries);
       if (r.status !== 409 || r.json?.error !== 'manifest_stale') return;
       await this.catchUp(r.header);
-      this.check();
+      if (!same()) return;
       await this.send('POST', url, this.writeHeaders(), entries);
     })().catch(() => {}); // best-effort: a failed settle never fails the read
   }
@@ -297,10 +301,12 @@ class Auth {
    * and the stored session, tell `onChange`, and send nothing (the server already ended it).
    * Calls already made keep their turn; a later sign-in's session is left alone.
    */
-  async ended(token) {
+  ended(token) {
     if (!token || !this.wasm.sessionEnded(token)) return;
     this.changed();
-    await this.forget(token).catch(() => {});
+    // In the background: the call that met the 401 never waits on storage. `forget` is queued
+    // with the other account updates, so a later sign-in's session is stored after it.
+    this.forget(token).catch(() => {});
   }
 
   /** Call the WebAssembly client with this device's session; a 401 signs it out (`ended`). */
@@ -309,7 +315,7 @@ class Auth {
     try {
       return await call(this.wasm, method, ...args);
     } catch (e) {
-      if (e.code === 'unauthorized') await this.ended(token);
+      if (e.code === 'unauthorized') this.ended(token);
       throw e;
     }
   }
