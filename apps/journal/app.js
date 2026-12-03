@@ -2,9 +2,9 @@
 //
 // Entries live in the table `entries`: `title` is an ordinary column, `body` is locked, so it is
 // encrypted in this browser before it is sent and decrypted here when read. The right-hand side,
-// "What the server stores", shows the very response the client received for the list, before it
-// decrypted anything: this page hands the client a `fetch` that keeps a copy of the response
-// body of `GET /v1/rows/entries`. Nothing else is fetched, and no key or token is read.
+// "What the server stores", shows the rows of the very response the client decrypted, as the
+// server sent them (`select().includeStored()`). Nothing else is fetched, and no key or token
+// is read.
 //
 // No framework and no build step. Every request goes to this page's own origin.
 
@@ -124,43 +124,36 @@ function themeButton() {
 }
 
 // ---- What the server sent ------------------------------------------------------------------
-// The client is given this fetch. For the list request it keeps a copy of the response body as
-// it arrived (ciphertext and all); everything else passes through untouched.
-let rawArrival = null;
-const raw = { text: null, rows: [], at: 0 };
-async function tap(url, init) {
-  const r = await fetch(url, init);
-  const u = new URL(url, location.href);
-  if ((init?.method ?? 'GET') === 'GET' && u.pathname === `/v1/rows/${TABLE}` && r.ok) {
-    rawArrival = r.clone().text().then(text => {
-      raw.text = text;
-      raw.rows = JSON.parse(text).rows ?? [];
-      raw.at = Date.now();
-    }).catch(() => {});
-  }
-  return r;
-}
-
-function deviceName() {
-  const ua = navigator.userAgent;
-  const browser = /Edg\//.test(ua) ? 'Edge' : /Firefox\//.test(ua) ? 'Firefox' : /Chrome\//.test(ua) ? 'Chrome' : /Safari\//.test(ua) ? 'Safari' : 'Web browser';
-  const os = /Android/.test(ua) ? 'Android' : /iPhone|iPad/.test(ua) ? 'iOS' : /Mac OS X/.test(ua) ? 'macOS' : /Windows/.test(ua) ? 'Windows' : /Linux/.test(ua) ? 'Linux' : '';
-  return os ? `${browser} on ${os}` : browser;
-}
+// The rows of the last list as the server sent them (ciphertext and all), from the same
+// response the entries were opened from.
+const raw = { rows: null, at: 0 };
 
 // ---- Start ---------------------------------------------------------------------------------
 let db = null;
 let stopPolling = () => {};
+let signingOut = false; // this page is signing the user out itself
 
 async function start() {
   loading('Opening your journal');
   try {
-    db = await createClient(location.origin, { pinned: [`${TABLE}.body`], fetch: tap, deviceName: deviceName() });
+    // The client names this device ("Chrome on Linux") for the approval list.
+    db = await createClient(location.origin, { pinned: [`${TABLE}.body`] });
   } catch (e) {
     return e?.code === 'manifest_pin_missing' ? setupScreen() : startError(e);
   }
+  // A session that ends on the server (signed out by the administrator, this browser removed
+  // from the account, expired) signs the client out by itself; the journal only follows.
+  db.auth.onChange(user => {
+    if (!user && !signingOut && root.querySelector('.spread')) sessionEnded();
+  });
   if (db.auth.user) journal();
   else authScreen({ mode: 'signin' });
+}
+
+async function signOut(notice) {
+  signingOut = true;
+  try { await db.auth.signOut(); } finally { signingOut = false; }
+  authScreen({ mode: 'signin', notice });
 }
 
 function loading(what) {
@@ -206,7 +199,7 @@ function startError(e) {
       body: [h('p', null, why, ' Until that is resolved the journal reads and sends nothing, so that no entry is ever sent unencrypted.'),
         h('p', null, 'If you reset or replaced the development server at this address, this browser still remembers the old one: clear this site’s data and reload. If you did not, treat the server as untrusted and tell whoever runs it.')] });
   }
-  return problemScreen({ title: 'The journal could not start', code, body: h('p', null, e?.message ?? 'Something went wrong in this browser.') });
+  return problemScreen({ title: 'The journal could not start', code, body: h('p', null, 'Something went wrong in this browser. Reload to try again.') });
 }
 
 function setupScreen() {
@@ -245,7 +238,7 @@ function authScreen({ mode, email = '', notice = null }) {
       const kind = r.error ? r.error.code : signup ? 'signup' : 'imported';
       return codeScreen({ kind, code: r.data.recoveryCode, email: creds.email });
     }
-    if (r.error) { err.textContent = authMessage(r.error, signup); return; }
+    if (r.error) { err.textContent = authMessage(r.error); return; }
     if (r.data.status === 'new_device') return newDeviceScreen(r.data, creds.email);
     journal();
   } },
@@ -275,17 +268,20 @@ function authScreen({ mode, email = '', notice = null }) {
         h('figcaption', null, 'An example. The key that opens it stays on your devices, so the server, its database and its backups hold only text like this.')))));
 }
 
-function authMessage(e, signup) {
+/** What to tell the person for an error during sign-in, sign-up or a new device's set-up. The
+ * client's messages are for developers; the person gets these. */
+function authMessage(e) {
   switch (e.code) {
     case 'invalid_credentials': return 'That email and password do not match an account.';
-    case 'conflict': return signup ? 'An account with this email already exists. Sign in instead.' : e.message;
+    case 'email_taken': return 'An account with this email already exists. Sign in instead.';
     case 'too_many_attempts': return 'Too many attempts for this email. Wait a few minutes, then try again.';
     case 'network': return 'Could not reach the server. Check your connection and try again.';
-    case 'forbidden': return /revoked/i.test(e.message)
-      ? 'This browser was removed from your account. To use it again, clear this site’s data in the browser’s settings, then sign in.'
-      : `The server refused: ${e.message}.`;
-    case 'bad_request': return `The server refused: ${e.message}.`;
-    default: return `${e.message} (${e.code}).`;
+    case 'device_incomplete': return 'Creating this account was never finished in this browser. Create the account again with the same email and password.';
+    case 'unauthorized': return 'Your session ended. Sign in again.';
+    case 'forbidden': return 'This account cannot be used at the moment. Contact whoever runs this journal.';
+    case 'bad_request': return 'The server did not accept that. Check what you entered and try again.';
+    case 'storage_failed': return 'This browser could not save what it needs (its storage is full or blocked).';
+    default: return `Something went wrong (${e.code}). Try again.`;
   }
 }
 
@@ -382,20 +378,22 @@ function newDeviceScreen(nd, email) {
         h('p', null, 'The code you saved when you created the account.'),
         recover)),
     h('p', { class: 'switch' }, `Signing in as ${email}. `,
-      h('button', { class: 'link', type: 'button', onclick: async () => { waiting = false; await db.auth.signOut(); authScreen({ mode: 'signin' }); } }, 'Use another account'))));
+      h('button', { class: 'link', type: 'button', onclick: async () => { waiting = false; await signOut(); } }, 'Use another account'))));
 }
 
 // ---- The journal ---------------------------------------------------------------------------
 const view = { entries: [], status: 'loading', error: null, editing: null, fresh: null, tab: 'journal', pending: [] };
 
-async function sessionEnded() {
-  await db.auth.signOut();
-  authScreen({ mode: 'signin', notice: { kind: 'warn', text: 'Your session ended: you were signed out from another place or by the administrator. Sign in again.' } });
+/** The client signed itself out because the server ended the session. */
+function sessionEnded() {
+  for (const d of document.querySelectorAll('dialog[open]')) d.close();
+  authScreen({ mode: 'signin', notice: { kind: 'warn', text: 'Your session ended: the administrator signed you out, or this browser was removed from your account. Sign in again.' } });
 }
 
 /** Handles the errors every journal call can meet. Returns true if it took over the screen. */
 async function fatal(error) {
-  if (error.status === 401) { await sessionEnded(); return true; }
+  if (error.code === 'unauthorized') return true; // signed out: onChange showed sign-in
+
   if (error.code.startsWith('manifest_') && error.code !== 'manifest_refresh_failed') { startError(error); return true; }
   return false;
 }
@@ -407,7 +405,7 @@ function journal() {
   view.entries = [];
   view.editing = null;
   view.fresh = null;
-  raw.text = null; raw.rows = [];
+  raw.rows = null;
 
   const devicesBtn = h('button', { class: 'btn quiet small', type: 'button', id: 'devices', onclick: devicesSheet }, icon('device'), 'Devices', h('span', { class: 'badge', hidden: true }));
   const page = h('div', { class: 'spread', 'data-tab': view.tab },
@@ -417,7 +415,7 @@ function journal() {
         h('div', { class: 'account' },
           h('span', { class: 'who', title: user.email }, user.email),
           devicesBtn, themeButton(),
-          h('button', { class: 'btn quiet small', type: 'button', id: 'sign-out', onclick: async () => { await db.auth.signOut(); authScreen({ mode: 'signin', notice: { kind: 'ok', text: 'Signed out. This browser stays approved for your account.' } }); } }, 'Sign out'))),
+          h('button', { class: 'btn quiet small', type: 'button', id: 'sign-out', onclick: () => signOut({ kind: 'ok', text: 'Signed out. This browser stays approved for your account.' }) }, 'Sign out'))),
       h('nav', { class: 'tabs', 'aria-label': 'View' },
         tabButton('journal', 'Your journal'), tabButton('stored', 'What the server stores')),
       h('div', { class: 'journal-body' }, composer(), h('div', { id: 'entries', 'aria-live': 'polite' }))),
@@ -438,9 +436,7 @@ function tabButton(tab, label) {
 }
 
 async function load() {
-  rawArrival = null;
-  const r = await db.from(TABLE).select('*').order('created_at', { ascending: false }).limit(100);
-  await rawArrival;
+  const r = await db.from(TABLE).select('*').order('created_at', { ascending: false }).limit(100).includeStored();
   if (r.error) {
     if (await fatal(r.error)) return;
     view.status = 'error';
@@ -448,6 +444,8 @@ async function load() {
   } else {
     view.status = 'ready';
     view.entries = r.data;
+    raw.rows = r.stored;
+    raw.at = Date.now();
   }
   renderEntries();
   renderStored();
@@ -488,10 +486,10 @@ function autosize(t) {
   t.addEventListener('input', fit);
 }
 
-function writeMessage(e) {
-  if (e.code === 'network') return 'Not saved: the server could not be reached. Try again; it will not be saved twice.';
-  if (e.code === 'locked_column') return `Not saved: ${e.message}.`;
-  return `Not saved: ${e.message} (${e.code}).`;
+function writeMessage(e, what = 'saved') {
+  if (e.code === 'network') return `Not ${what}: the server could not be reached. Try again; it will not happen twice.`;
+  if (e.code === 'manifest_refresh_failed') return `Not ${what}: the server changed which columns are locked, and this browser could not catch up. Try again.`;
+  return `Not ${what}: something went wrong (${e.code}). Try again.`;
 }
 
 function renderEntries() {
@@ -501,8 +499,8 @@ function renderEntries() {
   if (view.status === 'error') {
     const e = view.error;
     const text = e.code === 'bad_cell'
-      ? 'One of your entries could not be opened in this browser, so none are shown rather than a partial list. The stored rows are on the right.'
-      : e.code === 'network' ? 'The server could not be reached.' : `${e.message} (${e.code}).`;
+      ? 'One of your entries could not be opened in this browser, so none are shown rather than a partial list. Its stored value is not one this browser wrote.'
+      : e.code === 'network' ? 'The server could not be reached.' : `Your entries could not be loaded (${e.code}).`;
     return mount(slot, h('div', { class: 'notice error' }, icon('alert'),
       h('div', null, h('p', null, text), h('button', { class: 'btn secondary small', type: 'button', onclick: () => { view.status = 'loading'; renderEntries(); load(); } }, 'Try again'))));
   }
@@ -566,7 +564,7 @@ function confirmDelete(e) {
       if (r.error) {
         close();
         if (await fatal(r.error)) return;
-        toast(`Not deleted: ${r.error.message}`, 'error');
+        toast(writeMessage(r.error, 'deleted'), 'error');
         return;
       }
       close();
@@ -606,7 +604,7 @@ function cellParts(v) {
 function renderStored() {
   const side = root.querySelector('#stored');
   if (!side) return;
-  const rows = raw.rows;
+  const rows = raw.rows ?? [];
   const forms = new Set(rows.map(r => cellForm(r.body)).filter(Boolean));
   mount(side,
     h('div', { class: 'stored-inner' },
@@ -619,20 +617,16 @@ function renderStored() {
         forms.has('sealed') && h('li', null, h('span', { class: 'sample device mono' }, 'hs1.s'), h('span', null, h('strong', null, `${FORMS.sealed.name}. `), FORMS.sealed.line)),
         forms.has('waiting') && h('li', null, h('span', { class: 'sample waiting mono' }, 'hs0.'), h('span', null, h('strong', null, `${FORMS.waiting.name}. `), FORMS.waiting.line))),
       storedRows(rows),
-      raw.text && h('details', { class: 'raw' },
-        h('summary', null, 'The response as received, ', h('code', null, `GET /v1/rows/${TABLE}`)),
-        h('pre', { class: 'mono' }, prettyRaw(raw.text)),
+      raw.rows && h('details', { class: 'raw' },
+        h('summary', null, 'The rows as received, ', h('code', null, `GET /v1/rows/${TABLE}`)),
+        h('pre', { class: 'mono' }, JSON.stringify({ rows: raw.rows }, null, 2)),
         h('p', { class: 'help' }, `Received ${STAMP.format(raw.at)}. Indented for reading; the values are exactly as sent.`)),
       breach()));
 }
 
-function prettyRaw(text) {
-  try { return JSON.stringify(JSON.parse(text), null, 2); } catch { return text; }
-}
-
 function storedRows(rows) {
-  if (view.status === 'loading' && !raw.text) return h('p', { class: 'loading' }, 'Waiting for the server', h('span', { class: 'dots', 'aria-hidden': 'true' }));
-  if (!raw.text) return h('p', { class: 'stored-empty' }, 'Nothing received yet.');
+  if (view.status === 'loading' && !raw.rows) return h('p', { class: 'loading' }, 'Waiting for the server', h('span', { class: 'dots', 'aria-hidden': 'true' }));
+  if (!raw.rows) return h('p', { class: 'stored-empty' }, 'Nothing received yet.');
   if (!rows.length) return h('p', { class: 'stored-empty' }, 'No rows yet. Save an entry and its row appears here.');
   return h('ol', { class: 'records' }, rows.map(r => h('li', { class: ['record', view.fresh === r.id && 'fresh'], 'data-id': r.id,
     onmouseenter: () => link(r.id, true), onmouseleave: () => link(r.id, false) },
@@ -678,7 +672,7 @@ function startPolling(btn) {
     if (document.visibilityState === 'visible') {
       const r = await db.auth.pendingDevices();
       if (stopped) return;
-      if (r.error?.status === 401) return sessionEnded();
+      if (r.error?.code === 'unauthorized') return; // signed out: onChange showed sign-in
       if (!r.error) {
         view.pending = r.data;
         const badge = btn.querySelector('.badge');
@@ -720,10 +714,10 @@ function devicesSheet() {
           if (!input.value.trim()) { err.textContent = 'Type the code the new device shows.'; return; }
           const r = await busy(approve, 'Approving', () => db.auth.approveDevice(d.id, input.value.trim()));
           if (r.error) {
-            if (r.error.status === 401) { close(); return sessionEnded(); }
+            if (r.error.code === 'unauthorized') return; // signed out: onChange showed sign-in
             err.textContent = r.error.code === 'approval_failed'
               ? 'That code does not match the one on the new device. Check it again; if you are not holding that device, do not approve it.'
-              : `${r.error.message} (${r.error.code}).`;
+              : r.error.code === 'network' ? 'The server could not be reached. Try again.' : `That device could not be approved (${r.error.code}).`;
             return;
           }
           toast(`Approved. ${d.name} can now open your journal.`);

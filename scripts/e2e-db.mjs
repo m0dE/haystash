@@ -31,7 +31,7 @@ const finish = async () => {
 const errors = [];
 const offOrigin = [];
 let passed = 0;
-let allow401 = false; // only while a step expects the server to refuse a session
+let allowed = null; // statuses a step expects the server to answer with (console errors), or null
 let lastPage = null;
 
 /** A browser context standing in for one device. */
@@ -40,7 +40,7 @@ async function device(name, { phone = false } = {}) {
   await ctx.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: BASE });
   const page = await ctx.newPage();
   page.on('pageerror', e => errors.push(`${name} pageerror: ${e.message}`));
-  page.on('console', m => { if (m.type() === 'error' && !(allow401 && /401/.test(m.text()))) errors.push(`${name} console: ${m.text()}`); });
+  page.on('console', m => { if (m.type() === 'error' && !(allowed && allowed.test(m.text()))) errors.push(`${name} console: ${m.text()}`); });
   page.on('request', r => {
     const u = new URL(r.url());
     if (u.protocol === 'data:' || u.protocol === 'blob:') return;
@@ -252,11 +252,11 @@ await step('A third device recovers with the recovery code', async () => {
   const c = await device('C', { phone: true });
   await c.goto(`${BASE}/journal/`);
   await c.fill('#email', EMAIL);
-  allow401 = true; // one wrong password: the server answers 401 after its 500 ms floor
+  allowed = /401/; // one wrong password: the server answers 401 after its 500 ms floor
   await c.fill('#password', 'not the password at all');
   await c.getByRole('button', { name: 'Sign in' }).click();
   await c.getByText('That email and password do not match an account.').waitFor({ timeout: 10000 });
-  allow401 = false;
+  allowed = null;
   await c.fill('#password', PW);
   await c.getByRole('button', { name: 'Sign in' }).click();
   await c.getByRole('heading', { name: 'This browser is new to your account' }).waitFor({ timeout: 15000 });
@@ -287,20 +287,60 @@ await step('An imported user\'s first sign-in shows the new recovery code', asyn
   await d.ctx.close();
 });
 
+let userId;
 await step('A session ended by the administrator: B\'s next save says so and shows sign-in', async () => {
   const { body } = await srv.admin('GET', `/gate/admin/users?q=${encodeURIComponent(EMAIL)}`);
-  const id = body.users.find(u => u.email === EMAIL).id;
-  const ended = await srv.admin('POST', `/gate/admin/users/${id}/signout`);
+  userId = body.users.find(u => u.email === EMAIL).id;
+  const ended = await srv.admin('POST', `/gate/admin/users/${userId}/signout`);
   assert(ended.status === 200, `admin signout: ${ended.text}`);
-  allow401 = true;
+  allowed = /401/;
   await b.fill('#new-title', 'After');
   await b.fill('#new-body', 'This should not be saved.');
   await b.click('#save');
   await b.getByText('Your session ended').waitFor({ timeout: 10000 });
   await b.getByRole('heading', { name: 'Sign in to your journal' }).waitFor();
-  allow401 = false;
+  allowed = null;
   const { text } = await adminRows();
   assert(!text.includes('"After"'), 'nothing was stored');
+});
+
+await step('B signs in again with its password: this browser is still enrolled', async () => {
+  await b.fill('#email', EMAIL);
+  await b.fill('#password', PW);
+  await b.getByRole('button', { name: 'Sign in' }).click();
+  await journalReady(b);
+  await entry(b, 'Moved to Wednesday.').waitFor();
+});
+
+await step('The administrator revokes device B: its next save shows it signed out, and nothing is stored', async () => {
+  const { body } = await srv.admin('GET', `/gate/admin/users/${userId}`);
+  // B unlocked last: it just signed in again.
+  const devB = body.devices.filter(d => d.status === 'active').sort((x, y) => (y.last_unlock ?? 0) - (x.last_unlock ?? 0))[0];
+  assert(devB.name === 'Chrome on Linux', `the default device name: ${devB.name}`);
+  const revoked = await srv.admin('POST', `/gate/admin/devices/${devB.id}/revoke`);
+  assert(revoked.status === 200, `admin revoke: ${revoked.text}`);
+  allowed = /401/;
+  await b.fill('#new-title', 'Revoked');
+  await b.fill('#new-body', 'This should not be saved either.');
+  await b.click('#save');
+  await b.getByText('Your session ended').waitFor({ timeout: 10000 });
+  await b.getByRole('heading', { name: 'Sign in to your journal' }).waitFor();
+  allowed = null;
+  assert(!(await adminRows()).text.includes('"Revoked"'), 'nothing was stored');
+  await shoot(b, '13-session-ended');
+});
+
+await step('B signs in again: it is offered the new-device path, and recovers', async () => {
+  allowed = /403/; // the unlock with the revoked device's old factors is refused
+  await b.fill('#email', EMAIL);
+  await b.fill('#password', PW);
+  await b.getByRole('button', { name: 'Sign in' }).click();
+  await b.getByRole('heading', { name: 'This browser is new to your account' }).waitFor({ timeout: 15000 });
+  allowed = null;
+  await b.fill('#recovery-code', recoveryCode);
+  await b.getByRole('button', { name: 'Use recovery code' }).click();
+  await journalReady(b);
+  await entry(b, 'Moved to Wednesday.').waitFor();
 });
 
 await step('No console errors and no request to another origin', async () => {

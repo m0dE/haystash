@@ -29,8 +29,23 @@ function data(r) {
   return r.data;
 }
 
+/**
+ * The Key Gate allows each address 20 requests a second (bursts of 40), and every request here
+ * comes from one address: when it says to slow down, wait and send again. Any other answer,
+ * including a lockout for failed sign-ins, is returned as it is.
+ */
+async function patient(send) {
+  for (let tries = 1; ; tries++) {
+    const r = await send();
+    const slowDown = r.status === 429 && /slow down/.test(typeof r.text === 'string' ? r.text : await r.clone().text());
+    if (!slowDown || tries === 10) return r;
+    await sleep(500);
+  }
+}
+const patientFetch = (url, init) => patient(() => fetch(url, init));
+
 async function admin(method, path, body, status) {
-  const r = await srv.admin(method, path, body);
+  const r = await patient(() => srv.admin(method, path, body));
   if (status !== undefined) assert.equal(r.status, status, `${method} ${path}: ${r.text}`);
   return r.body;
 }
@@ -57,7 +72,7 @@ async function until(check, what, ms = 15000) {
   }
 }
 
-const client = (opts = {}) => createClient(srv.url, { storage: memoryStorage(), ...opts });
+const client = (opts = {}) => createClient(srv.url, { storage: memoryStorage(), fetch: patientFetch, ...opts });
 
 async function signedUp(opts) {
   const db = await client(opts);
@@ -148,7 +163,7 @@ test('a user cannot read or change another user\'s rows through the client', asy
 test('filtering or ordering on a locked column is refused, by the client and by the server', async () => {
   const { db } = await signedUp();
   let requests = 0;
-  const counting = await client({ fetch: (u, i) => { requests += 1; return fetch(u, i); } });
+  const counting = await client({ fetch: (u, i) => { requests += 1; return patientFetch(u, i); } });
   data(await counting.auth.signUp({ email: email('filter'), password: PW }));
   const sent = requests;
   for (const q of [counting.from('entries').select().eq('body', 'x'), counting.from('entries').select().order('body')]) {
@@ -218,13 +233,17 @@ test('revoked_session_surfaces_signed_out', async t => {
       data(await db.from('entries').insert({ title: 'Before', body: marker(action) }));
       await admin('POST', `/gate/admin/users/${user.id}/${action}`, undefined, 200);
 
+      // A write discovers the first, a read the second; either way the client signs out.
       const started = Date.now();
-      const read = await db.from('entries').select();
-      assert.equal(read.error?.code, 'unauthorized', action);
-      assert.equal(read.error.status, 401);
+      const r = action === 'signout'
+        ? await db.from('entries').insert({ title: 'After', body: 'after' })
+        : await db.from('entries').select();
+      assert.equal(r.error?.code, 'unauthorized', action);
+      assert.equal(r.error.status, 401);
       assert.ok(Date.now() - started < 5000, 'no hang');
+      assert.equal(db.auth.user, null, `${action}: signed out`);
       const write = await db.from('entries').insert({ title: 'After', body: 'after' });
-      assert.equal(write.error?.status, 401);
+      assert.equal(write.error?.code, 'not_signed_in', 'a locked value is not sent once signed out');
       assert.ok(!(await stored('entries')).rows.some(r => r.owner === user.id && r.title === 'After'));
 
       const reloaded = await client({ storage, persistSession: true });
@@ -233,27 +252,39 @@ test('revoked_session_surfaces_signed_out', async t => {
     }
   });
 
-  // The plan expects the client to report signed-out; today db.auth.user stays set after a
-  // 401 and onChange does not fire, so the app has to call signOut() itself (the journal does).
-  await t.test('after a 401 the client itself reports signed out', { todo: 'client keeps db.auth.user after a 401 (task-7 report)' }, async () => {
-    const db = await client();
-    const seen = [];
-    db.auth.onChange(u => seen.push(u?.id ?? null));
-    const { user } = data(await db.auth.signUp({ email: email('live'), password: PW }));
-    await admin('POST', `/gate/admin/users/${user.id}/signout`, undefined, 200);
-    assert.equal((await db.from('entries').select()).error?.status, 401);
-    assert.equal(db.auth.user, null);
-    assert.deepEqual(seen, [user.id, null]);
+  await t.test('after a 401 the client itself reports signed out, from /v1 or the Key Gate', async () => {
+    for (const via of ['read', 'pendingDevices']) {
+      const storage = memoryStorage();
+      const db = await client({ storage, persistSession: true });
+      const seen = [];
+      db.auth.onChange(u => seen.push(u?.id ?? null));
+      const { user } = data(await db.auth.signUp({ email: email('live'), password: PW }));
+      await admin('POST', `/gate/admin/users/${user.id}/signout`, undefined, 200);
+      const r = via === 'read' ? await db.from('entries').select() : await db.auth.pendingDevices();
+      assert.deepEqual(r.error && { code: r.error.code, status: r.error.status }, { code: 'unauthorized', status: 401 }, via);
+      assert.equal(db.auth.user, null, via);
+      assert.deepEqual(seen, [user.id, null], `${via}: onChange(null) once`);
+      assert.equal((await db.from('entries').insert({ body: 'after' })).error?.code, 'not_signed_in', `${via}: nothing more is sent as the user`);
+      assert.deepEqual(seen, [user.id, null]);
+      const reloaded = await client({ storage, persistSession: true });
+      assert.equal(data(await reloaded.auth.resume()), null, `${via}: the stored session was deleted`);
+    }
   });
 
-  // Revoking a device from the admin API leaves that device's live session working until it
-  // reloads: the next resume is refused, but requests before it are served.
-  await t.test('revoking the device ends its live session', { todo: 'gate: a revoked device\'s session stays valid (task-7 report)' }, async () => {
+  await t.test('revoking the device ends its live session; other devices stay signed in', async () => {
     const db = await client();
-    const { user } = data(await db.auth.signUp({ email: email('revoke'), password: PW }));
+    const { user, recoveryCode } = data(await db.auth.signUp({ email: email('revoke'), password: PW }));
+    const other = await client();
+    data(await data(await other.auth.signIn({ email: user.email, password: PW })).recover(recoveryCode));
     const { devices } = await admin('GET', `/gate/admin/users/${user.id}`, undefined, 200);
+    assert.equal(devices.length, 2);
     await admin('POST', `/gate/admin/devices/${devices[0].id}/revoke`, undefined, 200);
-    assert.equal((await db.from('entries').select()).error?.status, 401);
+    const r = await db.from('entries').select();
+    assert.equal(r.error?.status, 401);
+    assert.equal(r.error.code, 'unauthorized');
+    assert.equal(db.auth.user, null);
+    assert.deepEqual(other.auth.user, user, 'the other device is untouched');
+    data(await other.from('entries').select());
   });
 
   await t.test('a revoked device cannot resume', async () => {
@@ -267,17 +298,59 @@ test('revoked_session_surfaces_signed_out', async t => {
     assert.equal(data(await reloaded.auth.resume()), null, 'the stored session was deleted');
   });
 
-  // Today signIn on a revoked device answers `forbidden` ("unlock refused: device revoked")
-  // for good: the client keeps the revoked factors and never offers new_device.
-  await t.test('a revoked device can be enrolled again', { todo: 'client keeps a revoked device\'s factors (task-7 report)' }, async () => {
+  await t.test('a revoked device can be enrolled again', async () => {
     const storage = memoryStorage();
     const db = await client({ storage });
-    const { user } = data(await db.auth.signUp({ email: email('again'), password: PW }));
+    const { user, recoveryCode } = data(await db.auth.signUp({ email: email('again'), password: PW }));
     const { devices } = await admin('GET', `/gate/admin/users/${user.id}`, undefined, 200);
     await admin('POST', `/gate/admin/devices/${devices[0].id}/revoke`, undefined, 200);
     const fresh = await client({ storage });
-    assert.equal(data(await fresh.auth.signIn({ email: user.email, password: PW })).status, 'new_device');
+    const nd = data(await fresh.auth.signIn({ email: user.email, password: PW }));
+    assert.equal(nd.status, 'new_device');
+    assert.deepEqual(data(await nd.recover(recoveryCode)), { user });
+    assert.equal(data(await fresh.from('entries').select()).length, 0);
+    const again = await client({ storage });
+    assert.equal(data(await again.auth.signIn({ email: user.email, password: PW })).status, 'signed_in', 'the new factors were kept');
   });
+});
+
+test('sign-up with a taken email says so', async () => {
+  const { user } = await signedUp();
+  const r = await (await client()).auth.signUp({ email: user.email, password: PW });
+  assert.deepEqual(r.error && { code: r.error.code, status: r.error.status }, { code: 'email_taken', status: 409 });
+  assert.equal(r.data, null);
+});
+
+test('includeStored: the rows exactly as the server sent them, from the same response', async () => {
+  let requests = 0;
+  const db = await client({ fetch: (u, i) => { requests += 1; return patientFetch(u, i); } });
+  const { user } = data(await db.auth.signUp({ email: email('stored'), password: PW }));
+  const secrets = [marker('one'), marker('two')];
+  for (const [i, body] of secrets.entries()) data(await db.from('entries').insert({ title: `T${i}`, body }));
+
+  const before = requests;
+  const r = await db.from('entries').select('*').eq('owner', user.id).order('title', { ascending: false }).includeStored();
+  assert.equal(requests, before + 1, 'one request');
+  assert.equal(r.error, null);
+  assert.deepEqual(r.data.map(x => x.body), [...secrets].reverse());
+  assert.deepEqual(r.stored.map(x => x.id), r.data.map(x => x.id), 'same order');
+  const held = (await stored('entries')).rows;
+  for (const row of r.stored) {
+    assert.deepEqual(row, held.find(h => h.id === row.id), 'exactly what the database holds');
+    assert.ok(isLocked(row.body));
+  }
+  assert.ok(!JSON.stringify(r.stored).includes(secrets[0]));
+
+  const one = await db.from('entries').select().eq('id', r.data[0].id).single().includeStored();
+  assert.equal(one.data.body, secrets[1]);
+  assert.deepEqual(one.stored, r.stored[0]);
+  const none = await db.from('entries').select().eq('id', crypto.randomUUID()).maybeSingle().includeStored();
+  assert.deepEqual(none, { data: null, error: null, stored: null });
+  assert.equal((await db.from('entries').select()).stored, undefined, 'only when asked');
+
+  const svc = createServiceClient(srv.url, srv.serviceKey);
+  const s = await svc.from('entries').select().eq('owner', user.id).includeStored();
+  assert.deepEqual(s.stored, s.data);
 });
 
 test('a column locked while a client runs: its next write refreshes the manifest and encrypts it', async () => {
@@ -348,16 +421,11 @@ test('locking a populated column: a signed-up user reads at once, an imported us
   assert.ok(!(await importedCell()).startsWith('hs0.'), 'sealed at the start of the user\'s first request');
 
   // That first request sealed the last Waiting cell, which completed the lock (manifest
-  // version + 1) while the response still carried the old version; the settle sent with the
-  // old version is refused as manifest_stale and not retried. The next read settles it.
-  await t.test('the first read settles the cell', { todo: 'a settle refused as manifest_stale is not retried (task-7 report)' }, async () => {
+  // version + 1). A settle sent under the older version is refused as manifest_stale and
+  // retried once after a refresh, like any write (§3.2): the first read settles the cell.
+  await t.test('the first read settles the cell', async () => {
     await until(async () => (await importedCell()).startsWith('hs1.k.'), 'settled after one read', 3000);
   });
-  await until(async () => {
-    assert.equal(data(await readImported())[0].body, theirs);
-    await sleep(200);
-    return (await importedCell()).startsWith('hs1.k.');
-  }, 'the imported user\'s cell is settled');
 
   // No Waiting cells left: the lock completes (the sealer's next pass, at most a minute).
   const { text } = await stored('diary');
