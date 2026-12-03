@@ -11,7 +11,7 @@ use crate::encoding::{b64, unb64, Transcript};
 use crate::error::{invalid, Error, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub const KIND_MANIFEST: &str = "manifest";
 /// Largest compact JSON encoding of a value that may be put in a cell (§2.2).
@@ -194,13 +194,67 @@ impl ManifestBody {
     }
 }
 
-/// What a device remembers about the manifests it has accepted (§3.1).
+/// What a device remembers about the manifests it has accepted (§3.1): the gate key, the
+/// project, the highest version, and every `(table, column)` it has seen with the furthest
+/// state it has seen it in.
+///
+/// Stored as JSON with `seen` a list of `[table, column, state]`. A state stored before states
+/// were recorded is `[table, column]`: "seen, state unknown" (`None`), and takes the state of the
+/// next manifest accepted.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct ManifestState {
     pub gate_key: Option<String>,
     pub project: Option<String>,
     pub version: u64,
-    pub seen: BTreeSet<(String, String)>,
+    #[serde(with = "seen_list")]
+    pub seen: BTreeMap<(String, String), Option<String>>,
+}
+
+/// `seen` as a list of `[table, column]` or `[table, column, state]`.
+mod seen_list {
+    use super::state_rank;
+    use serde::de::Error as _;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use std::collections::BTreeMap;
+
+    type Seen = BTreeMap<(String, String), Option<String>>;
+
+    pub fn serialize<S: Serializer>(seen: &Seen, s: S) -> Result<S::Ok, S::Error> {
+        seen.iter()
+            .map(|((t, c), st)| {
+                let mut v = vec![t.as_str(), c.as_str()];
+                v.extend(st.as_deref());
+                v
+            })
+            .collect::<Vec<_>>()
+            .serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Seen, D::Error> {
+        let mut seen = Seen::new();
+        for entry in Vec::<Vec<String>>::deserialize(d)? {
+            let (key, state) = match <[String; 2]>::try_from(entry) {
+                Ok([t, c]) => ((t, c), None),
+                Err(entry) => match <[String; 3]>::try_from(entry) {
+                    Ok([t, c, st]) if state_rank(&st).is_some() => ((t, c), Some(st)),
+                    _ => return Err(D::Error::custom("a seen column is [table, column, state]")),
+                },
+            };
+            if seen.insert(key, state).is_some() {
+                return Err(D::Error::custom("a column is listed twice"));
+            }
+        }
+        Ok(seen)
+    }
+}
+
+/// The further of two states (`None`: unknown, so any known one is further).
+fn furthest(a: &Option<String>, b: &Option<String>) -> Option<String> {
+    match (a, b) {
+        (Some(x), Some(y)) if state_rank(y) > state_rank(x) => Some(y.clone()),
+        (Some(x), _) => Some(x.clone()),
+        (None, y) => y.clone(),
+    }
 }
 
 /// Why a device refused a manifest (L5).
@@ -220,6 +274,8 @@ pub enum ManifestError {
     PinMissing { pin: String },
     #[error("the manifest lists a column more than once")]
     Malformed,
+    #[error("the manifest moves {table}.{column} back to an earlier state, or to one this device does not know")]
+    StateBackwards { table: String, column: String },
 }
 
 impl ManifestState {
@@ -258,10 +314,27 @@ impl ManifestState {
         if body.version < self.version {
             return Err(ManifestError::Rollback);
         }
-        if let Some((table, column)) = self.seen.iter().find(|(t, c)| body.column(t, c).is_none()) {
+        if let Some((table, column)) = self.seen.keys().find(|(t, c)| body.column(t, c).is_none()) {
             return Err(ManifestError::Downgrade {
                 table: table.clone(),
                 column: column.clone(),
+            });
+        }
+        // Rule 6: no column in a state this device does not know, and none seen before in an
+        // earlier state than the furthest seen.
+        let backwards = |c: &ManifestColumn| {
+            let Some(new) = state_rank(&c.state) else {
+                return true;
+            };
+            self.seen
+                .get(&(c.table.clone(), c.column.clone()))
+                .and_then(|old| old.as_deref())
+                .is_some_and(|old| state_rank(old).is_some_and(|old| new < old))
+        };
+        if let Some(c) = body.columns.iter().find(|c| backwards(c)) {
+            return Err(ManifestError::StateBackwards {
+                table: c.table.clone(),
+                column: c.column.clone(),
             });
         }
         for pin in pins {
@@ -278,12 +351,41 @@ impl ManifestState {
         }
         self.project = Some(body.project.clone());
         self.version = body.version;
-        self.seen.extend(
-            body.columns
-                .iter()
-                .map(|c| (c.table.clone(), c.column.clone())),
-        );
+        for c in &body.columns {
+            self.seen
+                .insert((c.table.clone(), c.column.clone()), Some(c.state.clone()));
+        }
         Ok(body)
+    }
+
+    /// Merge what another holder of this device's state knows (another tab, or the stored
+    /// copy) into this one (§3.1): the same gate key and project, or refuse; the higher
+    /// version; the union of the columns, each at its furthest state. State changes only on Ok.
+    pub fn merge(&mut self, other: &ManifestState) -> std::result::Result<(), ManifestError> {
+        fn same<'a>(
+            a: &'a Option<String>,
+            b: &'a Option<String>,
+            e: ManifestError,
+        ) -> std::result::Result<Option<String>, ManifestError> {
+            match (a, b) {
+                (Some(x), Some(y)) if x != y => Err(e),
+                _ => Ok(a.clone().or_else(|| b.clone())),
+            }
+        }
+        let gate_key = same(
+            &self.gate_key,
+            &other.gate_key,
+            ManifestError::GateKeyChanged,
+        )?;
+        let project = same(&self.project, &other.project, ManifestError::WrongProject)?;
+        self.gate_key = gate_key;
+        self.project = project;
+        self.version = self.version.max(other.version);
+        for (key, state) in &other.seen {
+            let mine = self.seen.entry(key.clone()).or_default();
+            *mine = furthest(mine, state);
+        }
+        Ok(())
     }
 }
 
@@ -865,6 +967,182 @@ mod tests {
             .accept(&sign(&v3), &g.public, None, &["notes.body".into()])
             .is_ok());
         assert_eq!(st.version, 3);
+        assert_eq!(
+            st.seen[&("notes".into(), "title".into())].as_deref(),
+            Some("dropped"),
+            "each column at the furthest state seen"
+        );
+
+        // Rule 6 (L1): a state moved backwards, or one this device does not know.
+        let moved = |column: &str, state: &str| {
+            let mut b = body(p, 4, v3.columns.clone());
+            match b.columns.iter_mut().find(|c| c.column == column) {
+                Some(c) => c.state = state.into(),
+                None => b.columns.push(col("notes", column, "text", state)),
+            }
+            sign(&b)
+        };
+        for (column, state) in [
+            ("body", "locking"),
+            ("title", "locked"),
+            ("title", "locking"),
+            ("body", "frozen"),
+            ("mood", "frozen"),
+        ] {
+            refuse(
+                &mut st,
+                &moved(column, state),
+                &g.public,
+                None,
+                &[],
+                ManifestError::StateBackwards {
+                    table: "notes".into(),
+                    column: column.into(),
+                },
+            );
+        }
+        // Forward, or the same, is fine.
+        assert!(st
+            .accept(&moved("body", "dropped"), &g.public, None, &[])
+            .is_ok());
+        assert_eq!(
+            st.seen[&("notes".into(), "body".into())].as_deref(),
+            Some("dropped")
+        );
+    }
+
+    fn state(version: u64, seen: &[(&str, Option<&str>)]) -> ManifestState {
+        ManifestState {
+            gate_key: Some("g".into()),
+            project: Some("p_ONE".into()),
+            version,
+            seen: seen
+                .iter()
+                .map(|(c, st)| (("notes".into(), c.to_string()), st.map(String::from)))
+                .collect(),
+        }
+    }
+
+    /// §3.1: tabs never overwrite each other's knowledge; they merge it.
+    #[test]
+    fn merge_keeps_the_furthest_of_both() {
+        let a = state(2, &[("body", Some("locked")), ("title", Some("locking"))]);
+        let b = state(
+            3,
+            &[
+                ("title", Some("locked")),
+                ("mood", None),
+                ("old", Some("dropped")),
+            ],
+        );
+        let want = state(
+            3,
+            &[
+                ("body", Some("locked")),
+                ("title", Some("locked")),
+                ("mood", None),
+                ("old", Some("dropped")),
+            ],
+        );
+        let mut ab = a.clone();
+        ab.merge(&b).unwrap();
+        assert_eq!(ab, want);
+        let mut ba = b.clone();
+        ba.merge(&a).unwrap();
+        assert_eq!(ba, want, "either way round");
+        let mut again = ab.clone();
+        again.merge(&a).unwrap();
+        assert_eq!(again, want, "merging what is known changes nothing");
+        // Known beats unknown; dropped beats everything.
+        let mut c = state(1, &[("mood", Some("locking")), ("old", Some("locked"))]);
+        c.merge(&want).unwrap();
+        assert_eq!(
+            c.seen[&("notes".into(), "mood".into())].as_deref(),
+            Some("locking")
+        );
+        assert_eq!(
+            c.seen[&("notes".into(), "old".into())].as_deref(),
+            Some("dropped")
+        );
+        // A device with no history takes everything; merging nothing changes nothing.
+        let mut fresh = ManifestState::default();
+        fresh.merge(&want).unwrap();
+        assert_eq!(fresh, want);
+        let mut same = want.clone();
+        same.merge(&ManifestState::default()).unwrap();
+        assert_eq!(same, want);
+        // Another gate key or project: refused, unchanged.
+        for (other, e) in [
+            (
+                ManifestState {
+                    gate_key: Some("other".into()),
+                    ..want.clone()
+                },
+                ManifestError::GateKeyChanged,
+            ),
+            (
+                ManifestState {
+                    project: Some("p_TWO".into()),
+                    ..want.clone()
+                },
+                ManifestError::WrongProject,
+            ),
+        ] {
+            let mut st = a.clone();
+            assert_eq!(st.merge(&other), Err(e));
+            assert_eq!(st, a);
+        }
+    }
+
+    /// Rule 6 and stored states from before it: a column stored without a state is "seen,
+    /// state unknown" and takes the state of the next manifest accepted.
+    #[test]
+    fn a_state_stored_without_column_states_still_loads() {
+        let (g, _) = gate();
+        let p = "p_ONE";
+        let legacy = json!({
+            "gate_key": g.public, "project": p, "version": 2,
+            "seen": [["notes", "body"], ["notes", "title"]],
+        });
+        let mut st: ManifestState = serde_json::from_value(legacy).unwrap();
+        assert_eq!(st.seen.values().collect::<Vec<_>>(), [&None, &None]);
+        let sign = |b: &ManifestBody| Claim::sign(&g.key, KIND_MANIFEST, b);
+        let v2 = body(
+            p,
+            2,
+            vec![
+                col("notes", "body", "text", "locking"),
+                col("notes", "title", "text", "locked"),
+            ],
+        );
+        st.accept(&sign(&v2), &g.public, None, &[]).unwrap();
+        let text = serde_json::to_value(&st).unwrap();
+        assert_eq!(
+            text["seen"],
+            json!([["notes", "body", "locking"], ["notes", "title", "locked"]])
+        );
+        assert_eq!(serde_json::from_value::<ManifestState>(text).unwrap(), st);
+        // From now on, the states are held to.
+        let mut back = v2.clone();
+        back.version = 3;
+        back.columns[1].state = "locking".into();
+        assert_eq!(
+            st.accept(&sign(&back), &g.public, None, &[]),
+            Err(ManifestError::StateBackwards {
+                table: "notes".into(),
+                column: "title".into()
+            })
+        );
+        // What a device could not have written is refused.
+        for bad in [
+            json!([["notes"]]),
+            json!([["notes", "body", "frozen"]]),
+            json!([["notes", "body", "locked", "x"]]),
+            json!([["notes", "body"], ["notes", "body", "locked"]]),
+        ] {
+            let v = json!({ "gate_key": null, "project": null, "version": 0, "seen": bad });
+            assert!(serde_json::from_value::<ManifestState>(v).is_err());
+        }
     }
 
     const STATES: [&str; 4] = ["locking", "locked", "dropped", "removed"];

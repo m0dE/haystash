@@ -69,6 +69,7 @@ fn manifest_error(e: ManifestError) -> DbError {
         ManifestError::Downgrade { .. } => "manifest_downgrade",
         ManifestError::PinMissing { .. } => "manifest_pin_missing",
         ManifestError::Malformed => "manifest_malformed",
+        ManifestError::StateBackwards { .. } => "manifest_state_backwards",
     };
     local(
         code,
@@ -145,6 +146,15 @@ pub struct Opened {
     /// A primary key this client asked for on its own (see [`Client::read_select`]) and so
     /// removed from `rows`; remove it from anything else shown to the app too.
     pub hidden: Option<String>,
+}
+
+/// What [`Client::merge_stored`] found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct Merged {
+    /// This client knows more than what is stored: store its state.
+    pub write: bool,
+    /// The merged state is newer than this client's manifest: fetch the manifest first.
+    pub ahead: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -242,6 +252,19 @@ impl Inner {
             Some(e) => Err(e.clone()),
             None => Ok(()),
         }
+    }
+
+    /// Not refused, and holding a manifest at least as new as this device has seen (another
+    /// tab may have seen a newer one: §3.1). Nothing is sent until then.
+    fn check_current(&self) -> Result<(), DbError> {
+        self.check()?;
+        if self.state.version > self.manifest.version {
+            return Err(local(
+                "manifest_refresh_failed",
+                "this device has seen a newer list of locked columns than this client holds; nothing is sent until it is fetched",
+            ));
+        }
+        Ok(())
     }
 
     /// May an account from a call made in `generation` be installed now?
@@ -423,9 +446,45 @@ impl Client {
         }
     }
 
-    /// What to store so the rules hold across reloads.
+    /// What to store so the rules hold across reloads: only ever stored as a merge with what is
+    /// stored already (see [`merge_stored`](Client::merge_stored)).
     pub fn manifest_state(&self) -> ManifestState {
         self.inner.borrow().state.clone()
+    }
+
+    /// Merge the manifest state stored for this server (by another tab, or by this one) into
+    /// this client's (§3.1): call it before every check of a manifest and before every request
+    /// that sends values. `stored`: the stored JSON, or `None` if nothing is stored.
+    ///
+    /// `write`: this client knows something the stored state does not, so store
+    /// [`manifest_state`](Client::manifest_state) (under the same lock as this read). `ahead`:
+    /// the merged state is newer than the manifest this client holds, so fetch the manifest
+    /// before sending anything; until then rows are not locked and filters not checked. A
+    /// stored state with another gate key or project stops this client, as a refused manifest
+    /// does.
+    pub fn merge_stored(&self, stored: Option<&str>) -> Result<Merged, DbError> {
+        let mut i = self.inner.borrow_mut();
+        i.check()?;
+        let stored = match stored {
+            None => ManifestState::default(),
+            Some(text) => {
+                let s: ManifestState = serde_json::from_str(text).map_err(|_| {
+                    local(
+                        "storage_unreadable",
+                        "the stored list of locked columns is unreadable",
+                    )
+                })?;
+                check_state(&s)?;
+                s
+            }
+        };
+        if let Err(e) = i.state.merge(&stored) {
+            i.refuse(e)?;
+        }
+        Ok(Merged {
+            write: i.state != stored,
+            ahead: i.state.version > i.manifest.version,
+        })
     }
 
     pub fn manifest_version(&self) -> u64 {
@@ -445,7 +504,7 @@ impl Client {
     /// refused too, rather than sent.
     pub fn check_columns(&self, table: &str, columns: &[String]) -> Result<(), DbError> {
         let i = self.inner.borrow();
-        i.check()?;
+        i.check_current()?;
         for col in columns {
             if let Some(c) = i.columns(table).find(|c| c.column == *col) {
                 return Err(local(
@@ -506,7 +565,7 @@ impl Client {
     /// A row's `owner`, if given, must be the signed-in user: the cell is bound to it.
     pub fn lock_rows(&self, table: &str, rows: &Value) -> Result<Value, DbError> {
         let i = self.inner.borrow();
-        i.check()?;
+        i.check_current()?;
         let mut rows = rows_of(rows)?;
         for key in rows.iter().flat_map(|r| r.keys()) {
             if let Some(c) = i.case_twin(table, key) {

@@ -203,6 +203,8 @@ export class Connection {
 
   // ---- hooks ----
   check() {}
+  /** Called before every query, before anything is checked or sent. */
+  async ready() {}
   headers() { return {}; }
   checkColumns() {}
   /** Called before rows of `table` are asked for or opened. Never throws. */
@@ -245,6 +247,7 @@ export class Connection {
    * them) or throws a coded error. */
   async execute(q) {
     this.check();
+    await this.ready();
     this.checkColumns(q.table, q.usedColumns);
     // A read may need the table's primary key to build its request; a write only to settle
     // what it returns, so a write refused on this device makes no request at all.

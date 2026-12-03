@@ -9,8 +9,9 @@
 //!   manifest. The others are what a compromised server or gate could send: `bad_signature`
 //!   (signed by another key), `gate_key_changed` (another key, offered as the gate's),
 //!   `wrong_project`, `rollback` (the previous version), `downgrade` (a column missing),
-//!   `malformed` (a column listed twice) and `garbage` (not a claim). All but the first two are
-//!   signed with the gate's own key.
+//!   `malformed` (a column listed twice), `backwards` (a `locked` column back to `locking`),
+//!   `unknown_state` (a column in a state no device knows) and `garbage` (not a claim). All but
+//!   the first two are signed with the gate's own key.
 //! - `POST /test/import` `{"id", "email"}`: an imported user whose password is
 //!   "an imported password".
 //! - `POST /test/seal` `{"user", "table", "column", "value"}`: a Sealed cell of `value` for that
@@ -41,7 +42,7 @@ const PROJECT: &str = "p_TESTGATE0000000";
 const ADMIN_TOKEN: &str = "test-admin-token";
 /// bcrypt (cost 4) of "an imported password".
 const IMPORTED_HASH: &str = "$2b$04$29K3EsX8yZLgC9y8j57vJ.tG8GIC5EwnNiYwwx3Dp4OTnAMcg6LVW";
-const MODES: [&str; 8] = [
+const MODES: [&str; 10] = [
     "good",
     "bad_signature",
     "gate_key_changed",
@@ -49,6 +50,8 @@ const MODES: [&str; 8] = [
     "rollback",
     "downgrade",
     "malformed",
+    "backwards",
+    "unknown_state",
     "garbage",
 ];
 
@@ -108,6 +111,16 @@ impl Test {
             "malformed" => {
                 let dup = next.columns[0].clone();
                 next.columns.push(dup);
+                (self.gate.public_key(), signed(&self.sign, &next))
+            }
+            "backwards" => {
+                for c in next.columns.iter_mut().filter(|c| c.state == "locked") {
+                    c.state = "locking".into();
+                }
+                (self.gate.public_key(), signed(&self.sign, &next))
+            }
+            "unknown_state" => {
+                next.columns[0].state = "frozen".into();
                 (self.gate.public_key(), signed(&self.sign, &next))
             }
             "garbage" => (

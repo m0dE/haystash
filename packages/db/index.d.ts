@@ -88,7 +88,7 @@ export type ErrorCode =
   /** A write was refused because the list of locked columns changed; already retried once. 409. */
   | 'manifest_stale'
   // The list of locked columns (each stops the client until it is reloaded, except the first)
-  /** The newer list of locked columns could not be fetched; nothing was read (see `stored` for writes). */
+  /** The newer list of locked columns (the server's, or one another tab of this device has seen) could not be fetched; nothing was read or sent (see `stored` for writes). */
   | 'manifest_refresh_failed'
   | 'manifest_bad_signature'
   | 'manifest_gate_key_changed'
@@ -98,6 +98,8 @@ export type ErrorCode =
   /** A `pinned` column is not locked on this server (also: the table is not set up yet). */
   | 'manifest_pin_missing'
   | 'manifest_malformed'
+  /** A column the device has seen is moved back to an earlier state, or into one it does not know. */
+  | 'manifest_state_backwards'
   /** A `pinned` entry is not `"table.column"`. */
   | 'bad_pin'
   /** Something failed on this device that has no code of its own. */
@@ -335,7 +337,8 @@ export interface Client {
  * Connect to a Haystash DB server. Rejects with `storage_unreadable` if this device's stored
  * state is there but cannot be read, with `bad_pin` for a `pinned` entry that is not
  * `"table.column"`, and if the list of locked columns breaks a rule (`manifest_bad_signature`, `manifest_gate_key_changed`, `manifest_wrong_project`,
- * `manifest_rollback`, `manifest_downgrade`, `manifest_pin_missing`, `manifest_malformed`).
+ * `manifest_rollback`, `manifest_downgrade`, `manifest_pin_missing`, `manifest_malformed`,
+ * `manifest_state_backwards`).
  * A client that refuses a list later returns that same error for every call until reloaded.
  */
 export function createClient(url: string, options?: ClientOptions): Promise<Client>;

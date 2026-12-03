@@ -66,6 +66,7 @@ class Store {
     this.manifestKey = `haystash-db/v1/${base}/manifest`;
     this.accountKey = `haystash-db/v1/${base}/account`;
     this.queue = Promise.resolve();
+    this.manifestQueue = Promise.resolve();
   }
 
   async use(op) {
@@ -79,6 +80,21 @@ class Store {
 
   manifest() { return this.use(() => this.storage.get(this.manifestKey)); }
   saveManifest(json) { return this.use(() => this.storage.set(this.manifestKey, json)); }
+
+  /**
+   * Run `fn(held)` holding this server's manifest lock: a Web Lock shared by every tab where
+   * the platform has one (`held` true), otherwise only this client's own queue (`held` false:
+   * another tab may write meanwhile, so the caller reads its write back).
+   */
+  withManifestLock(fn) {
+    const run = () => {
+      const locks = globalThis.navigator?.locks;
+      return typeof locks?.request === 'function' ? locks.request(this.manifestKey, () => fn(true)) : fn(false);
+    };
+    const next = this.manifestQueue.then(run, run);
+    this.manifestQueue = next.catch(() => {});
+    return next;
+  }
 
   async account() {
     const raw = await this.use(() => this.storage.get(this.accountKey));
@@ -179,8 +195,47 @@ class DeviceConnection extends Connection {
       throw new HaystashError({ code: 'network', message: 'could not reach the server' });
     }
     if (!r.ok) throw new HaystashError({ code: `http_${r.status}`, message: 'could not fetch the list of locked columns', status: r.status });
-    this.wasm.applyManifest(await r.text());
-    await this.store.saveManifest(this.wasm.manifestState());
+    const text = await r.text();
+    // Checked against what every tab of this device has seen, and stored as a merge (§3.1).
+    await this.locked(() => this.wasm.applyManifest(text));
+  }
+
+  /** Merge a stored manifest state (or null) into Rust's: `{ write, ahead }` (§3.1). */
+  mergeIn(stored) { return JSON.parse(this.wasm.mergeStored(stored ?? undefined)); }
+
+  /**
+   * Under the manifest lock: read the stored state and merge it in, run `check` (a manifest
+   * check, so against the merged state), then store the merge if this client knows more. The
+   * stored state is only ever replaced by its merge with what this client knows. Without Web
+   * Locks the write is read back, and merged and written again if another tab wrote meanwhile.
+   */
+  locked(check = () => {}) {
+    return this.store.withManifestLock(async held => {
+      let stored = await this.store.manifest();
+      this.mergeIn(stored);
+      check();
+      for (let tries = 0; this.mergeIn(stored).write; tries++) {
+        if (tries === 5) throw new HaystashError({ code: 'storage_failed', message: 'other tabs kept changing the stored list of locked columns' });
+        const mine = this.wasm.manifestState();
+        await this.store.saveManifest(mine);
+        if (held) return;
+        stored = await this.store.manifest();
+      }
+    });
+  }
+
+  /**
+   * Before any request (§3.1): learn what other tabs of this device stored, and store what only
+   * this one knows. A client behind the stored state fetches the manifest before it sends
+   * anything; Rust refuses to lock rows or pass filters while it is still behind.
+   */
+  async ready() {
+    for (let i = 0; i < 2; i++) {
+      const { write, ahead } = this.mergeIn(await this.store.manifest());
+      if (write) await this.locked();
+      if (!ahead) return;
+      await this.refresh();
+    }
   }
 
   /**

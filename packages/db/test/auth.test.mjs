@@ -613,15 +613,18 @@ test('a session ended on the server signs out at once, without the query waiting
   const inner = memoryStorage();
   let hang = false;
   const never = new Promise(() => {});
+  // The account record (factors and session) never answers; the list of locked columns, which
+  // every query reads first (SPEC §3.1), still does.
+  const stuck = k => hang && k.endsWith('/account');
   const storage = {
-    get: k => (hang ? never : inner.get(k)),
-    set: (k, v) => (hang ? never : inner.set(k, v)),
-    delete: k => (hang ? never : inner.delete(k)),
+    get: k => (stuck(k) ? never : inner.get(k)),
+    set: (k, v) => (stuck(k) ? never : inner.set(k, v)),
+    delete: k => (stuck(k) ? never : inner.delete(k)),
   };
   const db = await createClient(gate.url, { fetch: f, storage, persistSession: true });
   const seen = watch(db);
   const u = data(await db.auth.signUp({ email: email(), password: PW })).user;
-  hang = true; // from here on, storage never answers
+  hang = true; // from here on, the account record never answers
   const r = await Promise.race([db.from('notes').select(), new Promise(res => setTimeout(() => res('waited on storage'), 2000))]);
   assert.notEqual(r, 'waited on storage');
   assert.deepEqual(r.error && { code: r.error.code, status: r.error.status }, { code: 'unauthorized', status: 401 });

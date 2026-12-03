@@ -146,7 +146,7 @@ function __wbg_adapter_28(arg0, arg1, arg2) {
     wasm.closure93_externref_shim(arg0, arg1, arg2);
 }
 
-function __wbg_adapter_89(arg0, arg1, arg2, arg3) {
+function __wbg_adapter_90(arg0, arg1, arg2, arg3) {
     wasm.closure181_externref_shim(arg0, arg1, arg2, arg3);
 }
 
@@ -219,6 +219,32 @@ export class DbClient {
             deferred3_0 = ret[0];
             deferred3_1 = ret[1];
             return getStringFromWasm0(ret[0], ret[1]);
+        } finally {
+            wasm.__wbindgen_free(deferred3_0, deferred3_1, 1);
+        }
+    }
+    /**
+     * Merge the stored manifest state (JSON, or undefined if none) into this client's:
+     * `{write, ahead}` (see `Client::merge_stored`).
+     * @param {string | null} [stored]
+     * @returns {string}
+     */
+    mergeStored(stored) {
+        let deferred3_0;
+        let deferred3_1;
+        try {
+            var ptr0 = isLikeNone(stored) ? 0 : passStringToWasm0(stored, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            var len0 = WASM_VECTOR_LEN;
+            const ret = wasm.dbclient_mergeStored(this.__wbg_ptr, ptr0, len0);
+            var ptr2 = ret[0];
+            var len2 = ret[1];
+            if (ret[3]) {
+                ptr2 = 0; len2 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred3_0 = ptr2;
+            deferred3_1 = len2;
+            return getStringFromWasm0(ptr2, len2);
         } finally {
             wasm.__wbindgen_free(deferred3_0, deferred3_1, 1);
         }
@@ -301,7 +327,8 @@ export class DbClient {
         return ret;
     }
     /**
-     * JSON to store, so the device rules hold after a reload.
+     * JSON to store, so the device rules hold after a reload. Store it only as the result of
+     * `mergeStored` with what is stored, under the same lock.
      * @returns {string}
      */
     manifestState() {
@@ -641,7 +668,7 @@ function __wbg_get_imports() {
                 const a = state0.a;
                 state0.a = 0;
                 try {
-                    return __wbg_adapter_89(a, state0.b, arg0, arg1);
+                    return __wbg_adapter_90(a, state0.b, arg0, arg1);
                 } finally {
                     state0.a = a;
                 }
@@ -754,7 +781,7 @@ function __wbg_get_imports() {
         const ret = false;
         return ret;
     };
-    imports.wbg.__wbindgen_closure_wrapper413 = function(arg0, arg1, arg2) {
+    imports.wbg.__wbindgen_closure_wrapper430 = function(arg0, arg1, arg2) {
         const ret = makeMutClosure(arg0, arg1, 94, __wbg_adapter_28);
         return ret;
     };

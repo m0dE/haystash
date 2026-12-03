@@ -1,6 +1,6 @@
 // L5 (SPEC §3.1, §11): a device refuses a manifest with a bad signature, another project, a
-// lower version, a missing column or a missing pin, each with its own error code, and then
-// refuses every further call. The manifests come from a real Key Gate; the bad ones are what a
+// lower version, a missing column, a missing pin or a column moved back to an earlier (or an
+// unknown) state, each with its own error code, and then refuses every further call. The manifests come from a real Key Gate; the bad ones are what a
 // compromised server could send.
 
 import assert from 'node:assert/strict';
@@ -60,6 +60,8 @@ test('l5_client_refuses_bad_manifests', async () => {
     ['rollback', 'manifest_rollback'],
     ['downgrade', 'manifest_downgrade'],
     ['malformed', 'manifest_malformed'],
+    ['backwards', 'manifest_state_backwards'],
+    ['unknown_state', 'manifest_state_backwards'],
     ['garbage', 'manifest_malformed'],
   ];
   for (const [mode, code] of modes) {
@@ -101,5 +103,5 @@ test('l5_client_refuses_bad_manifests', async () => {
   // A pinned gate key is trusted over the one the server offers.
   await assert.rejects(createClient(gate.url, { fetch: server(), gateKey: 'a-key-the-app-pinned' }), e => e.code === 'manifest_gate_key_changed');
 
-  assert.equal(codes.size, 7, 'a distinct code for each rule');
+  assert.equal(codes.size, 8, 'a distinct code for each rule');
 });

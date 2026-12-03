@@ -8,7 +8,7 @@ use haystash_core::locked::{
     form, seal_for, waiting, CellCtx, ManifestBody, ManifestColumn, ManifestState, Origin,
     KIND_MANIFEST,
 };
-use haystash_db_wasm::{Client, DbError, Options, SignInOutcome};
+use haystash_db_wasm::{Client, DbError, Merged, Options, SignInOutcome};
 use haystash_gate::{Gate, GateConfig, ImportUser};
 use haystash_sdk::transport::native::Native;
 use haystash_sdk::Platform;
@@ -375,6 +375,20 @@ async fn l5_refusals_are_distinct_and_final() {
                 let dup = b.columns[0].clone();
                 b.columns.push(dup)
             }))),
+            &[],
+        ),
+        (
+            "manifest_state_backwards",
+            t.response(Some(&next(&|b| {
+                for c in b.columns.iter_mut().filter(|c| c.column == "title") {
+                    c.state = "locking".into();
+                }
+            }))),
+            &[],
+        ),
+        (
+            "manifest_state_backwards",
+            t.response(Some(&next(&|b| b.columns[0].state = "frozen".into()))),
             &[],
         ),
         ("manifest_malformed", "not json".into(), &[]),
@@ -1277,4 +1291,83 @@ async fn a_planted_root_abandons_the_approval() {
         assert_eq!(code(b.poll_approval(0, id).await), "approval_abandoned");
     }
     assert!(b.user().is_none());
+}
+
+/// H2 (SPEC §3.1): tabs share one stored manifest state and merge it, never overwrite it. A tab
+/// whose merged state is ahead of its manifest sends nothing until it holds one that new; one
+/// shown an older manifest than another tab saw calls it a rollback.
+#[tokio::test]
+async fn tabs_merge_their_manifest_state() {
+    let t = start().await;
+    let v1 = t.advance(&[("notes", "title", "text", "locked")]);
+    let b = t.client(); // tab B, opened at v1
+    b.apply_manifest(&t.response(Some(&v1))).unwrap();
+    let v2 = t.advance(&[("notes", "body", "text", "locked")]);
+    let a = t.client(); // tab A, at v2
+    a.apply_manifest(&t.response(Some(&v2))).unwrap();
+    let stored = serde_json::to_string(&a.manifest_state()).unwrap();
+
+    // Tab B reads what tab A stored: it knows nothing more, and it is behind.
+    assert_eq!(
+        b.merge_stored(Some(&stored)).unwrap(),
+        Merged {
+            write: false,
+            ahead: true
+        }
+    );
+    assert_eq!(b.manifest_state(), a.manifest_state());
+    // Until it holds v2 it locks no row and checks no filter, so it sends nothing.
+    assert_eq!(
+        code(b.lock_rows("notes", &json!([{ "body": "plain" }]))),
+        "manifest_refresh_failed"
+    );
+    assert_eq!(
+        code(b.check_columns("notes", &[])),
+        "manifest_refresh_failed"
+    );
+    // Shown v1 again, it calls it a rollback.
+    let d = t.client();
+    d.apply_manifest(&t.response(Some(&v1))).unwrap();
+    d.merge_stored(Some(&stored)).unwrap();
+    assert_eq!(
+        code(d.apply_manifest(&t.response(Some(&v1)))),
+        "manifest_rollback"
+    );
+    // Given v2, it is back in step: `body` is a manifest column now.
+    b.apply_manifest(&t.response(Some(&v2))).unwrap();
+    assert!(!b.merge_stored(Some(&stored)).unwrap().ahead);
+    assert_eq!(
+        code(b.check_columns("notes", &["body".into()])),
+        "locked_column"
+    );
+
+    // A tab that knows more than what is stored is told to write it.
+    let fresh = t.client();
+    assert_eq!(
+        fresh.merge_stored(None).unwrap(),
+        Merged {
+            write: false,
+            ahead: false
+        }
+    );
+    assert!(a.merge_stored(None).unwrap().write);
+    assert!(a
+        .merge_stored(Some(&serde_json::to_string(&b.manifest_state()).unwrap()))
+        .is_ok_and(|m| !m.write && !m.ahead));
+    // Unreadable stored state: its own error, and the client goes on.
+    assert_eq!(
+        code(fresh.merge_stored(Some("not json"))),
+        "storage_unreadable"
+    );
+    assert!(fresh.check().is_ok());
+    // A stored state under another gate key stops the client, as a refused manifest does.
+    let mut other = a.manifest_state();
+    other.gate_key = Some("someone else's key".into());
+    let c = t.client();
+    c.apply_manifest(&t.response(Some(&v2))).unwrap();
+    assert_eq!(
+        code(c.merge_stored(Some(&serde_json::to_string(&other).unwrap()))),
+        "manifest_gate_key_changed"
+    );
+    assert_eq!(code(c.check()), "manifest_gate_key_changed");
 }

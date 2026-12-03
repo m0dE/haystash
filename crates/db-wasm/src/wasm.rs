@@ -184,10 +184,19 @@ impl DbClient {
         self.c.apply_manifest(json).map(|v| v as f64).map_err(err)
     }
 
-    /// JSON to store, so the device rules hold after a reload.
+    /// JSON to store, so the device rules hold after a reload. Store it only as the result of
+    /// `mergeStored` with what is stored, under the same lock.
     #[wasm_bindgen(js_name = manifestState)]
     pub fn manifest_state(&self) -> String {
         serde_json::to_string(&self.c.manifest_state()).expect("state serializes")
+    }
+
+    /// Merge the stored manifest state (JSON, or undefined if none) into this client's:
+    /// `{write, ahead}` (see `Client::merge_stored`).
+    #[wasm_bindgen(js_name = mergeStored)]
+    pub fn merge_stored(&self, stored: Option<String>) -> Result<String, JsValue> {
+        let m = self.c.merge_stored(stored.as_deref()).map_err(err)?;
+        Ok(serde_json::to_string(&m).expect("serializes"))
     }
 
     #[wasm_bindgen(js_name = manifestVersion)]
