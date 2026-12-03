@@ -305,6 +305,7 @@ nothing:
   "rows_total": 1200, "rows_null": 40,
   "rows_sealable_now": 1100,      // owner has keys
   "rows_waiting": 60, "owners_waiting": 7,   // owner exists but has not signed in since import
+  "rows_owner_deleted": 2,        // owner's account was deleted: these values are removed
   "blockers": [ { "code": "rows_without_owner", "count": 3, "detail": "…" } ]
 }
 ```
@@ -312,7 +313,10 @@ nothing:
 Blockers: no single-column primary key; no `owner` column; access mode is `public_read`; rows
 whose `owner` is null or matches no user or imported user; the column is the primary key, the
 `owner` column, or already locked; the column has an index, default, foreign key or generated
-expression (drop it first); the column's type has no logical type (§4.4).
+expression, or something else depends on it (drop it first); the column's type has no logical
+type (§4.4); a value cannot be written as JSON without changing it (`NaN` or an infinity in
+`numeric` or `double precision`, a `jsonb` number too large to keep exactly) or is larger than
+1 MiB; the column's name is too long for its constraint name.
 
 Without `dry_run`, and only when there are no blockers:
 
@@ -333,7 +337,8 @@ Then the **sealer** runs. For each distinct owner with Waiting cells:
 - an imported account not yet claimed: leave it.
 
 It works in batches of at most 500 rows per transaction, and every replacement is conditional:
-`UPDATE … SET c = $new WHERE pk = $pk AND owner = $owner AND c = $old`, so a newer value
+`UPDATE … SET c = $new WHERE pk = $pk AND owner = $owner AND c = $old` (the server compares
+a hash of the old cell, so the readable value is not sent back to Postgres), so a newer value
 written by the user is never overwritten. The sealer runs right after a lock starts, every 60
 seconds while any column is `locking`, and for a user at the start of that user's first `/v1`
 request after a lock started.
@@ -348,7 +353,8 @@ A column added to an empty table, or created with `locked: true`, goes straight 
 `POST /admin/tables/{t}/columns/{c}/purge` with `{"confirm": "<table>.<column>"}` sets the
 remaining Waiting cells to `NULL`, which completes the lock. `POST /admin/tables/{t}/scrub` runs `VACUUM FULL` on the table, removing old row
 versions that still hold plaintext from the table file. Backups and write-ahead logs are
-outside the server's reach; the console and docs say so.
+outside the server's reach; the console and docs say so. A row version that another open
+transaction can still see survives a scrub, so it may need to be run again.
 
 ## 6. HTTP API
 
@@ -438,12 +444,20 @@ Response shapes (the console relies on these names):
 - Lock report blockers are `{code, count, detail}` with `code` one of `no_primary_key`,
   `no_owner_column`, `access_public_read`, `rows_without_owner`, `column_is_primary_key`,
   `column_is_owner`, `already_locked`, `column_has_index`, `column_has_default`,
-  `column_has_foreign_key`, `column_is_generated`, `unsupported_type`.
+  `column_has_foreign_key`, `column_is_generated`, `unsupported_type`, `column_has_dependents`,
+  `unrepresentable_values`, `value_too_large`, `column_name_too_long`. A lock request that is
+  blocked answers `409 lock_blocked` with `{blockers, report}`.
 - A lock that starts → `{state: "locking" | "locked", manifest_version}`.
-  `POST …/purge` → `{purged}`. `POST …/scrub` → `{scrubbed: true}`.
+  `POST …/purge` → `{purged, state, manifest_version}`. `POST …/scrub` → `{scrubbed: true}`.
+  Deleting a table or a locked column also returns `manifest_version`.
 - `GET /admin/tables/{t}/rows` → `{rows, total}`
 - `GET /admin/keys` → `{suffix, created}`; `POST /admin/keys/rotate` → `{key, created}`
-- `GET /admin/manifest` → `{version, claim}` (`claim` is `null` before the first lock)
+- `GET /admin/manifest` → `{version, claim, manifest}` (`claim` is the signed claim as devices
+  receive it, `null` before the first lock; `manifest` is its body, verified and decoded, for
+  display)
+- Error codes for bad input are `invalid_name`, `invalid_type`, `invalid_access`,
+  `confirm_required`; an unknown table or column is `404 not_found`. Ten wrong admin tokens
+  from one address block that address for 2 s (`429 rate_limited`).
 
 The Key Gate's own admin routes stay under `/gate/admin/*`.
 
