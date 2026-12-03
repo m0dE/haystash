@@ -61,9 +61,8 @@ const running = new Set();
 process.once('exit', () => {
   for (const s of running) s.cleanupSync();
 });
-for (const sig of ['SIGINT', 'SIGTERM']) {
-  process.once(sig, () => process.exit(130));
-}
+process.once('SIGINT', () => process.exit(130));
+process.once('SIGTERM', () => process.exit(143));
 
 /**
  * Start a server. Resolves to `{ url, adminToken, serviceKey, admin, stop }`; `admin(method,

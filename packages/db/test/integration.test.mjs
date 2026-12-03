@@ -98,7 +98,7 @@ test('a second device needs approval; approved by code it reads the same rows', 
 
   const pending = data(await a.auth.pendingDevices());
   assert.equal(pending.length, 1);
-  assert.equal((await a.auth.approveDevice(pending[0].id, wrongCode(code))).error?.code !== undefined, true, 'a wrong code is refused');
+  assert.equal((await a.auth.approveDevice(pending[0].id, wrongCode(code))).error?.code, 'approval_failed', 'a wrong code is refused');
   data(await a.auth.approveDevice(pending[0].id, code));
   assert.deepEqual(data(await done), { user });
   assert.deepEqual(b.auth.user, user);
@@ -109,11 +109,7 @@ test('a second device needs approval; approved by code it reads the same rows', 
 });
 
 /** A code of the same shape that is not `code`. */
-function wrongCode(code) {
-  const i = [...code].findIndex(c => /[0-9A-Za-z]/.test(c));
-  const c = code[i];
-  return code.slice(0, i) + (c === '0' ? '1' : /\d/.test(c) ? '0' : c === 'A' ? 'B' : 'A') + code.slice(i + 1);
-}
+const wrongCode = code => code.replace(/^./, c => (c === 'A' ? 'B' : 'A'));
 
 test('a new device enrolled with the recovery code reads the same rows', async () => {
   const { db: a, user, recoveryCode } = await signedUp();
