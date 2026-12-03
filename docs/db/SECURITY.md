@@ -156,8 +156,14 @@ An app that signs its users in itself gets a one-time **ticket** for a user from
 password ([Concepts](CONCEPTS.md#sign-in-by-your-app-tickets), [SPEC §7, item 17](SPEC.md#7-key-gate-changes)).
 A ticket says who the user is; it never releases or replaces a key.
 
-**Review status: this path is newer than the reviews above. It has had one AI security review
-at most, and no outside audit.**
+**Review status: this path is newer than the reviews above.** On 3 December 2026 it had two
+security reviews by AI reviewers (Claude models), one of the server side and one of the client,
+each reading the code once; neither found a way to reach keys. They found three things that
+were then fixed: an email lookup that a backend could have pointed at another account, a session
+that could revoke devices before it belonged to a device, and device factors that were not
+offered when an account moved from passwords to tickets. The fixes on the client were read again
+by a reviewer; the fixes on the server were read by the project's coordinator (also an AI), not
+by an independent reviewer. No outside audit.
 
 **What the platform can and cannot do with this.** Whoever holds the service key (your backend,
 and so anyone who takes it, and the server operator) can get a ticket for any user, including
@@ -194,7 +200,24 @@ What else is true of tickets, and what your app must do:
   with a password beside the ones your app manages. An account made through tickets has no
   password, and `/login` answers it as an unknown email.
 - The email and name sent with a ticket are for display in the console. They never sign anyone
-  in, and a mint never changes an account that has a password.
+  in, a mint never changes an account that has a password, and a display email is never a
+  lookup key: the Key Gate's directory finds only accounts that have a password.
+- **Mint only for ids your app assigned.** Ids the Key Gate makes for password accounts
+  (`u_…`) and your app's ids share one namespace, and ids are visible to other users in
+  `owner` columns. A backend that mints for an id a user could choose (a username they pick)
+  can hand a stranger a session for someone else's account.
+- A session that does not belong to a device yet (straight after a ticket or a password, before
+  this device has unlocked or enrolled) cannot revoke a device, revoke a grant or send mail
+  (`403 device_required`). So a stolen ticket, or the service key, cannot lock a user's devices
+  out through the Key Gate. (The service key can still delete rows; that was always so.)
+- If the first sign-in on a device loses its connection at the last step, the device marks what
+  it stored as unconfirmed and enrols again with the next ticket. It never does this over
+  factors it knows were confirmed, whatever the server says.
+- Smaller things that are as they are: when a device the server lists as active is refused all
+  the same, the app must fetch a new ticket (nothing is lost; the device then signs in as a new
+  device). And as with a password, if the answer to "replace my recovery code" is lost on the
+  network after the server applied it, the old code has stopped and the new one was never
+  shown: ask for another one from a signed-in device.
 
 ## Known limits
 
@@ -299,7 +322,8 @@ Found by the reviews, or left by their fixes:
 29. **The service key can sign in as any user through tickets** (see
     [Sign-in by your app](#sign-in-by-your-app-tickets)): it can take an account that has
     never signed in, and start device-approval requests the real user must confirm. It cannot
-    read locked values. This path has had one AI security review at most, and no outside audit.
+    read locked values. This path has had AI security reviews only (see that section), and no
+    outside audit.
 
 What is planned next is listed in the [README](README.md#whats-next).
 

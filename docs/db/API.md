@@ -30,7 +30,10 @@ real server.*
 Errors are JSON, `{"error": "<code>", "message": "<sentence>"}`, with a fitting status. Branch on
 `error`; the message is for developers and logs. Key Gate errors are
 `{"error": "<sentence>", "code": "<code>"}`, with `code` only where a client must tell cases apart
-(`email_taken`, `device_revoked`, `device_incomplete`, `session_expired`, `password_signin_off`).
+(`email_taken`, `device_revoked`, `device_incomplete`, `session_expired`, `password_signin_off`,
+`device_required`: the session does not belong to a device yet, so it cannot revoke a device or
+a grant or send mail). A ticket that is unknown, used or expired is a plain `401`; the client
+reports it as `invalid_credentials`.
 
 ## Data API (`/v1`)
 
@@ -148,7 +151,10 @@ POST /v1/auth/ticket   apikey: hsk_…
 - The ticket works once, for 60 seconds. At most five unused tickets are kept per user (the
   oldest is dropped).
 - Errors: `400 invalid_id` (not `[A-Za-z0-9_-]{1,64}`), `403 user_suspended`, `409
-  user_deleted` (the id belonged to a deleted account; ids are not reused).
+  user_deleted` (the id belonged to a deleted account; ids are not reused), `403
+  service_key_required` (any caller but the backend).
+- Mint only for ids your app assigned, for the person your own session proves
+  ([Security](SECURITY.md#sign-in-by-your-app-tickets)).
 
 From Node, `createServiceClient(url, key).auth.createTicket({ id, email, name })` makes this
 call ([Backends](#backends)).
@@ -179,7 +185,7 @@ call ([Backends](#backends)).
 | 400 | `invalid_query` (bad `select`, `order`, `limit`), `invalid_filter`, `unknown_column`, `too_many_filters`, `locked_column` (filter or order on a locked column), `filter_required`, `invalid_json`, `invalid_body`, `invalid_value` (does not fit the column's type), `not_null_violation`, `check_violation`, `generated_column`, `immutable_column` (a user changing a primary key), `locked_primary_key` (a settle on a table keyed on a locked column), `response_too_large`, `invalid_manifest_header` |
 | 401 | `unauthorized`: the session is missing, ended or expired |
 | 400 | `invalid_id` (`POST /v1/auth/ticket`: the id is not `[A-Za-z0-9_-]{1,64}`) |
-| 403 | `forbidden`, `locked_column` (service key writing a value), `owner_column`, `account_not_active`, `session_required`, `user_suspended` (a ticket for a suspended account) |
+| 403 | `forbidden`, `locked_column` (service key writing a value), `owner_column`, `account_not_active`, `session_required`, `service_key_required` (`POST /v1/auth/ticket` without the service key), `user_suspended` (a ticket for a suspended account) |
 | 404 | `not_found`: no such table, or one the caller cannot reach (the two look the same) |
 | 409 | `manifest_stale`, `conflict` (users and visitors: a unique, primary-key or foreign-key violation), `unique_violation` and `foreign_key_violation` (the service key only), `busy` (the table is being changed), `user_deleted` (a ticket for a deleted account) |
 | 413 | `body_too_large` |

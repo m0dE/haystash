@@ -9,7 +9,7 @@
 #                                           the haystash-db Rust tests against that Postgres image,
 #                                           run in Docker as scripts/pg-dev.sh's cluster (port 54329
 #                                           must be free: scripts/pg-dev.sh stop), removed afterwards
-# Suites, in order: core gate sdk db-wasm db pkg node-db cli console e2e-db e2e-console
+# Suites, in order: core gate sdk db-wasm db pkg node-db cli console e2e-db e2e-console e2e-own-signin
 # A suite whose files do not exist yet fails as MISSING, unless ALLOW_MISSING=1.
 # Postgres comes from scripts/pg-dev.sh (port 54329). CARGO_BUILD_JOBS defaults to 2. The browser
 # suites need playwright-core and Chromium (/usr/bin/chromium, or CHROME=...).
@@ -18,10 +18,10 @@ cd "$(dirname "$0")/.." || exit 1
 export PATH="$HOME/.cargo/bin:$PATH"
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}"
 
-ALL=(core gate sdk db-wasm db pkg node-db cli console e2e-db e2e-console)
+ALL=(core gate sdk db-wasm db pkg node-db cli console e2e-db e2e-console e2e-own-signin)
 RUST=" core gate sdk db-wasm db pkg "
-BROWSER=" console e2e-console "
-NEEDS_PG=" db cli e2e-db e2e-console "
+BROWSER=" console e2e-console e2e-own-signin "
+NEEDS_PG=" db cli e2e-db e2e-console e2e-own-signin "
 
 usage() { sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
 
@@ -70,6 +70,7 @@ present() {
     console) [[ -f apps/console/test.mjs ]] ;;
     e2e-db) [[ -f scripts/e2e-db.mjs ]] ;;
     e2e-console) [[ -f scripts/e2e-console.mjs ]] ;;
+    e2e-own-signin) [[ -f scripts/e2e-own-signin.mjs ]] ;;
   esac
 }
 
@@ -94,6 +95,7 @@ run_suite() {
     console) node apps/console/test.mjs ;;
     e2e-db) node scripts/e2e-db.mjs ;;
     e2e-console) node scripts/e2e-console.mjs ;;
+    e2e-own-signin) node scripts/e2e-own-signin.mjs ;;
   esac
 }
 

@@ -280,6 +280,7 @@ its server then gets a ticket, and the page keeps notes whose text is locked, sh
 note what the server stores. The script creates the `entries` table if it is missing, and the
 first time it rotates the dev server's service key and keeps the new one in
 `.haystash-db/dev/demo-service.key`. `node scripts/e2e-own-signin.mjs` checks it in a browser.
+To start both with one command: `HAYSTASH_OWN_SIGNIN_DEMO=1 scripts/db-dev.sh`.
 
 ## How it compares
 
