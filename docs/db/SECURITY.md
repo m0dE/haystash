@@ -6,8 +6,8 @@ guarantee with the test that checks it, what the internal reviews found, every k
 how to report a problem. Where something is not tested or not built, it says so.*
 
 **Status: prototype, not audited.** No one outside the project has reviewed this code. Two
-internal reviews were run (see [Independent review](#independent-review)); they are not an
-audit. The tests below are the project's own.
+internal reviews were run (see [Independent review](#independent-review)); they were done by AI
+reviewers and are not an audit. The tests below are the project's own.
 
 ## In one paragraph
 
@@ -101,7 +101,9 @@ them all again together.
 
 ## Independent review
 
-Two internal adversarial reviews were run on 3 December 2026, one of the server side (the data
+Two internal adversarial reviews were run on 3 December 2026, by AI reviewers (Claude models,
+each given the code and the contract but not the authors' reasoning) rather than by people:
+one of the server side (the data
 API, Postgres roles and policies, the lock procedure, the Key Gate) and one of the device side
 (the client, the manifest checks, device approval, the importer). Each reviewer worked on its
 own, read the code, and tried attacks against a real server and Key Gate in throwaway
