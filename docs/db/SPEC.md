@@ -462,7 +462,9 @@ Response shapes (the console relies on these names):
   display)
 - Error codes for bad input are `invalid_name`, `invalid_type`, `invalid_access`,
   `confirm_required`; an unknown table or column is `404 not_found`. Ten wrong admin tokens
-  from one address block that address for 2 s (`429 rate_limited`).
+  from one address make further wrong tokens from that address answer `429 rate_limited` for
+  2 s. The correct token is always accepted, so someone guessing from a shared address cannot
+  lock the admin out; the token's length (256 random bits), not this limit, is what protects it.
 
 The Key Gate's own admin routes stay under `/gate/admin/*`.
 
