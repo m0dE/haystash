@@ -492,6 +492,16 @@ An imported account MUST NOT be claimable without its password; guesses MUST be 
 same lockout as sign-in; and without the password an imported email MUST look like an unknown
 email at `/login` and like an existing account at `/signup` (L7).
 
+10. **A sign-up that loses a response can be finished.** Sign-up and claim take two requests.
+    `/signup/complete` accepts an identical repeat (same device, same wraps) with the same
+    answer, so a client that did not hear the answer can send it again. `/signup` for an email
+    held by an unfinished (`pending`) ordinary sign-up starts over, replacing the unfinished
+    row, when the password matches it or the unfinished row is more than 15 minutes old; a
+    claim can already be repeated (item 4). A client that cannot confirm `/signup/complete`
+    after retrying keeps the device's factors and gives the app the recovery code with an
+    `unconfirmed` error; the person then signs in (the account was created) or signs up again
+    (it was not).
+
 ## 8. JavaScript client (`@haystash/db`)
 
 No cryptography and no protocol decisions in JavaScript; it supplies fetch, storage and the
@@ -531,11 +541,16 @@ await db.from('notes').delete().eq('id', id)
 - One exception to "one of `data` and `error`": when an account was created or claimed on the
   server but the device could not save its factors, `signUp`/`signIn`/`newRecoveryCode` return
   the recovery code in `data` together with a `storage_failed` error, so the code can still be
-  shown. An error on a write that was already stored carries `stored: true`.
+  shown. The same holds for a sign-up or claim whose last step could not be confirmed
+  (`unconfirmed`, §7 item 10): the code is returned, nobody is signed in, and the person signs
+  in to continue. An error on a write that was already stored carries `stored: true`.
+- Every request has a timeout (`timeoutMs`, default 30 s, at most 10 minutes), reported as a
+  `network` error.
 - **Order of auth calls.** `signUp`, `signIn`, `recover`, `requestApproval`, `resume` and
   `newRecoveryCode` run one at a time, in the order called. `signOut` takes effect at once:
   it clears the signed-in user and the stored session, and any auth call started before it
-  ends as `cancelled` and signs nobody in. `resume` does nothing when a user is already
+  ends as `cancelled` and signs nobody in (a recovery code the server already issued is still
+  returned with it). `resume` does nothing when a user is already
   signed in. Signing in as another user signs the previous one out first. `error` is
   `{ code, message, status }`.
 - Builder methods: `select insert update delete eq neq gt gte lt lte like ilike in is order
