@@ -55,6 +55,8 @@ export interface ClientOptions {
   storage?: Storage;
   /** Default: the global `fetch`. */
   fetch?: typeof fetch;
+  /** Each request to the server gives up after this long, as a `network` error. Default 30000. */
+  timeoutMs?: number;
   /**
    * Keep the session (never the user's keys) in storage and resume it on the next
    * `createClient`, with no password. Default: true in browsers, false elsewhere.
@@ -131,7 +133,9 @@ export interface Auth {
   /** Devices waiting for approval. Their codes are not listed: the user types them. */
   pendingDevices(): Promise<Result<PendingDevice[]>>;
   approveDevice(id: string, code: string): Promise<Result<null>>;
-  /** Needs the password. The old code stops working; show the new one to the user once. */
+  /** Needs the password. The old code stops working; show the new one to the user once. Once
+   * the server has issued it, it is returned even if `signOut` was called meanwhile (the one
+   * auth call that is not then `cancelled`). */
   newRecoveryCode(password: string): Promise<Result<{ recoveryCode: string }>>;
 }
 
@@ -187,7 +191,7 @@ export interface Client {
 export function createClient(url: string, options?: ClientOptions): Promise<Client>;
 
 /** The same query builder for backends. Locked values come back as cells; write only `null`. */
-export function createServiceClient(url: string, serviceKey: string, options?: { fetch?: typeof fetch }): { from(table: string): Query };
+export function createServiceClient(url: string, serviceKey: string, options?: { fetch?: typeof fetch; timeoutMs?: number }): { from(table: string): Query };
 
 /** Is `value` a locked cell (what a service client reads in a locked column)? */
 export function isLocked(value: unknown): value is string;

@@ -309,21 +309,22 @@ impl DbClient {
         ))
     }
 
-    /// The code to show on this device.
+    /// `{code, id}`: the code to show on this device, and the id to poll with.
     #[wasm_bindgen(js_name = requestApproval)]
     pub fn request_approval(&self, generation: u32) -> Promise {
-        promise!(self, |c| json!(c
-            .request_approval(generation)
-            .await
-            .map_err(err)?))
+        promise!(self, |c| {
+            let (code, id) = c.request_approval(generation).await.map_err(err)?;
+            json!({ "code": code, "id": id })
+        })
     }
 
-    /// null until approved, then `{user, creds}`. `generation`: that of `requestApproval`.
+    /// null until approved, then `{user, creds}`. `generation`: that of `requestApproval`;
+    /// `id`: what it returned.
     #[wasm_bindgen(js_name = pollApproval)]
-    pub fn poll_approval(&self, generation: u32) -> Promise {
+    pub fn poll_approval(&self, generation: u32, id: u32) -> Promise {
         promise!(
             self,
-            |c| match c.poll_approval(generation).await.map_err(err)? {
+            |c| match c.poll_approval(generation, id).await.map_err(err)? {
                 Some(e) => enrolled(e),
                 None => Value::Null,
             }

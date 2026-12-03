@@ -4,7 +4,7 @@
 
 import init, { DbClient } from './pkg/haystash_db_wasm.js';
 import {
-  Connection, HaystashError, Query, createServiceClient, errorOf, fail, isLocked, normalizeUrl, ok,
+  Connection, HaystashError, Query, createServiceClient, errorOf, fail, isLocked, normalizeUrl, ok, timed,
 } from './server.js';
 import { browserStorage, defaultStorage, memoryStorage } from './storage.js';
 
@@ -88,11 +88,12 @@ class Store {
     }
   }
 
-  /** Read, change and write the account record, one change at a time. */
+  /** Read, change and write the account record, one change at a time. A `change` that
+   * returns false changed nothing: nothing is written. */
   updateAccount(change) {
     const next = this.queue.then(async () => {
       const a = await this.account();
-      change(a);
+      if (change(a) === false) return;
       await this.use(() => this.storage.set(this.accountKey, JSON.stringify(a)));
     });
     this.queue = next.catch(() => {});
@@ -227,14 +228,19 @@ class Auth {
   /**
    * Run `fn(generation)` in this call's turn and resolve to its `{ data, error }`. A sign-out
    * since `generation` (by default: now, when the call is made) cancels it before it starts.
-   * Callers are `async` and call this before their first `await`, so "now" is call time.
+   * Callers are `async` and call this before their first `await`, so "now" is call time. A
+   * sign-out before the call finishes makes it `cancelled` too, unless it is `final`.
    */
-  turn(fn, generation = this.wasm.generation()) {
+  turn(fn, generation = this.wasm.generation(), { final = false } = {}) {
     const run = this.queue.then(async () => {
       try {
         if (this.wasm.generation() !== generation) throw cancelled();
         this.wasm.check();
-        return await fn(generation);
+        const r = await fn(generation);
+        // A signOut that came while this call was finishing (saving, say) wins too. A
+        // recovery code it got is kept: it cannot be shown again. A `final` result stands.
+        if (final || this.wasm.generation() === generation) return r;
+        return r?.data?.recoveryCode ? result(r.data, cancelled()) : fail(cancelled());
       } catch (e) {
         return fail(e);
       } finally {
@@ -263,20 +269,29 @@ class Auth {
     return r.cancelled ? cancelled() : null;
   }
 
-  /** Delete the stored session; with `token`, only if it is still that one. */
+  /** Delete the stored session, if there is one; with `token`, only if it is still that one. */
   forget(token) {
     return this.store.updateAccount(a => {
-      if (token === undefined || a.session?.token === token) a.session = null;
+      if (!a.session || (token !== undefined && a.session.token !== token)) return false;
+      a.session = null;
     });
   }
 
-  /** Signing in as another user signs the previous one out first (in this call's turn). */
+  /** Sign out here at once (see `Client::sign_out`). Resolves to the gate's error, if any:
+   * the handler is attached now, so a failed logout is never an unhandled rejection. */
+  signOutNow(cancel) {
+    return this.wasm.signOut(cancel).then(() => null, e => new HaystashError(errorOf(e)));
+  }
+
+  /**
+   * Signing in as another user signs the previous one out first (in this call's turn),
+   * including a stored session that was never resumed, and any new-device sign-in.
+   */
   async signOutFirst() {
-    const was = this.user;
-    const ending = this.wasm.signOut(false);
+    const ending = this.signOutNow(false);
     this.changed();
-    if (was) await this.forget();
-    await ending.catch(() => {});
+    await this.forget();
+    await ending;
   }
 
   /** Data comes back with a storage or cancellation error too: the recovery code must be shown. */
@@ -319,15 +334,19 @@ class Auth {
   }
 
   async requestApproval() {
-    return this.turn(async g => ok({ code: await call(this.wasm, 'requestApproval', g), done: this.approval(g) }));
+    return this.turn(async g => {
+      const { code, id } = await call(this.wasm, 'requestApproval', g);
+      return ok({ code, done: this.approval(g, id) });
+    });
   }
 
-  /** Wait for approval outside the queue; each check takes a turn, so it installs in order. */
-  async approval(g) {
+  /** Wait for approval outside the queue; each check takes a turn, so it installs in order.
+   * `id` names the new-device sign-in it belongs to: once that is replaced, it is cancelled. */
+  async approval(g, id) {
     for (;;) {
       await sleep(APPROVAL_POLL_MS);
       const r = await this.turn(async () => {
-        const e = await call(this.wasm, 'pollApproval', g);
+        const e = await call(this.wasm, 'pollApproval', g, id);
         if (!e) return null;
         const error = await this.enrolled(e);
         return error ? fail(error) : ok({ user: e.user });
@@ -368,7 +387,7 @@ class Auth {
    * this end as `cancelled`. Then end the session at the gate. The device stays enrolled.
    */
   async signOut() {
-    const ending = this.wasm.signOut(true);
+    const ending = this.signOutNow(true);
     this.changed();
     let error = null;
     try {
@@ -376,11 +395,7 @@ class Auth {
     } catch (e) {
       error = e;
     }
-    try {
-      await ending;
-    } catch (e) {
-      error ??= e;
-    }
+    error ??= await ending;
     return error ? fail(error) : ok(null);
   }
 
@@ -407,7 +422,9 @@ class Auth {
   /** A new recovery code; the old one stops working. Show it to the user once. */
   async newRecoveryCode(password) {
     if (typeof password !== 'string') throw new TypeError('password is required');
-    return this.turn(async () => ok({ recoveryCode: await call(this.wasm, 'newRecoveryCode', password) }));
+    // Final: once the server issued the code, the old one no longer works; it is returned
+    // even if a signOut came meanwhile.
+    return this.turn(async () => ok({ recoveryCode: await call(this.wasm, 'newRecoveryCode', password) }), undefined, { final: true });
   }
 }
 
@@ -419,7 +436,7 @@ class Auth {
 export async function createClient(url, options = {}) {
   await loadWasm();
   const base = normalizeUrl(url);
-  const fetch = options.fetch ?? globalThis.fetch.bind(globalThis);
+  const fetch = timed(options.fetch ?? globalThis.fetch.bind(globalThis), options.timeoutMs);
   const store = new Store(options.storage ?? defaultStorage(), base);
   const persist = options.persistSession ?? isBrowser;
   let wasm, conn;

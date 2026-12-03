@@ -57,7 +57,8 @@ the user anyway, as the quick start does.
 
 `signUp`, `signIn`, `recover`, `requestApproval`, `resume` and `newRecoveryCode` run one at a
 time, in the order called. `signOut` takes effect at once: it clears the user and the stored
-session, and any auth call made before it ends as `cancelled` and signs nobody in. `signIn`
+session, and any auth call made before it ends as `cancelled` and signs nobody in (a
+recovery code the server already issued is still returned). `signIn`
 and `signUp` first sign out whoever is signed in. `onChange` fires once each time
 `db.auth.user` changes.
 
@@ -116,6 +117,8 @@ session is kept; call `db.auth.resume()` to try again (`onChange` fires when it 
 does nothing while a user is signed in). Only a refusal by the server deletes it.
 `signOut()` deletes the stored session (the device stays enrolled). With
 `persistSession: false`, `createClient` deletes a session an earlier run stored.
+
+Each request gives up after 30 seconds as a `network` error (option `timeoutMs`).
 
 Outside a browser nothing is kept unless you pass `storage` (`{ get, set, delete }`, async,
 string values; `get` returns null only for a key never set). That storage receives the

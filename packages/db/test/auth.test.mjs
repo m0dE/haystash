@@ -17,8 +17,9 @@ after(() => gate?.stop());
 const email = (() => { let n = 0; return () => `auth${++n}-${Date.now()}@x.test`; })();
 
 function server() {
-  const s = { rows: [], owner: null };
+  const s = { rows: [], owner: null, hang: false };
   s.fetch = cannedFetch(req => {
+    if (s.hang) return new Promise(() => {}); // a request that never settles
     if (req.method === 'POST') return { status: 201, body: { rows: s.respond ? s.respond(req) : [].concat(req.body).map(r => ({ id: 'r1', owner: s.owner, ...r })) } };
     return { body: { rows: s.rows } };
   }, gate.url);
@@ -51,32 +52,46 @@ function hold(f, path) {
   return { reached, release };
 }
 
-/** A storage whose `hold()` makes the next read of the account record slow: it reads the
- * value at once but hands it back only on `release()`. */
+/**
+ * A storage whose `hold()` makes the next read of the account record slow (it reads the value
+ * at once but hands it back only on `release()`), and whose `hold('set')` makes the next
+ * write of it wait for `release()` before it is made.
+ */
 function slowStorage(inner) {
-  let held = null;
+  const held = {};
+  const wait = async kind => {
+    const h = held[kind];
+    if (!h) return;
+    held[kind] = null;
+    h.arrived();
+    await h.go;
+  };
   return {
     get: async k => {
       const v = await inner.get(k);
-      if (held && k.endsWith('/account')) {
-        const h = held;
-        held = null;
-        h.arrived();
-        await h.go;
-      }
+      if (k.endsWith('/account')) await wait('get');
       return v;
     },
-    set: (k, v) => inner.set(k, v),
+    set: async (k, v) => {
+      if (k.endsWith('/account')) await wait('set');
+      return inner.set(k, v);
+    },
     delete: k => inner.delete(k),
-    hold() {
+    hold(kind = 'get') {
       let release, arrived;
       const go = new Promise(r => { release = r; });
       const reached = new Promise(r => { arrived = r; });
-      held = { go, arrived };
+      held[kind] = { go, arrived };
       return { reached, release };
     },
   };
 }
+
+/** The bearer token sent with the last gate request to `path` (compared, never printed). */
+const bearer = (f, path) => f.calls.filter(c => c.path === path).at(-1)?.headers.authorization;
+
+/** Does the gate still accept this `authorization` header? */
+const accepted = async authorization => (await fetch(`${gate.url}/gate/v1/me`, { headers: { authorization } })).status === 200;
 
 const unlocks = f => f.calls.filter(c => c.path === '/gate/v1/unlock').length;
 const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -277,6 +292,141 @@ test('persistSession: false drops a stored session', async () => {
   const plain = await createClient(gate.url, { fetch: s.fetch, storage, persistSession: false });
   assert.equal(plain.auth.user, null);
   assert.ok((await record(storage)).session === null);
+});
+
+test('a stored session that was never resumed does not survive another user\'s sign-in', async () => {
+  const s = server();
+  const elsewhere = await createClient(gate.url, { fetch: s.fetch });
+  const b = data(await elsewhere.auth.signUp({ email: email(), password: PW })).user;
+  const storage = memoryStorage();
+  const first = await createClient(gate.url, { fetch: s.fetch, storage, persistSession: true });
+  const c = data(await first.auth.signUp({ email: email(), password: PW })).user;
+  const x = await offlineStart(s, storage); // C's session is stored but not resumed
+  const seen = watch(x);
+
+  assert.equal(data(await x.auth.signIn({ email: b.email, password: PW })).status, 'new_device');
+  assert.ok((await record(storage)).session === null, 'C\'s stored session is gone');
+  assert.equal(data(await x.auth.resume()), null);
+  assert.equal(x.auth.user, null);
+  assert.ok(!seen.includes(c.id), 'C was never signed in');
+  const reloaded = await createClient(gate.url, { fetch: s.fetch, storage, persistSession: true });
+  assert.equal(reloaded.auth.user, null);
+});
+
+test('a new-device sign-in dropped by a resume has its gate session ended, and its approval is cancelled', async () => {
+  const s = server();
+  const elsewhere = await createClient(gate.url, { fetch: s.fetch });
+  const b = data(await elsewhere.auth.signUp({ email: email(), password: PW })).user;
+  const storage = memoryStorage();
+  const x = await createClient(gate.url, { fetch: s.fetch, storage, persistSession: true });
+  const nd = data(await x.auth.signIn({ email: b.email, password: PW }));
+  assert.equal(nd.status, 'new_device');
+  const { done } = data(await nd.requestApproval());
+  const pendingSession = bearer(s.fetch, '/gate/v1/pending');
+  // Another tab on this device signs C in and stores C's session; this one then resumes it.
+  const tab = await createClient(gate.url, { fetch: s.fetch, storage, persistSession: true });
+  const c = data(await tab.auth.signUp({ email: email(), password: PW })).user;
+  assert.deepEqual(data(await x.auth.resume()), { user: c });
+  assert.equal(await accepted(pendingSession), false, 'the dropped new-device session was ended');
+  assert.equal((await done).error?.code, 'cancelled');
+  assert.deepEqual(x.auth.user, c);
+});
+
+test('approval polling belongs to its own new-device sign-in', async () => {
+  const s = server();
+  const a = await createClient(gate.url, { fetch: s.fetch });
+  const { user } = data(await a.auth.signUp({ email: email(), password: PW }));
+  const n = await createClient(gate.url, { fetch: s.fetch });
+  const first = data(await n.auth.signIn({ email: user.email, password: PW }));
+  const { done: done1 } = data(await first.requestApproval());
+  const second = data(await n.auth.signIn({ email: user.email, password: PW }));
+  const { code, done: done2 } = data(await second.requestApproval());
+  let approved = false;
+  for (const p of data(await a.auth.pendingDevices()).reverse()) {
+    if (!approved) approved = (await a.auth.approveDevice(p.id, code)).error === null;
+  }
+  assert.ok(approved);
+  assert.equal((await done1).error?.code, 'cancelled', 'the first sign-in\'s done never takes the second\'s approval');
+  assert.deepEqual(data(await done2), { user });
+  assert.deepEqual(n.auth.user, user);
+});
+
+test('a signOut while a call is still saving makes that call cancelled; the recovery code is kept', async () => {
+  const s = server();
+  const storage = slowStorage(memoryStorage());
+  const x = await createClient(gate.url, { fetch: s.fetch, storage, persistSession: true });
+  const seen = watch(x);
+  const saving = storage.hold('set');
+  const up = x.auth.signUp({ email: email(), password: PW });
+  await saving.reached;
+  const out = x.auth.signOut();
+  saving.release();
+  const r = await up;
+  data(await out);
+  assert.equal(r.error?.code, 'cancelled');
+  assert.equal(typeof r.data?.recoveryCode, 'string', 'the code must still be shown');
+  assert.equal(x.auth.user, null);
+  assert.ok((await record(storage)).session === null);
+  assert.deepEqual(seen, [], 'listeners never saw the user');
+});
+
+test('a hung request times out as a network error and does not hold the auth queue', { timeout: 15000 }, async () => {
+  const s = server();
+  const x = await createClient(gate.url, { fetch: s.fetch, timeoutMs: 300 });
+  s.fetch.intercept = async req => (req.path === '/gate/v1/login' ? new Promise(() => {}) : undefined);
+  const r = await x.auth.signIn({ email: email(), password: PW });
+  assert.equal(r.error?.code, 'network');
+  s.fetch.intercept = null;
+  assert.equal(data(await x.auth.resume()), null, 'the next auth call runs');
+  s.hang = true;
+  assert.equal((await x.from('notes').select()).error?.code, 'network');
+});
+
+test('signOut with the gate unreachable signs out locally, with no unhandled rejection', async () => {
+  const s = server();
+  const inner = memoryStorage();
+  const storage = { get: k => inner.get(k), set: async (k, v) => { await sleep(50); return inner.set(k, v); }, delete: k => inner.delete(k) };
+  const x = await createClient(gate.url, { fetch: s.fetch, storage, persistSession: true });
+  data(await x.auth.signUp({ email: email(), password: PW }));
+  const unhandled = [];
+  const onUnhandled = e => unhandled.push(e?.code ?? 'error');
+  process.on('unhandledRejection', onUnhandled);
+  try {
+    s.fetch.down = req => req.path.startsWith('/gate/');
+    const r = await x.auth.signOut();
+    assert.equal(r.error?.code, 'network', 'the gate could not be told');
+    assert.equal(x.auth.user, null);
+    assert.ok((await record(storage)).session === null);
+    await sleep(100);
+    assert.deepEqual(unhandled, []);
+  } finally {
+    s.fetch.down = null;
+    process.off('unhandledRejection', onUnhandled);
+  }
+});
+
+test('a cancelled signUp or signIn ends the gate session it created', async () => {
+  const s = server();
+  const storage = memoryStorage();
+  const x = await createClient(gate.url, { fetch: s.fetch, storage });
+  const held = hold(s.fetch, '/gate/v1/signup/complete');
+  const up = x.auth.signUp({ email: email(), password: PW });
+  await held.reached;
+  data(await x.auth.signOut());
+  held.release();
+  const r = await up;
+  assert.equal(r.error?.code, 'cancelled');
+  assert.equal(await accepted(bearer(s.fetch, '/gate/v1/signup/complete')), false, 'the sign-up\'s session was ended');
+
+  // The device was enrolled all the same; a sign-in with its factors, cancelled at the unlock.
+  const held2 = hold(s.fetch, '/gate/v1/unlock');
+  const signingIn = x.auth.signIn({ email: r.data.user.email, password: PW });
+  await held2.reached;
+  data(await x.auth.signOut());
+  held2.release();
+  assert.equal((await signingIn).error?.code, 'cancelled');
+  assert.equal(await accepted(bearer(s.fetch, '/gate/v1/unlock')), false, 'the sign-in\'s session was ended');
+  assert.equal(x.auth.user, null);
 });
 
 test('a recovery code is returned even if this device could not save', async () => {

@@ -290,6 +290,24 @@ class ServiceConnection extends Connection {
   headers() { return { apikey: this.key }; }
 }
 
+export const DEFAULT_TIMEOUT_MS = 30_000;
+
+/**
+ * `fetch` with a time limit (default 30 s) on each request: the request is aborted and the
+ * call rejects, which callers report as `network`. It rejects even if `fetch` ignores the
+ * abort, so a hung request cannot hold anything up.
+ */
+export function timed(fetch, ms = DEFAULT_TIMEOUT_MS) {
+  if (!(Number.isFinite(ms) && ms > 0)) throw new TypeError('timeoutMs must be a positive number');
+  return (url, init = {}) => {
+    const signal = AbortSignal.timeout(ms);
+    return new Promise((resolve, reject) => {
+      signal.addEventListener('abort', () => reject(new TypeError('the request timed out')), { once: true });
+      Promise.resolve().then(() => fetch(url, { ...init, signal })).then(resolve, reject);
+    });
+  };
+}
+
 /** `https://DB.example.com/` → `https://db.example.com`. */
 export function normalizeUrl(url) {
   const u = new URL(String(url));
@@ -301,6 +319,6 @@ export function normalizeUrl(url) {
  * cells the database holds (see `isLocked`), and can only be written as `null`.
  */
 export function createServiceClient(url, serviceKey, options = {}) {
-  const conn = new ServiceConnection(normalizeUrl(url), serviceKey, options.fetch);
+  const conn = new ServiceConnection(normalizeUrl(url), serviceKey, timed(options.fetch ?? globalThis.fetch.bind(globalThis), options.timeoutMs));
   return { from: table => new Query(conn, table) };
 }

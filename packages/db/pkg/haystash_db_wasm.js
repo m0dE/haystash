@@ -194,12 +194,14 @@ export class DbClient {
         }
     }
     /**
-     * null until approved, then `{user, creds}`. `generation`: that of `requestApproval`.
+     * null until approved, then `{user, creds}`. `generation`: that of `requestApproval`;
+     * `id`: what it returned.
      * @param {number} generation
+     * @param {number} id
      * @returns {Promise<any>}
      */
-    pollApproval(generation) {
-        const ret = wasm.dbclient_pollApproval(this.__wbg_ptr, generation);
+    pollApproval(generation, id) {
+        const ret = wasm.dbclient_pollApproval(this.__wbg_ptr, generation, id);
         return ret;
     }
     /**
@@ -260,7 +262,7 @@ export class DbClient {
         return ret;
     }
     /**
-     * The code to show on this device.
+     * `{code, id}`: the code to show on this device, and the id to poll with.
      * @param {number} generation
      * @returns {Promise<any>}
      */
@@ -677,7 +679,7 @@ function __wbg_get_imports() {
         const ret = false;
         return ret;
     };
-    imports.wbg.__wbindgen_closure_wrapper371 = function(arg0, arg1, arg2) {
+    imports.wbg.__wbindgen_closure_wrapper373 = function(arg0, arg1, arg2) {
         const ret = makeMutClosure(arg0, arg1, 90, __wbg_adapter_28);
         return ret;
     };

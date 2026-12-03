@@ -489,8 +489,12 @@ async fn new_device_by_recovery_code_and_by_approval() {
             .unwrap(),
         SignInOutcome::NewDevice(_)
     ));
-    let shown = c.request_approval(c.generation()).await.unwrap();
-    assert!(c.poll_approval(c.generation()).await.unwrap().is_none());
+    let (shown, attempt) = c.request_approval(c.generation()).await.unwrap();
+    assert!(c
+        .poll_approval(c.generation(), attempt)
+        .await
+        .unwrap()
+        .is_none());
     let pending = a.pending_devices().await.unwrap();
     assert_eq!(pending.len(), 1);
     assert!(
@@ -500,7 +504,7 @@ async fn new_device_by_recovery_code_and_by_approval() {
     let id = pending[0]["id"].as_str().unwrap().to_string();
     a.approve_device(&id, &shown).await.unwrap();
     let enrolled = c
-        .poll_approval(c.generation())
+        .poll_approval(c.generation(), attempt)
         .await
         .unwrap()
         .expect("approved");
@@ -787,6 +791,27 @@ async fn calls_made_before_a_sign_out_are_cancelled() {
     assert!(e.cancelled);
     assert_eq!(c.user().unwrap(), other.user);
     assert!(a.pending_devices().await.is_ok());
+}
+
+/// An approval polls only the new-device sign-in it was requested for.
+#[tokio::test]
+async fn approval_belongs_to_its_new_device_sign_in() {
+    let t = start().await;
+    let a = t.client();
+    a.sign_up("ada@x.com", PW, "Ada", 0).await.unwrap();
+    let c = t.client();
+    c.sign_in("ada@x.com", PW, None, 0).await.unwrap();
+    let (_, first) = c.request_approval(0).await.unwrap();
+    c.sign_in("ada@x.com", PW, None, 0).await.unwrap();
+    let (_, second) = c.request_approval(0).await.unwrap();
+    assert_ne!(first, second);
+    assert_eq!(code(c.poll_approval(0, first).await), "cancelled");
+    assert!(c.poll_approval(0, second).await.unwrap().is_none());
+    // Someone else signs in here: the new-device sign-in is dropped, and so is its approval.
+    let bo = t.client().sign_up("bo@x.com", PW, "Bo", 0).await.unwrap();
+    signed_in(c.sign_in("bo@x.com", PW, Some(bo.creds), 0).await.unwrap());
+    assert_eq!(code(c.poll_approval(0, second).await), "cancelled");
+    assert_eq!(c.user().unwrap(), bo.user);
 }
 
 /// Only a 401 or 403 is a refusal; a 404 (here: no gate at that path) can be retried.
