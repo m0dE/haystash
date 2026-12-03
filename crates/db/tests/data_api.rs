@@ -1870,9 +1870,11 @@ async fn api_roles_are_the_projects_own_and_the_database_is_closed() {
         .get(0);
     assert!(!open, "PUBLIC may not connect or make temporary tables");
     for api in [&s.st().roles.user, &s.st().roles.anon] {
+        // DISTINCT: from Postgres 16 the server's role appears twice, once as the role's
+        // creator (admin option) and once for the `WITH SET TRUE` grant it gave itself.
         let members: Vec<String> = pg
             .query(
-                "SELECT member::regrole::text FROM pg_auth_members WHERE roleid = $1::text::regrole",
+                "SELECT DISTINCT member::regrole::text FROM pg_auth_members WHERE roleid = $1::text::regrole",
                 &[api],
             )
             .await

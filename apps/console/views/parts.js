@@ -72,7 +72,7 @@ export function policiesWarning(t, done) {
   return h('section', { class: 'policy-alert', role: 'alert', 'aria-labelledby': 'policy-h' },
     missing.length ? h('div', { class: 'policy-text' },
       h('h2', { id: 'policy-h' }, icon('alert'), 'The database’s own check on a locked column is missing'),
-      h('p', null, 'Someone with direct access to Postgres removed the check that makes the database refuse readable values in ', names, '. The server still refuses them through the API, but it refuses schema changes on this table, and users and visitors cannot reach it, until the check is back.'),
+      h('p', null, 'Someone with direct access to Postgres removed the check that makes the database refuse readable values in ', names, '. The server still refuses them through the API, but it refuses schema changes on this table until the check is back.'),
       h('p', { class: 'help' }, 'Repair puts the check back when every value in the column is a cell or NULL, and rebuilds the server’s policies for the current mode, ', h('strong', null, ACCESS[t.access]?.title || t.access), '.'),
       err)
     : h('div', { class: 'policy-text' },

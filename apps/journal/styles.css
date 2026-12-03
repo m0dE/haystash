@@ -208,7 +208,7 @@ input[type=checkbox] { accent-color: var(--ink); width: 17px; height: 17px; marg
 .option > p { color: var(--ink-2); font-size: 14.5px; }
 .option-body { display: grid; gap: 10px; justify-items: start; margin-top: 6px; }
 .option-body .field { width: 100%; }
-.approval-code { white-space: nowrap; font-size: 22px; font-weight: 600; letter-spacing: .06em; color: var(--cipher); padding: 14px 18px; background: var(--steel); border: 1px solid var(--steel-edge); border-radius: var(--r); width: 100%; text-align: center; }
+.approval-code { white-space: normal; text-wrap: balance; font-size: 17px; font-weight: 600; letter-spacing: .03em; color: var(--cipher); padding: 14px 18px; background: var(--steel); border: 1px solid var(--steel-edge); border-radius: var(--r); width: 100%; text-align: center; }
 .waiting { display: flex; align-items: center; gap: 10px; font-size: 14px; color: var(--ink-2); }
 .pulse { width: 9px; height: 9px; border-radius: 50%; background: var(--cipher); box-shadow: 0 0 0 0 color-mix(in srgb, var(--cipher) 40%, transparent); }
 @media (prefers-reduced-motion: no-preference) {
@@ -411,7 +411,7 @@ dialog.sheet[open] { animation: sheet-in .18s cubic-bezier(.2, .7, .2, 1); }
   .groups { grid-template-columns: repeat(2, auto); font-size: 20px; }
   .code-confirm { flex-direction: column; align-items: stretch; }
   .code-confirm .btn { width: 100%; }
-  .approval-code { font-size: 16px; padding: 12px 8px; letter-spacing: .02em; }
+  .approval-code { font-size: 15px; padding: 12px 8px; letter-spacing: .01em; }
   dialog.sheet { width: 100vw; max-width: 100vw; max-height: 92vh; margin: auto 0 0; border-radius: 14px 14px 0 0; border-bottom: 0; }
   .sheet-body { padding: 18px 18px 22px; }
   .pending-row { flex-direction: column; }
