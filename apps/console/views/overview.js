@@ -1,11 +1,11 @@
 import { api } from '../api.js';
-import { h, mount, num, plural, date, icon } from '../ui.js';
+import { h, mount, num, plural, date, icon, copyButton } from '../ui.js';
 import { stateTag, progressBar } from './parts.js';
 
 export async function overview(main, _r, ctx) {
   const [o, m, tables] = await Promise.all([api.overview(), api.manifest(), api.tables()]);
   ctx.overview = o; ctx.tables = tables;
-  const body = m.claim ? JSON.parse(m.claim.body) : { columns: [] };
+  const body = m.manifest || { columns: [] };
   const byName = new Map(tables.map(t => [t.name, t]));
 
   const lede = o.locked_columns + o.locking_columns === 0
@@ -14,7 +14,7 @@ export async function overview(main, _r, ctx) {
       ? `${plural(o.locked_columns, 'column is', 'columns are')} locked and ${num(o.locking_columns)} ${o.locking_columns === 1 ? 'is' : 'are'} locking`
       : o.locked_columns ? `${plural(o.locked_columns, 'column is', 'columns are')} locked` : `${plural(o.locking_columns, 'column is', 'columns are')} locking`) + '. ' + (o.waiting_cells
       ? `${plural(o.waiting_cells, 'value is', 'values are')} still readable, waiting for imported users to sign in.`
-      : 'No readable values are waiting.');
+      : o.waiting_cells == null ? 'The waiting values were not counted: counting took too long.' : 'No readable values are waiting.');
 
   const facts = [
     ['Project', h('span', { class: 'mono' }, o.project)],
@@ -35,7 +35,7 @@ export async function overview(main, _r, ctx) {
         h('span', { class: 'ledger-type' }, c.type)),
       h('div', { class: 'ledger-state' }, stateTag(c.state),
         h('span', { class: 'ledger-since' }, c.state === 'dropped' ? 'Name retired' : `Since ${date(c.since)}`)),
-      c.state === 'locking' && live ? h('div', { class: 'ledger-progress' }, progressBar(live), h('p', { class: 'help' }, `${plural(live.waiting_rows, 'value')} waiting`)) : null);
+      c.state === 'locking' && live ? h('div', { class: 'ledger-progress' }, progressBar(live), h('p', { class: 'help' }, live.waiting_rows == null ? 'not counted' : `${plural(live.waiting_rows, 'value')} waiting`)) : null);
   });
 
   const steps = [
@@ -55,7 +55,8 @@ export async function overview(main, _r, ctx) {
         h('div', { class: 'block-head' },
           h('h2', { id: 'ledger-h' }, 'Locked columns'),
           h('p', { class: 'help' }, m.claim ? `From the signed manifest, version ${num(m.version)}. A column once listed stays listed.` : 'The manifest is created when the first column is locked.')),
-        entries.length ? h('ul', { class: 'ledger' }, entries) : h('p', { class: 'empty' }, 'Nothing is locked. Open a table and choose Lock on a column that holds personal data.')),
+        entries.length ? h('ul', { class: 'ledger' }, entries) : h('p', { class: 'empty' }, 'Nothing is locked. Open a table and choose Lock on a column that holds personal data.'),
+        m.claim ? signedForm(m.claim) : null),
       h('section', { class: 'block', 'aria-labelledby': 'start-h' },
         h('div', { class: 'block-head' }, h('h2', { id: 'start-h' }, 'Getting started')),
         h('ol', { class: 'checklist' }, steps.map(([title, line, done, href]) =>
@@ -70,4 +71,15 @@ export async function overview(main, _r, ctx) {
         h('li', null, 'A user who loses every device and their recovery code loses their locked values. No one can recover them.'),
         h('li', null, 'The Key Gate database holds every user’s key material and email. If it is wiped, every user is locked out. Back it up.'),
         h('li', null, 'Apps should pin their locked columns in code, so a device refuses a manifest that leaves one out.')))));
+}
+
+/** The claim exactly as devices receive it, for anyone who wants to check it themselves. */
+function signedForm(claim) {
+  const text = JSON.stringify(claim, null, 2);
+  return h('details', { class: 'signed' },
+    h('summary', null, 'The signed form devices receive'),
+    h('p', { class: 'help' }, 'Signed by this project’s Key Gate. Every device checks the signature, the project and the version before it reads or writes, and refuses a list that drops a column it has seen. The body is the list above, base64url-encoded.'),
+    h('div', { class: 'code' },
+      h('div', { class: 'code-bar' }, h('span', null, 'Claim'), copyButton(text, 'Copy', 'Signed manifest copied')),
+      h('pre', null, h('code', null, text))));
 }

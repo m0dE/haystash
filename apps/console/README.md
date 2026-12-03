@@ -9,23 +9,31 @@ The server serves this directory at `/console/` and the API at the same origin (
 `/gate/admin/*`). Every API call goes through `api.js`, which resolves paths against the
 origin root, so the console works under any path.
 
-## Run it against the mock
+## Run it
+
+Against a real server (the server serves this directory; see `scripts/db-dev.sh`), or against
+the mock:
 
 ```sh
 node apps/console/dev-mock.mjs          # http://127.0.0.1:7499/console/  token: dev-admin-token
-node apps/console/test.mjs              # browser test (starts and stops its own mock)
-node apps/console/shots.mjs             # screenshots into apps/console/shots/
+node apps/console/test.mjs              # browser test against the mock (starts and stops it)
+node scripts/e2e-console.mjs            # browser test against a real server; refreshes shots/
 ```
 
 `PORT`, `ADMIN_TOKEN` and `SEAL_TICK_MS` (how fast the mock's sealer works) can be set in the
-environment. The test and screenshot scripts need `playwright-core` and `/usr/bin/chromium`
-(or `CHROME=…`); run them from the repository root if `playwright-core` does not resolve.
+environment. The browser scripts need `playwright-core` and `/usr/bin/chromium` (or
+`CHROME=…`). `scripts/e2e-console.mjs` starts its own server on its own database (through
+`packages/db/test/server.mjs`), drives every screen, checks what the server stores through the
+admin API, takes the screenshots in `shots/` (`SHOTS=0` to skip them), and finally reads the
+same routes from the mock and compares the key sets of every response, so the mock cannot
+drift from the server unnoticed.
 
 `dev-mock.mjs` holds in-memory fixtures: a locked column (`notes.body`), a column still locking
 with waiting values for imported users (`profiles.phone`), a table with lock blockers (`orders`:
-an indexed column and rows without an owner), a `public_read` table, a table without an owner
-column, nine users, seven imported users and a dropped (retired) column in the manifest. Its
-cells are random text in the right form (SPEC §2.1); it does no cryptography.
+an indexed column and rows without an owner), a `public_read` table whose access rules were
+changed outside the server (`articles`), a table without an owner column, nine users, seven
+imported users and a dropped (retired) column in the manifest. Its cells are random text in the
+right form (SPEC §2.1); it does no cryptography.
 
 ## Files
 
@@ -39,21 +47,16 @@ cells are random text in the right form (SPEC §2.1); it does no cryptography.
 | `styles.css` | All styles, light and dark |
 | `fonts/` | Instrument Sans and JetBrains Mono, SIL Open Font License 1.1 (see `fonts/NOTICE.txt`) |
 
-## Response shapes the console relies on
+## Response shapes
 
-SPEC §6.3 does not fix every field name. The console and the mock use these; the server should
-return the same:
+The console relies on the shapes pinned in `docs/db/SPEC.md` §6.3, and the mock returns the
+same. Two server behaviours it depends on beyond those shapes:
 
-- `GET /admin/overview` → `{project, postgres, tables, locked_columns, locking_columns, waiting_cells, users, imported_unclaimed, manifest_version}`
-- `GET /admin/tables` → `{tables: [Table]}`; `GET /admin/tables/{t}` → `Table`, where
-  `Table = {name, access, pk, row_count, columns: [{name, type, nullable, default, lock}]}` and
-  `lock` is `null` or `{state, since, waiting_rows, sealed_rows, device_rows}`
-- `POST …/lock` with `{dry_run: true}` → the §5 report; blockers are `{code, count, detail}`.
-  Codes the console words: `no_primary_key`, `no_owner_column`, `access_public_read`,
-  `rows_without_owner`, `column_is_primary_key`, `column_is_owner`, `already_locked`,
-  `column_has_index`, `column_has_default`, `column_has_foreign_key`, `column_is_generated`
-  (others are shown by their code and detail)
-- `POST …/purge` → `{purged}`; `GET /admin/tables/{t}/rows` → `{rows, total}`
-- `GET /admin/keys` → `{suffix, created}`; `POST /admin/keys/rotate` → `{key, created}`
-- `GET /admin/manifest` → `{version, claim}`, where `claim.body` is the manifest JSON text
-- Errors: `{error: code, message}`; the Key Gate's `{error: sentence}` is also understood
+- `503 manifest_pending` means the change was made and Postgres enforces it; only the signed
+  list of locked columns lags. The console reports it as done, with a note.
+- A purge's counts are worded before the typed confirmation from a lock dry run on the locking
+  column: its `rows_waiting` and `owners_waiting` are exactly the values and users a purge
+  removes (there is no purge dry run).
+
+Errors are `{error: code, message}`; the Key Gate's `{error: sentence}` is also understood.
+`busy` offers "Try again"; `rate_limited` says to wait.

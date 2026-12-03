@@ -66,10 +66,13 @@ const imports = [
 ].map(([id, email, name], i) => ({ id, email, name, created: NOW - 2 * DAY - i * MIN }));
 let deletesThisHour = 0;
 
+// How the sealer treats an owner (SPEC §5): keys → seal; deleted → remove; imported or an
+// unfinished sign-up → wait; anything else is unknown (a lock blocker).
 const ownerState = id => {
   const u = users.find(x => x.id === id);
-  if (u) return u.status === 'deleted' ? 'deleted' : 'keys';
-  return imports.some(x => x.id === id) ? 'imported' : 'unknown';
+  if (u) return u.status === 'deleted' ? 'deleted' : u.status === 'pending' ? 'imported' : 'keys';
+  const i = imports.find(x => x.id === id);
+  return i ? (i.deleted ? 'deleted' : 'imported') : 'unknown';
 };
 
 // ---- Postgres: tables, rows, manifest ----------------------------------------------------
@@ -136,7 +139,7 @@ function addTable(t) { tables.set(t.name, t); return t; }
 
 // articles: public_read, so its columns cannot be locked.
 {
-  const t = addTable({ name: 'articles', access: 'public_read', pk: 'id', columns: [...stdCols(), col('title', 'text', { nullable: false }), col('body', 'text'), col('published', 'boolean', { nullable: false, default: 'false' })], rows: [] });
+  const t = addTable({ name: 'articles', access: 'public_read', pk: 'id', policiesIntact: false, columns: [...stdCols(), col('title', 'text', { nullable: false }), col('body', 'text'), col('published', 'boolean', { nullable: false, default: 'false' })], rows: [] });
   ['Release notes for March', 'How we back up', 'Changelog', 'Moving to a new region', 'Pricing update'].forEach((title, i) =>
     t.rows.push({ id: uuid(), owner: keyed[0], created_at: iso(NOW - (20 - i * 3) * DAY), title, body: `${title}. Lorem ipsum dolor sit amet, consectetur adipiscing elit.`, published: i !== 4 }));
 }
@@ -161,16 +164,22 @@ function lockCounts(t, c) {
   for (const r of t.rows) { const f = formOf(r[c]); if (f) n[f + '_rows']++; }
   return n;
 }
+// SPEC §6.3 `Table`. A locked column's `type` is its logical type, as the server reports it.
 function tableJson(t) {
   return {
-    name: t.name, access: t.access, pk: t.pk, row_count: t.rows.length,
-    columns: t.columns.map(c => ({ name: c.name, type: c.type, nullable: c.nullable, default: c.default, lock: c.lock ? { state: c.lock.state, since: c.lock.since, ...lockCounts(t, c.name) } : null })),
+    name: t.name, access: t.access, pk: t.pk, row_count: t.rows.length, policies_intact: t.policiesIntact !== false,
+    columns: t.columns.map(c => ({ name: c.name, type: c.lockType || c.type, nullable: c.nullable, default: c.default, lock: c.lock ? { state: c.lock.state, since: c.lock.since, ...lockCounts(t, c.name) } : null })),
   };
 }
-function claimJson() {
+function manifestBody() {
   if (!manifest.version) return null;
-  const body = { project: PROJECT, version: manifest.version, at: manifest.at, columns: [...manifest.columns].sort((a, b) => (a.table + '.' + a.column).localeCompare(b.table + '.' + b.column)) };
-  return { kind: 'manifest', signer: 'gk_' + b64(12), body: JSON.stringify(body), sig: b64(2420) };
+  return { project: PROJECT, version: manifest.version, at: manifest.at, columns: [...manifest.columns].sort((a, b) => (a.table + '.' + a.column).localeCompare(b.table + '.' + b.column)) };
+}
+// The claim as devices receive it: the body is base64url, the signature is random bytes here.
+function claimJson() {
+  const body = manifestBody();
+  if (!body) return null;
+  return { kind: 'manifest', signer: 'gk_' + b64(12), body: Buffer.from(JSON.stringify(body)).toString('base64url'), sig: b64(64) };
 }
 function advance(table, column, type, state) {
   const e = manifest.columns.find(x => x.table === table && x.column === column);
@@ -190,14 +199,15 @@ function dryRun(t, cname) {
   if (c.lock) blockers.push({ code: 'already_locked', count: 0, detail: `The column is already ${c.lock.state}.` });
   if (c.indexed) blockers.push({ code: 'column_has_index', count: 0, detail: `Index ${t.name}_${cname}_idx uses this column.` });
   if (c.default && cname !== t.pk && cname !== 'owner') blockers.push({ code: 'column_has_default', count: 0, detail: `The column has the default ${c.default}.` });
-  const r = { table: t.name, column: cname, type: c.type, rows_total: t.rows.length, rows_null: 0, rows_sealable_now: 0, rows_waiting: 0, owners_waiting: 0, blockers };
+  const r = { table: t.name, column: cname, type: c.lockType || c.type, rows_total: t.rows.length, rows_null: 0, rows_sealable_now: 0, rows_waiting: 0, owners_waiting: 0, rows_owner_deleted: 0, rows_owner_without_keys: 0, blockers };
   const waitingOwners = new Set(); let orphans = 0;
   for (const row of t.rows) {
     const st = hasOwner ? ownerState(row.owner) : 'unknown';
     if (hasOwner && (st === 'unknown' || row.owner == null)) orphans++;
     if (row[cname] == null) { r.rows_null++; continue; }
     if (st === 'imported') { r.rows_waiting++; waitingOwners.add(row.owner); }
-    else if (st === 'keys' || st === 'deleted') r.rows_sealable_now++;
+    else if (st === 'keys') r.rows_sealable_now++;
+    else if (st === 'deleted') r.rows_owner_deleted++;
   }
   r.owners_waiting = waitingOwners.size;
   if (hasOwner && orphans) blockers.push({ code: 'rows_without_owner', count: orphans, detail: `${orphans} rows have an owner that is empty or matches no user or imported user.` });
@@ -222,11 +232,11 @@ function sealerTick() {
 setInterval(sealerTick, SEAL_TICK_MS).unref();
 
 // ---- HTTP --------------------------------------------------------------------------------
-class E extends Error { constructor(status, code, message) { super(message); this.status = status; this.code = code; } }
+class E extends Error { constructor(status, code, message, extra) { super(message); this.status = status; this.code = code; this.extra = extra; } }
 const NAME = /^[a-z_][a-z0-9_]{0,62}$/;
 const TYPES = ['text', 'integer', 'bigint', 'numeric', 'boolean', 'timestamptz', 'date', 'jsonb', 'uuid', 'double precision'];
-const getTable = n => { const t = tables.get(n); if (!t) throw new E(404, 'no_such_table', `No table named ${n}.`); return t; };
-const getCol = (t, n) => { const c = t.columns.find(x => x.name === n); if (!c) throw new E(404, 'no_such_column', `No column named ${n} in ${t.name}.`); return c; };
+const getTable = n => { const t = tables.get(n); if (!t) throw new E(404, 'not_found', `no table named "${n}"`); return t; };
+const getCol = (t, n) => { const c = t.columns.find(x => x.name === n); if (!c) throw new E(404, 'not_found', `table "${t.name}" has no column named "${n}"`); return c; };
 
 async function admin(method, parts, q, body) {
   const [a, b, c, d, e] = parts; // after /admin/
@@ -237,7 +247,7 @@ async function admin(method, parts, q, body) {
       locked_columns: cols.filter(x => x.c.lock?.state === 'locked').length,
       locking_columns: cols.filter(x => x.c.lock?.state === 'locking').length,
       waiting_cells: cols.filter(x => x.c.lock).reduce((s, x) => s + lockCounts(x.t, x.c.name).waiting_rows, 0),
-      users: users.filter(u => u.status !== 'deleted').length, imported_unclaimed: imports.length,
+      users: users.filter(u => u.status !== 'deleted').length, imported_unclaimed: imports.filter(i => !i.deleted).length,
       manifest_version: manifest.version,
     };
   }
@@ -245,19 +255,19 @@ async function admin(method, parts, q, body) {
     if (method === 'GET') return { tables: [...tables.values()].map(tableJson) };
     if (method === 'POST') {
       const { name, access = 'private', columns = [], bare = false } = body || {};
-      if (!NAME.test(name || '')) throw new E(400, 'bad_name', 'Table names use lower-case letters, digits and underscores, and start with a letter.');
+      if (!NAME.test(name || '')) throw new E(400, 'invalid_name', 'Table names use lower-case letters, digits and underscores, and start with a letter.');
       if (tables.has(name)) throw new E(409, 'table_exists', `A table named ${name} already exists.`);
       if (retired.has(name)) throw new E(409, 'name_retired', `The name ${name} belonged to a table with locked columns and cannot be used again.`);
-      if (!['private', 'owner', 'public_read'].includes(access)) throw new E(400, 'bad_access', 'Access must be private, owner or public_read.');
+      if (!['private', 'owner', 'public_read'].includes(access)) throw new E(400, 'invalid_access', 'Access must be private, owner or public_read.');
       const cols = bare ? [] : stdCols();
       for (const c of columns) {
-        if (!NAME.test(c.name || '')) throw new E(400, 'bad_name', `Column name "${c.name || ''}" is not allowed.`);
-        if (!TYPES.includes(c.type)) throw new E(400, 'bad_type', `Type ${c.type} is not allowed.`);
+        if (!NAME.test(c.name || '')) throw new E(400, 'invalid_name', `Column name "${c.name || ''}" is not allowed.`);
+        if (!TYPES.includes(c.type)) throw new E(400, 'invalid_type', `Type ${c.type} is not allowed.`);
         if (cols.some(x => x.name === c.name)) throw new E(400, 'duplicate_column', `Column ${c.name} appears twice.`);
         if (retired.has(`${name}.${c.name}`)) throw new E(409, 'name_retired', `${name}.${c.name} is retired.`);
         cols.push(col(c.name, c.locked ? 'text' : c.type, { nullable: c.locked ? true : c.nullable !== false, lock: c.locked ? { state: 'locked', since: Date.now() } : null, lockType: c.type }));
       }
-      if (access === 'public_read' && cols.some(c => c.lock)) throw new E(409, 'locked_columns', 'A table with a locked column must be private or owner.');
+      if (access === 'public_read' && cols.some(c => c.lock)) throw new E(400, 'access_public_read', 'a table with a locked column must be private or owner');
       const t = addTable({ name, access, pk: bare ? (columns.find(c => c.primary_key)?.name || null) : 'id', columns: cols, rows: [] });
       for (const c of cols) if (c.lock) advance(name, c.name, c.lockType, 'locked');
       return tableJson(t);
@@ -271,28 +281,28 @@ async function admin(method, parts, q, body) {
         if (body?.confirm !== t.name) throw new E(400, 'confirm_required', `Type ${t.name} to delete this table.`);
         for (const x of t.columns) if (x.lock) { advance(t.name, x.name, x.lockType || x.type, 'dropped'); retired.add(`${t.name}.${x.name}`); retired.add(t.name); }
         tables.delete(t.name);
-        return { ok: true };
+        return { ok: true, manifest_version: manifest.version };
       }
     }
     if (c === 'access' && method === 'PUT') {
       const acc = body?.access;
-      if (!['private', 'owner', 'public_read'].includes(acc)) throw new E(400, 'bad_access', 'Access must be private, owner or public_read.');
+      if (!['private', 'owner', 'public_read'].includes(acc)) throw new E(400, 'invalid_access', 'Access must be private, owner or public_read.');
       if (acc !== 'private' && !t.columns.some(x => x.name === 'owner')) throw new E(400, 'no_owner_column', 'This mode needs an owner column.');
-      if (acc === 'public_read' && t.columns.some(x => x.lock)) throw new E(409, 'locked_columns', 'A table with a locked column must be private or owner.');
-      t.access = acc; return tableJson(t);
+      if (acc === 'public_read' && t.columns.some(x => x.lock)) throw new E(400, 'access_public_read', 'a table with a locked column must be private or owner');
+      t.access = acc; t.policiesIntact = true; return tableJson(t);
     }
-    if (c === 'scrub' && method === 'POST') { await new Promise(r => setTimeout(r, 900)); return { ok: true }; }
+    if (c === 'scrub' && method === 'POST') { await new Promise(r => setTimeout(r, 900)); return { scrubbed: true }; }
     if (c === 'rows' && method === 'GET') {
       const limit = Math.min(Math.max(+(q.get('limit') || 50), 1), 200), offset = Math.max(+(q.get('offset') || 0), 0);
       return { rows: t.rows.slice(offset, offset + limit), total: t.rows.length };
     }
     if (c === 'columns' && !d && method === 'POST') {
       const x = body || {};
-      if (!NAME.test(x.name || '')) throw new E(400, 'bad_name', 'Column names use lower-case letters, digits and underscores.');
-      if (!TYPES.includes(x.type)) throw new E(400, 'bad_type', `Type ${x.type} is not allowed.`);
+      if (!NAME.test(x.name || '')) throw new E(400, 'invalid_name', 'Column names use lower-case letters, digits and underscores.');
+      if (!TYPES.includes(x.type)) throw new E(400, 'invalid_type', `Type ${x.type} is not allowed.`);
       if (t.columns.some(y => y.name === x.name)) throw new E(409, 'column_exists', `${t.name} already has a column named ${x.name}.`);
       if (retired.has(`${t.name}.${x.name}`)) throw new E(409, 'name_retired', `${t.name}.${x.name} was a locked column and its name is retired.`);
-      if (x.locked && t.access === 'public_read') throw new E(409, 'access_public_read', 'A table with a locked column must be private or owner.');
+      if (x.locked && t.access === 'public_read') throw new E(400, 'access_public_read', 'a table with a locked column must be private or owner');
       t.columns.push(col(x.name, x.locked ? 'text' : x.type, { nullable: x.locked ? true : x.nullable !== false, lock: x.locked ? { state: 'locked', since: Date.now() } : null, lockType: x.type }));
       for (const r of t.rows) r[x.name] = null;
       if (x.locked) advance(t.name, x.name, x.type, 'locked');
@@ -305,24 +315,31 @@ async function admin(method, parts, q, body) {
         if (cc.name === t.pk) throw new E(400, 'column_is_primary_key', 'The primary key cannot be dropped.');
         if (cc.lock) { advance(t.name, cc.name, cc.lockType || cc.type, 'dropped'); retired.add(`${t.name}.${cc.name}`); }
         t.columns = t.columns.filter(y => y !== cc); for (const r of t.rows) delete r[cc.name];
-        return tableJson(t);
+        return { ...tableJson(t), manifest_version: manifest.version };
       }
       if (method === 'POST' && e === 'lock') {
         const report = dryRun(t, cc.name);
         if (body?.dry_run) { await new Promise(r => setTimeout(r, 350)); return report; }
-        if (report.blockers.length) throw new E(409, 'lock_blocked', 'Locking is blocked. Run a dry run to see why.');
+        if (report.blockers.length) throw new E(409, 'lock_blocked', 'the column cannot be locked yet; see blockers', { blockers: report.blockers, report });
         cc.lockType = cc.type;
         for (const r of t.rows) if (r[cc.name] != null) r[cc.name] = waitingCell(r[cc.name], cc.type);
-        cc.type = 'text'; cc.nullable = true; cc.lock = { state: 'locking', since: Date.now() };
-        advance(t.name, cc.name, cc.lockType, 'locking');
-        return { ...report, state: 'locking' };
+        const empty = !t.rows.some(r => r[cc.name] != null);
+        cc.type = 'text'; cc.nullable = true; cc.lock = { state: empty ? 'locked' : 'locking', since: Date.now() };
+        advance(t.name, cc.name, cc.lockType, cc.lock.state);
+        return { state: cc.lock.state, manifest_version: manifest.version };
       }
       if (method === 'POST' && e === 'purge') {
         if (body?.confirm !== `${t.name}.${cc.name}`) throw new E(400, 'confirm_required', `Type ${t.name}.${cc.name} to purge.`);
         if (cc.lock?.state !== 'locking') throw new E(409, 'not_locking', 'Only a column that is locking has waiting cells to purge.');
-        let n = 0; for (const r of t.rows) if (formOf(r[cc.name]) === 'waiting') { r[cc.name] = null; n++; }
+        // First a sealer pass (owners with keys), then the Waiting cells left are set to NULL.
+        let sealed = 0, purged = 0;
+        for (const r of t.rows) {
+          if (formOf(r[cc.name]) !== 'waiting') continue;
+          if (ownerState(r.owner) === 'keys') { r[cc.name] = sealedCell(JSON.parse(r[cc.name].slice(4)), cc.lockType); sealed++; }
+          else { r[cc.name] = null; purged++; }
+        }
         cc.lock.state = 'locked'; advance(t.name, cc.name, cc.lockType || cc.type, 'locked');
-        return { purged: n, state: 'locked' };
+        return { sealed, purged, state: 'locked', manifest_version: manifest.version };
       }
     }
   }
@@ -332,7 +349,7 @@ async function admin(method, parts, q, body) {
     serviceKey = { suffix: key.slice(-4), created: Date.now() };
     return { key, created: serviceKey.created };
   }
-  if (a === 'manifest' && method === 'GET') return { version: manifest.version, claim: claimJson() };
+  if (a === 'manifest' && method === 'GET') return { version: manifest.version, claim: claimJson(), manifest: manifestBody() };
   throw new E(404, 'not_found', `No route ${method} /admin/${parts.join('/')}.`);
 }
 
@@ -343,7 +360,14 @@ async function gate(method, parts) {
   const listed = u => ({ id: u.id, email: u.email, name: u.name, status: u.status, created: u.created, last_seen: u.last_seen, devices: u.devices.filter(d => d.status === 'active').length, risk_7d: u.risk_7d });
   if (method === 'GET' && a === 'overview') return { users: users.filter(u => u.status !== 'deleted').length, active_users: users.filter(u => u.status === 'active').length, suspended_users: users.filter(u => u.status === 'suspended').length, devices: users.reduce((s, u) => s + u.devices.filter(d => d.status === 'active').length, 0), unlocks_24h: 57, risk_events_24h: 1, active_grants: 0 };
   if (method === 'GET' && a === 'users' && !b) return { users: users.map(listed) };
-  if (method === 'GET' && a === 'imports') return { count: imports.length, imports: imports.slice(0, 200) };
+  const liveImports = imports.filter(i => !i.deleted);
+  if (method === 'GET' && a === 'imports' && !b) return { count: liveImports.length, imports: liveImports.slice(0, 200) };
+  if (method === 'DELETE' && a === 'imports' && b) {
+    const i = liveImports.find(x => x.id === b);
+    if (!i) throw new E(404, null, 'no such import');
+    if (++deletesThisHour > 20) throw new E(429, null, 'too many account deletions in the last hour; try again later');
+    i.deleted = Date.now(); return { ok: true };
+  }
   if (a === 'users' && b && !c) {
     const u = user(b);
     if (method === 'GET') return { id: u.id, email: u.email, name: u.name, status: u.status, created: u.created, last_seen: u.last_seen, sessions: u.sessions, devices: u.devices, events: [], grants: [] };
@@ -389,7 +413,7 @@ const server = http.createServer(async (req, res) => {
     if (path.startsWith('/console/')) {
       let rel = normalize(decodeURIComponent(path.slice(9)) || 'index.html');
       if (rel.endsWith('/')) rel += 'index.html';
-      if (rel.startsWith('..') || rel.includes('\0') || /^(dev-mock|test|shots)\.mjs$/.test(rel)) return send(res, 404, { error: 'not_found' });
+      if (rel.startsWith('..') || rel.includes('\0') || /^(dev-mock|test)\.mjs$/.test(rel)) return send(res, 404, { error: 'not_found' });
       const data = await readFile(join(DIR, rel)).catch(() => null);
       if (!data) return send(res, 404, { error: 'not_found', message: 'No such file.' });
       res.writeHead(200, { 'content-type': MIME[extname(rel)] || 'application/octet-stream', 'cache-control': 'no-store' });
@@ -397,7 +421,7 @@ const server = http.createServer(async (req, res) => {
     }
     send(res, 404, { error: 'not_found', message: 'Not found.' });
   } catch (err) {
-    if (err instanceof E) return send(res, err.status, err.code ? { error: err.code, message: err.message } : { error: err.message });
+    if (err instanceof E) return send(res, err.status, err.code ? { error: err.code, message: err.message, ...err.extra } : { error: err.message });
     console.error(err);
     send(res, 500, { error: 'internal', message: 'The mock failed.' });
   }

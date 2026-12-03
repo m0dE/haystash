@@ -1,14 +1,15 @@
 // One table: columns (with lock, purge, scrub, drop), what the database holds, and access.
 import { api } from '../api.js';
-import { h, mount, num, plural, date, ago, icon, toast, confirmTyped, sheet, sheetHead, copyButton, cellForm, cellParts, plain, FORM_TEXT } from '../ui.js';
-import { ACCESS, TYPES, stateTag, progressBar, hasOwner, hasLocked } from './parts.js';
+import { h, mount, num, plural, counted, date, ago, icon, toast, toastMade, failed, confirmTyped, sheet, sheetHead, copyButton, cellForm, cellParts, plain, FORM_TEXT } from '../ui.js';
+import { ACCESS, TYPES, stateTag, progressBar, hasOwner, hasLocked, policiesWarning } from './parts.js';
 import { openLock, purgeColumn } from './lock.js';
 
 const TABS = [['columns', 'Columns'], ['data', 'What the database holds'], ['access', 'Access']];
 
 export async function tableView(main, r, ctx) {
   const [t, m] = await Promise.all([api.table(r.table), api.manifest()]);
-  const entries = m.claim ? JSON.parse(m.claim.body).columns : [];
+  if (!ctx.tables.some(x => x.name === t.name)) await ctx.refreshRail?.(); // made elsewhere since the rail was drawn
+  const entries = m.manifest?.columns || [];
   const originalType = c => entries.find(e => e.table === t.name && e.column === c)?.type;
   const tab = TABS.some(([k]) => k === r.tab) ? r.tab : 'columns';
   const panel = h('div', { class: 'tab-panel', role: 'region', 'aria-label': TABS.find(([k]) => k === tab)[1] });
@@ -19,8 +20,9 @@ export async function tableView(main, r, ctx) {
         h('h1', { class: 'mono' }, t.name),
         h('p', { class: 'table-meta' },
           h('span', null, ACCESS[t.access]?.title || t.access, ' access'),
-          h('span', null, plural(t.row_count, 'row')),
+          h('span', null, counted(t.row_count, 'row')),
           h('span', null, t.pk ? ['Primary key ', h('code', null, t.pk)] : 'No primary key')))),
+    policiesWarning(t, async () => { await ctx.refreshRail?.(); dispatchEvent(new HashChangeEvent('hashchange')); }),
     h('nav', { class: 'tabs', 'aria-label': 'Table sections' },
       TABS.map(([k, label]) => h('a', { href: `#/tables/${encodeURIComponent(t.name)}/${k}`, 'aria-current': k === tab ? 'page' : null }, label))),
     panel);
@@ -63,7 +65,7 @@ function columnsTab(panel, t0, originalType, reloadRail) {
           !special ? h('button', { class: 'btn danger-quiet small', type: 'button', onclick: () => dropColumn(t, c).then(x => x && afterChange()) }, 'Drop') : null)));
       if (c.lock?.state === 'locking') rows.push(lockingRow(t, c, afterChange));
       if (c.lock?.state === 'locked') rows.push(h('tr', { class: 'detail-row locked' }, h('td', { colspan: 6 },
-        h('p', { class: 'cell-counts' }, `${plural(c.lock.device_rows, 'device cell')}, ${plural(c.lock.sealed_rows, 'sealed cell')}. Sealed cells become device cells as their owners read them.`))));
+        h('p', { class: 'cell-counts' }, c.lock.device_rows == null ? 'Cells not counted: counting this table took too long.' : `${plural(c.lock.device_rows, 'device cell')}, ${plural(c.lock.sealed_rows, 'sealed cell')}. Sealed cells become device cells as their owners read them.`))));
     }
     const lockedNames = t.columns.filter(c => c.lock).map(c => `${t.name}.${c.name}`);
     mount(panel,
@@ -74,7 +76,7 @@ function columnsTab(panel, t0, originalType, reloadRail) {
       h('section', { class: 'block', 'aria-labelledby': 'scrub-h' },
         h('div', { class: 'block-head' }, h('h2', { id: 'scrub-h' }, 'Old row versions')),
         h('div', { class: 'row-split' },
-          h('p', null, 'When a value changes, Postgres keeps the old row version in the table file until it is vacuumed. After a lock, those versions can still hold the readable values. Scrub rewrites the table file without them. Backups and write-ahead logs are outside the server’s reach.'),
+          h('p', null, 'When a value changes, Postgres keeps the old row version in the table file until it is vacuumed. After a lock, those versions can still hold the readable values. Scrub rewrites the table file without them; a version another open transaction can still see survives, so it may need to be run again. Backups and write-ahead logs are outside the server’s reach.'),
           h('button', { class: 'btn secondary', type: 'button', onclick: () => scrub(t) }, 'Scrub table'))),
       h('section', { class: 'block danger-zone', 'aria-labelledby': 'del-h' },
         h('div', { class: 'block-head' }, h('h2', { id: 'del-h' }, 'Delete table')),
@@ -89,20 +91,21 @@ function columnsTab(panel, t0, originalType, reloadRail) {
 
 function lockingRow(t, c, afterChange) {
   const l = c.lock;
+  const uncounted = l.waiting_rows == null;
   const cipher = l.device_rows + l.sealed_rows;
   return h('tr', { class: 'detail-row locking' }, h('td', { colspan: 6 },
     h('div', { class: 'locking-panel' },
       h('div', { class: 'locking-main' },
         progressBar(l, { large: true }),
-        h('p', { class: 'bar-legend' },
+        uncounted ? h('p', { class: 'bar-legend' }, 'Not counted: counting this table took too long.') : h('p', { class: 'bar-legend' },
           h('span', { class: 'key cipher' }, `${num(cipher)} ciphertext`),
           h('span', { class: 'key waiting' }, `${num(l.waiting_rows)} waiting, readable`)),
-        h('p', null, l.waiting_rows
-          ? `${plural(l.waiting_rows, 'value is', 'values are')} still readable, marked as waiting. The sealer seals each one whose owner has keys, in batches, every minute while the column is locking. Values of imported users are sealed when each signs in.`
+        h('p', null, uncounted || l.waiting_rows
+          ? 'Waiting values are still readable. The sealer seals each one whose owner has keys, in batches, right after the lock starts and every minute while the column is locking. The values of users who have not signed in since the import wait until each of them signs in.'
           : 'No values are waiting. The column becomes locked on the sealer’s next pass.')),
-      l.waiting_rows ? h('div', { class: 'locking-side' },
-        h('p', { class: 'help' }, 'To complete the lock now, set the waiting values to null. Those users lose them.'),
-        h('button', { class: 'btn danger-quiet small', type: 'button', onclick: async () => { if (await purgeColumn(t.name, c.name, l.waiting_rows)) afterChange(); } }, 'Purge waiting values')) : null)));
+      uncounted || l.waiting_rows ? h('div', { class: 'locking-side' },
+        h('p', { class: 'help' }, 'To complete the lock now, purge: values whose owner has keys are sealed first, then the values of users who never signed in are removed.'),
+        h('button', { class: 'btn danger-quiet small', type: 'button', onclick: async () => { if (await purgeColumn(t.name, c.name)) afterChange(); } }, 'Purge waiting values')) : null)));
 }
 
 function addColumnForm(t, done) {
@@ -118,8 +121,8 @@ function addColumnForm(t, done) {
     if (!name.value.trim()) { err.textContent = 'Give the column a name.'; name.focus(); return; }
     btn.disabled = true;
     try {
-      await api.addColumn(t.name, { name: name.value.trim(), type: type.value, nullable: nullable.checked, locked: locked.checked });
-      toast(`Added ${t.name}.${name.value.trim()}`);
+      const r = await api.addColumn(t.name, { name: name.value.trim(), type: type.value, nullable: nullable.checked, locked: locked.checked });
+      toastMade(r, `Added ${t.name}.${name.value.trim()}`);
       await done();
     } catch (x) { err.textContent = x.message; btn.disabled = false; }
   } },
@@ -138,9 +141,9 @@ function dropColumn(t, c) {
   const name = `${t.name}.${c.name}`;
   return confirmTyped({
     title: `Drop ${name}`, phrase: name, action: 'Drop column',
-    body: [h('p', null, `Removes the column and its value in all ${plural(t.row_count, 'row')}.`),
+    body: [h('p', null, t.row_count == null ? 'Removes the column and its value in every row.' : `Removes the column and its value in all ${plural(t.row_count, 'row')}.`),
       c.lock ? h('p', null, 'It is a locked column, so it is marked dropped in the manifest and the name ', h('code', null, name), ' can never be used again.') : null],
-    run: async () => { const r = await api.dropColumn(t.name, c.name, name); toast(`Dropped ${name}`); return r; },
+    run: async () => { const r = await api.dropColumn(t.name, c.name, name); toastMade(r, `Dropped ${name}`); return r; },
   });
 }
 
@@ -148,19 +151,20 @@ function scrub(t) {
   return confirmTyped({
     title: `Scrub ${t.name}`, phrase: t.name, action: 'Scrub table', tone: 'primary',
     body: [h('p', null, 'Runs ', h('code', null, 'VACUUM FULL'), ' on ', h('code', null, t.name), '. Postgres rewrites the table file without old row versions, so values from before a lock no longer sit on disk in this table.'),
-      h('p', null, 'Reads and writes to the table wait while it runs. Backups, replicas and write-ahead logs are outside the server’s reach: expire them yourself.')],
-    run: async () => { const r = await api.scrub(t.name); toast(`Scrubbed ${t.name}`); return r; },
+      h('p', null, 'Reads and writes to the table wait while it runs. A row version that another open transaction can still see survives a scrub, so if anything was connected to the database at the time, run it again later.'),
+      h('p', null, 'Backups, replicas and write-ahead logs are outside the server’s reach: expire them yourself.')],
+    run: async () => { const r = await api.scrub(t.name); toast(`Scrubbed ${t.name}. Run it again if anything else was connected to the database.`); return r; },
   });
 }
 
 async function deleteTable(t, lockedNames, reloadRail) {
   const r = await confirmTyped({
     title: `Delete ${t.name}`, phrase: t.name, action: 'Delete table',
-    body: [h('p', null, `Deletes the table and its ${plural(t.row_count, 'row')}. This cannot be undone.`),
+    body: [h('p', null, t.row_count == null ? 'Deletes the table and every row in it. This cannot be undone.' : `Deletes the table and its ${plural(t.row_count, 'row')}. This cannot be undone.`),
       lockedNames.length ? h('p', null, `Its locked ${lockedNames.length === 1 ? 'column' : 'columns'} `, lockedNames.map((n, i) => [i ? ', ' : '', h('code', null, n)]), ' will be marked dropped in the manifest, and the table name is retired for good.') : null],
     run: () => api.deleteTable(t.name, t.name),
   });
-  if (r) { toast(`Deleted ${t.name}`); await reloadRail(); location.hash = '#/tables'; }
+  if (r) { toastMade(r, `Deleted ${t.name}`); await reloadRail(); location.hash = '#/tables'; }
 }
 
 // ---- What the database holds -------------------------------------------------------------
@@ -168,7 +172,7 @@ const PAGE = 50;
 const LEGEND = {
   device: 'Encrypted on the owner’s device. Only their devices hold the key.',
   sealed: 'Sealed by the server to the owner’s public key during locking. Becomes a device cell when the owner next reads it.',
-  waiting: 'Still readable. The owner was imported and has not signed in, so there is no key to seal it to yet.',
+  waiting: 'Still readable. Its owner has not signed in since the import, so there is no key to seal it to yet.',
 };
 function dataTab(panel, t, originalType) {
   let offset = 0;
@@ -254,7 +258,7 @@ function accessTab(panel, t, reloadRail) {
     e.preventDefault(); err.textContent = '';
     save.disabled = true; save.classList.add('busy');
     try { await api.setAccess(t.name, chosen); t.access = chosen; toast(`${t.name} is now ${ACCESS[chosen].title.toLowerCase()}`); await reloadRail(); location.hash = `#/tables/${encodeURIComponent(t.name)}/access`; dispatchEvent(new HashChangeEvent('hashchange')); }
-    catch (x) { err.textContent = x.message; save.disabled = false; save.classList.remove('busy'); }
+    catch (x) { failed(save, err, x); }
   } },
     h('fieldset', { class: 'choices' },
       h('legend', null, h('h2', null, 'Who can reach this table through the API'),

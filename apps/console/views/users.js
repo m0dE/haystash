@@ -29,11 +29,12 @@ export async function usersView(main) {
       h('div', { class: 'block-head' }, h('h2', { id: 'i-h' }, 'Imported, waiting to sign in'),
         h('p', { class: 'help' }, imports.count ? `${plural(imports.count, 'user')}. They sign in with their old password; that first sign-in creates their keys. Until then, their values in a locking column stay readable, marked as waiting.` : 'No imported users are waiting.')),
       imports.count ? h('div', { class: 'table-wrap' }, h('table', { class: 'grid stack-grid imports-grid' },
-        h('thead', null, h('tr', null, ['User', 'Id from your old database', 'Imported'].map(x => h('th', { scope: 'col' }, x)))),
+        h('thead', null, h('tr', null, ['User', 'Id from your old database', 'Imported'].map(x => h('th', { scope: 'col' }, x)), h('th', { scope: 'col' }, h('span', { class: 'sr-only' }, 'Actions')))),
         h('tbody', null, imports.imports.map(i => h('tr', null,
           h('th', { scope: 'row' }, h('span', { class: 'who' }, h('span', { class: 'who-name' }, i.name || i.email), i.name ? h('span', { class: 'who-email' }, i.email) : null)),
           h('td', { 'data-label': 'Id' }, h('code', null, i.id)),
-          h('td', { 'data-label': 'Imported' }, date(i.created)))))),
+          h('td', { 'data-label': 'Imported' }, date(i.created)),
+          h('td', { class: 'actions' }, h('button', { class: 'btn danger-quiet small', type: 'button', 'aria-label': `Delete import ${i.email}`, onclick: () => removeImport(i).then(x => { if (x) redraw(); }) }, 'Delete')))))),
         imports.count > imports.imports.length ? h('p', { class: 'help' }, `Showing the first ${num(imports.imports.length)}.`) : null) : null)));
 }
 
@@ -89,5 +90,14 @@ function remove(u) {
     body: [h('p', null, 'The Key Gate destroys every key share and recovery secret for this account and revokes all of its devices.'),
       h('p', null, 'Their locked values stay in the database as ciphertext that no one can open, ever. This cannot be undone.')],
     run: async () => { const r = await api.deleteUser(u.id); toast(`Deleted ${u.email}`); return r; },
+  });
+}
+
+function removeImport(i) {
+  return confirmTyped({
+    title: `Delete the import of ${i.email}`, phrase: i.email, action: 'Delete import',
+    body: [h('p', null, 'The Key Gate wipes the password hash imported for this user. They can no longer sign in, and neither the id ', h('code', null, i.id), ' nor this email can be claimed or imported again.'),
+      h('p', null, 'Their values still waiting in a locking column are set to NULL on the sealer’s next pass. Their rows stay in your tables, owned by an account that no longer exists. This cannot be undone.')],
+    run: async () => { const r = await api.deleteImport(i.id); toast(`Deleted the import of ${i.email}`); return r; },
   });
 }

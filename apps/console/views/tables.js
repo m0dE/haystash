@@ -1,5 +1,5 @@
 import { api } from '../api.js';
-import { h, mount, num, sheet, sheetHead, icon, toast } from '../ui.js';
+import { h, mount, num, sheet, sheetHead, icon, toastMade, failed } from '../ui.js';
 import { ACCESS, TYPES, lockSummary } from './parts.js';
 
 export async function tablesList(main, _r, ctx) {
@@ -14,8 +14,9 @@ export async function tablesList(main, _r, ctx) {
       h('thead', null, h('tr', null, h('th', { scope: 'col' }, 'Table'), h('th', { scope: 'col' }, 'Access'), h('th', { scope: 'col', class: 'num' }, 'Rows'), h('th', { scope: 'col', class: 'num' }, 'Columns'), h('th', { scope: 'col' }, 'Locked columns'))),
       h('tbody', null, tables.map(t => h('tr', null,
         h('th', { scope: 'row' }, h('a', { class: 'mono strong', href: `#/tables/${encodeURIComponent(t.name)}` }, t.name)),
-        h('td', { 'data-label': 'Access' }, ACCESS[t.access]?.title || t.access),
-        h('td', { class: 'num', 'data-label': 'Rows' }, num(t.row_count)),
+        h('td', { 'data-label': 'Access' }, ACCESS[t.access]?.title || t.access,
+          t.policies_intact === false ? h('span', { class: 'policy-flag' }, icon('alert'), 'Rules changed outside the server') : null),
+        h('td', { class: 'num', 'data-label': 'Rows' }, t.row_count == null ? h('span', { class: 'muted' }, 'not counted') : num(t.row_count)),
         h('td', { class: 'num', 'data-label': 'Columns' }, num(t.columns.length)),
         h('td', { 'data-label': 'Locked' }, lockSummary(t)))))))
       : h('div', { class: 'empty-state' }, h('h2', null, 'No tables yet'), h('p', null, 'Create one here, or import tables from an existing Postgres or MongoDB database with the command-line tool on the Connect screen.'), create.cloneNode(true))));
@@ -73,12 +74,13 @@ export function createTable(ctx) {
         if (access === 'public_read' && columns.some(c => c.locked)) { err.textContent = 'A public read table cannot have locked columns.'; return; }
         submit.disabled = true; submit.classList.add('busy');
         try {
-          const t = await api.createTable({ name: name.value.trim(), access, columns });
-          toast(`Created ${t.name}`);
+          const created = name.value.trim();
+          const t = await api.createTable({ name: created, access, columns });
+          toastMade(t, `Created ${created}`);
           close(t);
           await ctx.refreshRail?.();
-          location.hash = `#/tables/${encodeURIComponent(t.name)}`;
-        } catch (x) { err.textContent = x.message; submit.disabled = false; submit.classList.remove('busy'); }
+          location.hash = `#/tables/${encodeURIComponent(created)}`;
+        } catch (x) { failed(submit, err, x); }
       } },
         h('div', { class: 'field-row' }, h('label', { class: 'label', for: 'ct-name' }, 'Name'), name,
           h('p', { class: 'help' }, 'Lower-case letters, digits and underscores. ', h('code', null, 'id'), ', ', h('code', null, 'owner'), ' and ', h('code', null, 'created_at'), ' are added for you.')),

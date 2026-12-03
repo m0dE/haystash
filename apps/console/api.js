@@ -6,8 +6,17 @@ const KEY = 'haystash.console.token';
 const ROOT = new URL('/', location.href);
 
 export class ApiError extends Error {
-  constructor(status, code, message) { super(message); this.status = status; this.code = code; }
+  constructor(status, code, message, data = {}) { super(message); this.status = status; this.code = code; this.data = data; }
+  /** Something else held the schema or the table: the same request can simply be sent again. */
+  get retryable() { return this.code === 'busy' || this.code === 'network'; }
 }
+
+// Codes whose server sentence is about the server; the console says what to do instead.
+const SAY = {
+  busy: 'Something else is changing the schema or using this table right now. Try again in a moment.',
+  manifest_pending: 'The change was made and Postgres enforces it. The list of locked columns has not caught up yet; the server adds it on its next attempt. Reload in a moment to see it.',
+  rate_limited: 'Too many wrong admin tokens were tried from this address. Wait a few seconds, then try again.',
+};
 
 export const token = {
   get: () => sessionStorage.getItem(KEY),
@@ -31,15 +40,24 @@ async function call(method, path, body, tok = token.get()) {
   const data = await r.json().catch(() => ({}));
   if (!r.ok) {
     // Admin API errors are {error: code, message}; Key Gate errors are {error: sentence}.
-    const message = data.message || (data.error ? sentence(data.error) : `The server answered ${r.status}.`);
-    const err = new ApiError(r.status, data.message ? data.error : null, message);
+    const code = data.message ? data.error : null;
+    const message = SAY[code] || (data.message ? sentence(data.message) : data.error ? sentence(data.error) : `The server answered ${r.status}.`);
+    const err = new ApiError(r.status, code, message, data);
     if (r.status === 401 && tok === token.get()) onUnauthorized(err);
     throw err;
   }
   return data;
 }
-const sentence = s => { s = String(s); return s.charAt(0).toUpperCase() + s.slice(1) + (/[.?]$/.test(s) ? '' : '.'); };
+/** The server's messages are lower-case clauses; show them as sentences. */
+const sentence = s => { s = String(s).trim(); return s.charAt(0).toUpperCase() + s.slice(1) + (/[.?!]$/.test(s) ? '' : '.'); };
 const seg = s => encodeURIComponent(s);
+
+/**
+ * `503 manifest_pending` means the change was made and Postgres enforces it; only the signed
+ * list of locked columns lags behind. For the console that is a success with a note, not a
+ * failure: resolve with `{manifest_pending: true, message}`.
+ */
+const made = p => p.catch(e => { if (e.code === 'manifest_pending') return { manifest_pending: true, message: e.message }; throw e; });
 
 export const api = {
   /** Checks a token without storing it. */
@@ -49,14 +67,14 @@ export const api = {
   manifest: () => call('GET', '/admin/manifest'),
   tables: () => call('GET', '/admin/tables').then(r => r.tables),
   table: t => call('GET', `/admin/tables/${seg(t)}`),
-  createTable: spec => call('POST', '/admin/tables', spec),
-  deleteTable: (t, confirm) => call('DELETE', `/admin/tables/${seg(t)}`, { confirm }),
-  addColumn: (t, spec) => call('POST', `/admin/tables/${seg(t)}/columns`, spec),
-  dropColumn: (t, c, confirm) => call('DELETE', `/admin/tables/${seg(t)}/columns/${seg(c)}`, confirm ? { confirm } : {}),
+  createTable: spec => made(call('POST', '/admin/tables', spec)),
+  deleteTable: (t, confirm) => made(call('DELETE', `/admin/tables/${seg(t)}`, { confirm })),
+  addColumn: (t, spec) => made(call('POST', `/admin/tables/${seg(t)}/columns`, spec)),
+  dropColumn: (t, c, confirm) => made(call('DELETE', `/admin/tables/${seg(t)}/columns/${seg(c)}`, confirm ? { confirm } : {})),
   setAccess: (t, access) => call('PUT', `/admin/tables/${seg(t)}/access`, { access }),
   lockDryRun: (t, c) => call('POST', `/admin/tables/${seg(t)}/columns/${seg(c)}/lock`, { dry_run: true }),
-  lock: (t, c) => call('POST', `/admin/tables/${seg(t)}/columns/${seg(c)}/lock`, {}),
-  purge: (t, c, confirm) => call('POST', `/admin/tables/${seg(t)}/columns/${seg(c)}/purge`, { confirm }),
+  lock: (t, c) => made(call('POST', `/admin/tables/${seg(t)}/columns/${seg(c)}/lock`, {})),
+  purge: (t, c, confirm) => made(call('POST', `/admin/tables/${seg(t)}/columns/${seg(c)}/purge`, { confirm })),
   scrub: t => call('POST', `/admin/tables/${seg(t)}/scrub`, {}),
   rows: (t, limit, offset) => call('GET', `/admin/tables/${seg(t)}/rows?limit=${limit}&offset=${offset}`),
   keys: () => call('GET', '/admin/keys'),
@@ -65,6 +83,7 @@ export const api = {
   users: () => call('GET', '/gate/admin/users').then(r => r.users),
   user: id => call('GET', `/gate/admin/users/${seg(id)}`),
   imports: () => call('GET', '/gate/admin/imports'),
+  deleteImport: id => call('DELETE', `/gate/admin/imports/${seg(id)}`),
   suspend: id => call('POST', `/gate/admin/users/${seg(id)}/suspend`, {}),
   reactivate: id => call('POST', `/gate/admin/users/${seg(id)}/reactivate`, {}),
   signOut: id => call('POST', `/gate/admin/users/${seg(id)}/signout`, {}),

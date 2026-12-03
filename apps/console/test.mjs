@@ -13,13 +13,15 @@ const mock = spawn(process.execPath, [DIR + 'dev-mock.mjs'], { env: { ...process
 await new Promise((res, rej) => { mock.stdout.once('data', res); mock.once('exit', c => rej(new Error('mock exited ' + c))); });
 const browser = await chromium.launch({ executablePath: process.env.CHROME || '/usr/bin/chromium', args: ['--no-sandbox'] });
 const finish = code => { browser.close().catch(() => {}).finally(() => { mock.kill(); process.exit(code); }); };
+process.on('exit', () => mock.kill());
+for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, () => process.exit(1));
 
 const errors = [], offOrigin = [];
 let allow401 = false, passed = 0;
 const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 } });
 const page = await ctx.newPage();
 page.on('pageerror', e => errors.push('pageerror: ' + e.message));
-page.on('console', m => { if (m.type() === 'error' && !(allow401 && /401/.test(m.text()))) errors.push('console: ' + m.text()); });
+page.on('console', m => { if (m.type() === 'error' && !(allow401 && /\b(401|409|503)\b/.test(m.text()))) errors.push('console: ' + m.text()); });
 page.on('request', r => { const u = new URL(r.url()); if (!['http:', 'https:'].includes(u.protocol) ? u.protocol !== 'data:' : u.origin !== BASE) offOrigin.push(r.url()); });
 const requested = [];
 page.on('request', r => requested.push(new URL(r.url()).pathname));
@@ -37,6 +39,7 @@ async function step(name, fn) {
 }
 function assert(cond, msg) { if (!cond) throw new Error(msg); }
 const dialog = () => page.locator('dialog[open]');
+const columnRow = c => page.locator('.columns-grid tbody tr').filter({ has: page.locator('th .mono', { hasText: new RegExp(`^${c}$`) }) });
 async function go(hash) { await page.evaluate(h => { location.hash = h; }, hash); await page.waitForSelector('.main .page'); }
 
 console.log('Console against the mock');
@@ -89,7 +92,7 @@ await step('Lock dry run with blockers disables Confirm', async () => {
   await page.locator('tr', { hasText: 'email' }).getByRole('button', { name: 'Lock' }).click();
   await dialog().locator('.blockers').waitFor();
   const text = await dialog().locator('.blockers').innerText();
-  assert(/index/i.test(text) && /no owner/i.test(text), 'blockers not listed: ' + text);
+  assert(/index/i.test(text) && /no known owner/i.test(text), 'blockers not listed: ' + text);
   assert(await dialog().getByRole('button', { name: 'Lock column' }).isDisabled(), 'Lock column is enabled despite blockers');
   assert(await dialog().locator('#lock-confirm').isDisabled(), 'confirmation input is enabled despite blockers');
   await page.keyboard.press('Escape');
@@ -115,6 +118,8 @@ await step('Purge needs the column name typed', async () => {
   await go('#/tables/profiles');
   await page.getByRole('button', { name: 'Purge waiting values' }).click();
   const btn = dialog().getByRole('button', { name: 'Purge and complete the lock' });
+  const said = await dialog().innerText();
+  assert(/sealed first/.test(said) && /belonging to \d+ users who have never signed in since the import/.test(said) && /No one can recover them/.test(said), 'purge does not say what it seals and removes: ' + said);
   assert(await btn.isDisabled(), 'Purge enabled before typing');
   await dialog().locator('#confirm-phrase').fill('profiles');
   assert(await btn.isDisabled(), 'Purge enabled with the wrong text');
@@ -122,6 +127,26 @@ await step('Purge needs the column name typed', async () => {
   await btn.click();
   await dialog().waitFor({ state: 'detached' });
   await page.locator('tr', { hasText: 'phone' }).locator('.tag.locked').waitFor();
+});
+
+await step('A table whose access rules were changed outside the server says so, and one click reapplies them', async () => {
+  await go('#/tables');
+  await page.locator('.tables-grid tr', { hasText: 'articles' }).getByText('Rules changed outside the server').waitFor();
+  await go('#/tables/articles');
+  const alert = page.locator('.policy-alert');
+  await alert.getByText('Users cannot reach this table').waitFor();
+  await alert.getByRole('button', { name: 'Reapply access rules' }).click();
+  await alert.waitFor({ state: 'detached' });
+});
+
+await step('An imported user can be deleted, with typed confirmation', async () => {
+  await go('#/users');
+  await page.getByRole('button', { name: 'Delete import zara.ahmed@example.com' }).click();
+  const btn = dialog().getByRole('button', { name: 'Delete import' });
+  assert(await btn.isDisabled(), 'Delete import enabled before typing');
+  await dialog().locator('#confirm-phrase').fill('zara.ahmed@example.com');
+  await btn.click();
+  await page.waitForFunction(() => !document.querySelector('dialog[open]') && !document.querySelector('.imports-grid').innerText.includes('zara.ahmed@example.com'));
 });
 
 await step('Delete table and delete user need typed confirmation', async () => {
@@ -147,6 +172,44 @@ await step('Delete table and delete user need typed confirmation', async () => {
   await btn.click();
   await page.waitForFunction(() => !document.querySelector('dialog[open]'));
   await page.waitForFunction(() => !document.querySelector('.users-grid').innerText.includes('sam.whitfield@example.com'));
+});
+
+await step('Busy offers Try again; manifest_pending counts as done; uncounted rows say so', async () => {
+  // Answers the real server gives under load, injected in front of the mock.
+  const once = (url, status, body) => page.route(url, r => r.fulfill({ status, contentType: 'application/json', body: JSON.stringify(body) }), { times: 1 });
+  allow401 = true; // the injected 409 and 503 are logged as failed loads
+  await go('#/tables/notes');
+  await once('**/admin/tables/notes/scrub', 409, { error: 'busy', message: 'the table is in use by another change; try again shortly' });
+  await page.getByRole('button', { name: 'Scrub table' }).click();
+  await dialog().locator('#confirm-phrase').fill('notes');
+  await dialog().getByRole('button', { name: 'Scrub table' }).click();
+  await dialog().getByText('Something else is changing the schema or using this table right now.').waitFor();
+  await dialog().getByRole('button', { name: 'Try again' }).click();
+  await dialog().waitFor({ state: 'detached' });
+
+  await page.locator('.add-column #ac-name').fill('extra');
+  await page.locator('.add-column').getByRole('button', { name: 'Add column' }).click();
+  await columnRow('extra').waitFor();
+  await once('**/admin/tables/notes/columns/extra', 503, { error: 'manifest_pending', message: 'the change is made and enforced in Postgres, but the manifest could not be updated yet' });
+  await columnRow('extra').getByRole('button', { name: 'Drop' }).click();
+  await dialog().locator('#confirm-phrase').fill('notes.extra');
+  await dialog().getByRole('button', { name: 'Drop column' }).click();
+  await dialog().waitFor({ state: 'detached' });
+  await page.locator('.toast', { hasText: 'Dropped notes.extra. The change was made' }).waitFor();
+  allow401 = false;
+
+  await page.route('**/admin/tables', async r => {
+    const res = await r.fetch();
+    const body = await res.json();
+    for (const t of body.tables) { t.row_count = null; for (const c of t.columns) if (c.lock) Object.assign(c.lock, { waiting_rows: null, sealed_rows: null, device_rows: null }); }
+    await r.fulfill({ response: res, json: body });
+  });
+  await go('#/tables');
+  const notes = await page.locator('.tables-grid tr', { hasText: 'notes' }).innerText();
+  const profiles = await page.locator('.tables-grid tr', { hasText: 'profiles' }).innerText();
+  await page.unroute('**/admin/tables');
+  assert(/not counted/.test(notes) && !/\b0\b/.test(notes.split('\t')[2] || ''), 'an uncounted table shows a number: ' + notes);
+  assert(/not counted/.test(profiles), 'uncounted waiting values show a number: ' + profiles);
 });
 
 await step('Every screen renders, and nothing says unlock', async () => {

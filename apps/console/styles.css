@@ -19,6 +19,7 @@
 }
 
 :root {
+  --removed: repeating-linear-gradient(90deg, var(--danger-bg) 0 3px, color-mix(in srgb, var(--danger) 45%, var(--danger-bg)) 3px 4px);
   --ground: #f3f4f1;
   --surface: #fbfbfa;
   --sunk: #eaece8;
@@ -218,6 +219,18 @@ input[type=checkbox], input[type=radio] { accent-color: var(--ink); width: 16px;
 .notice.error h2 { font-size: 16px; margin-bottom: 4px; color: var(--ink); }
 .notice.ok { background: var(--verdigris-bg); color: var(--ink); }
 .notice.ok .icon { color: var(--verdigris); }
+.notice h2 + p, .notice p + .btn { margin-top: 6px; }
+.notice .retry { margin-top: 12px; }
+
+/* The table's access rules were changed outside the server: users are refused it. */
+.policy-alert { display: flex; justify-content: space-between; align-items: flex-start; gap: 24px; margin: 0 0 22px; padding: 16px 18px; border-left: 3px solid var(--danger); background: var(--danger-bg); border-radius: 0 var(--r) var(--r) 0; }
+.policy-alert h2 { display: flex; align-items: center; gap: 8px; font-size: 15px; color: var(--danger); margin-bottom: 4px; }
+.policy-text { display: grid; gap: 6px; max-width: 72ch; }
+.policy-text > p { font-size: 14px; color: var(--ink-2); }
+.policy-text .help strong { color: var(--ink); font-weight: 600; }
+.policy-alert .btn { flex: none; }
+.policy-flag { display: flex; align-items: center; gap: 5px; margin-top: 3px; font-size: 12.5px; color: var(--danger); }
+.policy-flag .icon { width: 13px; height: 13px; }
 
 /* ---- Overview -------------------------------------------------------------------------- */
 .facts { display: grid; grid-template-columns: repeat(6, minmax(0, auto)); justify-content: start; gap: 0; margin: 0 0 44px; border-top: 1px solid var(--rule); border-bottom: 1px solid var(--rule); }
@@ -241,6 +254,11 @@ input[type=checkbox], input[type=radio] { accent-color: var(--ink); width: 16px;
 .ledger-progress { grid-column: 1 / -1; display: flex; align-items: center; gap: 12px; }
 .ledger-progress .bar { flex: 1; }
 .ledger-row.dropped .ledger-name .mono { color: var(--ink-3); text-decoration: line-through; text-decoration-color: var(--rule-strong); font-weight: 500; }
+.signed { margin-top: 18px; }
+.signed summary { cursor: pointer; font-size: 13.5px; color: var(--ink-2); width: fit-content; }
+.signed summary:hover { color: var(--ink); }
+.signed > .help { margin: 8px 0 0; max-width: 70ch; }
+.signed .code pre { white-space: pre-wrap; word-break: break-all; max-height: 260px; font-size: 12px; }
 
 .checklist { list-style: none; margin: 0; padding: 0; counter-reset: step; display: grid; gap: 2px; }
 .checklist li { counter-increment: step; display: grid; grid-template-columns: 28px minmax(0, 1fr); gap: 12px; padding: 10px 0; }
@@ -282,6 +300,7 @@ input[type=checkbox], input[type=radio] { accent-color: var(--ink); width: 16px;
 .bar-seg.cipher { background: var(--cipher); }
 .bar-seg.waiting { background: var(--hatch); box-shadow: inset 0 0 0 1px var(--ochre-edge); }
 .bar-seg[style*='width: 0%'] { display: none; }
+.bar.uncounted { background: repeating-linear-gradient(90deg, var(--sunk) 0 6px, transparent 6px 9px); box-shadow: inset 0 0 0 1px var(--rule); }
 .bar-legend { display: flex; flex-wrap: wrap; gap: 6px 20px; font-size: 13px; color: var(--ink-2); margin-top: 8px; font-variant-numeric: tabular-nums; }
 .key { display: inline-flex; align-items: center; gap: 7px; }
 .key::before { content: ''; width: 10px; height: 10px; border-radius: 2px; }
@@ -477,10 +496,13 @@ dialog.sheet[open] { animation: sheet-in .18s cubic-bezier(.2, .7, .2, 1); }
 .blockers li { padding: 10px 0; border-top: 1px solid color-mix(in srgb, var(--danger) 20%, transparent); font-size: 14px; }
 .blockers li p { color: var(--ink-2); margin-top: 2px; }
 .blockers .fix { color: var(--ink); }
+.blockers .detail { font-size: 13px; color: var(--ink-3); }
+.blockers .detail::before { content: 'The server says: '; }
 .partition { display: flex; gap: 3px; height: 30px; margin: 4px 0 16px; }
 .partition .seg { display: block; border-radius: 3px; min-width: 6px; }
 .partition .seg.cipher { background: var(--cipher); }
 .partition .seg.waiting { background: var(--hatch); box-shadow: inset 0 0 0 1px var(--ochre-edge); }
+.partition .seg.removed { background: var(--removed); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--danger) 55%, transparent); }
 .partition .seg.blocked { background: repeating-linear-gradient(-45deg, var(--danger-bg) 0 4px, var(--danger) 4px 5px); box-shadow: inset 0 0 0 1px var(--danger); }
 .partition .seg.empty { box-shadow: inset 0 0 0 1px var(--rule-strong); background: repeating-linear-gradient(90deg, transparent 0 3px, var(--sunk) 3px 4px); }
 .outcomes { list-style: none; margin: 0; padding: 0; display: grid; gap: 0; border-top: 1px solid var(--rule); }
@@ -491,6 +513,10 @@ dialog.sheet[open] { animation: sheet-in .18s cubic-bezier(.2, .7, .2, 1); }
 .outcome.cipher .swatch { background: var(--cipher); }
 .outcome.waiting .swatch { background: var(--hatch); box-shadow: inset 0 0 0 1px var(--ochre-edge); }
 .outcome.empty .swatch { box-shadow: inset 0 0 0 1px var(--rule-strong); }
+.outcome.removed .swatch { background: var(--removed); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--danger) 55%, transparent); }
+.outcome .loss { display: block; margin-top: 4px; color: var(--danger); font-weight: 600; }
+.purge-steps { margin: 4px 0 6px; }
+.purge-steps .outcome { grid-template-columns: 64px minmax(0, 1fr); }
 .outcome-n { font-size: 20px; line-height: 1; font-weight: 600; text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; letter-spacing: -0.02em; }
 .outcome-text { color: var(--ink-2); }
 .outcome-text strong { color: var(--ink); font-weight: 600; }
@@ -525,6 +551,8 @@ dialog.sheet[open] { animation: sheet-in .18s cubic-bezier(.2, .7, .2, 1); }
 .toasts { position: fixed; right: 20px; bottom: 20px; z-index: 100; display: grid; gap: 8px; justify-items: end; pointer-events: none; }
 .toast { display: flex; align-items: center; gap: 10px; padding: 10px 14px; border-radius: var(--r); background: var(--ink); color: var(--on-ink); font-size: 14px; box-shadow: var(--shadow); max-width: 420px; animation: sheet-in .18s ease-out; transition: opacity .3s; }
 .toast.error { background: var(--danger); }
+.toast.note { background: var(--ink); max-width: 520px; }
+.toast.note .icon { color: var(--ochre-edge); }
 .toast.leaving { opacity: 0; }
 
 /* ---- Sign in --------------------------------------------------------------------------- */
@@ -534,6 +562,8 @@ dialog.sheet[open] { animation: sheet-in .18s cubic-bezier(.2, .7, .2, 1); }
 .signin-form h1 { font-size: 28px; margin-bottom: 28px; }
 .signin-form .help { margin: 10px 0 18px; }
 .signin-form .form-error { margin-bottom: 14px; }
+.signin-form .reset-hint { margin: 28px 0 0; padding-top: 16px; border-top: 1px solid var(--rule); }
+.reset-hint strong { color: var(--ink-2); font-weight: 600; }
 .specimen { background: var(--steel); border-left: 1px solid var(--steel-edge); display: grid; align-items: center; padding: 56px clamp(32px, 6vw, 88px); overflow: hidden; }
 .specimen figure { margin: 0; max-width: 520px; display: grid; gap: 30px; }
 .spec-row { display: grid; gap: 10px; }
@@ -586,7 +616,7 @@ dialog.sheet[open] { animation: sheet-in .18s cubic-bezier(.2, .7, .2, 1); }
   .facts > div, .facts > div:nth-child(3) { border-right: 0; margin-right: 0; padding-right: 12px; }
   .facts > div:nth-child(n+3) { border-top: 1px solid var(--rule); }
   .facts.small { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .row-split, .action-line, .purge-offer, .key-line { flex-direction: column; align-items: flex-start; gap: 12px; }
+  .row-split, .action-line, .purge-offer, .key-line, .policy-alert { flex-direction: column; align-items: flex-start; gap: 12px; }
   .limit-list { columns: 1; }
 
   /* Lists become stacked records; the stored-rows grid keeps scrolling sideways. */

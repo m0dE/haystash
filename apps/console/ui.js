@@ -44,6 +44,8 @@ export function icon(name, cls = '') {
 const NF = new Intl.NumberFormat('en-US');
 export const num = n => NF.format(n ?? 0);
 export const plural = (n, one, many = one + 's') => `${num(n)} ${n === 1 ? one : many}`;
+/** A count the server may not have finished (`null` when counting took too long). */
+export const counted = (n, one, many) => n == null ? 'not counted' : plural(n, one, many);
 const DF = new Intl.DateTimeFormat('en-GB', { day: 'numeric', month: 'short', year: 'numeric' });
 const DTF = new Intl.DateTimeFormat('en-GB', { day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' });
 export const date = ms => ms ? DF.format(new Date(ms)) : '';
@@ -62,9 +64,15 @@ export function ago(ms) {
 let toastRegion;
 export function toast(message, kind = 'ok') {
   if (!toastRegion) { toastRegion = h('div', { class: 'toasts', role: 'status', 'aria-live': 'polite' }); document.body.append(toastRegion); }
-  const t = h('div', { class: ['toast', kind] }, icon(kind === 'error' ? 'alert' : 'check'), h('span', null, message));
+  const t = h('div', { class: ['toast', kind] }, icon(kind === 'ok' ? 'check' : 'alert'), h('span', null, message));
   toastRegion.append(t);
-  setTimeout(() => { t.classList.add('leaving'); setTimeout(() => t.remove(), 300); }, kind === 'error' ? 6000 : 3200);
+  setTimeout(() => { t.classList.add('leaving'); setTimeout(() => t.remove(), 300); }, kind === 'ok' ? 3200 : 8000);
+}
+
+/** The toast after a schema change: `done`, or the server's note that the manifest lags behind. */
+export function toastMade(r, done) {
+  if (r?.manifest_pending) toast(`${done}. ${r.message}`, 'note');
+  else toast(done);
 }
 
 export async function copy(text, what = 'Copied') {
@@ -118,7 +126,7 @@ export function confirmTyped({ title, body, phrase, action, run, tone = 'danger'
         e.preventDefault();
         if (input.value !== phrase) return;
         btn.disabled = true; btn.classList.add('busy'); err.textContent = '';
-        try { close(await run()); } catch (x) { err.textContent = x.message; btn.disabled = false; btn.classList.remove('busy'); }
+        try { close(await run()); } catch (x) { failed(btn, err, x); }
       } },
         h('div', { class: 'prose' }, body),
         h('label', { class: 'label', for: 'confirm-phrase' }, 'Type ', h('code', { class: 'phrase' }, phrase), ' to confirm'),
@@ -130,6 +138,19 @@ export function confirmTyped({ title, body, phrase, action, run, tone = 'danger'
       return h('div', null, sheetHead(title, null, close), form);
     },
   });
+}
+
+/**
+ * Shows a failed request under a form and re-enables its button. When the same request can
+ * simply be sent again (the server was busy), the button says so.
+ */
+export function failed(btn, err, x) {
+  err.textContent = x.message;
+  btn.disabled = false; btn.classList.remove('busy');
+  if (x.retryable) {
+    if (!btn.dataset.label) btn.dataset.label = btn.textContent;
+    btn.textContent = 'Try again';
+  } else if (btn.dataset.label) btn.textContent = btn.dataset.label;
 }
 
 // ---- Cells -------------------------------------------------------------------------------
@@ -144,7 +165,7 @@ export function cellForm(v) {
 export const FORM_TEXT = {
   device: { name: 'Device cell', line: 'Encrypted on the owner’s device under the column key. Only the owner’s devices can open it.' },
   sealed: { name: 'Sealed cell', line: 'Sealed by the server to the owner’s public key while the column was locking. Only the owner can open it; their device re-encrypts it as a device cell the next time they read it.' },
-  waiting: { name: 'Waiting', line: 'Still readable. The owner is an imported user who has not signed in yet, so there is no key to seal it to. It is sealed when they sign in, or set to null by a purge.' },
+  waiting: { name: 'Waiting', line: 'Still readable by anyone with access to the database. Its owner has no keys yet: a user who has not signed in since the import, or has not finished signing up. It is sealed to them when they sign in, or removed by a purge. A value whose owner already has keys stays waiting only until the sealer’s next pass.' },
 };
 
 /** Splits a cell into its visible prefix and the rest. */

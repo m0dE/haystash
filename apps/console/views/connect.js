@@ -12,7 +12,8 @@ export async function connectView(main) {
   const [keys, tables] = await Promise.all([api.keys(), api.tables()]);
   const url = api.origin;
   const pinned = tables.flatMap(t => t.columns.filter(c => c.lock).map(c => `'${t.name}.${c.name}'`));
-  const firstOwned = tables.find(t => t.access === 'owner')?.name || 'notes';
+  const firstLocked = tables.find(t => t.access === 'owner' && t.columns.some(c => c.lock));
+  const firstOwned = (firstLocked || tables.find(t => t.access === 'owner'))?.name || 'notes';
 
   const client = `import { createClient } from '${url}/sdk/db.js'
 
@@ -21,8 +22,11 @@ const db = await createClient('${url}', {
   pinned: [${pinned.join(', ')}],
 })
 
-const r = await db.auth.signIn({ email, password })
-if (r.status === 'new_device') { /* approve from another device, or recover */ }
+// A new user: the keys are made on this device. Show the recovery code once.
+// A returning user: db.auth.signIn({ email, password }) instead.
+const up = await db.auth.signUp({ email, password })
+if (up.data?.recoveryCode) showOnce(up.data.recoveryCode)
+if (up.error) throw new Error(up.error.message)
 
 // Locked columns are encrypted on this device before the request is built.
 const { data, error } = await db.from('${firstOwned}').select('*').limit(20)`;
@@ -30,11 +34,11 @@ const { data, error } = await db.from('${firstOwned}').select('*').limit(20)`;
   const backend = `import { createServiceClient, isLocked } from '${url}/sdk/db.js'
 
 const db = createServiceClient('${url}', process.env.HAYSTASH_SERVICE_KEY)
-const { data } = await db.from('${firstOwned}').select('*')
-// Locked values come back as ciphertext: isLocked(row.body) === true`;
+const { data, error } = await db.from('${firstOwned}').select('*')
+// Locked values come back as ciphertext: isLocked(value) === true`;
 
   const cli = `export HAYSTASH_URL=${url}
-export HAYSTASH_ADMIN_TOKEN=<your admin token>
+export HAYSTASH_ADMIN_TOKEN=$(cat .haystash-db/admin.token)   # in the server's data directory
 
 # Copy tables from an existing database. Map the column that names each row's user to owner.
 haystash import postgres postgres://user@host/app --tables notes,profiles --owner notes=user_id
@@ -52,7 +56,7 @@ haystash lock notes.body`;
   const drawKey = k => mount(keySlot, h('div', { class: 'key-line' },
     h('div', null,
       h('p', { class: 'key-mask mono' }, 'hsk_', h('span', { class: 'mask', 'aria-label': 'hidden characters' }, '•'.repeat(12)), k.suffix),
-      h('p', { class: 'help' }, `Created ${date(k.created)}. Only its hash is stored, so it cannot be shown again.`)),
+      h('p', { class: 'help' }, `Created ${date(k.created)}. The key itself is shown only once, when it is made: the server printed it at its first start, and Rotate shows the new one here. Only its hash is stored.`)),
     h('button', { class: 'btn secondary', type: 'button', onclick: rotate }, 'Rotate key')));
 
   async function rotate() {
@@ -82,6 +86,9 @@ haystash lock notes.body`;
       h('div', { class: 'block-head' }, h('h2', { id: 'url-h' }, 'Server URL')),
       h('div', { class: 'key-line' }, h('p', { class: 'mono url' }, url), copyButton(url, 'Copy', 'URL copied')),
       h('p', { class: 'help' }, 'Browser apps on another origin need it listed in ', h('code', null, 'HAYSTASH_ORIGINS'), ' on the server.')),
+    h('section', { class: 'block', 'aria-labelledby': 'tok-h' },
+      h('div', { class: 'block-head' }, h('h2', { id: 'tok-h' }, 'Admin token'),
+        h('p', { class: 'help' }, 'For this console and the command-line tool. It is in ', h('code', null, '<data dir>/admin.token'), ' on the server; the data directory is ', h('code', null, '.haystash-db'), ' unless the server was started with ', h('code', null, 'HAYSTASH_DATA_DIR'), '. Anyone with it can change every table and manage every user, but cannot read locked values.'))),
     h('section', { class: 'block', 'aria-labelledby': 'key-h' },
       h('div', { class: 'block-head' }, h('h2', { id: 'key-h' }, 'Service key'),
         h('p', { class: 'help' }, 'For your backend. It reaches every row in every table, but locked columns only as ciphertext, and it can write only null to them.')),

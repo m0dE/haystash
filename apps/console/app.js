@@ -91,7 +91,8 @@ async function render() {
     cleanup = await views[r.name](main, r, ctx) || null;
   } catch (e) {
     if (e.status === 401) return;
-    mount(main, h('div', { class: 'page' }, h('div', { class: 'notice error' }, icon('alert'), h('div', null, h('h2', null, e.status === 404 ? 'Not found' : 'Something failed'), h('p', null, e.message)))));
+    mount(main, h('div', { class: 'page' }, h('div', { class: 'notice error' }, icon('alert'), h('div', null, h('h2', null, e.status === 404 ? 'Not found' : 'Something failed'), h('p', null, e.message),
+      e.retryable || e.status >= 500 ? h('button', { class: 'btn secondary small retry', type: 'button', onclick: render }, 'Try again') : null))));
   }
   if (document.activeElement === document.body || !document.activeElement) main.focus({ preventScroll: true });
 }
@@ -131,9 +132,10 @@ function signIn(message) {
     h('h1', null, 'Sign in to the console'),
     h('label', { class: 'label', for: 'token' }, 'Admin token'),
     input,
-    h('p', { id: 'token-help', class: 'help' }, 'The server printed it the first time it started. It is also in ', h('code', null, '.haystash-db/admin.token'), '. The console keeps it for this tab only and forgets it when the tab closes.'),
+    h('p', { id: 'token-help', class: 'help' }, 'The server printed it the first time it started. It is also in the file ', h('code', null, 'admin.token'), ' in the server’s data directory, ', h('code', null, '.haystash-db'), ' by default. The console keeps it for this tab only and forgets it when the tab closes.'),
     err,
-    btn);
+    btn,
+    h('p', { class: 'help reset-hint' }, h('strong', null, 'Started the server over with a new data directory?'), ' It then has a new admin token and a new signing key. Apps in this browser that used the old server will refuse the new one, as they should, until you clear this site’s data in the browser’s settings.'));
 
   mount(root, h('main', { class: 'signin' }, form, specimen()));
   input.focus();
