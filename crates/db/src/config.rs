@@ -27,6 +27,9 @@ pub struct Config {
     /// of twice that (`HAYSTASH_RATE_PER_SEC`, 1 to 10000). `None`: 50 for `/v1` and 20 for the
     /// Key Gate.
     pub rate_per_sec: Option<f64>,
+    /// Sign-ups one client address may start per hour at the Key Gate
+    /// (`HAYSTASH_SIGNUPS_PER_HOUR`, 1 to 100000): 100.
+    pub signups_per_hour: f64,
     /// How often the sealer runs while a column is `locking` (§5): 60 s. Tests shorten it.
     pub sealer_interval: std::time::Duration,
     /// How long startup waits for Postgres to accept connections (§1): 60 s.
@@ -52,6 +55,7 @@ impl std::fmt::Debug for Config {
             .field("examples", &self.examples)
             .field("trust_proxy", &self.trust_proxy)
             .field("rate_per_sec", &self.rate_per_sec)
+            .field("signups_per_hour", &self.signups_per_hour)
             .field("sealer_interval", &self.sealer_interval)
             .field("startup_wait", &self.startup_wait)
             .field("admin_count_budget", &self.admin_count_budget)
@@ -117,8 +121,11 @@ pub fn describe_database(url: &str) -> Option<String> {
 /// The values `HAYSTASH_RATE_PER_SEC` accepts: the limit can be raised, not switched off.
 const RATE_PER_SEC: std::ops::RangeInclusive<f64> = 1.0..=10_000.0;
 
+/// The values `HAYSTASH_SIGNUPS_PER_HOUR` accepts (§1).
+const SIGNUPS_PER_HOUR: std::ops::RangeInclusive<f64> = 1.0..=100_000.0;
+
 /// Flags and environment variables, flag first: `--database-url`/`DATABASE_URL` and so on.
-const SETTINGS: [(&str, &str); 9] = [
+const SETTINGS: [(&str, &str); 10] = [
     ("--database-url", "DATABASE_URL"),
     ("--data-dir", "HAYSTASH_DATA_DIR"),
     ("--port", "PORT"),
@@ -128,6 +135,7 @@ const SETTINGS: [(&str, &str); 9] = [
     ("--examples", "HAYSTASH_EXAMPLES"),
     ("--trust-proxy", "HAYSTASH_TRUST_PROXY"),
     ("--rate-per-sec", "HAYSTASH_RATE_PER_SEC"),
+    ("--signups-per-hour", "HAYSTASH_SIGNUPS_PER_HOUR"),
 ];
 
 impl Config {
@@ -143,6 +151,7 @@ impl Config {
             examples: false,
             trust_proxy: false,
             rate_per_sec: None,
+            signups_per_hour: haystash_gate::SIGNUPS_PER_HOUR,
             sealer_interval: std::time::Duration::from_secs(60),
             startup_wait: std::time::Duration::from_secs(60),
             admin_count_budget: std::time::Duration::from_secs(10),
@@ -221,6 +230,18 @@ impl Config {
                      second per client address)"
                 )
             })?);
+        }
+        if let Some(n) = get("--signups-per-hour", "HAYSTASH_SIGNUPS_PER_HOUR") {
+            let per_hour = n
+                .parse::<f64>()
+                .ok()
+                .filter(|v| SIGNUPS_PER_HOUR.contains(v));
+            cfg.signups_per_hour = per_hour.with_context(|| {
+                format!(
+                    "HAYSTASH_SIGNUPS_PER_HOUR {n:?} must be a number from 1 to 100000 (sign-ups \
+                     one client address may start per hour)"
+                )
+            })?;
         }
         Ok(cfg)
     }
@@ -525,6 +546,28 @@ mod tests {
         for bad in ["0", "-1", "NaN", "inf", "lots", "0.5", "10000.5", "1e9"] {
             let err = Config::from_args_and_env(args(&[]), e(bad)).unwrap_err();
             assert!(format!("{err}").contains("1 to 10000"), "{bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn sign_ups_per_hour_are_100_unless_set_from_1_to_100000() {
+        let e = |v: &'static str| {
+            env(&[
+                ("DATABASE_URL", "postgres://x/y"),
+                ("HAYSTASH_SIGNUPS_PER_HOUR", v),
+            ])
+        };
+        assert_eq!(Config::new("x").signups_per_hour, 100.0);
+        let c = Config::from_args_and_env(args(&[]), e("5000")).unwrap();
+        assert_eq!(c.signups_per_hour, 5000.0);
+        let c = Config::from_args_and_env(args(&["--signups-per-hour", "7"]), e("5000")).unwrap();
+        assert_eq!(c.signups_per_hour, 7.0);
+        for ok in ["1", "100000"] {
+            assert!(Config::from_args_and_env(args(&[]), e(ok)).is_ok(), "{ok}");
+        }
+        for bad in ["0", "-1", "NaN", "inf", "many", "0.5", "100001", "1e9"] {
+            let err = Config::from_args_and_env(args(&[]), e(bad)).unwrap_err();
+            assert!(format!("{err}").contains("1 to 100000"), "{bad}: {err}");
         }
     }
 }

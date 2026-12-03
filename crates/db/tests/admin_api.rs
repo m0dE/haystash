@@ -1292,6 +1292,18 @@ async fn manifest_skip_recovers_from_a_restored_backup() {
     assert_eq!(r.header("x-haystash-manifest"), Some("6"));
 }
 
+/// `HAYSTASH_SIGNUPS_PER_HOUR` (§1) reaches the Key Gate: sign-ups one address may start per
+/// hour.
+#[tokio::test]
+async fn sign_ups_per_hour_reach_the_key_gate() {
+    let s = start_configured(TestDb::create(), |c| c.signups_per_hour = 2.0).await;
+    s.sign_up("one@example.com").await;
+    s.sign_up("two@example.com").await;
+    let third =
+        haystash_sdk::Account::sign_up(&s.platform, "three@example.com", "T", PW, "d").await;
+    assert!(third.is_err(), "a third sign-up within the hour is refused");
+}
+
 /// `GET /admin/whoami` (§6.3): the project, for checking a token cheaply.
 #[tokio::test]
 async fn whoami_names_the_project() {

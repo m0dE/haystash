@@ -42,7 +42,7 @@ use axum::{Json, Router};
 use haystash_core::crypto;
 use haystash_core::encoding::{b64, unb64_fixed};
 use haystash_gate::ratelimit::{self, RateLimiter};
-use haystash_gate::{Gate, GateConfig};
+use haystash_gate::{Gate, GateConfig, GateOptions};
 use serde_json::json;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, RwLock};
@@ -213,16 +213,21 @@ async fn start_locked(
     let gate_db = dir.join("gate.db");
     config::restrict_file(&gate_db)?;
     let gate_db_name = gate_db.display().to_string();
-    let gate = Gate::open(GateConfig {
-        db_path: gate_db,
-        master_key: master,
-        admin_token: admin_token.clone(),
-        services: vec![],
-        witnesses: vec![],
-        rate_per_sec: cfg.rate_per_sec.unwrap_or(GATE_RATE_PER_SEC),
-        trust_forwarded: cfg.trust_proxy,
-        max_deletes_ceiling: 20,
-    })
+    let gate = Gate::open_with(
+        GateConfig {
+            db_path: gate_db,
+            master_key: master,
+            admin_token: admin_token.clone(),
+            services: vec![],
+            witnesses: vec![],
+            rate_per_sec: cfg.rate_per_sec.unwrap_or(GATE_RATE_PER_SEC),
+            trust_forwarded: cfg.trust_proxy,
+            max_deletes_ceiling: 20,
+        },
+        GateOptions {
+            signups_per_hour: cfg.signups_per_hour,
+        },
+    )
     .with_context(|| format!("cannot open the Key Gate database {gate_db_name}"))?;
 
     let (project, roles) =
