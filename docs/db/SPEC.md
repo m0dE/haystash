@@ -306,6 +306,7 @@ nothing:
   "rows_sealable_now": 1100,      // owner has keys
   "rows_waiting": 60, "owners_waiting": 7,   // owner exists but has not signed in since import
   "rows_owner_deleted": 2,        // owner's account was deleted: these values are removed
+  "rows_owner_without_keys": 0,   // owner's account is active but has no keys on record (an anomaly: left alone and logged)
   "blockers": [ { "code": "rows_without_owner", "count": 3, "detail": "…" } ]
 }
 ```
@@ -428,7 +429,7 @@ timestamptz date jsonb uuid double precision`.
 | `PUT /admin/tables/{t}/access` | `{"access": …}` |
 | `POST /admin/tables/{t}/columns/{c}/lock`, `…/purge`, `POST /admin/tables/{t}/scrub` | §5 |
 | `GET /admin/tables/{t}/rows?limit&offset` | rows exactly as stored (`limit` ≤ 200), plus `total` |
-| `POST /admin/tables/{t}/rows` | bulk insert (array, up to 5000) as the owner role, for imports. Locked columns accept only `null`. |
+| `POST /admin/tables/{t}/rows` | bulk insert (array, up to 5000) as the owner role, for imports. Locked columns accept only `null`. Query options: `on_conflict=skip` leaves rows whose primary key already exists; `unknown_owners=skip` leaves out rows whose `owner` is not a user or imported user in the Key Gate. Returns `201 {inserted, existing, unknown_owner}`. A JSON `null` is always stored as SQL `NULL`, also in a `jsonb` column. |
 | `POST /admin/import/users` | `[{id, email, name?, password_hash}]` → `{imported, skipped: [{email, reason}]}` (§7) |
 | `GET /admin/keys`, `POST /admin/keys/rotate` | service key suffix and creation time; rotation returns the new key once |
 | `GET /admin/manifest` | the current claim and its version |
