@@ -57,9 +57,10 @@ function need(args, ...names) {
 
 /**
  * This device's two records for one server: the manifest state, and one account record
- * `{ devices: { [email]: factors }, refused: { [email]: true }, session: { email, token } | null }`,
- * so no email appears in a key name. `refused` marks factors the server last refused (§8: kept
- * all the same). Storage failures become coded errors.
+ * `{ devices: { [email]: factors }, refused: { [email]: true }, previous: { [email]: factors },
+ * session: { email, token } | null }`, so no email appears in a key name. `refused` marks
+ * factors the server last refused (§8: kept all the same); `previous` holds the factors a
+ * sign-up replaced (the last ones only). Storage failures become coded errors.
  */
 class Store {
   constructor(storage, base) {
@@ -99,10 +100,10 @@ class Store {
 
   async account() {
     const raw = await this.use(() => this.storage.get(this.accountKey));
-    if (raw === null) return { devices: {}, refused: {}, session: null };
+    if (raw === null) return { devices: {}, refused: {}, previous: {}, session: null };
     try {
       const a = JSON.parse(raw);
-      return { devices: a.devices ?? {}, refused: a.refused ?? {}, session: a.session ?? null };
+      return { devices: a.devices ?? {}, refused: a.refused ?? {}, previous: a.previous ?? {}, session: a.session ?? null };
     } catch {
       throw new HaystashError({ code: 'storage_unreadable', message: 'a value this device stored can no longer be read' });
     }
@@ -357,9 +358,13 @@ class Auth {
   async enrolled(r) {
     try {
       await this.store.updateAccount(a => {
-        if (r.replaces || !a.devices[r.user.email]) {
-          a.devices[r.user.email] = r.creds;
-          delete a.refused[r.user.email];
+        const email = r.user.email;
+        const old = a.devices[email];
+        if (r.replaces || !old) {
+          // A sign-up sets the factors it replaces aside (the last ones only), never deletes them.
+          if (r.keepsPrevious && old && old.device_id !== r.creds.device_id) a.previous[email] = old;
+          a.devices[email] = r.creds;
+          delete a.refused[email];
         }
         const token = this.wasm.session();
         a.session = this.persist && token ? { email: this.user.email, token } : null;

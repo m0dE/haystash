@@ -144,7 +144,10 @@ or is approved again, as on any new device. Its old factors are not deleted on t
 word: they are kept (marked refused, and still tried at the next sign-in, in case the server
 lied) until recovery or approval completes, which replaces them. The same holds when the
 server names another user for this email. Recovery stores the new factors under the email the
-person typed, never one the server sends.
+person typed, never one the server sends. A `signUp` the app makes for an email whose factors
+this device already holds (the account was deleted and made again) stores the new factors and
+keeps the old ones aside; a sign-in the server answers as a first sign-up is refused
+(`claim_refused`) and changes nothing.
 
 The name the other device sees in `pendingDevices()` is `deviceName`, by default the browser
 and system ("Chrome on Linux", "Safari on iPhone"), or "Node.js".

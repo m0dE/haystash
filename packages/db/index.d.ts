@@ -102,6 +102,8 @@ export type ErrorCode =
   | 'manifest_state_backwards'
   /** The server signed two different lists at one version. Every tab of this browser stops, for good. */
   | 'manifest_equivocation'
+  /** A sign-in the server answered as a first sign-up, on a device that holds this email's factors: refused, nothing changed. */
+  | 'claim_refused'
   /** A `pinned` entry is not `"table.column"`. */
   | 'bad_pin'
   /** Something failed on this device that has no code of its own. */

@@ -98,7 +98,7 @@ fn enrolled(e: Enrolled) -> Value {
     let unconfirmed = e
         .unconfirmed
         .map(|u| json!({ "code": u.code, "message": u.message, "status": u.status }));
-    json!({ "user": e.user, "creds": e.creds, "recoveryCode": e.recovery_code, "cancelled": e.cancelled, "unconfirmed": unconfirmed, "replaces": e.replaces })
+    json!({ "user": e.user, "creds": e.creds, "recoveryCode": e.recovery_code, "cancelled": e.cancelled, "unconfirmed": unconfirmed, "replaces": e.replaces, "keepsPrevious": e.keeps_previous })
 }
 
 /// The device client for one server. Every method that talks to the Key Gate returns a

@@ -144,8 +144,10 @@ pub struct User {
 /// Nobody was signed in. Keep `creds` and show the recovery code; the person then signs in.
 ///
 /// `replaces`: these factors may replace factors already stored for this email. Only a
-/// completed recovery or approval may (§8, "A server's word alone never deletes a device's
-/// factors"); otherwise `creds` are stored only where none are.
+/// completed recovery or approval, or a sign-up the app asked for, may (§8, "A server's word
+/// alone never deletes a device's factors"); otherwise `creds` are stored only where none are.
+/// `keeps_previous`: the factors replaced are kept aside (the last ones only), not deleted:
+/// set for a sign-up.
 pub struct Enrolled {
     pub user: User,
     pub creds: DeviceCreds,
@@ -153,6 +155,7 @@ pub struct Enrolled {
     pub cancelled: bool,
     pub unconfirmed: Option<DbError>,
     pub replaces: bool,
+    pub keeps_previous: bool,
 }
 
 pub enum SignInOutcome {
@@ -766,6 +769,7 @@ impl Client {
             cancelled: false,
             unconfirmed: None,
             replaces: matches!(from, Source::NewDevice(_)),
+            keeps_previous: false,
         };
         let (p, refused, dropped) = {
             let mut i = self.inner.borrow_mut();
@@ -808,6 +812,7 @@ impl Client {
             cancelled: self.generation() != generation,
             unconfirmed: Some(unconfirmed()),
             replaces: false,
+            keeps_previous: false,
         }
     }
 
@@ -821,9 +826,16 @@ impl Client {
     ) -> Result<Enrolled, DbError> {
         let (p, device) = self.start(generation)?;
         match Account::sign_up(&p, email, name, password, &device).await {
-            Ok((account, code)) => Ok(self
-                .finish(account, Some(code.display()), generation, Source::Created)
-                .await),
+            Ok((account, code)) => {
+                let mut e = self
+                    .finish(account, Some(code.display()), generation, Source::Created)
+                    .await;
+                // The app asked for a new account under this email: its factors are the
+                // current ones now; factors kept from before are set aside, not deleted.
+                e.replaces = true;
+                e.keeps_previous = true;
+                Ok(e)
+            }
             Err(Error::Unconfirmed(u)) => Ok(self.unconfirmed(*u, email, generation)),
             Err(e) => Err(self.failed(generation, gate_error(e, "sign_up_failed"))),
         }

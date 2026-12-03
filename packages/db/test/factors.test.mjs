@@ -163,3 +163,34 @@ test('i2_a_forged_claim_leaves_the_stored_record_untouched', async () => {
   const c = await createClient(gate.url, { fetch: rows(), storage });
   assert.equal(data(await c.auth.signIn({ email: mail, password: PW })).status, 'signed_in');
 });
+
+// An explicit signUp for an email whose factors this device already holds (the account was
+// deleted and made again, or a development server was reset) stores its new factors as the
+// current ones, and sets the old ones aside; the next sign-in needs no recovery.
+test('an explicit sign-up over held factors keeps the old ones aside and signs in again', async () => {
+  const storage = memoryStorage();
+  const key = `haystash-db/v1/${gate.url}/account`;
+  // Factors this device kept for `mail` from before the server forgot the account (planted:
+  // another account's, standing in for the old one).
+  const mail = email('again');
+  const other = email('old');
+  const first = await createClient(gate.url, { fetch: rows(), storage });
+  data(await first.auth.signUp({ email: other, password: PW }));
+  data(await first.auth.signOut());
+  const planted = JSON.parse(await storage.get(key));
+  const old = planted.devices[other];
+  planted.devices[mail] = old;
+  await storage.set(key, JSON.stringify(planted));
+
+  const db = await createClient(gate.url, { fetch: rows(), storage });
+  data(await db.auth.signUp({ email: mail, password: PW }));
+  let rec = JSON.parse(await storage.get(key));
+  assert.ok(rec.devices[mail] && !same(rec.devices[mail], old), 'the new factors are current');
+  assert.ok(same(rec.previous?.[mail], old), 'the old ones are kept aside');
+  data(await db.auth.signOut());
+
+  const again = await createClient(gate.url, { fetch: rows(), storage });
+  assert.equal(data(await again.auth.signIn({ email: mail, password: PW })).status, 'signed_in', 'no recovery needed');
+  rec = JSON.parse(await storage.get(key));
+  assert.ok(same(rec.previous?.[mail], old), 'still kept aside');
+});
