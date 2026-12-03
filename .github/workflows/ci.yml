@@ -196,10 +196,6 @@ jobs:
           node-version: 22
       - name: Install wasm-bindgen-cli 0.2.100
         run: cargo install wasm-bindgen-cli --version 0.2.100 --locked
-      - name: Build WebAssembly with the dependency paths the committed pkg was built with
-        # Panic messages in the .wasm name dependency sources under CARGO_HOME; packages/db/pkg
-        # was built with CARGO_HOME=/root/.cargo. Only the wasm32 target is affected.
-        run: echo "CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS=--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/root/.cargo" >> "$GITHUB_ENV"
       - name: Postgres max_connections 200, as scripts/pg-dev.sh sets it
         run: |
           psql postgres://haystash@127.0.0.1:54329/haystash -qc "ALTER SYSTEM SET max_connections = 200"

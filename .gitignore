@@ -10,3 +10,6 @@ deploy/digitalocean/.state/
 .haystack/
 .haystash-db/
 .superpowers/
+deploy/.env
+deploy/*.env
+!deploy/*.env.example
