@@ -9,3 +9,4 @@ deploy/digitalocean/.state/
 .data/
 .haystack/
 .haystash-db/
+.superpowers/
