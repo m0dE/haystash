@@ -205,6 +205,8 @@ manifest from the server it MUST refuse (L5), with a distinct error for each:
 6. **State moved backwards:** a column the device has seen is in an earlier state than the
    furthest one seen (`locked` back to `locking`, `dropped` back to anything), or in a state
    the device does not know.
+7. **Two lists at one version:** a manifest whose version equals one the device has already
+   accepted but whose contents differ.
 
 A response with `claim: null` (nothing locked yet) is not signed, so it is accepted only by a
 device that has never accepted a manifest and whose app pins no columns: otherwise it is a
@@ -218,9 +220,10 @@ knows (`ManifestState::merge`: same gate key and project or refuse; the higher v
 union of columns, each at its furthest state), read, merged and written under one lock where
 the platform has one (Web Locks in browsers). Before every check of a manifest and before every
 write of rows, the client reads the stored state and merges it in, so a tab that was open
-before a column was locked learns of the lock from the tab that saw it: if the merged state is
-ahead of the manifest the tab holds, the tab fetches the manifest again before it sends
-anything, and refuses to write until it holds one at least that new. A client with no persistent storage (a script,
+before a column was locked learns of the lock from the tab that saw it: if the merged state
+knows anything the tab's manifest does not show (a higher version, a column the manifest
+lacks, or a column in a further state), the tab fetches the manifest again before it sends
+anything, and refuses to read or write until it holds one that covers all of it. A client with no persistent storage (a script,
 a test) starts with no state each run, so it SHOULD pass `pinned`.
 
 When a check fails the client stops: no reads or writes are attempted for any table until the
@@ -717,7 +720,9 @@ await db.from('notes').delete().eq('id', id)
 - **A server's word alone never deletes a device's factors.** When the server says a device is
   revoked, or names another user for it, the client reports `new_device` but keeps the stored
   factors until the person has finished recovery or approval; only then are they replaced.
-  Recovery stores the new factors under the email the person typed, never one the server sent.
+  Recovery stores the new factors under the email the person typed, never one the server sent. A sign-in answer that says the
+  account must be claimed or signed up again is refused when the device already holds factors
+  for that email.
 - Device factors are stored encrypted under a non-extractable WebCrypto key kept in IndexedDB
   (browser), or in the supplied `storage`.
 - **Staying signed in.** With `persistSession: true` (the default in browsers; off elsewhere)
