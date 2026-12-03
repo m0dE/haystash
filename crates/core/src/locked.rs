@@ -187,6 +187,20 @@ pub struct ManifestBody {
 }
 
 impl ManifestBody {
+    /// What the manifest says, as a digest: project, version and the columns in a fixed
+    /// order. Not the signing time, so the same list signed again at its version is the same.
+    pub fn digest(&self) -> String {
+        let mut cols: Vec<_> = self
+            .columns
+            .iter()
+            .map(|c| (&c.table, &c.column, &c.logical_type, &c.state, c.since))
+            .collect();
+        cols.sort();
+        let bytes = serde_json::to_vec(&(&self.project, self.version, cols))
+            .expect("strings and numbers serialise");
+        b64(&crypto::sha256(&bytes))
+    }
+
     fn column(&self, table: &str, column: &str) -> Option<&ManifestColumn> {
         self.columns
             .iter()
@@ -201,6 +215,10 @@ impl ManifestBody {
 /// Stored as JSON with `seen` a list of `[table, column, state]`. A state stored before states
 /// were recorded is `[table, column]`: "seen, state unknown" (`None`), and takes the state of the
 /// next manifest accepted.
+///
+/// `digest` is the [`ManifestBody::digest`] of the manifest accepted at `version` (absent in
+/// states stored before it was kept). Two different signed manifests at one version are proof
+/// that the signer equivocates: `equivocated` then records it for every tab, for good.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct ManifestState {
     pub gate_key: Option<String>,
@@ -208,6 +226,14 @@ pub struct ManifestState {
     pub version: u64,
     #[serde(with = "seen_list")]
     pub seen: BTreeMap<(String, String), Option<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub digest: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub equivocated: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 /// `seen` as a list of `[table, column]` or `[table, column, state]`.
@@ -276,6 +302,8 @@ pub enum ManifestError {
     Malformed,
     #[error("the manifest moves {table}.{column} back to an earlier state, or to one this device does not know")]
     StateBackwards { table: String, column: String },
+    #[error("the server signed two different lists of locked columns with one version number")]
+    Equivocation,
 }
 
 impl ManifestState {
@@ -314,6 +342,15 @@ impl ManifestState {
         if body.version < self.version {
             return Err(ManifestError::Rollback);
         }
+        // Two different signed lists at one version: the one state change made on a refusal,
+        // so that every tab of this device learns of it (see `merge`).
+        let digest = body.digest();
+        if body.version == self.version && self.digest.as_ref().is_some_and(|d| *d != digest) {
+            self.equivocated = true;
+        }
+        if self.equivocated {
+            return Err(ManifestError::Equivocation);
+        }
         if let Some((table, column)) = self.seen.keys().find(|(t, c)| body.column(t, c).is_none()) {
             return Err(ManifestError::Downgrade {
                 table: table.clone(),
@@ -351,6 +388,7 @@ impl ManifestState {
         }
         self.project = Some(body.project.clone());
         self.version = body.version;
+        self.digest = Some(digest);
         for c in &body.columns {
             self.seen
                 .insert((c.table.clone(), c.column.clone()), Some(c.state.clone()));
@@ -380,12 +418,39 @@ impl ManifestState {
         let project = same(&self.project, &other.project, ManifestError::WrongProject)?;
         self.gate_key = gate_key;
         self.project = project;
+        // An equivocation either side knows of, or one the two sides show between them, is
+        // kept (not an error here: it must be stored so every tab stops).
+        self.equivocated |= other.equivocated;
+        match self.version.cmp(&other.version) {
+            std::cmp::Ordering::Less => self.digest = other.digest.clone(),
+            std::cmp::Ordering::Equal => match (&self.digest, &other.digest) {
+                (Some(a), Some(b)) if a != b => self.equivocated = true,
+                (None, b) => self.digest = b.clone(),
+                _ => {}
+            },
+            std::cmp::Ordering::Greater => {}
+        }
         self.version = self.version.max(other.version);
         for (key, state) in &other.seen {
             let mine = self.seen.entry(key.clone()).or_default();
             *mine = furthest(mine, state);
         }
         Ok(())
+    }
+
+    /// Does `body` (the manifest a client holds) cover everything this state knows: at least
+    /// its version, every column it has seen, each in at least the furthest state seen? A
+    /// client whose manifest does not is behind another tab: it fetches again before it sends
+    /// anything (§3.1). A manifest that does not cover it is refused on accepting (rules 3, 4
+    /// and 6), so an accepted manifest always covers the state.
+    pub fn covered_by(&self, body: &ManifestBody) -> bool {
+        body.version >= self.version
+            && self.seen.iter().all(|((t, c), seen)| {
+                body.column(t, c).is_some_and(|col| match seen {
+                    None => true,
+                    Some(st) => state_rank(&col.state) >= state_rank(st),
+                })
+            })
     }
 }
 
@@ -1020,6 +1085,7 @@ mod tests {
                 .iter()
                 .map(|(c, st)| (("notes".into(), c.to_string()), st.map(String::from)))
                 .collect(),
+            ..Default::default()
         }
     }
 
@@ -1092,6 +1158,81 @@ mod tests {
             assert_eq!(st.merge(&other), Err(e));
             assert_eq!(st, a);
         }
+    }
+
+    /// Review fix-d I1: two different signed lists at one version are refused, and the
+    /// refusal is kept in the state (and spreads by merging) so that every tab stops. The
+    /// same list signed again is not an equivocation.
+    #[test]
+    fn one_version_with_two_lists_is_an_equivocation() {
+        let (g, _) = gate();
+        let sign = |b: &ManifestBody| Claim::sign(&g.key, KIND_MANIFEST, b);
+        let v2_short = body("p_ONE", 2, vec![col("notes", "a", "text", "locking")]);
+        let v2 = body(
+            "p_ONE",
+            2,
+            vec![
+                col("notes", "a", "text", "locked"),
+                col("notes", "body", "text", "locked"),
+            ],
+        );
+        // Tab B, with no history yet, is shown a v2 that lists `a` as locking only.
+        let mut b = ManifestState::default();
+        b.accept(&sign(&v2_short), &g.public, None, &[]).unwrap();
+        let mut resigned = v2_short.clone();
+        resigned.at += 60;
+        assert!(b.accept(&sign(&resigned), &g.public, None, &[]).is_ok());
+
+        // Tab A, on the same storage, is shown the other v2: refused, and recorded.
+        let mut a = b.clone();
+        assert_eq!(
+            a.accept(&sign(&v2), &g.public, None, &[]),
+            Err(ManifestError::Equivocation)
+        );
+        assert!(a.equivocated);
+        assert_eq!(
+            a.accept(&sign(&v2_short), &g.public, None, &[]),
+            Err(ManifestError::Equivocation),
+            "for good"
+        );
+        let mut b2 = b.clone();
+        b2.merge(&a).unwrap();
+        assert!(b2.equivocated, "tab B learns of it by merging");
+
+        // Two tabs that each accepted one of the two lists: merging finds it too.
+        let mut x = ManifestState::default();
+        x.accept(&sign(&v2), &g.public, None, &[]).unwrap();
+        let mut y = ManifestState::default();
+        y.accept(&sign(&v2_short), &g.public, None, &[]).unwrap();
+        x.merge(&y).unwrap();
+        assert!(x.equivocated);
+
+        // A state without a digest (stored before it was kept) takes the other's.
+        let mut old = b.clone();
+        old.digest = None;
+        old.merge(&b).unwrap();
+        assert_eq!(old, b);
+    }
+
+    /// Review fix-d I1: a client is behind when its manifest lacks a column the state has seen,
+    /// or shows one in an earlier state, not only when its version is lower.
+    #[test]
+    fn a_manifest_covers_the_state_only_with_every_column_as_far_on() {
+        let st = state(2, &[("a", Some("locked")), ("body", None)]);
+        let held = |v, cols: Vec<ManifestColumn>| body("p_ONE", v, cols);
+        let a = |s| col("notes", "a", "text", s);
+        let b = |s| col("notes", "body", "text", s);
+        assert!(st.covered_by(&held(2, vec![a("locked"), b("locking")])));
+        assert!(st.covered_by(&held(3, vec![a("dropped"), b("locked")])));
+        assert!(
+            !st.covered_by(&held(1, vec![a("locked"), b("locked")])),
+            "older"
+        );
+        assert!(!st.covered_by(&held(2, vec![a("locked")])), "body missing");
+        assert!(
+            !st.covered_by(&held(2, vec![a("locking"), b("locked")])),
+            "a behind"
+        );
     }
 
     /// Rule 6 and stored states from before it: a column stored without a state is "seen,

@@ -86,6 +86,7 @@ fn manifest_error(e: ManifestError) -> DbError {
         ManifestError::PinMissing { .. } => "manifest_pin_missing",
         ManifestError::Malformed => "manifest_malformed",
         ManifestError::StateBackwards { .. } => "manifest_state_backwards",
+        ManifestError::Equivocation => "manifest_equivocation",
     };
     local(
         code,
@@ -118,6 +119,10 @@ fn gate_error(e: Error, other: &'static str) -> DbError {
         Error::Protocol(m) => local(other, m),
         Error::Core(e) => local(other, e.to_string()),
         Error::Unconfirmed(_) => unconfirmed(),
+        Error::ClaimRefused => local(
+            "claim_refused",
+            "the server asks to create this account again, but this device holds its factors: refused, and they are kept",
+        ),
     }
 }
 
@@ -137,12 +142,17 @@ pub struct User {
 ///
 /// `unconfirmed`: a sign-up or claim whose last step could not be confirmed (SPEC §7 item 10).
 /// Nobody was signed in. Keep `creds` and show the recovery code; the person then signs in.
+///
+/// `replaces`: these factors may replace factors already stored for this email. Only a
+/// completed recovery or approval may (§8, "A server's word alone never deletes a device's
+/// factors"); otherwise `creds` are stored only where none are.
 pub struct Enrolled {
     pub user: User,
     pub creds: DeviceCreds,
     pub recovery_code: Option<String>,
     pub cancelled: bool,
     pub unconfirmed: Option<DbError>,
+    pub replaces: bool,
 }
 
 pub enum SignInOutcome {
@@ -269,18 +279,24 @@ struct Inner {
 }
 
 impl Inner {
+    /// Not refused. A device whose state records an equivocation (two different signed lists
+    /// at one version, seen by any tab) refuses everything, in every tab.
     fn check(&self) -> Result<(), DbError> {
+        if self.state.equivocated {
+            return Err(manifest_error(ManifestError::Equivocation));
+        }
         match &self.poisoned {
             Some(e) => Err(e.clone()),
             None => Ok(()),
         }
     }
 
-    /// Not refused, and holding a manifest at least as new as this device has seen (another
-    /// tab may have seen a newer one: §3.1). Nothing is sent until then.
+    /// Not refused, and holding a manifest that covers everything this device has seen: its
+    /// version, and every column in at least the furthest state seen (another tab may know
+    /// more: §3.1). Nothing is sent, and no filter passes, until then.
     fn check_current(&self) -> Result<(), DbError> {
         self.check()?;
-        if self.state.version > self.manifest.version {
+        if !self.state.covered_by(&self.manifest) {
             return Err(local(
                 "manifest_refresh_failed",
                 "this device has seen a newer list of locked columns than this client holds; nothing is sent until it is fetched",
@@ -483,10 +499,13 @@ impl Client {
     /// the merged state is newer than the manifest this client holds, so fetch the manifest
     /// before sending anything; until then rows are not locked and filters not checked. A
     /// stored state with another gate key or project stops this client, as a refused manifest
-    /// does.
+    /// does. `ahead` is true whenever the held manifest does not cover the merged state (a
+    /// lower version, a column missing, or one in an earlier state).
+    ///
+    /// It works on a stopped client too: what a refusal taught it (an equivocation) must still
+    /// be stored for the other tabs.
     pub fn merge_stored(&self, stored: Option<&str>) -> Result<Merged, DbError> {
         let mut i = self.inner.borrow_mut();
-        i.check()?;
         let stored = match stored {
             None => ManifestState::default(),
             Some(text) => {
@@ -505,7 +524,7 @@ impl Client {
         }
         Ok(Merged {
             write: i.state != stored,
-            ahead: i.state.version > i.manifest.version,
+            ahead: !i.state.covered_by(&i.manifest),
         })
     }
 
@@ -746,6 +765,7 @@ impl Client {
             recovery_code,
             cancelled: false,
             unconfirmed: None,
+            replaces: matches!(from, Source::NewDevice(_)),
         };
         let (p, refused, dropped) = {
             let mut i = self.inner.borrow_mut();
@@ -787,6 +807,7 @@ impl Client {
             recovery_code: Some(u.code.display()),
             cancelled: self.generation() != generation,
             unconfirmed: Some(unconfirmed()),
+            replaces: false,
         }
     }
 
@@ -850,7 +871,7 @@ impl Client {
             // in again as a new device (§8, "A revoked device"); the factors are reported as
             // refused, not dropped: the server's word alone never deletes them.
             Err(e) if creds.is_some() && e.code() == Some("device_revoked") => {
-                Account::sign_in(&p, email, password, None, &device).await
+                Account::sign_in_holding(&p, email, password, &device).await
             }
             r => r,
         };
@@ -867,15 +888,21 @@ impl Client {
             SignIn::SignedIn {
                 account,
                 recovery_code,
-            } => Ok(SignInOutcome::SignedIn(
-                self.finish(
-                    *account,
-                    recovery_code.map(|c| c.display()),
-                    generation,
-                    Source::Created,
-                )
-                .await,
-            )),
+            } => {
+                // Unlocked with the factors given (no claim): they are the stored ones, and
+                // writing them back only clears a `refused` mark.
+                let unlocked = recovery_code.is_none();
+                let mut e = self
+                    .finish(
+                        *account,
+                        recovery_code.map(|c| c.display()),
+                        generation,
+                        Source::Created,
+                    )
+                    .await;
+                e.replaces = unlocked;
+                Ok(SignInOutcome::SignedIn(e))
+            }
             SignIn::NewDevice { user_id, session } => {
                 if !self.inner.borrow().may_install(generation, Source::Created) {
                     end_session(&p, &session).await;

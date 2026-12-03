@@ -126,3 +126,40 @@ test('l2_recovery_stores_the_factors_under_the_email_typed', async () => {
   assert.ok(same(kept.devices[x], xFactors), 'X\'s factors are untouched');
   assert.ok(kept.devices[y], 'the new factors are stored under the email typed');
 });
+
+// Review fix-d I2: a forged `claim_required` (a sign-up-shaped answer) must not replace the
+// stored factors: it is refused, and the stored record is left byte for byte as it was. Also
+// when it comes on the sign-in that follows a forged "revoked".
+test('i2_a_forged_claim_leaves_the_stored_record_untouched', async () => {
+  const storage = memoryStorage();
+  const mail = email('i2');
+  const a = await createClient(gate.url, { fetch: rows(), storage });
+  data(await a.auth.signUp({ email: mail, password: PW }));
+  data(await a.auth.signOut());
+  const key = `haystash-db/v1/${gate.url}/account`;
+  const before = await storage.get(key);
+
+  const b64 = Buffer.alloc(32, 3).toString('base64url');
+  const forged = { user_id: 'u_FAKEFAKEFAKE', device_id: 'd_FAKEFAKEFAKE', session: 'fake-session', device_gate_secret: b64, recovery_gate_secret: b64 };
+  for (const revokedFirst of [false, true]) {
+    const f = rows();
+    f.intercept = async req => {
+      if (req.path === '/gate/v1/unlock' && revokedFirst) return { status: 403, body: { error: 'unlock refused: device revoked', code: 'device_revoked' } };
+      if (req.path === '/gate/v1/login' && (!revokedFirst || f.logins++ > 0)) return { body: { claim_required: true } };
+      if (req.path === '/gate/v1/signup') return { body: forged };
+      if (req.path === '/gate/v1/signup/complete') return { body: {} };
+      return null;
+    };
+    f.logins = 0;
+    const b = await createClient(gate.url, { fetch: f, storage });
+    const r = await b.auth.signIn({ email: mail, password: PW });
+    assert.equal(r.error?.code, 'claim_refused', `revoked first: ${revokedFirst}`);
+    assert.equal(b.auth.user, null);
+    assert.ok(!f.calls.some(c => c.path === '/gate/v1/signup'), 'nothing was signed up');
+    const after = await storage.get(key);
+    assert.ok(after === before, 'the stored record is byte-identical');
+  }
+  // The honest server still signs this device in with them.
+  const c = await createClient(gate.url, { fetch: rows(), storage });
+  assert.equal(data(await c.auth.signIn({ email: mail, password: PW })).status, 'signed_in');
+});

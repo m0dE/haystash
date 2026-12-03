@@ -1305,6 +1305,65 @@ async fn a_planted_root_abandons_the_approval() {
 /// H2 (SPEC §3.1): tabs share one stored manifest state and merge it, never overwrite it. A tab
 /// whose merged state is ahead of its manifest sends nothing until it holds one that new; one
 /// shown an older manifest than another tab saw calls it a rollback.
+/// Review fix-d I1: the server signs two different lists at one version. Tab B holds the
+/// short one; tab A, on the same storage, is shown the other: it refuses it and stores the
+/// equivocation, and tab B then sends nothing. And a tab whose manifest lacks a column the
+/// state has seen, at an equal version, is behind.
+#[tokio::test]
+async fn one_version_with_two_lists_stops_every_tab() {
+    let t = start().await;
+    t.advance(&[("notes", "a", "text", "locked")]);
+    let mut short = t.current();
+    short.version += 1;
+    short.columns[0].state = "locking".into();
+    let short = Claim::sign(&t.sign, KIND_MANIFEST, &short);
+    let b = t.client(); // tab B: shown the short v2 first
+    b.apply_manifest(&t.response(Some(&short))).unwrap();
+    let stored = serde_json::to_string(&b.manifest_state()).unwrap();
+    let v2 = t.advance(&[("notes", "body", "text", "locked")]);
+
+    let a = t.client(); // tab A: merges what B stored, then is shown the real v2
+    a.merge_stored(Some(&stored)).unwrap();
+    assert_eq!(
+        code(a.apply_manifest(&t.response(Some(&v2)))),
+        "manifest_equivocation"
+    );
+    let m = a.merge_stored(Some(&stored)).unwrap();
+    assert!(m.write, "the refusal is stored, for the other tabs");
+    let stored = serde_json::to_string(&a.manifest_state()).unwrap();
+
+    b.merge_stored(Some(&stored)).unwrap();
+    assert_eq!(
+        code(b.lock_rows("notes", &json!([{ "body": "plain" }]))),
+        "manifest_equivocation"
+    );
+    assert_eq!(code(b.check_columns("notes", &[])), "manifest_equivocation");
+
+    // Coverage, without any equivocation: a state that has seen `body` at version 2, and a
+    // tab holding a version-2 manifest without it, is behind.
+    let c = t.client();
+    c.apply_manifest(&t.response(Some(&short))).unwrap();
+    let mut knows = c.manifest_state();
+    knows
+        .seen
+        .insert(("notes".into(), "body".into()), Some("locked".into()));
+    let m = c
+        .merge_stored(Some(&serde_json::to_string(&knows).unwrap()))
+        .unwrap();
+    assert!(
+        m.ahead,
+        "behind: body is missing from the manifest it holds"
+    );
+    assert_eq!(
+        code(c.lock_rows("notes", &json!([{ "body": "plain" }]))),
+        "manifest_refresh_failed"
+    );
+    assert_eq!(
+        code(c.check_columns("notes", &[])),
+        "manifest_refresh_failed"
+    );
+}
+
 #[tokio::test]
 async fn tabs_merge_their_manifest_state() {
     let t = start().await;

@@ -118,6 +118,35 @@ for (const [variant, makeLocks] of [['without Web Locks', null], ['with Web Lock
       useLocks(null);
     }
   });
+
+  test(`i1 (${variant}): two signed lists at one version: no readable body leaves the device`, async () => {
+    const locks = makeLocks?.();
+    useLocks(locks);
+    const gate = await startGate();
+    try {
+      await gate.advance([['notes', 'a', 'text', 'locked']]); // v1
+      const storage = memoryStorage();
+      const { handler, posted } = dataServer(() => '2');
+      // Tab B, with no history, is shown a gate-signed v2 that lists `a` as locking only.
+      await gate.serve('backwards');
+      const fB = cannedFetch(handler, gate.url);
+      const tabB = await createClient(gate.url, { fetch: fB, storage });
+      // The real v2 locks `body` too; tab A on the same profile is shown it.
+      await gate.advance([['notes', 'body', 'text', 'locked']]);
+      await gate.serve('good');
+      const fA = cannedFetch(handler, gate.url);
+      await assert.rejects(createClient(gate.url, { fetch: fA, storage }), e => e.code === 'manifest_equivocation');
+
+      const r = await tabB.from('notes').insert({ title: 't', body: 'PLAINTEXT-BODY-EQUIV' });
+      assert.equal(r.error?.code, 'manifest_equivocation', 'tab B stops too');
+      assert.equal(posted.length, 0, 'nothing was sent');
+      assert.deepEqual(leaks([...fA.calls, ...fB.calls], ['PLAINTEXT-BODY-EQUIV']).map(x => `${x.method} ${x.path}`), []);
+      assert.equal((await stateOf(storage, gate)).equivocated, true);
+    } finally {
+      await gate.stop();
+      useLocks(null);
+    }
+  });
 }
 
 test('h2 (without Web Locks): a tab whose write is overwritten by another tab writes the merge again', async () => {

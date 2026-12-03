@@ -100,6 +100,8 @@ export type ErrorCode =
   | 'manifest_malformed'
   /** A column the device has seen is moved back to an earlier state, or into one it does not know. */
   | 'manifest_state_backwards'
+  /** The server signed two different lists at one version. Every tab of this browser stops, for good. */
+  | 'manifest_equivocation'
   /** A `pinned` entry is not `"table.column"`. */
   | 'bad_pin'
   /** Something failed on this device that has no code of its own. */
@@ -339,7 +341,7 @@ export interface Client {
  * state is there but cannot be read, with `bad_pin` for a `pinned` entry that is not
  * `"table.column"`, and if the list of locked columns breaks a rule (`manifest_bad_signature`, `manifest_gate_key_changed`, `manifest_wrong_project`,
  * `manifest_rollback`, `manifest_downgrade`, `manifest_pin_missing`, `manifest_malformed`,
- * `manifest_state_backwards`).
+ * `manifest_state_backwards`, `manifest_equivocation`).
  * A client that refuses a list later returns that same error for every call until reloaded.
  */
 export function createClient(url: string, options?: ClientOptions): Promise<Client>;

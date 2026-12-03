@@ -35,6 +35,11 @@ pub enum Error {
     /// device keeps what it carries; the person then signs in, or signs up again.
     #[error("the sign-up could not be confirmed: sign in to finish it, or sign up again")]
     Unconfirmed(Box<Unconfirmed>),
+    /// The server asked a device that holds factors for this email to claim (create) the
+    /// account again. Refused: a claim would replace those factors on the server's word alone
+    /// (SPEC §8).
+    #[error("the server asks to create this account again, but this device already holds its factors: refused")]
+    ClaimRefused,
 }
 
 impl Error {

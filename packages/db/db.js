@@ -228,14 +228,18 @@ class DeviceConnection extends Connection {
     return this.store.withManifestLock(async held => {
       let stored = await this.store.manifest();
       this.mergeIn(stored);
-      check();
+      // A refused check is stored too, then reported: Rust records an equivocation it found
+      // in the state, and every tab must learn of it.
+      let refused = null;
+      try { check(); } catch (e) { refused = e; }
       for (let tries = 0; this.mergeIn(stored).write; tries++) {
-        if (tries === 5) throw new HaystashError({ code: 'storage_failed', message: 'other tabs kept changing the stored list of locked columns' });
+        if (tries === 5) throw refused ?? new HaystashError({ code: 'storage_failed', message: 'other tabs kept changing the stored list of locked columns' });
         const mine = this.wasm.manifestState();
         await this.store.saveManifest(mine);
-        if (held) return;
+        if (held) break;
         stored = await this.store.manifest();
       }
+      if (refused) throw refused;
     });
   }
 
@@ -346,13 +350,17 @@ class Auth {
   /**
    * This device was enrolled: keep its factors, and store this client's session (with
    * persistSession; whatever Rust holds now, so a cancelled call stores none). Resolves to the
-   * error to report, if any.
+   * error to report, if any. The one place factors are stored: they replace factors already
+   * kept for this email only when Rust says so (`replaces`: a completed recovery or approval,
+   * §8); otherwise those are kept as they are.
    */
   async enrolled(r) {
     try {
       await this.store.updateAccount(a => {
-        a.devices[r.user.email] = r.creds;
-        delete a.refused[r.user.email];
+        if (r.replaces || !a.devices[r.user.email]) {
+          a.devices[r.user.email] = r.creds;
+          delete a.refused[r.user.email];
+        }
         const token = this.wasm.session();
         a.session = this.persist && token ? { email: this.user.email, token } : null;
       });

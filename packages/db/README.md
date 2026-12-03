@@ -92,7 +92,9 @@ then on:
 The server keeps a signed list of locked columns. The client checks it, remembers what it has
 seen, and stops (every call returns the same `manifest_…` error) if the list is forged, for
 another project, older than one it has seen, no longer lists a column it has seen or you
-pinned, or moves a column back to an earlier state (`locked` back to `locking`, say). Pin your
+pinned, or moves a column back to an earlier state (`locked` back to `locking`, say). Two
+different signed lists with one version number (`manifest_equivocation`) stop every tab of
+the browser for good, since only a dishonest signer makes them. Pin your
 locked columns with `pinned`, so that even a brand-new device notices if a compromised server
 claims a column is not locked.
 
@@ -100,7 +102,8 @@ What the client remembers is shared by every tab of the browser (and every user 
 tabs never overwrite each other's knowledge: before every query a tab reads what the others
 stored and merges it in, and stores only a merge, under a Web Lock. A tab that was open before
 a column was locked learns of the lock from the tab that saw it, and fetches the new list
-before it sends anything. Where there are no Web Locks (Node 22), each write is read back,
+before it sends anything: whenever its list is older, lacks a column another tab has seen, or
+shows one in an earlier state. Where there are no Web Locks (Node 22), each write is read back,
 and merged and written again if another writer got in between.
 
 ## A new device
@@ -243,7 +246,7 @@ users.
 | `account_not_active` | The account is suspended or not yet active. 403. | As `forbidden`. |
 | `bad_query`, `bad_filter`, `bad_table`, `filter_required`, `not_one_row` | A builder mistake, or `single()` got another number of rows. | Fix the code. |
 | `manifest_refresh_failed` | The newer list of locked columns (the server's, or one another tab of this browser has seen) could not be fetched; nothing was read or sent. | Retry; a write with `stored: true` was saved. |
-| `manifest_bad_signature`, `manifest_gate_key_changed`, `manifest_wrong_project`, `manifest_rollback`, `manifest_downgrade`, `manifest_pin_missing`, `manifest_malformed`, `manifest_state_backwards`, `bad_pin` | The list of locked columns breaks a rule (above): the client has stopped. | Stop and tell the operator. A development server reset at the same address also causes this: clear the site's data. |
+| `manifest_bad_signature`, `manifest_gate_key_changed`, `manifest_wrong_project`, `manifest_rollback`, `manifest_downgrade`, `manifest_pin_missing`, `manifest_malformed`, `manifest_state_backwards`, `manifest_equivocation`, `bad_pin` | The list of locked columns breaks a rule (above): the client has stopped. | Stop and tell the operator. A development server reset at the same address also causes this: clear the site's data. |
 | `conflict`, `not_found`, `gate_error`, `bad_response`, `unexpected`, `http_<status>`, others | Anything else, with the server's own code when it sent one. | Show a generic failure; log the message. |
 
 ## Limits

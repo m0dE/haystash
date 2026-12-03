@@ -87,12 +87,37 @@ impl Account {
     }
 
     /// Handles `claim_required` by enrolling; then `recovery_code` is Some. A claim whose last
-    /// step could not be confirmed is [`Error::Unconfirmed`], as for `sign_up`.
+    /// step could not be confirmed is [`Error::Unconfirmed`], as for `sign_up`. With `creds`
+    /// given, a `claim_required` answer is [`Error::ClaimRefused`].
     pub async fn sign_in(
         p: &Platform,
         email: &str,
         password: &str,
         creds: Option<DeviceCreds>,
+        device_name: &str,
+    ) -> Result<SignIn, Error> {
+        let holding = creds.is_some();
+        Self::sign_in_inner(p, email, password, creds, holding, device_name).await
+    }
+
+    /// Sign in without offering factors, on a device that still holds factors for this email
+    /// (the server said they were refused). A new-device answer is all it can lead to: a
+    /// `claim_required` answer is [`Error::ClaimRefused`].
+    pub async fn sign_in_holding(
+        p: &Platform,
+        email: &str,
+        password: &str,
+        device_name: &str,
+    ) -> Result<SignIn, Error> {
+        Self::sign_in_inner(p, email, password, None, true, device_name).await
+    }
+
+    async fn sign_in_inner(
+        p: &Platform,
+        email: &str,
+        password: &str,
+        creds: Option<DeviceCreds>,
+        holding: bool,
         device_name: &str,
     ) -> Result<SignIn, Error> {
         let email = email.trim().to_lowercase();
@@ -105,6 +130,9 @@ impl Account {
             )
             .await?;
         if r["claim_required"] == json!(true) {
+            if holding {
+                return Err(Error::ClaimRefused);
+            }
             // First sign-in of an imported user: claiming creates the keys on this device.
             let (account, code) =
                 Self::sign_up(p, &email, &claim_name(&email), password, device_name).await?;
