@@ -66,6 +66,19 @@ The plaintext of a cell is `crypto::pad(json)`, where `json` is the compact UTF-
 of the value (any JSON value except `null`). `json` MUST be at most 1 MiB; larger values are
 rejected before encryption.
 
+How each logical type is represented, so that every value round-trips exactly (L4):
+
+| Logical type | JSON inside the cell |
+|---|---|
+| `text`, `uuid`, `date`, `timestamptz` | string (dates and times as Postgres prints them in ISO 8601) |
+| `integer`, `double precision` | number |
+| `bigint`, `numeric` | string of digits, because JavaScript numbers lose precision |
+| `boolean` | `true` or `false` |
+| `jsonb` | any JSON value except `null` (a JSON `null` is stored as SQL `NULL`) |
+
+`lock_row` refuses a value that does not fit its column's logical type, before any request is
+made. The server cannot check this, because it cannot read the value.
+
 ### 2.3 Context
 
 ```
@@ -135,9 +148,23 @@ the Key Gate's signing key.
 }
 ```
 
-`state` is `"locking"` or `"locked"`. `type` is the column's logical type before locking (§4.4).
-The server signs a new version whenever the set of locked columns or a state changes, and
-keeps every version in `haystash.manifest`.
+`state` is `"locking"`, `"locked"` or `"dropped"`. `type` is the column's logical type before
+locking (§4.4).
+
+**The Key Gate owns the manifest.** It stores the current manifest in its own database, not
+in Postgres, and is the only thing that signs one. A new version is made by `advance`
+(`core::locked::advance`), which MUST enforce (L9):
+
+- `version` is the previous version plus one, and `project` never changes;
+- every column of the previous version is still present;
+- a column's state only moves forward: new → `locking` or `locked`; `locking` → `locked` or
+  `dropped`; `locked` → `dropped`; `dropped` never changes.
+
+So a column, once listed, is listed forever. Dropping a locked column or its table leaves a
+`dropped` entry, and that table and column name can never be used again. Nothing in Postgres
+can roll the manifest back or shorten it. The server holds the current manifest in memory and
+treats a column as locked if the manifest says so **or** the table carries its `hs_lock_`
+constraint (§4.4).
 
 ### 3.1 Device rules
 
@@ -151,7 +178,12 @@ manifest from the server it MUST refuse (L5), with a distinct error for each:
 2. **Wrong project:** `project` differs from the stored project id.
 3. **Rollback:** `version` is lower than the highest version seen.
 4. **Downgrade:** a `(table, column)` the device has seen is missing.
-5. **Pin missing:** a `"table.column"` listed in the app's `pinned` option is missing.
+5. **Pin missing:** a `"table.column"` listed in the app's `pinned` option is missing or
+   `dropped`.
+
+The manifest state is keyed by the server's URL, not by user. It survives sign-out and is
+shared by every user of that browser profile. A client with no persistent storage (a script,
+a test) starts with no state each run, so it SHOULD pass `pinned`.
 
 When a check fails the client stops: no reads or writes are attempted for any table until the
 app is reloaded with a valid manifest. These rules live in Rust (`core::locked::ManifestState`),
@@ -159,14 +191,19 @@ not in JavaScript.
 
 ### 3.2 Use
 
-- **Write:** for every manifest column of the target table, a non-null value is replaced by a
-  Device cell before the request is built. The client never sends plaintext for a column in
-  its manifest.
+- **Write:** for every `locking` or `locked` manifest column of the target table, a non-null
+  value is replaced by a Device cell before the request is built. The client never sends
+  plaintext for a column in its manifest, and never sends any value for a `dropped` one.
+- **Precondition:** every write carries `x-haystash-manifest: <the client's version>`. The
+  server compares it with the current version before it reads the body and answers
+  `409 manifest_stale` if it is lower.
 - **Read:** for every manifest column, a non-null value is opened. A value that is not a cell
   is an error for that row, never returned as data.
 - **Freshness:** every `/v1` response carries `x-haystash-manifest: <version>`. If it is higher
   than the client's, the client fetches and checks the new manifest before using the response.
   A write rejected with `409 manifest_stale` is retried once after a refresh.
+- **Known limit:** a write already in flight at the moment a column is locked can reach the
+  server readable. It is refused and never stored.
 
 ## 4. Postgres
 
@@ -190,10 +227,10 @@ A request runs in one transaction:
 ```sql
 meta(key text primary key, value jsonb not null)            -- 'project_id' ("p_" + 16 random base32 chars), 'schema_version'
 tables(name text primary key, access text not null)         -- 'private' | 'owner' | 'public_read'
-columns(table_name text, column_name text, state text not null,   -- 'locking' | 'locked'
-        logical_type text not null, since timestamptz not null, primary key(table_name, column_name))
-manifest(version integer primary key, claim jsonb not null, created timestamptz not null default now())
 ```
+
+Which columns are locked is not stored here: the manifest in the Key Gate is the only list
+(§3).
 
 A table in `public` with no row in `haystash.tables` is `private`.
 
@@ -216,9 +253,14 @@ A user MUST NOT be able to read or change another user's rows through the API or
 
 ### 4.4 Locked columns in SQL
 
-A locked column has SQL type `text` and a constraint named `hs_lock_<column>`:
-`CHECK (<column> IS NULL OR <column> ~ CHECK_LOCKED)`, or `CHECK_LOCKING` while `locking`.
-The original type is kept as `logical_type` (the `format_type` text, e.g. `integer`, `jsonb`).
+A locked column has SQL type `text`, is always nullable, and has a constraint named
+`hs_lock_<column>`: `CHECK (<column> IS NULL OR <column> ~ CHECK_LOCKED)`, or `CHECK_LOCKING`
+while `locking`. The original type is kept in the manifest as `type` (the `format_type` text,
+e.g. `integer`, `jsonb`).
+
+The constraint is the last line of defence, not the first: the server checks every value bound
+for a locked column itself and refuses a bad one before any SQL runs, for every caller, so that
+a rejected plaintext value never reaches Postgres or its logs.
 
 For `hs_user` the `owner` policy's `WITH CHECK` additionally requires every locked column of
 the table to be `NULL` or match `CHECK_LOCKED`, so a user can never store a Waiting cell or
@@ -226,7 +268,10 @@ plaintext, even while the column is `locking`.
 
 Postgres MUST reject plaintext in a `locked` column for every role, including the owner role
 (L2). A locked column or its table cannot be renamed, and a locked column cannot be unlocked;
-the admin API refuses both.
+the admin API refuses both. Dropping one is allowed and retires its name (§3).
+
+`hs.uid` is set by the server and nothing else can assume `hs_user`, which has no login. The
+policies are not a defence against someone who can already run arbitrary SQL.
 
 ## 5. Locking a column
 
@@ -248,28 +293,39 @@ whose `owner` is null or matches no user or imported user; the column is the pri
 `owner` column, or already locked; the column has an index, default, foreign key or generated
 expression (drop it first).
 
-Without `dry_run`, and only when there are no blockers, in one transaction:
+Without `dry_run`, and only when there are no blockers:
 
-1. `ALTER TABLE … ALTER COLUMN c DROP NOT NULL`-preserving type change to `text`, converting
-   each non-null value to a Waiting cell: `'hs0.' || to_jsonb(c)::text`.
-2. Add the `CHECK_LOCKING` constraint, rebuild the table's policies (§4.4), insert the
-   `haystash.columns` row with state `locking`, sign and store a new manifest.
+1. In one transaction, with the table locked `ACCESS EXCLUSIVE`: drop `NOT NULL` from the
+   column, change its type to `text`, converting each non-null value to a Waiting cell
+   (`'hs0.' || <json>`, with `bigint` and `numeric` as JSON strings and a JSON `null` in a
+   `jsonb` column as SQL `NULL`, §2.2), add the `CHECK_LOCKING` constraint and rebuild the
+   table's policies (§4.4).
+2. Ask the Key Gate to advance the manifest with the column as `locking`. If the process stops
+   between the two steps, startup repairs it: any `hs_lock_` constraint without a manifest
+   entry is advanced then.
 
-Then the **sealer** runs: for each distinct owner with Waiting cells whose gate account is
-active and has a box public key, replace each Waiting cell with `seal_for(owner key, …)`, in
-batches of at most 500 rows per transaction. The sealer runs right after a lock starts, every
-60 seconds while any column is `locking`, and for a user at the start of that user's first
-`/v1` request after a lock started.
+Then the **sealer** runs. For each distinct owner with Waiting cells:
 
-When a `locking` column has no Waiting cells left, the server swaps the constraint to
-`CHECK_LOCKED`, sets state `locked` and signs a new manifest. After this, for every user who
-had keys, the database holds no plaintext for that column (L4).
+- an account that has keys (active or suspended): replace each Waiting cell with
+  `seal_for(owner key, …)`;
+- a deleted account: set the cell to `NULL`;
+- an imported account not yet claimed: leave it.
+
+It works in batches of at most 500 rows per transaction, and every replacement is conditional:
+`UPDATE … SET c = $new WHERE pk = $pk AND owner = $owner AND c = $old`, so a newer value
+written by the user is never overwritten. The sealer runs right after a lock starts, every 60
+seconds while any column is `locking`, and for a user at the start of that user's first `/v1`
+request after a lock started.
+
+When a `locking` column has no Waiting cells left, the server, in one transaction holding an
+`ACCESS EXCLUSIVE` lock on the table, checks again and swaps the constraint to `CHECK_LOCKED`,
+then advances the manifest to `locked`. After this, for every user who had keys, the database
+holds no plaintext for that column (L4).
 
 A column added to an empty table, or created with `locked: true`, goes straight to `locked`.
 
 `POST /admin/tables/{t}/columns/{c}/purge` with `{"confirm": "<table>.<column>"}` sets the
-remaining Waiting cells to `NULL` (refused if the column is `NOT NULL`), which completes the
-lock. `POST /admin/tables/{t}/scrub` runs `VACUUM FULL` on the table, removing old row
+remaining Waiting cells to `NULL`, which completes the lock. `POST /admin/tables/{t}/scrub` runs `VACUUM FULL` on the table, removing old row
 versions that still hold plaintext from the table file. Backups and write-ahead logs are
 outside the server's reach; the console and docs say so.
 
@@ -290,8 +346,8 @@ bound parameters. Request bodies are limited to 8 MiB.
 
 ### 6.2 Data API
 
-`GET /v1/manifest` → `{"project": "p_…", "gate_key": "<b64>", "claim": <Claim>}`. No
-credentials needed.
+`GET /v1/manifest` → `{"project": "p_…", "gate_key": "<b64>", "claim": <Claim>}`, read from
+the Key Gate. No credentials needed. `claim` is `null` until the first column is locked.
 
 `GET /v1/schema` → the tables the caller can reach:
 `{"tables": {"notes": {"access": "owner", "pk": "id", "columns": [{"name": "body", "type": "text", "nullable": true, "locked": "locked"}]}}}`
@@ -315,7 +371,7 @@ Returns `{"rows": [...]}`. Filtering or ordering on a locked column is `400 lock
 at least one filter and return `{"rows": [...]}` (the rows affected).
 
 Writes to locked columns: a value MUST be `null` or a Device cell from a session caller; the
-server answers `409 manifest_stale` otherwise. A service-key caller may write only `null` to a
+server answers `409 manifest_stale` otherwise, before running any SQL. A service-key caller may write only `null` to a
 locked column (`403 locked_column`). The `owner` column cannot be changed by a session caller.
 
 `POST /v1/settle/{table}`: `[{"pk": <value>, "set": {"<column>": "<Device cell>"}}]`, session
@@ -333,41 +389,56 @@ timestamptz date jsonb uuid double precision`.
 | `GET /admin/tables` | every table in `public`: name, access, primary key, exact row count, columns (name, type, nullable, default, `lock`: `null` or `{state, since, waiting_rows, sealed_rows, device_rows}`) |
 | `POST /admin/tables` | `{name, access?, columns: [{name, type, nullable?, locked?}], bare?}`. Unless `bare`, adds `id uuid primary key default gen_random_uuid()`, `owner text not null`, `created_at timestamptz not null default now()`. With `bare`, columns may also carry `primary_key: true`. |
 | `GET /admin/tables/{t}` | one table, same shape |
-| `DELETE /admin/tables/{t}` | body `{"confirm": "<name>"}` |
-| `POST /admin/tables/{t}/columns`, `DELETE /admin/tables/{t}/columns/{c}` | add or drop a column |
+| `DELETE /admin/tables/{t}` | body `{"confirm": "<name>"}`. Locked columns become `dropped` in the manifest and the table name is retired. |
+| `POST /admin/tables/{t}/columns`, `DELETE /admin/tables/{t}/columns/{c}` | add or drop a column. Dropping a locked column needs `{"confirm": "<table>.<column>"}` and retires the name. A retired name is refused with `409 name_retired`. |
 | `PUT /admin/tables/{t}/access` | `{"access": …}` |
 | `POST /admin/tables/{t}/columns/{c}/lock`, `…/purge`, `POST /admin/tables/{t}/scrub` | §5 |
 | `GET /admin/tables/{t}/rows?limit&offset` | rows exactly as stored (`limit` ≤ 200), plus `total` |
 | `POST /admin/tables/{t}/rows` | bulk insert (array, up to 5000) as the owner role, for imports. Locked columns accept only `null`. |
 | `POST /admin/import/users` | `[{id, email, name?, password_hash}]` → `{imported, skipped: [{email, reason}]}` (§7) |
 | `GET /admin/keys`, `POST /admin/keys/rotate` | service key suffix and creation time; rotation returns the new key once |
-| `GET /admin/manifest` | current claim and the version history |
+| `GET /admin/manifest` | the current claim and its version |
 
 The Key Gate's own admin routes stay under `/gate/admin/*`.
 
 ## 7. Key Gate changes
 
-1. **Imported users.** Table `imports(id, email unique, name, pw, created, failed_logins,
-   locked_until)`. `Gate::import_users` accepts an id (`[A-Za-z0-9_-]{1,64}`), an email and a
-   password hash in bcrypt (`$2a$`, `$2b$`, `$2y$`) or Argon2 PHC form. It skips, with a
-   reason, any row whose id or email is already a user or an import, or whose hash is not
+1. **Imported users.** Table `imports(id, email unique, name, pw, created)`.
+   `Gate::import_users` accepts an id (`[A-Za-z0-9_-]{1,64}`), an email and a password hash in
+   bcrypt (`$2a$`, `$2b$`, `$2y$`) or Argon2 PHC form. It skips, with a reason, any row whose
+   id or email (compared in lower case) is already a user or an import, or whose hash is not
    recognised.
-2. **Sign-in for an imported email.** `POST /login` verifies the password against the imported
-   hash with the same failed-attempt lockout as users. Success returns
-   `{"claim_required": true}` and no session. Failure returns the same generic 401 as any
-   other failed sign-in.
-3. **Claim.** `POST /signup` for an imported email MUST verify the password against the
-   imported hash (generic 401 otherwise), skips the minimum-length and invite checks, uses the
-   imported id as the user id, and deletes the import row in the same transaction. The rest is
-   ordinary signup: the device generates the root key, the password is re-hashed with Argon2.
-4. **For the server:** `Gate::box_public(user) -> Option<Vec<u8>>` (active users only),
-   `Gate::sign_claim(kind, body) -> Claim`, `Gate::has_account(id) -> bool` (user or import),
-   and `GET /admin/imports` (count and the first 200).
-5. **Deletion guard.** A policy value `max_deletes_per_hour` (default 20). Admin user deletion
+2. **Failed attempts are counted per email, whether or not the email exists.** Table
+   `attempts(email_hash, fails, locked_until)`. `/login` and claim attempts at `/signup` share
+   it. A locked email answers 429 whether or not it belongs to anyone. Every path that checks
+   a password does one hash verification, using a dummy hash when there is nothing to check
+   against, so an unknown email costs the same work as a known one.
+3. **Sign-in for an imported email.** `POST /login` verifies the password against the imported
+   hash. Success returns `{"claim_required": true}` and no session. Failure returns the same
+   generic 401 as any other failed sign-in.
+4. **Claim.** `POST /signup` for an imported email whose password verifies against the
+   imported hash is a claim: it skips the minimum-length and invite checks and uses the
+   imported id as the user id. The rest is ordinary signup: the device generates the root key,
+   the password is re-hashed with Argon2. The import row is deleted when `/signup/complete`
+   makes the account active, in that transaction. Until then the claim can be repeated: a
+   repeat with the right password discards the unfinished account and starts again.
+5. **A claim whose password does not verify is handled exactly as a signup for an email that
+   already has an account**: the same checks in the same order with the same answers (400 for
+   a short password, 403 on an invite-only instance, otherwise the existing 409).
+6. **The manifest (§3).** Stored in `gate.db`.
+   `Gate::manifest() -> Option<Claim>` and
+   `Gate::manifest_advance(project, changes: &[ManifestColumn]) -> Result<Claim, String>`,
+   which applies `core::locked::advance`, signs the result and stores it, in one transaction.
+7. **For the server:** `Gate::box_public(user) -> Option<Vec<u8>>` (accounts with keys that
+   are not deleted), `Gate::account_state(id) -> AccountState` (`Active`, `Suspended`,
+   `Pending`, `Imported`, `Deleted`, `Unknown`), and `GET /admin/imports` (count and the first
+   200).
+8. **Deletion guard.** A policy value `max_deletes_per_hour` (default 20). Admin user deletion
    beyond it answers 429 and logs a high-risk event.
 
-A password MUST be required to claim an imported account, and an imported email MUST be
-indistinguishable from an unknown one to a caller without the password (L7).
+An imported account MUST NOT be claimable without its password; guesses MUST be limited by the
+same lockout as sign-in; and without the password an imported email MUST look like an unknown
+email at `/login` and like an existing account at `/signup` (L7).
 
 ## 8. JavaScript client (`@haystash/db`)
 
@@ -452,12 +523,13 @@ Destructive actions need a typed confirmation. The console never offers "unlock"
 |---|---|---|
 | L1 | After users write locked values, a full `pg_dump` plus the Key Gate database contain none of the plaintext | `crates/db/tests/properties.rs` |
 | L2 | Postgres rejects plaintext in a locked column for every role | same |
-| L3 | A user cannot read or change another user's rows, through the API or as `hs_user` directly | same |
-| L4 | Locking a populated column leaves no plaintext for users with keys; Waiting cells only for unclaimed users; sealed after they claim; every value round-trips | same |
+| L3 | A user cannot read or change another user's rows through the API; as `hs_user` with one user's id set, another user's rows are invisible and unwritable | same |
+| L4 | Locking a populated column leaves no plaintext for users with keys; Waiting cells only for imported users who have not signed in yet; sealed after they claim; a deleted user's are removed; every value of every allowed type round-trips exactly | same |
 | L5 | A device refuses a manifest with a bad signature, another project, a lower version, a missing column or a missing pin | `crates/core` unit tests and `packages/db` tests |
 | L6 | A cell does not open under another user, project, table or column; a modified cell does not open | `crates/core` property tests |
-| L7 | An imported account cannot be claimed without its password, and cannot be told apart from an unknown email without it | `crates/gate` tests |
+| L7 | An imported account cannot be claimed without its password; guesses are locked out; without the password it looks like an unknown email at sign-in and like an existing account at sign-up | `crates/gate` tests |
 | L8 | A revoked device can no longer unlock; a suspended user is refused by `/v1` | `crates/db/tests/properties.rs` |
+| L9 | The Key Gate never signs a manifest that drops a column, moves a state backwards or reuses a version, whatever Postgres contains | `crates/core` and `crates/gate` tests |
 
 ## 12. Conventions for builders
 

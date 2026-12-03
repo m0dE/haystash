@@ -1,0 +1,18 @@
+[package]
+name = "haystash-db-wasm"
+description = "Browser and Node bindings for the Haystash DB client: account custody and locked cells, compiled to WebAssembly."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+haystash-core.workspace = true
+haystash-sdk.workspace = true
+serde_json.workspace = true
+futures.workspace = true
+wasm-bindgen = "=0.2.100"
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"

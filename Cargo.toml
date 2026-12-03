@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/core", "crates/node", "crates/sdk", "crates/gate", "crates/wasm", "crates/stress", "apps/casefile", "apps/todo-cli"]
+members = ["crates/core", "crates/node", "crates/sdk", "crates/gate", "crates/wasm", "crates/stress", "crates/db", "crates/db-wasm", "apps/casefile", "apps/todo-cli"]
 
 [workspace.package]
 version = "0.1.0"
@@ -41,6 +41,11 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 argon2 = "0.5"
 proptest = "1"
+tokio-postgres = { version = "0.7", features = ["with-serde_json-1"] }
+deadpool-postgres = "0.14"
+bcrypt = "0.15"
+anyhow = "1"
+regex = "1"
 
 [profile.dev]
 debug = 0
