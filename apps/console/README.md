@@ -31,7 +31,8 @@ drift from the server unnoticed.
 `dev-mock.mjs` holds in-memory fixtures: a locked column (`notes.body`), a column still locking
 with waiting values for imported users (`profiles.phone`), a table with lock blockers (`orders`:
 an indexed column and rows without an owner), a `public_read` table whose access rules were
-changed outside the server (`articles`), a table without an owner column, nine users, seven
+changed outside the server (`articles`), a locked column whose `hs_lock_` constraint was dropped
+(`contacts.email`), a table without an owner column, nine users, seven
 imported users and a dropped (retired) column in the manifest. Its cells are random text in the
 right form (SPEC §2.1); it does no cryptography.
 
@@ -54,9 +55,17 @@ same. Two server behaviours it depends on beyond those shapes:
 
 - `503 manifest_pending` means the change was made and Postgres enforces it; only the signed
   list of locked columns lags. The console reports it as done, with a note.
-- A purge's counts are worded before the typed confirmation from a lock dry run on the locking
-  column: its `rows_waiting` and `owners_waiting` are exactly the values and users a purge
-  removes (there is no purge dry run).
+- Sign-in checks the token with `GET /admin/whoami` (it counts nothing), and falls back to
+  `GET /admin/overview` on a server that answers 404.
+- A purge's counts are worded before the typed confirmation from the purge's own dry run
+  (`{"dry_run": true}` → `{to_seal, to_remove, kept_for_active_users}`). When
+  `kept_for_active_users` is above 0 the sheet says the purge will stop, and why.
+- `policies_intact: false` offers **Repair** (`POST …/policies/repair`). A locked column with
+  `lock.constraint_ok: false` is flagged on the column, the table and the tables list; the
+  server's `409 manifest_mismatch` on a schema change reads "repair this table first", and a
+  repair refused with `409 not_cells` shows the server's `count`.
+- Users come a page at a time from `GET /gate/admin/users?limit&offset` (`{users, total}`):
+  the total is shown, and "Show more" loads the next page.
 
 Errors are `{error: code, message}`; the Key Gate's `{error: sentence}` is also understood.
 `busy` offers "Try again"; `rate_limited` says to wait.

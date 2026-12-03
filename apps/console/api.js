@@ -17,6 +17,10 @@ const SAY = {
   manifest_pending: 'The change was made and Postgres enforces it. The list of locked columns has not caught up yet; the server adds it on its next attempt. Reload in a moment to see it.',
   rate_limited: 'Too many wrong admin tokens were tried from this address. Wait a few seconds, then try again.',
 };
+// Codes whose sentence depends on the status (the same code can mean something else elsewhere).
+const SAY_409 = {
+  manifest_mismatch: 'The database’s own check on a locked column of this table is missing, so the server refuses schema changes here. Repair this table first, with the Repair button at the top of the table, then try again.',
+};
 
 export const token = {
   get: () => sessionStorage.getItem(KEY),
@@ -41,7 +45,7 @@ async function call(method, path, body, tok = token.get()) {
   if (!r.ok) {
     // Admin API errors are {error: code, message}; Key Gate errors are {error: sentence}.
     const code = data.message ? data.error : null;
-    const message = SAY[code] || (data.message ? sentence(data.message) : data.error ? sentence(data.error) : `The server answered ${r.status}.`);
+    const message = SAY[code] || (r.status === 409 && SAY_409[code]) || (data.message ? sentence(data.message) : data.error ? sentence(data.error) : `The server answered ${r.status}.`);
     const err = new ApiError(r.status, code, message, data);
     if (r.status === 401 && tok === token.get()) onUnauthorized(err);
     throw err;
@@ -60,8 +64,8 @@ const seg = s => encodeURIComponent(s);
 const made = p => p.catch(e => { if (e.code === 'manifest_pending') return { manifest_pending: true, message: e.message }; throw e; });
 
 export const api = {
-  /** Checks a token without storing it. */
-  check: tok => call('GET', '/admin/overview', undefined, tok),
+  /** Checks a token without storing it: `/admin/whoami` counts nothing; a server without it gets the overview. */
+  check: tok => call('GET', '/admin/whoami', undefined, tok).catch(e => { if (e.status === 404) return call('GET', '/admin/overview', undefined, tok); throw e; }),
 
   overview: () => call('GET', '/admin/overview'),
   manifest: () => call('GET', '/admin/manifest'),
@@ -74,13 +78,16 @@ export const api = {
   setAccess: (t, access) => call('PUT', `/admin/tables/${seg(t)}/access`, { access }),
   lockDryRun: (t, c) => call('POST', `/admin/tables/${seg(t)}/columns/${seg(c)}/lock`, { dry_run: true }),
   lock: (t, c) => made(call('POST', `/admin/tables/${seg(t)}/columns/${seg(c)}/lock`, {})),
+  purgeDryRun: (t, c) => call('POST', `/admin/tables/${seg(t)}/columns/${seg(c)}/purge`, { dry_run: true }),
   purge: (t, c, confirm) => made(call('POST', `/admin/tables/${seg(t)}/columns/${seg(c)}/purge`, { confirm })),
+  repair: t => call('POST', `/admin/tables/${seg(t)}/policies/repair`, {}),
   scrub: t => call('POST', `/admin/tables/${seg(t)}/scrub`, {}),
   rows: (t, limit, offset) => call('GET', `/admin/tables/${seg(t)}/rows?limit=${limit}&offset=${offset}`),
   keys: () => call('GET', '/admin/keys'),
   rotateKey: () => call('POST', '/admin/keys/rotate', {}),
 
-  users: () => call('GET', '/gate/admin/users').then(r => r.users),
+  /** One page of accounts, newest first: `{users, total}`, where `total` counts every match. */
+  users: ({ limit, offset = 0 } = {}) => call('GET', `/gate/admin/users?limit=${limit}&offset=${offset}`),
   user: id => call('GET', `/gate/admin/users/${seg(id)}`),
   imports: () => call('GET', '/gate/admin/imports'),
   deleteImport: id => call('DELETE', `/gate/admin/imports/${seg(id)}`),

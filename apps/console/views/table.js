@@ -1,7 +1,7 @@
 // One table: columns (with lock, purge, scrub, drop), what the database holds, and access.
 import { api } from '../api.js';
 import { h, mount, num, plural, counted, date, ago, icon, toast, toastMade, failed, confirmTyped, sheet, sheetHead, copyButton, cellForm, cellParts, plain, FORM_TEXT } from '../ui.js';
-import { ACCESS, TYPES, stateTag, progressBar, hasOwner, hasLocked, policiesWarning } from './parts.js';
+import { ACCESS, TYPES, stateTag, progressBar, hasOwner, hasLocked, policiesWarning, checkFlag } from './parts.js';
 import { openLock, purgeColumn } from './lock.js';
 
 const TABS = [['columns', 'Columns'], ['data', 'What the database holds'], ['access', 'Access']];
@@ -59,7 +59,8 @@ function columnsTab(panel, t0, originalType, reloadRail) {
         h('td', { 'data-label': 'Default', class: 'default' }, c.default ? h('code', null, c.default) : h('span', { class: 'muted' }, 'None')),
         h('td', { 'data-label': 'State' }, h('div', { class: 'state-cell' }, stateTag(c.lock?.state),
           c.lock?.state === 'locked' ? h('span', { class: 'since' }, `since ${date(c.lock.since)}`) : null,
-          c.lock?.state === 'locking' ? h('span', { class: 'since' }, `started ${ago(c.lock.since)}`) : null)),
+          c.lock?.state === 'locking' ? h('span', { class: 'since' }, `started ${ago(c.lock.since)}`) : null),
+          checkFlag(c)),
         h('td', { class: 'actions' },
           canLock ? h('button', { class: 'btn secondary small', type: 'button', onclick: () => openLock(t.name, c.name, { onChange: afterChange }) }, icon('lock'), 'Lock') : null,
           !special ? h('button', { class: 'btn danger-quiet small', type: 'button', onclick: () => dropColumn(t, c).then(x => x && afterChange()) }, 'Drop') : null)));

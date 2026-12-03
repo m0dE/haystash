@@ -150,6 +150,14 @@ function addTable(t) { tables.set(t.name, t); return t; }
   for (let i = 0; i < 12; i++) t.rows.push({ id: 9001 + i, kind: ['sign_in', 'export', 'settings_changed'][i % 3], payload: { ip: `203.0.113.${10 + i}` }, at: iso(NOW - i * 3 * HOUR) });
 }
 
+// contacts: email is locked, but someone dropped its hs_lock_ constraint in Postgres (SPEC §4.4).
+{
+  const t = addTable({ name: 'contacts', access: 'owner', pk: 'id', columns: [...stdCols(), col('label', 'text'), col('email', 'text', { lock: { state: 'locked', since: NOW - 6 * DAY }, constraintOk: false })], rows: [] });
+  ['Dentist', 'Landlord', 'Accountant', 'School office'].forEach((label, i) =>
+    t.rows.push({ id: uuid(), owner: keyed[i % keyed.length], created_at: iso(NOW - (12 - i) * DAY), label, email: deviceCell(`${label.toLowerCase().replace(' ', '.')}@mail.test`, 'text') }));
+  manifest.columns.push({ table: 'contacts', column: 'email', type: 'text', state: 'locked', since: NOW - 6 * DAY });
+}
+
 // A column dropped after being locked: its name is retired forever.
 manifest.columns.push({ table: 'notes', column: 'mood', type: 'integer', state: 'dropped', since: NOW - 9 * DAY });
 retired.add('notes.mood');
@@ -165,11 +173,18 @@ function lockCounts(t, c) {
   return n;
 }
 // SPEC §6.3 `Table`. A locked column's `type` is its logical type, as the server reports it.
+// A missing lock constraint (`constraint_ok: false`) also makes `policies_intact` false (§4.4).
+const brokenChecks = t => t.columns.filter(c => c.lock && c.constraintOk === false);
 function tableJson(t) {
   return {
-    name: t.name, access: t.access, pk: t.pk, row_count: t.rows.length, policies_intact: t.policiesIntact !== false,
-    columns: t.columns.map(c => ({ name: c.name, type: c.lockType || c.type, nullable: c.nullable, default: c.default, lock: c.lock ? { state: c.lock.state, since: c.lock.since, ...lockCounts(t, c.name) } : null })),
+    name: t.name, access: t.access, pk: t.pk, row_count: t.rows.length, policies_intact: t.policiesIntact !== false && !brokenChecks(t).length,
+    columns: t.columns.map(c => ({ name: c.name, type: c.lockType || c.type, nullable: c.nullable, default: c.default, lock: c.lock ? { state: c.lock.state, since: c.lock.since, ...lockCounts(t, c.name), constraint_ok: c.constraintOk !== false } : null })),
   };
+}
+// §4.4: every schema change on a table whose lock constraint is missing is refused.
+function requireChecks(t) {
+  const broken = brokenChecks(t);
+  if (broken.length) throw new E(409, 'manifest_mismatch', `the lock constraint of ${broken.map(c => `column "${c.name}"`).join(', ')} in table "${t.name}" is missing or not the server's; schema changes on this table are refused until it is back`);
 }
 function manifestBody() {
   if (!manifest.version) return null;
@@ -240,6 +255,7 @@ const getCol = (t, n) => { const c = t.columns.find(x => x.name === n); if (!c) 
 
 async function admin(method, parts, q, body) {
   const [a, b, c, d, e] = parts; // after /admin/
+  if (method === 'GET' && a === 'whoami' && !b) return { project: PROJECT };
   if (method === 'GET' && a === 'overview' && !b) {
     const cols = [...tables.values()].flatMap(t => t.columns.map(c => ({ t, c })));
     return {
@@ -278,6 +294,7 @@ async function admin(method, parts, q, body) {
     if (!c) {
       if (method === 'GET') return tableJson(t);
       if (method === 'DELETE') {
+        requireChecks(t);
         if (body?.confirm !== t.name) throw new E(400, 'confirm_required', `Type ${t.name} to delete this table.`);
         for (const x of t.columns) if (x.lock) { advance(t.name, x.name, x.lockType || x.type, 'dropped'); retired.add(`${t.name}.${x.name}`); retired.add(t.name); }
         tables.delete(t.name);
@@ -289,7 +306,15 @@ async function admin(method, parts, q, body) {
       if (!['private', 'owner', 'public_read'].includes(acc)) throw new E(400, 'invalid_access', 'Access must be private, owner or public_read.');
       if (acc !== 'private' && !t.columns.some(x => x.name === 'owner')) throw new E(400, 'no_owner_column', 'This mode needs an owner column.');
       if (acc === 'public_read' && t.columns.some(x => x.lock)) throw new E(400, 'access_public_read', 'a table with a locked column must be private or owner');
+      requireChecks(t);
       t.access = acc; t.policiesIntact = true; return tableJson(t);
+    }
+    if (c === 'policies' && d === 'repair' && method === 'POST') {
+      // Puts a missing lock constraint back only when every value is a cell or NULL (§4.4).
+      const bad = brokenChecks(t).map(x => ({ name: x.name, count: t.rows.filter(r => r[x.name] != null && !formOf(r[x.name])).length })).filter(x => x.count);
+      if (bad.length) throw new E(409, 'not_cells', `${bad.map(x => `${x.count} values in ${t.name}.${x.name}`).join(', ')} are neither a cell nor null`, { count: bad.reduce((n, x) => n + x.count, 0), columns: bad });
+      for (const x of brokenChecks(t)) x.constraintOk = true;
+      t.policiesIntact = true; return tableJson(t);
     }
     if (c === 'scrub' && method === 'POST') { await new Promise(r => setTimeout(r, 900)); return { scrubbed: true }; }
     if (c === 'rows' && method === 'GET') {
@@ -298,6 +323,7 @@ async function admin(method, parts, q, body) {
     }
     if (c === 'columns' && !d && method === 'POST') {
       const x = body || {};
+      requireChecks(t);
       if (!NAME.test(x.name || '')) throw new E(400, 'invalid_name', 'Column names use lower-case letters, digits and underscores.');
       if (!TYPES.includes(x.type)) throw new E(400, 'invalid_type', `Type ${x.type} is not allowed.`);
       if (t.columns.some(y => y.name === x.name)) throw new E(409, 'column_exists', `${t.name} already has a column named ${x.name}.`);
@@ -311,6 +337,7 @@ async function admin(method, parts, q, body) {
     if (c === 'columns' && d) {
       const cc = getCol(t, d);
       if (method === 'DELETE' && !e) {
+        requireChecks(t);
         if (cc.lock && body?.confirm !== `${t.name}.${cc.name}`) throw new E(400, 'confirm_required', `Type ${t.name}.${cc.name} to drop this locked column.`);
         if (cc.name === t.pk) throw new E(400, 'column_is_primary_key', 'The primary key cannot be dropped.');
         if (cc.lock) { advance(t.name, cc.name, cc.lockType || cc.type, 'dropped'); retired.add(`${t.name}.${cc.name}`); }
@@ -320,6 +347,7 @@ async function admin(method, parts, q, body) {
       if (method === 'POST' && e === 'lock') {
         const report = dryRun(t, cc.name);
         if (body?.dry_run) { await new Promise(r => setTimeout(r, 350)); return report; }
+        requireChecks(t);
         if (report.blockers.length) throw new E(409, 'lock_blocked', 'the column cannot be locked yet; see blockers', { blockers: report.blockers, report });
         cc.lockType = cc.type;
         for (const r of t.rows) if (r[cc.name] != null) r[cc.name] = waitingCell(r[cc.name], cc.type);
@@ -329,6 +357,14 @@ async function admin(method, parts, q, body) {
         return { state: cc.lock.state, manifest_version: manifest.version };
       }
       if (method === 'POST' && e === 'purge') {
+        if (body?.dry_run === true) {
+          // What the purge below would do: seal (owner has keys), remove (everyone else). The mock
+          // has no active account without keys, so nothing is ever kept.
+          if (cc.lock?.state !== 'locking') throw new E(409, 'not_locking', `${t.name}.${cc.name} is not a column being locked`);
+          const plan = { to_seal: 0, to_remove: 0, kept_for_active_users: 0 };
+          for (const r of t.rows) if (formOf(r[cc.name]) === 'waiting') plan[ownerState(r.owner) === 'keys' ? 'to_seal' : 'to_remove']++;
+          return plan;
+        }
         if (body?.confirm !== `${t.name}.${cc.name}`) throw new E(400, 'confirm_required', `Type ${t.name}.${cc.name} to purge.`);
         if (cc.lock?.state !== 'locking') throw new E(409, 'not_locking', 'Only a column that is locking has waiting cells to purge.');
         // First a sealer pass (owners with keys), then the Waiting cells left are set to NULL.
@@ -354,12 +390,18 @@ async function admin(method, parts, q, body) {
 }
 
 // Key Gate admin routes: same shapes as crates/gate/src/lib.rs. Errors are {"error": "<sentence>"}.
-async function gate(method, parts) {
+async function gate(method, parts, q) {
   const [a, b, c] = parts; // after /gate/admin/
   const user = id => { const u = users.find(x => x.id === id); if (!u) throw new E(404, null, 'no such user'); return u; };
   const listed = u => ({ id: u.id, email: u.email, name: u.name, status: u.status, created: u.created, last_seen: u.last_seen, devices: u.devices.filter(d => d.status === 'active').length, risk_7d: u.risk_7d });
   if (method === 'GET' && a === 'overview') return { users: users.filter(u => u.status !== 'deleted').length, active_users: users.filter(u => u.status === 'active').length, suspended_users: users.filter(u => u.status === 'suspended').length, devices: users.reduce((s, u) => s + u.devices.filter(d => d.status === 'active').length, 0), unlocks_24h: 57, risk_events_24h: 1, active_grants: 0 };
-  if (method === 'GET' && a === 'users' && !b) return { users: users.map(listed) };
+  if (method === 'GET' && a === 'users' && !b) {
+    // Newest first, `total` counts every match (SPEC §7 item 13).
+    const needle = (q.get('q') || '').toLowerCase();
+    const limit = Math.min(Math.max(+(q.get('limit') ?? 500) || 0, 0), 500), offset = Math.max(+(q.get('offset') || 0), 0);
+    const all = users.filter(u => u.email.toLowerCase().includes(needle) || (u.name || '').toLowerCase().includes(needle)).sort((x, y) => y.created - x.created);
+    return { users: all.slice(offset, offset + limit).map(listed), total: all.length };
+  }
   const liveImports = imports.filter(i => !i.deleted);
   if (method === 'GET' && a === 'imports' && !b) return { count: liveImports.length, imports: liveImports.slice(0, 200) };
   if (method === 'DELETE' && a === 'imports' && b) {
@@ -407,7 +449,7 @@ const server = http.createServer(async (req, res) => {
       const body = raw ? JSON.parse(raw) : undefined;
       if (req.headers['x-admin-token'] !== TOKEN) return send(res, 401, isGate ? { error: 'platform admin token required' } : { error: 'unauthorized', message: 'The admin token is missing or wrong.' });
       const parts = path.slice(isAdmin ? 7 : 12).split('/').filter(Boolean).map(decodeURIComponent);
-      return send(res, 200, isAdmin ? await admin(req.method, parts, url.searchParams, body) : await gate(req.method, parts));
+      return send(res, 200, isAdmin ? await admin(req.method, parts, url.searchParams, body) : await gate(req.method, parts, url.searchParams));
     }
     if (path === '/console') { res.writeHead(301, { location: '/console/' }); return res.end(); }
     if (path.startsWith('/console/')) {

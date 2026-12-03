@@ -63,13 +63,14 @@ await step('Signing in keeps the token for the tab only and opens the requested 
   await page.waitForSelector('.held-grid');
   assert(await page.evaluate(() => localStorage.getItem('haystash.console.token')) === null, 'token was put in localStorage');
   assert(await page.evaluate(() => sessionStorage.getItem('haystash.console.token')) === 'dev-admin-token', 'token not in sessionStorage');
+  assert(requested.includes('/admin/whoami'), 'sign-in did not check the token with /admin/whoami');
 });
 
 await step('Table list renders every table with its access mode and lock summary', async () => {
   await go('#/tables');
   const rows = page.locator('.tables-grid tbody tr');
-  assert(await rows.count() === 5, `expected 5 tables, saw ${await rows.count()}`);
-  for (const n of ['notes', 'profiles', 'orders', 'articles', 'audit_events']) await page.locator('.tables-grid', { hasText: n }).waitFor();
+  assert(await rows.count() === 6, `expected 6 tables, saw ${await rows.count()}`);
+  for (const n of ['notes', 'profiles', 'orders', 'articles', 'audit_events', 'contacts']) await page.locator('.tables-grid', { hasText: n }).waitFor();
   const profiles = await page.locator('.tables-grid tr', { hasText: 'profiles' }).innerText();
   assert(/Owner/.test(profiles) && /phone/.test(profiles) && /locking/.test(profiles), 'profiles row lacks access or lock summary: ' + profiles);
 });
@@ -114,12 +115,27 @@ await step('A clean dry run needs the exact name typed, then shows progress to l
   await page.keyboard.press('Escape');
 });
 
+await step('Purge counts come from the purge dry run; values of active users without keys stop it', async () => {
+  await go('#/tables/profiles');
+  const purgeUrl = '**/admin/tables/profiles/columns/phone/purge';
+  await page.route(purgeUrl, r => r.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ to_seal: 1, to_remove: 2, kept_for_active_users: 3 }) }), { times: 1 });
+  await page.getByRole('button', { name: 'Purge waiting values' }).click();
+  await dialog().locator('.purge-steps').waitFor();
+  const said = await dialog().innerText();
+  assert(/1\s+sealed first/.test(said) && /2\s+removed/.test(said), 'purge does not show the dry run counts: ' + said);
+  assert(/The purge will stop without removing anything/.test(said) && /3 values belong to accounts that are active but have no keys/.test(said), 'purge does not say it will stop: ' + said);
+  assert(!requested.includes('/admin/tables/profiles/columns/phone/lock'), 'purge still uses a lock dry run');
+  await page.keyboard.press('Escape');
+  await dialog().waitFor({ state: 'detached' });
+});
+
 await step('Purge needs the column name typed', async () => {
   await go('#/tables/profiles');
   await page.getByRole('button', { name: 'Purge waiting values' }).click();
   const btn = dialog().getByRole('button', { name: 'Purge and complete the lock' });
+  await dialog().locator('.purge-steps').waitFor();
   const said = await dialog().innerText();
-  assert(/sealed first/.test(said) && /belonging to \d+ users who have never signed in since the import/.test(said) && /No one can recover them/.test(said), 'purge does not say what it seals and removes: ' + said);
+  assert(/sealed first/.test(said) && /\d+ values, belonging to users who have never signed in since the import or to deleted accounts, are set to NULL/.test(said) && /No one can recover them/.test(said) && !/will stop/.test(said), 'purge does not say what it seals and removes: ' + said);
   assert(await btn.isDisabled(), 'Purge enabled before typing');
   await dialog().locator('#confirm-phrase').fill('profiles');
   assert(await btn.isDisabled(), 'Purge enabled with the wrong text');
@@ -135,8 +151,46 @@ await step('A table whose access rules were changed outside the server says so, 
   await go('#/tables/articles');
   const alert = page.locator('.policy-alert');
   await alert.getByText('Users cannot reach this table').waitFor();
-  await alert.getByRole('button', { name: 'Reapply access rules' }).click();
+  await alert.getByRole('button', { name: 'Repair' }).click();
   await alert.waitFor({ state: 'detached' });
+  assert(requested.includes('/admin/tables/articles/policies/repair'), 'repair did not use POST …/policies/repair');
+});
+
+await step('A locked column whose database check is missing: warned on the column and the table; schema changes say repair first; Repair', async () => {
+  await go('#/tables');
+  await page.locator('.tables-grid tr', { hasText: 'contacts' }).getByText('Database check missing').waitFor();
+  await go('#/tables/contacts');
+  const alert = page.locator('.policy-alert');
+  await alert.getByText('the database’s own check on a locked column is missing', { exact: false }).waitFor();
+  assert(/email/.test(await alert.innerText()), 'the table warning does not name the column');
+  await columnRow('email').getByText('The database’s own check on this column is missing').waitFor();
+
+  allow401 = true; // the 409s are logged as failed loads
+  await page.locator('.add-column #ac-name').fill('later');
+  await page.locator('.add-column').getByRole('button', { name: 'Add column' }).click();
+  await page.locator('.add-column .form-error', { hasText: 'Repair this table first' }).waitFor();
+
+  await page.route('**/admin/tables/contacts/policies/repair', r => r.fulfill({ status: 409, contentType: 'application/json', body: JSON.stringify({ error: 'not_cells', message: '2 values are in contacts.email neither a cell nor null', count: 2, columns: [{ name: 'email', count: 2 }] }) }), { times: 1 });
+  await alert.getByRole('button', { name: 'Repair' }).click();
+  await alert.locator('.form-error', { hasText: '2 values' }).waitFor();
+  allow401 = false;
+  await alert.getByRole('button', { name: 'Repair' }).click();
+  await alert.waitFor({ state: 'detached' });
+  assert(!/check on this column is missing/.test(await columnRow('email').innerText()), 'the column still warns after repair');
+});
+
+await step('Users shows the total and pages with Show more', async () => {
+  // A page of 5 instead of the console's own size, so the mock's 9 users need two pages.
+  await page.route('**/gate/admin/users?*', r => r.continue({ url: r.request().url().replace(/limit=\d+/, 'limit=5') }));
+  await go('#/users');
+  await page.locator('.users-grid').waitFor();
+  const head = await page.locator('.block-head', { hasText: 'Accounts' }).innerText();
+  assert(/9 accounts in all/.test(head) && !/most recently joined/.test(head), 'the total is not shown: ' + head);
+  const before = await page.locator('.users-grid tbody tr').count();
+  await page.getByRole('button', { name: 'Show more' }).click();
+  await page.waitForFunction(n => document.querySelectorAll('.users-grid tbody tr').length > n, before);
+  assert(await page.getByRole('button', { name: 'Show more' }).count() === 0, 'Show more is still offered with every user listed');
+  await page.unroute('**/gate/admin/users?*');
 });
 
 await step('An imported user can be deleted, with typed confirmation', async () => {
@@ -160,7 +214,7 @@ await step('Delete table and delete user need typed confirmation', async () => {
   await del.click();
   await page.waitForFunction(() => location.hash === '#/tables');
   await page.waitForSelector('.tables-grid');
-  assert(await page.locator('.tables-grid tbody tr').count() === 4, 'articles still listed');
+  assert(await page.locator('.tables-grid tbody tr').count() === 5, 'articles still listed');
 
   await go('#/users');
   await page.getByRole('button', { name: 'Manage sam.whitfield@example.com' }).click();

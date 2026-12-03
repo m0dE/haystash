@@ -1,6 +1,6 @@
 import { api } from '../api.js';
 import { h, mount, num, sheet, sheetHead, icon, toastMade, failed } from '../ui.js';
-import { ACCESS, TYPES, lockSummary } from './parts.js';
+import { ACCESS, TYPES, lockSummary, missingChecks } from './parts.js';
 
 export async function tablesList(main, _r, ctx) {
   const tables = await api.tables();
@@ -15,7 +15,8 @@ export async function tablesList(main, _r, ctx) {
       h('tbody', null, tables.map(t => h('tr', null,
         h('th', { scope: 'row' }, h('a', { class: 'mono strong', href: `#/tables/${encodeURIComponent(t.name)}` }, t.name)),
         h('td', { 'data-label': 'Access' }, ACCESS[t.access]?.title || t.access,
-          t.policies_intact === false ? h('span', { class: 'policy-flag' }, icon('alert'), 'Rules changed outside the server') : null),
+          missingChecks(t).length ? h('span', { class: 'policy-flag' }, icon('alert'), 'Database check missing')
+            : t.policies_intact === false ? h('span', { class: 'policy-flag' }, icon('alert'), 'Rules changed outside the server') : null),
         h('td', { class: 'num', 'data-label': 'Rows' }, t.row_count == null ? h('span', { class: 'muted' }, 'not counted') : num(t.row_count)),
         h('td', { class: 'num', 'data-label': 'Columns' }, num(t.columns.length)),
         h('td', { 'data-label': 'Locked' }, lockSummary(t)))))))

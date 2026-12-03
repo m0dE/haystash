@@ -119,9 +119,9 @@ function signIn(message) {
     if (!t) { err.textContent = 'Paste the admin token first.'; input.focus(); return; }
     btn.disabled = true; btn.classList.add('busy'); err.textContent = '';
     try {
-      ctx.overview = await api.check(t);
+      await api.check(t);
       token.set(t);
-      ctx.tables = await api.tables();
+      await refreshContext();
       render();
     } catch (x) {
       err.textContent = x.status === 401 ? 'The server did not accept that token. Check for missing characters and try again.' : x.message;

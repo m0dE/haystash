@@ -2,22 +2,29 @@
 import { api } from '../api.js';
 import { h, mount, num, plural, date, ago, toast, confirmTyped, sheet, sheetHead } from '../ui.js';
 
-/** `GET /gate/admin/users` returns at most this many, newest first, with no total. */
-const GATE_LIST_LIMIT = 500;
+/** Accounts asked for at a time; the Key Gate returns at most 500. */
+const PAGE = 100;
 const STATUS = { active: 'Active', suspended: 'Suspended', pending: 'Signing up', deleted: 'Deleted' };
 
 export async function usersView(main) {
-  const [users, imports] = await Promise.all([api.users(), api.imports()]);
-  const live = users.filter(u => u.status !== 'deleted');
-  const deleted = users.length - live.length;
+  const [first, imports] = await Promise.all([api.users({ limit: PAGE }), api.imports()]);
+  const users = first.users;
+  let total = first.total;
   const redraw = () => usersView(main);
+  const accounts = h('section', { class: 'block', 'aria-labelledby': 'u-h' });
 
-  mount(main, h('div', { class: 'page' },
-    h('header', { class: 'page-head' }, h('h1', null, 'Users')),
-    h('p', { class: 'lede' }, 'Accounts on this project’s Key Gate. From here you manage accounts and devices; you never see a user’s keys or their locked values.'),
-    h('section', { class: 'block', 'aria-labelledby': 'u-h' },
-      h('div', { class: 'block-head' }, h('h2', { id: 'u-h' }, 'Accounts'), h('p', { class: 'help' }, users.length >= GATE_LIST_LIMIT
-          ? `The ${num(GATE_LIST_LIMIT)} most recently joined. The Key Gate lists no more than that; the overview has the total.`
+  function drawAccounts() {
+    const live = users.filter(u => u.status !== 'deleted');
+    const deleted = users.length - live.length;
+    const more = users.length < total;
+    const btn = more ? h('button', { class: 'btn secondary small', type: 'button', onclick: async () => {
+      btn.disabled = true; btn.classList.add('busy');
+      try { const next = await api.users({ limit: PAGE, offset: users.length }); users.push(...next.users); total = next.total; drawAccounts(); }
+      catch (e) { btn.disabled = false; btn.classList.remove('busy'); toast(e.message, 'error'); }
+    } }, 'Show more') : null;
+    mount(accounts,
+      h('div', { class: 'block-head' }, h('h2', { id: 'u-h' }, 'Accounts'), h('p', { class: 'help' }, more
+          ? `${plural(total, 'account')} in all, deleted ones included. The newest ${num(users.length)} are listed.`
           : `${plural(live.length, 'account')}${deleted ? `, plus ${num(deleted)} deleted` : ''}.`)),
       live.length ? h('div', { class: 'table-wrap' }, h('table', { class: 'grid stack-grid users-grid' },
         h('thead', null, h('tr', null, ['User', 'Status', 'Devices', 'Last seen', 'Joined'].map(x => h('th', { scope: 'col', class: x === 'Devices' ? 'num' : null }, x)), h('th', { scope: 'col' }, h('span', { class: 'sr-only' }, 'Actions')))),
@@ -28,7 +35,15 @@ export async function usersView(main) {
           h('td', { 'data-label': 'Last seen' }, ago(u.last_seen)),
           h('td', { 'data-label': 'Joined' }, date(u.created)),
           h('td', { class: 'actions' }, h('button', { class: 'btn secondary small', type: 'button', 'aria-label': `Manage ${u.email}`, onclick: () => manage(u.id, redraw) }, 'Manage')))))))
-        : h('p', { class: 'empty' }, 'No one has an account yet. Users sign up through your app, or you import them from your existing database.')),
+        : h('p', { class: 'empty' }, more ? 'Every account listed so far is deleted.' : 'No one has an account yet. Users sign up through your app, or you import them from your existing database.'),
+      btn && h('p', { class: 'pager' }, btn));
+  }
+  drawAccounts();
+
+  mount(main, h('div', { class: 'page' },
+    h('header', { class: 'page-head' }, h('h1', null, 'Users')),
+    h('p', { class: 'lede' }, 'Accounts on this project’s Key Gate. From here you manage accounts and devices; you never see a user’s keys or their locked values.'),
+    accounts,
     h('section', { class: 'block', 'aria-labelledby': 'i-h' },
       h('div', { class: 'block-head' }, h('h2', { id: 'i-h' }, 'Imported, waiting to sign in'),
         h('p', { class: 'help' }, imports.count ? `${plural(imports.count, 'user')}. They sign in with their old password; that first sign-in creates their keys. Until then, their values in a locking column stay readable, marked as waiting.` : 'No imported users are waiting.')),

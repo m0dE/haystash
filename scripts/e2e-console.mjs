@@ -261,6 +261,7 @@ await step('Signing in with the admin token opens the overview; the token is kep
   await page.waitForSelector('.facts');
   assert(await page.evaluate(() => sessionStorage.getItem('haystash.console.token')) === srv.adminToken, 'token not in sessionStorage');
   assert(await page.evaluate(() => localStorage.getItem('haystash.console.token')) === null, 'token in localStorage');
+  assert(page.paths.includes('GET /admin/whoami'), 'sign-in did not check the token with /admin/whoami');
   const project = (await admin('GET', '/admin/overview', undefined, 200)).body.project;
   await page.locator('.facts', { hasText: project }).waitFor();
   await page.getByText('No column is locked yet.').waitFor();
@@ -323,7 +324,7 @@ await step('Lock notes.mood: every value has an owner with keys, so it reaches l
 
 await step('A dry run with a blocker explains it and keeps Confirm disabled', async () => {
   await admin('POST', '/admin/tables', { name: 'drafts', access: 'owner', columns: [{ name: 'body', type: 'text' }] }, 201);
-  await admin('POST', '/admin/tables/drafts/rows', [{ owner: 'someone-nobody-knows', body: 'an orphan' }], 201);
+  await admin('POST', '/admin/tables/drafts/rows?unknown_owners=allow', [{ owner: 'someone-nobody-knows', body: 'an orphan' }], 201);
   const refused = await admin('POST', '/admin/tables/drafts/columns/body/lock', {}, 409);
   assert(refused.body.error === 'lock_blocked' && refused.body.blockers?.[0]?.code === 'rows_without_owner' && refused.body.report?.rows_total === 1, `lock_blocked: ${refused.text}`);
   await page.evaluate(() => { location.hash = '#/tables/drafts'; });
@@ -392,13 +393,20 @@ await step('The user who signed up reads the sealed values back as plaintext', a
   for (const m of USER_MOODS) assert(r.data.some(row => row.mood === m), 'a sealed mood did not open');
 });
 
+let purgePlan;
 await step('Purge says what it seals and removes, needs the name typed, and completes the lock', async () => {
+  purgePlan = (await admin('POST', '/admin/tables/notes/columns/body/purge', { dry_run: true }, 200)).body;
+  assert(purgePlan.to_seal === 0 && purgePlan.to_remove === 2 && purgePlan.kept_for_active_users === 0, `purge dry run: ${JSON.stringify(purgePlan)}`);
+  assert((await lockOf('notes', 'body')).state === 'locking', 'the purge dry run changed the column');
   await go(page, '#/tables/notes');
+  const from = page.paths.length;
   await page.locator('.locking-side').getByRole('button', { name: 'Purge waiting values' }).click();
   const d = dialog(page);
   await d.locator('.purge-steps').waitFor();
   const said = await d.innerText();
-  assert(/sealed first/.test(said) && /2 values, belonging to 1 user who has never signed in since the import, are set to NULL/.test(said) && /No one can recover them/.test(said), `purge wording: ${said}`);
+  assert(/0\s+sealed first/.test(said) && /2 values, belonging to users who have never signed in since the import or to deleted accounts, are set to NULL/.test(said) && /No one can recover them/.test(said) && !/will stop/.test(said), `purge wording: ${said}`);
+  const asked = page.paths.slice(from);
+  assert(asked.includes('POST /admin/tables/notes/columns/body/purge') && !asked.includes('POST /admin/tables/notes/columns/body/lock'), 'the purge sheet did not use the purge dry run');
   await shoot(page, '09-purge');
   const btn = d.getByRole('button', { name: 'Purge and complete the lock' });
   assert(await btn.isDisabled(), 'Purge enabled before typing');
@@ -454,22 +462,56 @@ await step('Access: public read is unavailable with locked columns; owner → pr
   assert((await tableNow('notes')).access === 'owner', 'access not stored as owner');
 });
 
-await step('Access rules changed outside the server: the table warns, and one click reapplies them', async () => {
+let serverDb;
+const psql = sql => { const r = spawnSync('psql', [serverDb, '-v', 'ON_ERROR_STOP=1', '-qAtc', sql], { encoding: 'utf8' }); assert(r.status === 0, `psql: ${r.stderr}`); return r.stdout.trim(); };
+await step('Access rules changed outside the server: the table warns, and Repair rebuilds them', async () => {
   const project = (await admin('GET', '/admin/overview', undefined, 200)).body.project;
-  const db = serverDatabaseUrl(project);
-  const r = spawnSync('psql', [db, '-v', 'ON_ERROR_STOP=1', '-qAtc', 'ALTER TABLE public.notes DISABLE ROW LEVEL SECURITY'], { encoding: 'utf8' });
-  assert(r.status === 0, `psql: ${r.stderr}`);
+  serverDb = serverDatabaseUrl(project);
+  psql('ALTER TABLE public.notes DISABLE ROW LEVEL SECURITY');
   assert((await tableNow('notes')).policies_intact === false, 'policies_intact is not false after RLS was switched off');
   await go(page, '#/tables');
   await page.locator('.tables-grid tr', { hasText: 'notes' }).getByText('Rules changed outside the server').waitFor();
   await go(page, '#/tables/notes');
   const alert = page.locator('.policy-alert');
   await alert.getByText('Users cannot reach this table').waitFor();
-  await shoot(page, '12-policies-changed');
-  await alert.getByRole('button', { name: 'Reapply access rules' }).click();
+  await alert.getByRole('button', { name: 'Repair' }).click();
   await alert.waitFor({ state: 'detached' });
+  assert(page.paths.includes('POST /admin/tables/notes/policies/repair'), 'Repair did not use POST …/policies/repair');
   const t = await tableNow('notes');
-  assert(t.policies_intact === true && t.access === 'owner', `after reapplying: ${JSON.stringify({ p: t.policies_intact, a: t.access })}`);
+  assert(t.policies_intact === true && t.access === 'owner', `after repairing: ${JSON.stringify({ p: t.policies_intact, a: t.access })}`);
+});
+
+let repaired;
+await step('A dropped lock check: warned on the column and the table, schema changes say repair first, Repair counts what blocks it, then puts it back', async () => {
+  psql('ALTER TABLE public.notes DROP CONSTRAINT hs_lock_body');
+  let t = await tableNow('notes');
+  assert(t.columns.find(c => c.name === 'body').lock.constraint_ok === false && t.policies_intact === false, `after dropping the check: ${JSON.stringify(t.columns.find(c => c.name === 'body').lock)}, policies_intact ${t.policies_intact}`);
+  await go(page, '#/tables');
+  await page.locator('.tables-grid tr', { hasText: 'notes' }).getByText('Database check missing').waitFor();
+  await go(page, '#/tables/notes');
+  const alert = page.locator('.policy-alert');
+  await alert.getByText('The database’s own check on a locked column is missing').waitFor();
+  await columnRow(page, 'body').getByText('The database’s own check on this column is missing').waitFor();
+  await shoot(page, '12-check-missing');
+
+  allowStatus = new Set([409]);
+  await page.locator('.add-column #ac-name').fill('later');
+  await page.locator('.add-column').getByRole('button', { name: 'Add column' }).click();
+  await page.locator('.add-column .form-error', { hasText: 'Repair this table first' }).waitFor();
+  assert((await admin('POST', '/admin/tables/notes/columns', { name: 'later', type: 'text' }, 409)).body.error === 'manifest_mismatch', 'add column was not refused with manifest_mismatch');
+
+  psql("UPDATE public.notes SET body = 'readable again' WHERE body IS NULL");
+  await alert.getByRole('button', { name: 'Repair' }).click();
+  await alert.locator('.form-error', { hasText: '2 values are neither a cell nor NULL, in body (2)' }).waitFor();
+  assert((await tableNow('notes')).columns.find(c => c.name === 'body').lock.constraint_ok === false, 'a refused repair changed the table');
+  psql("UPDATE public.notes SET body = NULL WHERE body = 'readable again'");
+  await alert.getByRole('button', { name: 'Repair' }).click();
+  await alert.waitFor({ state: 'detached' });
+  await columnRow(page, 'body').waitFor();
+  assert(!/check on this column is missing/.test(await columnRow(page, 'body').innerText()), 'the column still warns after repair');
+  t = await tableNow('notes');
+  assert(t.columns.find(c => c.name === 'body').lock.constraint_ok === true && t.policies_intact === true, 'repair did not put the check back');
+  repaired = (await admin('POST', '/admin/tables/notes/policies/repair', {}, 200)).body;
 });
 
 await step('Deleting a table with a locked column needs the name typed; the name is then retired', async () => {
@@ -503,6 +545,9 @@ await step('Deleting a table with a locked column needs the name typed; the name
 await step('Users lists accounts and imported users, and an import can be deleted', async () => {
   await go(page, '#/users', '.users-grid');
   await page.locator('.users-grid', { hasText: USER_EMAIL }).waitFor();
+  const listed = (await admin('GET', '/gate/admin/users?limit=100&offset=0', undefined, 200)).body;
+  assert(listed.total === 1 && page.paths.includes('GET /gate/admin/users'), `users total: ${listed.total}`);
+  assert(/^1 account\.$/m.test(await page.locator('.block-head', { hasText: 'Accounts' }).innerText()) && !(await page.getByRole('button', { name: 'Show more' }).count()), 'the accounts total');
   for (const i of [IMPORTED, IMPORTED_2]) await page.locator('.imports-grid', { hasText: i.email }).waitFor();
   await shoot(page, '13-users');
   await page.getByRole('button', { name: `Delete import ${IMPORTED_2.email}` }).click();
@@ -639,7 +684,7 @@ await step('The dev mock answers every route the console reads with the server�
   mock = m.p;
   const mockUser = (await m.get('/gate/admin/users')).users[0].id;
   const routes = [
-    ['/admin/overview'], ['/admin/tables'], ['/admin/tables/notes'], ['/admin/keys'], ['/admin/manifest'],
+    ['/admin/whoami'], ['/admin/overview'], ['/admin/tables'], ['/admin/tables/notes'], ['/admin/keys'], ['/admin/manifest'],
     ['/admin/tables/notes/rows?limit=5', 1], ['/gate/admin/users'], ['/gate/admin/imports'],
     [`/gate/admin/users/${adaId}`, 1, `/gate/admin/users/${mockUser}`],
   ];
@@ -654,6 +699,8 @@ await step('The dev mock answers every route the console reads with the server�
   for (const [path, depth, mockPath] of routes) compare(path, (await admin('GET', path, undefined, 200)).body, await m.get(mockPath || path), depth);
   // The lock report (a dry run changes nothing) and the refusal of a blocked lock.
   compare('lock dry run', (await admin('POST', '/admin/tables/notes/columns/title/lock', { dry_run: true }, 200)).body, await m.post('/admin/tables/notes/columns/title/lock', { dry_run: true }));
+  compare('purge dry run', purgePlan, await m.post('/admin/tables/profiles/columns/phone/purge', { dry_run: true }));
+  compare('policies repair', repaired, await m.post('/admin/tables/contacts/policies/repair', {}));
   compare('lock_blocked', (await admin('POST', '/admin/tables/drafts/columns/body/lock', {}, 409)).body, await m.post('/admin/tables/orders/columns/email/lock', {}));
   mock.kill();
   mock = null;

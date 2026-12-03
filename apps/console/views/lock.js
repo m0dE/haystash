@@ -184,20 +184,17 @@ function footer(close, label = 'Close') {
 
 /**
  * Purge (SPEC §5): first a sealer pass, so every value whose owner has keys is sealed; then the
- * Waiting cells that are left, of users who never signed in, are set to NULL, and the lock
- * completes. The counts come from a dry run on the locking column, which reports exactly the
- * values whose owners have no keys yet.
+ * Waiting cells that are left, of users who never signed in or of deleted accounts, are set to
+ * NULL, and the lock completes. The counts come from the purge's own dry run (SPEC §6.3).
  */
 export async function purgeColumn(table, column) {
   const name = `${table}.${column}`;
-  let r, t;
-  try { [r, t] = await Promise.all([api.lockDryRun(table, column), api.table(table)]); }
+  let plan;
+  try { plan = await api.purgeDryRun(table, column); }
   catch (e) { toast(e.message, 'error'); return; }
-  const lock = t.columns.find(c => c.name === column)?.lock;
-  const removed = r.rows_waiting, users = r.owners_waiting, deleted = r.rows_owner_deleted || 0, nokeys = r.rows_owner_without_keys || 0;
-  const unsealed = lock?.waiting_rows == null ? null : Math.max(0, lock.waiting_rows - removed - deleted - nokeys);
+  const { to_seal: sealing, to_remove: removed, kept_for_active_users: kept } = plan;
   const outcome = (cls, n, title, line) => h('li', { class: ['outcome', cls] },
-    h('span', { class: 'outcome-n' }, h('span', { class: 'swatch', 'aria-hidden': 'true' }), n == null ? '–' : num(n)),
+    h('span', { class: 'outcome-n' }, h('span', { class: 'swatch', 'aria-hidden': 'true' }), num(n)),
     h('span', { class: 'outcome-text' }, h('strong', null, title), ' ', line));
   return confirmTyped({
     title: 'Purge waiting values',
@@ -206,15 +203,14 @@ export async function purgeColumn(table, column) {
     body: [
       h('p', null, 'A purge completes the lock on ', h('code', null, name), ' now, in two steps.'),
       h('ol', { class: 'outcomes purge-steps' },
-        outcome('cipher', unsealed, 'sealed first.', unsealed === 0
+        outcome('cipher', sealing, 'sealed first.', sealing === 0
           ? 'Every value whose owner has keys is already sealed. The purge checks again before it removes anything.'
           : 'Values whose owner has keys but that the sealer has not reached yet are sealed to their owner. Nothing of theirs is lost.'),
-        outcome('removed', removed + deleted, 'removed.', [
-          removed
-            ? `${plural(removed, 'value')}, belonging to ${plural(users, 'user')} who ${users === 1 ? 'has' : 'have'} never signed in since the import${deleted ? `, and ${plural(deleted, 'value')} of deleted accounts` : ''}, ${removed + deleted === 1 ? 'is' : 'are'} set to NULL. `
-            : `No value of a user who never signed in is left.${deleted ? ` ${plural(deleted, 'value')} of deleted accounts ${deleted === 1 ? 'is' : 'are'} set to NULL.` : ''} `,
-          removed ? h('strong', { class: 'loss' }, `When ${users === 1 ? 'that user signs' : 'those users sign'} in, ${removed === 1 ? 'the value is' : 'the values are'} gone. No one can recover ${removed === 1 ? 'it' : 'them'}.`) : null])),
-      nokeys ? h('div', { class: 'notice error' }, icon('alert'), h('p', null, `${plural(nokeys, 'value belongs', 'values belong')} to accounts that are active but have no keys on record, which should not happen. The purge leaves them and stops without removing anything; the server log names the accounts.`)) : null,
+        outcome('removed', removed, 'removed.', removed
+          ? [`${plural(removed, 'value')}, belonging to users who have never signed in since the import or to deleted accounts, ${removed === 1 ? 'is' : 'are'} set to NULL. `,
+            h('strong', { class: 'loss' }, `When those users sign in, ${removed === 1 ? 'the value is' : 'the values are'} gone. No one can recover ${removed === 1 ? 'it' : 'them'}.`)]
+          : 'No value of a user who never signed in is left.')),
+      kept ? h('div', { class: 'notice error' }, icon('alert'), h('p', null, h('strong', null, 'The purge will stop without removing anything. '), `${plural(kept, 'value belongs', 'values belong')} to accounts that are active but have no keys on record, which should not happen. A purge never removes the values of active users, so it refuses while these remain; the server log names the accounts.`)) : null,
       h('p', null, 'The column is then locked: the database holds only ciphertext or NULL in it.'),
     ],
     run: async () => {
