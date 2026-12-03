@@ -685,6 +685,14 @@ async fn add_column(State(st): St, Path(table): Path<String>, req: Request) -> R
             ))
             .await?;
             if spec.locked {
+                // Managed from now on (as `private`, the mode it already has), so reconcile
+                // completes the lock if the manifest cannot follow at once (L4).
+                tx.execute(
+                    "INSERT INTO haystash.tables(name, access) VALUES ($1, 'private')
+                     ON CONFLICT (name) DO NOTHING",
+                    &[&table],
+                )
+                .await?;
                 put_lock_constraint(&tx, &table, &spec.name, &spec.ty, LockState::Locked).await?;
                 rebuild_policies(&tx, &st.roles, st.manifest_body().as_ref(), &table).await?;
             }

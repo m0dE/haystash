@@ -863,6 +863,46 @@ async fn a_purge_dry_run_says_what_the_purge_does() {
     assert_eq!((r.status, r.code()), (409, "not_locking"), "{}", r.body);
 }
 
+/// L4 (§4.4): reconcile adds to the manifest only `hs_lock_` constraints on tables the server
+/// manages. One made by hand on any other table is logged and left alone, even a malformed
+/// one, and does not stop the server from starting. A lock the server starts on such a table
+/// makes it managed (`private`), so an interrupted lock there is still completed.
+#[tokio::test]
+async fn a_lock_constraint_made_by_hand_on_an_unmanaged_table_is_left_alone() {
+    let mut s = start().await;
+    s.pg()
+        .await
+        .batch_execute(&format!(
+            "CREATE TABLE public.anything (x text CONSTRAINT hs_lock_x CHECK (x IS NULL OR x ~ '{CHECK_LOCKED}'));
+             CREATE TABLE public.weird (y text CONSTRAINT hs_lock_y CHECK (y IS NULL OR length(y) > 0));"
+        ))
+        .await
+        .unwrap();
+    haystash_db::reconcile(s.st()).await.unwrap();
+    assert_eq!(s.st().manifest_version(), 0, "nothing was signed in");
+    s.restart().await;
+    assert_eq!(s.st().manifest_version(), 0);
+
+    // Locking a column of an unregistered table registers it.
+    s.pg()
+        .await
+        .batch_execute("CREATE TABLE public.pets (code text PRIMARY KEY, owner text, secret text)")
+        .await
+        .unwrap();
+    assert_eq!(lock(&s, "pets", "secret").await.body["state"], "locked");
+    let access: String = s
+        .pg()
+        .await
+        .query_one(
+            "SELECT access FROM haystash.tables WHERE name = 'pets'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(access, "private");
+}
+
 /// §2.5 (device review C1, server half): a primary key moved onto a locked column by hand is
 /// never reported as the key (`pk: null` in `/v1/schema` and the admin `Table`, which is flagged
 /// as not intact), and a settle on that table is refused.

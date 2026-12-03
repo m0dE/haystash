@@ -561,6 +561,13 @@ pub async fn begin_locked(
         waiting_expr(&logical, &qc)
     ))
     .await?;
+    // The table becomes one the server manages (as `private`, the mode it already has), so an
+    // interrupted lock is completed by reconcile (L4).
+    tx.execute(
+        "INSERT INTO haystash.tables(name, access) VALUES ($1, 'private') ON CONFLICT (name) DO NOTHING",
+        &[&table],
+    )
+    .await?;
     put_lock_constraint(&tx, table, column, &logical, state).await?;
     rebuild_policies(&tx, &st.roles, manifest.as_ref(), table).await?;
     tx.commit().await?;

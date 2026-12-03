@@ -199,6 +199,8 @@ pub async fn reconcile(st: &AppState) -> Result<(), ApiError> {
 
 /// Reconcile while the caller holds the schema-change lock:
 ///
+/// - tables the server does not manage, and whose columns the manifest does not list, are left
+///   alone (a warning for each `hs_lock_` constraint on them);
 /// - a constraint with no manifest entry is advanced into the manifest (`locking` or `locked`
 ///   as the constraint says, with the type recorded in its comment): a lock interrupted
 ///   between its two steps is completed;
@@ -231,6 +233,25 @@ pub async fn reconcile_locked(st: &AppState, _held: &SchemaGuard<'_>) -> Result<
     };
     let mut changes = Vec::new();
     for t in &tables {
+        // L4: only tables the server manages (a row in `haystash.tables`), or holding a column
+        // the manifest already lists. A constraint made by hand on any other table is logged
+        // and left alone: Postgres cannot add entries to the signed manifest.
+        let listed_here = current
+            .body
+            .as_ref()
+            .is_some_and(|b| b.columns.iter().any(|m| m.table == t.name));
+        if !t.registered && !listed_here {
+            for c in t.columns.iter().filter(|c| c.constraint.is_some()) {
+                tracing::warn!(
+                    "column {}.{} has an hs_lock_ constraint, but the server does not manage table \
+                     {:?}: it is not added to the manifest. Lock columns through the admin API",
+                    t.name,
+                    c.name,
+                    t.name
+                );
+            }
+            continue;
+        }
         for c in &t.columns {
             let Some(state) = c.constraint else { continue };
             let name = format!("{}.{}", t.name, c.name);
