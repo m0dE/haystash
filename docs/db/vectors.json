@@ -1,0 +1,47 @@
+{
+  "about": "Known-answer cells for docs/db/SPEC.md section 2. The user root is sha256(\"haystash-db locked-columns test vectors v1\"). Written by crates/core locked::tests::write_vectors, checked by vectors_still_open.",
+  "cells": [
+    {
+      "cell": "hs1.k.1.InbCGsBzH75ZoRReBT_MBAUsDPEPlOS9MtJpIZiW7jRQGgrWcKHXOZHIPCEtsW1_AkhD8vwMMD0ap83KmRqi_s3rKxi1wIwEDTagbVHQyU1UfZOcbVsD9NWGJizSqcSzlqheneKSbKh0nmkvO2rJ89eYrFgF-cv6q_qU04NumTdcImMiXcixidp-UDg_3Ba_NbhAlRJfuH09UgBdMJ2Rz2FZokyshQrT0ZNnzojBXeO6BCE_iGmBlhXb1hC7qJqoy2a_LkDw-vHKnPbmRHn4n3LWZ6dEPXiZJAjesUONKplvt-JA4EQWfdjWydBT-8f09CvFSYBc9NNYbQJy-syRXwq_fML83hrqCFYDQ_w_TEDZLlJ70A49E8CtcIQ",
+      "form": "device",
+      "value": {
+        "emoji": "🌾",
+        "n": [
+          1,
+          2.5
+        ],
+        "text": "device"
+      }
+    },
+    {
+      "cell": "hs1.s.1._AZZIpUh61vIiBHbs2sK7Ik7643rbB07vhJGajQBUFwuvKNAMWeTNooeXKp522Ltp1f9N8JDqARHthgWawEXXNJ99t7HRJYGyIdmEJcg8Ti--M-Y_nelxRBU-rNqyn1jmHRKKvvtAfzSL4MWbJ93seET7PLZuRu-YTsyeDNjTtpbthWUA-b12D-LBlI8sfj4b3SZf3Ql0pyCL9w1YdXd1uHcI1dnOLgrTiTZG-yYpqUZ8qO8cqGWeN0WlnswTfflAxNy77x-R3yhOcZla3rEqpeNngI0acxjC1BkH0qDMxty0iYiZ0Rus_xPnJgK1kkjQExfTMmPdIlqf24Ijsv8GcOgwDUr2ps720l4fNq-iv_DvdA_MXi7E_Te41ZmesRB_J7NPP0O26fuKvAUZ_RmvkKoUt2UGDWgtOlhsRX8r5AaeGFMJvZvT_5MYIP4YHpz-Ak5zNrkD9sQDlEJ6N-RHdV7jeoiA5ccXa5wVBGoBvug6_B951dX_7cjPDBLXP3sGqEwKlreZf-bVu6MQhmE8HL535wWqw1Tp17pA1PaXqN_kWqW0GxzDlC8CEh0ccOorcU27w8HtdoViYvKSdZj5XhRufVdI7NnFLWok1OKRoJqkMw7qD9cQV9kfmrKotTdfoaH0NKbUf0M2Q6Ck9Oe2NsNtM80Iz0fmT4XeGbyreCUYW4PilPwWBxsWZSEDLIjdXTxL06VP-JU1vWRjHY-J4Xdntu18iklui3t5vrAYloDt5bQfhFr1FlC8GIMk5p66D_wVh-5lvEUPsn4juQdGws-BX4lYiIFgvDnSX9uleQEw9ElhTu6teYAzkbeJQe33QSLP-7XkB4zmqgu1WNkkwl-lWCreKfzAqb96oYSDnI1BoKis-rgG_Kw6OS_W5FxAk5EYs65bxsQ0x4JrkMTSXF3p9ZPW-QMZXe7fqc8YJDs6M-VwEWblsAUR2__74ZzIkywkUsnGQVPqbN4TWNGnQunmVl2MeiZs582v2JCy_Ys4EBqDPErz9xA7wDQS18IHZjCRYbEnnp19bLklrhqOJAG_KuvAn2KprNmAxWiYIoK_WdQKUf_311NZpctPUYO847rv_IMToy3rWBtbcSUxndnaKYumfmDp0t1EuoJgh_eg7iO9Jw_d3poNMg-7FluUCg_0Ig-fiHfDH-WPT5H-QggHTVrBIXzElpj7PaYdfck-4rAJNBQ-jkVKSgMTFlIM_Nrt3tfao7q7xKmv_KbF5535rbqriLnHRR2s1Wt9WoQVy-zys6itw7qYcKVMOmUBd2ArCruqT6Wd5gKgTF94rC23NilPL-2I0_s3TNLTeXIpGmCYjtHPezzWcrQSbS_rN-zWqiRMWBPAxurw50bJEUgHCnSrbnJ8iKP3KreOEyCDjJcbf2LvjitVnnh4CNPsyobxMgysa_0PDaQr9oDQzfUEZ1c_89dO1L789a6AfZL9HLOSB4ALw9B1dJkPxHJXD8Wpn8xjlxlNE51RyouO1mEX9ZDIz-rJI7GGpEm2W1PXieTO5rjl9py8Lrt-BKjDWtEdCEcEt69AuNQ9k9kMuDVcL1hQXSlTuSFOIYaFcy02jEgMUyVaPTjxIBG7jtiaqL9RFpsouJAc4iAu4qmFHYdlrX3cyh53J4ZE8_KxpeAOM88dajQK1PyAIW5PIgwdoDAqB8vuIgsJ9MqCVkJaGjKJx5xNDc_qjs-ArO0zISqbwe7BROn22ua6RpTISqNouyk_u4rgz6yK-4Sm6BEIhOAVVlJUW7nlZbtrGtYC_hwpJFis0q53UXd9KiqtgpENfcepGUej5iwcYrShjFJ72Vl4GOMDx5dTzXApou8PGMl_8slpb9KELFpQ4AB1lww7PeO4rH7ngVm_2-i",
+      "form": "sealed",
+      "value": {
+        "emoji": "🌾",
+        "n": [
+          1,
+          2.5
+        ],
+        "text": "sealed"
+      }
+    },
+    {
+      "cell": "hs0.{\"emoji\":\"🌾\",\"n\":[1,2.5],\"text\":\"waiting\"}",
+      "form": "waiting",
+      "value": {
+        "emoji": "🌾",
+        "n": [
+          1,
+          2.5
+        ],
+        "text": "waiting"
+      }
+    }
+  ],
+  "column": "body",
+  "column_key": "4ZX2Y2WwBJhdiX34gLr0RV5hGw7D4MebIyt7vL-TImI",
+  "epoch": 1,
+  "owner": "u1",
+  "project": "p_TESTPROJECT0000",
+  "table": "notes"
+}

@@ -21,12 +21,22 @@ impl UserKeys {
     pub fn generate() -> Self {
         Self::from_root(Secret::random())
     }
-    fn from_root(root: Secret) -> Self {
+    pub(crate) fn from_root(root: Secret) -> Self {
         UserKeys {
             signing: SigningKey::from_seed(&root.derive("user/sign")),
             boxk: BoxKey::from_seed(&root.derive("user/box")),
             root,
         }
+    }
+    /// Column key of a locked column (`docs/db/SPEC.md` §2.4). It never leaves the device.
+    pub fn locked_key(&self, project: &str, table: &str, column: &str, epoch: u32) -> [u8; 32] {
+        let mut t = Transcript::new("haystash-locked-key:v1");
+        t.str(project)
+            .str(table)
+            .str(column)
+            .field(&epoch.to_be_bytes());
+        self.root
+            .derive(&format!("locked/v1/{}", b64(&t.into_bytes())))
     }
     pub fn home_stream(&self) -> StreamKeys {
         StreamKeys::from_secret(self.root.derive_secret("user/home"))

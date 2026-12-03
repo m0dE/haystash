@@ -13,6 +13,7 @@ pub mod encoding;
 pub mod error;
 pub mod hlc;
 pub mod kt;
+pub mod locked;
 pub mod merkle;
 pub mod placement;
 pub mod shards;
