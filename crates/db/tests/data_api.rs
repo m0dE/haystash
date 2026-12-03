@@ -2078,6 +2078,11 @@ async fn a_dropped_column_back_with_its_constraint_stops_reconcile_with_advice()
 #[tokio::test]
 async fn hitting_the_response_cap_cancels_the_query() {
     let s = start().await;
+    response_cap_cancels_the_query(&s).await;
+}
+
+/// The query behind a response over the cap is cancelled in Postgres, not left running.
+async fn response_cap_cancels_the_query(s: &Server) {
     s.notes().await;
     let (a, _) = s.sign_up("a@example.com").await;
     let pg = s.pg().await;
@@ -2122,6 +2127,183 @@ async fn hitting_the_response_cap_cancels_the_query() {
         );
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
+}
+
+/// A TLS front for the pg-dev cluster, standing in for a hosted Postgres that requires TLS:
+/// a certificate for `localhost` from a CA of its own, made with the `openssl` command. It
+/// counts cancel requests by whether they came inside TLS.
+struct TlsFront {
+    /// `DATABASE_URL` for `db` through the front, with `sslmode=verify-full`.
+    url: String,
+    dir: std::path::PathBuf,
+    cancels_in_tls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    cancels_plain: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for TlsFront {
+    fn drop(&mut self) {
+        self.task.abort();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+const SSL_REQUEST: u32 = 80_877_103;
+const CANCEL_REQUEST: u32 = 80_877_102;
+
+async fn tls_front(db: &TestDb) -> TlsFront {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio_rustls::rustls;
+    let dir = temp_dir();
+    let openssl = |args: &[&str]| {
+        let out = std::process::Command::new("openssl")
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .expect("the openssl command");
+        assert!(
+            out.status.success(),
+            "openssl {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    openssl(&[
+        "req",
+        "-x509",
+        "-newkey",
+        "rsa:2048",
+        "-nodes",
+        "-keyout",
+        "ca.key",
+        "-out",
+        "ca.pem",
+        "-days",
+        "1",
+        "-subj",
+        "/CN=haystash test CA",
+    ]);
+    openssl(&[
+        "req",
+        "-newkey",
+        "rsa:2048",
+        "-nodes",
+        "-keyout",
+        "server.key",
+        "-out",
+        "server.csr",
+        "-subj",
+        "/CN=localhost",
+    ]);
+    std::fs::write(
+        dir.join("server.ext"),
+        "subjectAltName=DNS:localhost\nbasicConstraints=CA:FALSE\n",
+    )
+    .unwrap();
+    openssl(&[
+        "x509",
+        "-req",
+        "-in",
+        "server.csr",
+        "-CA",
+        "ca.pem",
+        "-CAkey",
+        "ca.key",
+        "-CAcreateserial",
+        "-out",
+        "server.pem",
+        "-days",
+        "1",
+        "-extfile",
+        "server.ext",
+    ]);
+    let pem = |f: &str| std::fs::read(dir.join(f)).unwrap();
+    let certs = rustls_pemfile::certs(&mut pem("server.pem").as_slice())
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    let key = rustls_pemfile::private_key(&mut pem("server.key").as_slice())
+        .unwrap()
+        .unwrap();
+    let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(certs, key)
+    .unwrap();
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+    let upstream = db
+        .url
+        .split('@')
+        .nth(1)
+        .unwrap()
+        .split('/')
+        .next()
+        .unwrap()
+        .to_string();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (in_tls, plain) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let counters = (in_tls.clone(), plain.clone());
+    let front = upstream.clone();
+    let task = tokio::spawn(async move {
+        let upstream = front;
+        while let Ok((mut client, _)) = listener.accept().await {
+            let (acceptor, upstream) = (acceptor.clone(), upstream.clone());
+            let (in_tls, plain) = counters.clone();
+            tokio::spawn(async move {
+                let mut head = [0u8; 8];
+                client.read_exact(&mut head).await?;
+                let code = |h: &[u8; 8]| u32::from_be_bytes([h[4], h[5], h[6], h[7]]);
+                let mut server = tokio::net::TcpStream::connect(&upstream).await?;
+                if code(&head) == SSL_REQUEST {
+                    client.write_all(b"S").await?;
+                    let mut client = acceptor.accept(client).await?;
+                    client.read_exact(&mut head).await?;
+                    if code(&head) == CANCEL_REQUEST {
+                        in_tls.fetch_add(1, Ordering::SeqCst);
+                    }
+                    server.write_all(&head).await?;
+                    tokio::io::copy_bidirectional(&mut client, &mut server).await?;
+                } else {
+                    if code(&head) == CANCEL_REQUEST {
+                        plain.fetch_add(1, Ordering::SeqCst);
+                    }
+                    server.write_all(&head).await?;
+                    tokio::io::copy_bidirectional(&mut client, &mut server).await?;
+                }
+                std::io::Result::Ok(())
+            });
+        }
+    });
+    let url = format!(
+        "{}?sslmode=verify-full&sslrootcert={}",
+        db.url.replacen(&upstream, &format!("localhost:{port}"), 1),
+        dir.join("ca.pem").display()
+    );
+    TlsFront {
+        url,
+        dir,
+        cancels_in_tls: in_tls,
+        cancels_plain: plain,
+        task,
+    }
+}
+
+/// M4 (earlier review): over a TLS connection to Postgres, the cancel request for an over-size
+/// response goes over TLS as well, so Postgres (which requires TLS here) honours it.
+#[tokio::test]
+async fn the_cancel_request_uses_the_connections_tls() {
+    let db = TestDb::create();
+    let front = tls_front(&db).await;
+    let url = front.url.clone();
+    let s = start_configured(db, move |c| c.database_url = url).await;
+    response_cap_cancels_the_query(&s).await;
+    let n = |c: &std::sync::atomic::AtomicUsize| c.load(std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(n(&front.cancels_in_tls), 1);
+    assert_eq!(n(&front.cancels_plain), 0);
 }
 
 #[tokio::test]

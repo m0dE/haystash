@@ -91,7 +91,7 @@ pub fn split(url: &str) -> anyhow::Result<(Mode, String)> {
         None | Some("disable") | Some("allow") | Some("prefer") => {
             if root.is_some() {
                 bail!(refused(
-                    "has sslrootcert without sslmode=require or verify-full"
+                    "has sslrootcert without sslmode=require, verify-ca or verify-full"
                 ));
             }
             Mode::Plain
@@ -100,7 +100,8 @@ pub fn split(url: &str) -> anyhow::Result<(Mode, String)> {
             root_file: root.map(PathBuf::from),
         },
         Some(_) => bail!(refused(
-            "has an sslmode the server does not support (use disable, prefer, require or verify-full)"
+            "has an sslmode the server does not support (use disable, allow, prefer, require, \
+             verify-ca or verify-full)"
         )),
     };
     Ok((mode, rest))
@@ -370,6 +371,31 @@ mod tests {
             let e = format!("{:#}", split(url).unwrap_err());
             assert!(e.starts_with("DATABASE_URL "), "{e}");
             assert!(!e.contains("s3cret"), "{e}");
+        }
+    }
+
+    #[test]
+    fn a_bad_sslmode_is_told_every_accepted_value() {
+        let e = format!(
+            "{:#}",
+            split("postgres://u@h/db?sslmode=bogus").unwrap_err()
+        );
+        for mode in [
+            "disable",
+            "allow",
+            "prefer",
+            "require",
+            "verify-ca",
+            "verify-full",
+        ] {
+            assert!(e.contains(mode), "{mode}: {e}");
+        }
+        let e = format!(
+            "{:#}",
+            split("postgres://u@h/db?sslrootcert=/x.pem").unwrap_err()
+        );
+        for mode in ["require", "verify-ca", "verify-full"] {
+            assert!(e.contains(mode), "{mode}: {e}");
         }
     }
 

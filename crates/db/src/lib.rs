@@ -155,6 +155,7 @@ pub async fn start(cfg: Config) -> anyhow::Result<Running> {
     let admin_pool = pg::admin_pool(&cfg.database_url)?;
     // Wait for Postgres (§1), then take the lock before anything is changed.
     drop(pg::first_connection(&pool, &pg::target(&cfg.database_url), cfg.startup_wait).await?);
+    pg::warn_if_plain_and_remote(&cfg.database_url).await;
     let lock = pg::ServerLock::acquire(&cfg.database_url).await?;
     let mut running = match start_locked(cfg, pool, admin_pool).await {
         Ok(running) => running,

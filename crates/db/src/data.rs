@@ -21,7 +21,7 @@ use haystash_core::locked::{form, Origin, CHECK_LOCKED};
 use serde_json::{json, Map, Value};
 use std::sync::{Arc, LazyLock};
 use tokio_postgres::error::SqlState;
-use tokio_postgres::{NoTls, Transaction};
+use tokio_postgres::Transaction;
 
 /// Request bodies are limited to 8 MiB (§6).
 pub const MAX_BODY: usize = 8 << 20;
@@ -284,7 +284,10 @@ async fn run_unfiltered(
         if over {
             // Stop Postgres producing the rest, rather than only stop reading it.
             let token = tx.cancel_token();
-            let _ = tokio::time::timeout(CANCEL_WAIT, token.cancel_query(NoTls)).await;
+            let cancel = pg::cancel(&st.cfg.database_url, &token);
+            if let Ok(Err(e)) = tokio::time::timeout(CANCEL_WAIT, cancel).await {
+                tracing::warn!("cannot cancel an over-size query: {e:#}");
+            }
             None
         } else {
             tx.commit().await?;

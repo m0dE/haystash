@@ -89,6 +89,85 @@ fn build_pool(database_url: &str, size: usize, announce: bool) -> anyhow::Result
         .context("cannot build the connection pool")
 }
 
+/// Ask Postgres to cancel the query behind `token`, over the same TLS as the connections
+/// (§1): a server that requires TLS ignores a cancel request sent in the clear.
+pub async fn cancel(database_url: &str, token: &tokio_postgres::CancelToken) -> anyhow::Result<()> {
+    match parsed(database_url)?.0 {
+        crate::tls::Mode::Plain => token.cancel_query(NoTls).await?,
+        crate::tls::Mode::Verified { root_file } => {
+            let (tls, _) = crate::tls::MakeRustls::new(root_file.as_deref())?;
+            token.cancel_query(tls).await?
+        }
+    }
+    Ok(())
+}
+
+/// Whether `ip` is on this machine or a private network: loopback, private and shared
+/// (100.64/10) IPv4 ranges, link-local, IPv6 unique-local.
+fn on_local_network(ip: std::net::IpAddr) -> bool {
+    use std::net::IpAddr;
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, ..] = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || (a == 100 && (b & 0xc0) == 64)
+        }
+        IpAddr::V6(v6) => {
+            let first = v6.segments()[0];
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || (first & 0xfe00) == 0xfc00
+                || (first & 0xffc0) == 0xfe80
+                || v6
+                    .to_ipv4_mapped()
+                    .is_some_and(|v4| on_local_network(IpAddr::V4(v4)))
+        }
+    }
+}
+
+/// The first host (`host:port`, never more of the string) that `database_url` reaches without
+/// TLS beyond this machine and its private network, if any; `None` with TLS, for a Unix
+/// socket, or for names that resolve only to local or private addresses. Names that do not
+/// resolve are left to the connection to report.
+async fn plain_and_remote(database_url: &str) -> Option<String> {
+    use tokio_postgres::config::Host;
+    let (mode, cfg) = parsed(database_url).ok()?;
+    if mode != crate::tls::Mode::Plain {
+        return None;
+    }
+    let ports = cfg.get_ports();
+    for (i, host) in cfg.get_hosts().iter().enumerate() {
+        let Host::Tcp(name) = host else { continue };
+        let port = ports.get(i).or(ports.first()).copied().unwrap_or(5432);
+        let addrs: Vec<std::net::IpAddr> = match name.parse() {
+            Ok(ip) => vec![ip],
+            Err(_) => tokio::net::lookup_host((name.as_str(), port))
+                .await
+                .map(|a| a.map(|a| a.ip()).collect())
+                .unwrap_or_default(),
+        };
+        if addrs.into_iter().any(|ip| !on_local_network(ip)) {
+            return Some(format!("{name}:{port}"));
+        }
+    }
+    None
+}
+
+/// At startup (§1): say so when the connection to Postgres is not encrypted and leaves this
+/// machine and its private network.
+pub async fn warn_if_plain_and_remote(database_url: &str) {
+    if let Some(host) = plain_and_remote(database_url).await {
+        tracing::warn!(
+            "the connection to Postgres at {host} is not encrypted, and that address is not on \
+             this machine or a private network: anyone on the way can read and change the data. \
+             Add sslmode=verify-full (or require) to DATABASE_URL"
+        );
+    }
+}
+
 /// The advisory lock that allows one server per database (§4.1). Advisory locks belong to one
 /// database, so a fixed key is this project's.
 pub const SERVER_LOCK_KEY: i64 = 0x6873_6462_5f6f_6e65;
@@ -690,6 +769,33 @@ mod tests {
             "p_ABCDEFGH234567123",
         ] {
             assert!(ApiRoles::for_project(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn plain_connections_beyond_the_local_network_are_named() {
+        for local in [
+            "postgres://u:p@127.0.0.1/db",
+            "postgres://u:p@[::1]:5432/db",
+            "postgres://u:p@localhost/db",
+            "postgres://u:p@10.1.2.3/db",
+            "postgres://u:p@172.20.0.5/db?sslmode=prefer",
+            "postgres://u:p@192.168.1.9/db",
+            "postgres://u:p@[fd12::1]/db",
+            "host=/var/run/postgresql dbname=db",
+            "postgres://u:p@203.0.113.7/db?sslmode=require",
+            "postgres://u:p@db.example.com/db?sslmode=verify-full",
+        ] {
+            assert_eq!(super::plain_and_remote(local).await, None, "{local}");
+        }
+        for remote in [
+            "postgres://u:s3cret@203.0.113.7/db",
+            "postgres://u:s3cret@203.0.113.7:6543/db?sslmode=disable",
+            "postgres://u:s3cret@[2001:db8::1]/db",
+            "host=10.0.0.1,198.51.100.2 user=u password=s3cret",
+        ] {
+            let host = super::plain_and_remote(remote).await.expect(remote);
+            assert!(!host.contains("s3cret"), "{host}");
         }
     }
 
