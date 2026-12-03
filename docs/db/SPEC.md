@@ -28,7 +28,7 @@ One running `haystash-db` process is one project. It serves:
 | `/v1/*` | Data API (§6.2) |
 | `/admin/*` | Admin API (§6.3) |
 | `/console/` | Console |
-| `/sdk/` | The contents of `packages/db` (`db.js`, `pkg/`), so a page can `import` it with no build step |
+| `/sdk/` | The contents of `packages/db` (`db.js`, `server.js`, `storage.js`, `index.d.ts`, `pkg/`), so a page can `import` it with no build step. Sent with `access-control-allow-origin: *` (public files, no credentials), so an app on another origin can import it too. |
 | `/journal/` | Example app |
 | `/health` | `{"ok":true}` |
 | `/` | Redirects to `/console/` |
@@ -37,7 +37,7 @@ Configuration, by flag or environment variable:
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `DATABASE_URL` | required | Postgres 15+ connection string. The role must own the database and be able to create roles. |
+| `DATABASE_URL` | required | Postgres 15+ connection string. `sslmode=require` (or `verify-full`) in it makes the server use TLS to Postgres, checking the certificate against the system's trusted roots; hosted Postgres needs it. At start the server waits up to 60 s for Postgres to accept connections. The role must own the database and be able to create roles. |
 | `HAYSTASH_DATA_DIR` | `.haystash-db` | Holds `gate.db`, `gate.master.key`, `admin.token`, `service.key.hash`. Created with mode 0700; secrets 0600. |
 | `PORT` | `7400` | Listen port. |
 | `HAYSTASH_BIND` | `127.0.0.1` | Listen address. |
@@ -350,8 +350,9 @@ holds no plaintext for that column (L4).
 
 A column added to an empty table, or created with `locked: true`, goes straight to `locked`.
 
-`POST /admin/tables/{t}/columns/{c}/purge` with `{"confirm": "<table>.<column>"}` sets the
-remaining Waiting cells to `NULL`, which completes the lock. `POST /admin/tables/{t}/scrub` runs `VACUUM FULL` on the table, removing old row
+`POST /admin/tables/{t}/columns/{c}/purge` with `{"confirm": "<table>.<column>"}` first runs a
+sealer pass on the column, so every value whose owner has keys is sealed, then sets the
+Waiting cells that are left (owners who never signed in) to `NULL`, which completes the lock. `POST /admin/tables/{t}/scrub` runs `VACUUM FULL` on the table, removing old row
 versions that still hold plaintext from the table file. Backups and write-ahead logs are
 outside the server's reach; the console and docs say so. A row version that another open
 transaction can still see survives a scrub, so it may need to be run again.
