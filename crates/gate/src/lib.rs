@@ -11,7 +11,7 @@
 
 use argon2::password_hash::{PasswordHasher, SaltString};
 use argon2::Argon2;
-use axum::extract::{Path, Query, State};
+use axum::extract::{ConnectInfo, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
@@ -24,6 +24,7 @@ use haystash_core::kt::{self, Hash};
 pub mod custody;
 mod imports;
 mod manifest;
+pub mod pwlimit;
 pub mod ratelimit;
 use custody::DeviceRecord;
 use haystash_core::{crypto, hlc::now_ms};
@@ -31,6 +32,7 @@ pub use imports::{AccountState, ImportReport, ImportUser};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -54,10 +56,21 @@ pub struct GateConfig {
     pub max_deletes_ceiling: i64,
 }
 
-/// Minimum time, from the start of the request, before `/login` or `/signup` reports a failed
-/// or absent password check (including `claim_required`), so the cost of the hash checked does
-/// not show whether an email is imported (SPEC §7.2, L7).
+/// Minimum time, from the moment the request's password check starts (after any wait in the
+/// queue, `pwlimit`), before `/login` or `/signup` reports a failed or absent password check
+/// (including `claim_required`), so the cost of the hash checked does not show whether an email
+/// is imported (SPEC §7 items 2 and 15, L7).
 pub const FAILURE_FLOOR_MS: u64 = 500;
+
+/// An account whose sign-up was never completed, and a device that never received its wrap,
+/// are removed this long after they were made (SPEC §7 item 16).
+pub const UNFINISHED_TTL_MS: u64 = 24 * 3_600_000;
+
+/// How often the clean-up of unfinished sign-ups runs (it also runs at start).
+const SWEEP_EVERY: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// Sign-ups one client address may start per hour (SPEC §7 item 16).
+pub const SIGNUPS_PER_HOUR: f64 = 100.0;
 
 pub struct Gate {
     db: Mutex<Connection>,
@@ -75,6 +88,12 @@ pub struct Gate {
     limiter: Option<ratelimit::RateLimiter>,
     max_deletes_ceiling: i64,
     failure_floor_ms: std::sync::atomic::AtomicU64,
+    /// Every password check waits its turn here (SPEC §7 item 15).
+    passwords: pwlimit::PasswordLimiter,
+    /// What a check is made against when there is nothing to check (`imports::Dummy`).
+    dummy: Mutex<Arc<imports::Dummy>>,
+    /// Sign-ups started per client address (SPEC §7 item 16). Always on.
+    signups: ratelimit::RateLimiter,
 }
 
 #[derive(Debug)]
@@ -284,6 +303,9 @@ pub struct GrantRow {
 
 impl Gate {
     pub fn open(cfg: GateConfig) -> rusqlite::Result<Arc<Self>> {
+        if cfg.max_deletes_ceiling < 0 {
+            return Err(config_error("max_deletes_ceiling must be 0 or more"));
+        }
         let conn = Connection::open(&cfg.db_path)?;
         schema_guard(&conn, 3, "Key Gate")?;
         conn.execute_batch(
@@ -316,10 +338,13 @@ impl Gate {
         add_column(&conn, "attempts", "updated", "INTEGER NOT NULL DEFAULT 0")?;
         // The device a session was unlocked or enrolled on (SPEC §7 item 11); null until then.
         // Sessions from before this column belong to no device, so revoking a device could not
-        // end them: they end with the upgrade, once, and everyone signs in again.
-        if add_column(&conn, "sessions", "device_id", "TEXT")? {
-            conn.execute("DELETE FROM sessions", [])?;
+        // end them: they end with the upgrade, once, and everyone signs in again. Both in one
+        // transaction, so a start that stops between them leaves the file as it was.
+        let tx = conn.unchecked_transaction()?;
+        if add_column(&tx, "sessions", "device_id", "TEXT")? {
+            tx.execute("DELETE FROM sessions", [])?;
         }
+        tx.commit()?;
         conn.execute_batch("CREATE INDEX IF NOT EXISTS sessions_device ON sessions(device_id)")?;
         let sign = crypto::SigningKey::from_seed(&crypto::hkdf32(&cfg.master_key, "gate-sign"));
         let leaves: Vec<Hash> = {
@@ -329,7 +354,7 @@ impl Gate {
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             rows.iter().map(|e| kt::leaf_hash(e)).collect()
         };
-        Ok(Arc::new(Gate {
+        let gate = Arc::new(Gate {
             db: Mutex::new(conn),
             master: cfg.master_key,
             sign,
@@ -353,7 +378,69 @@ impl Gate {
             }),
             max_deletes_ceiling: cfg.max_deletes_ceiling,
             failure_floor_ms: FAILURE_FLOOR_MS.into(),
-        }))
+            passwords: pwlimit::PasswordLimiter::per_core(),
+            dummy: Mutex::new(Arc::new(imports::Dummy::like(None))),
+            signups: ratelimit::RateLimiter::new(
+                SIGNUPS_PER_HOUR / 3600.0,
+                SIGNUPS_PER_HOUR,
+                ratelimit::DEFAULT_CAPACITY,
+            ),
+        });
+        gate.refresh_dummy();
+        gate.remove_unfinished_signups()?;
+        gate.clone().sweep_on_a_timer();
+        Ok(gate)
+    }
+
+    /// Remove every account whose sign-up was never completed, with its devices and sessions,
+    /// and every device that never received its wrap (it can unlock nothing), with the sessions
+    /// tied to it, once they are older than [`UNFINISHED_TTL_MS`] (SPEC §7 item 16). Revoked
+    /// devices are kept. Runs at start and every hour; returns how many rows went.
+    pub fn remove_unfinished_signups(&self) -> rusqlite::Result<usize> {
+        let cutoff = now_ms().saturating_sub(UNFINISHED_TTL_MS) as i64;
+        let mut db = self.db.lock().unwrap();
+        let tx = db.transaction()?;
+        let users: Vec<String> = tx
+            .prepare("SELECT id FROM users WHERE status='pending' AND created<?1")?
+            .query_map(params![cutoff], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        for user in &users {
+            discard_unfinished_signup(&tx, user)?;
+        }
+        let devices: Vec<String> = tx
+            .prepare(
+                "SELECT id FROM devices WHERE status='active' AND wrap IS NULL AND created<?1",
+            )?
+            .query_map(params![cutoff], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        for device in &devices {
+            tx.execute("DELETE FROM sessions WHERE device_id=?1", params![device])?;
+            tx.execute("DELETE FROM devices WHERE id=?1", params![device])?;
+        }
+        tx.commit()?;
+        Ok(users.len() + devices.len())
+    }
+
+    /// Run [`Gate::remove_unfinished_signups`] every hour while the gate exists, when opened
+    /// inside a Tokio runtime.
+    fn sweep_on_a_timer(self: Arc<Self>) {
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let gate = Arc::downgrade(&self);
+        rt.spawn(async move {
+            let mut every = tokio::time::interval(SWEEP_EVERY);
+            every.tick().await; // the first tick is now; start already swept
+            loop {
+                every.tick().await;
+                let Some(g) = gate.upgrade() else { return };
+                let swept =
+                    tokio::task::spawn_blocking(move || g.remove_unfinished_signups()).await;
+                if let Ok(Err(e)) = swept {
+                    tracing::warn!("removing unfinished sign-ups failed: {e}");
+                }
+            }
+        });
     }
 
     // ---- key transparency ---------------------------------------------------------------
@@ -467,6 +554,25 @@ impl Gate {
     pub fn set_failure_floor_ms(&self, ms: u64) {
         self.failure_floor_ms
             .store(ms, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The password-check limiter, for tests and monitoring: its slots, how many checks run now
+    /// and the most that ever ran at once.
+    #[doc(hidden)]
+    pub fn password_limiter(&self) -> &pwlimit::PasswordLimiter {
+        &self.passwords
+    }
+
+    /// A place in the password-check queue, then a running slot (SPEC §7 item 15). Taken before
+    /// anything about the email is looked at, so a full queue answers the same for every email.
+    async fn password_check(&self) -> ApiResult<pwlimit::Check> {
+        let ticket = self.passwords.admit().ok_or_else(|| {
+            ApiError(
+                StatusCode::TOO_MANY_REQUESTS,
+                "too many sign-in attempts right now; try again in a moment".into(),
+            )
+        })?;
+        Ok(ticket.start().await)
     }
 
     /// Hold a failed sign-in or signup until the failure floor has passed since `started`.
@@ -829,14 +935,41 @@ struct SignupReq {
     invite: Option<String>,
 }
 
-async fn signup(State(g): G, Json(r): Json<SignupReq>) -> ApiResult<Json<Value>> {
+/// `/signup`. The per-address budget comes first, then a password-check slot, and only then
+/// anything about the email (SPEC §7 items 15 and 16).
+async fn signup(
+    State(g): G,
+    peer: Option<ConnectInfo<SocketAddr>>,
+    h: HeaderMap,
+    Json(r): Json<SignupReq>,
+) -> ApiResult<Json<Value>> {
+    let ip = ratelimit::client_ip(&h, peer.map(|c| c.0), g.trust_forwarded);
+    if !g.signups.allow(ip) {
+        return Err(ApiError(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many sign-ups from this address; try again later".into(),
+        ));
+    }
+    let check = g.password_check().await?;
+    // The failure floor counts from the moment this request's check starts (§7 item 15).
     let started = tokio::time::Instant::now();
-    let mut checked = false;
-    let out = signup_checked(&g, r, &mut checked).await;
+    let g2 = g.clone();
+    let (out, checked) = check
+        .run(move || {
+            let mut checked = false;
+            let out = signup_checked(&g2, r, &mut checked);
+            (out, checked)
+        })
+        .await
+        .unwrap_or_else(|| (Err(internal("sign-up failed")), true));
     if out.is_err() && checked {
         g.hold_failure(started).await;
     }
     out
+}
+
+fn internal(m: &str) -> ApiError {
+    ApiError(StatusCode::INTERNAL_SERVER_ERROR, m.into())
 }
 
 /// An unfinished ordinary sign-up older than this can be started over without its password
@@ -875,9 +1008,10 @@ fn discard_unfinished_signup(db: &Connection, id: &str) -> rusqlite::Result<()> 
     Ok(())
 }
 
-/// Signup proper. Sets `checked` once a password has been verified, after which every refusal
-/// is held to the failure floor by `signup`.
-async fn signup_checked(g: &Arc<Gate>, r: SignupReq, checked: &mut bool) -> ApiResult<Json<Value>> {
+/// Signup proper, run under a password-check slot (it checks and hashes a password, so never
+/// under the database lock). Sets `checked` once a password has been verified, after which
+/// every refusal is held to the failure floor by `signup`.
+fn signup_checked(g: &Gate, r: SignupReq, checked: &mut bool) -> ApiResult<Json<Value>> {
     let email = r.email.trim().to_lowercase();
     if !valid_email(&email) {
         return Err(bad("enter a valid email address"));
@@ -886,7 +1020,7 @@ async fn signup_checked(g: &Arc<Gate>, r: SignupReq, checked: &mut bool) -> ApiR
     // taken email counts as a failed sign-in and is then answered exactly as for an existing
     // account, so an imported email can't be told from one without its password (§7.5, L7).
     // Every signup does one hash verification, so none of these differ in work done.
-    let (import, holder) = {
+    let (import, holder, attempt) = {
         let db = g.db.lock().unwrap();
         let import = imports::import_for(&db, &email)?;
         let holder: Option<Holder> = db
@@ -903,10 +1037,22 @@ async fn signup_checked(g: &Arc<Gate>, r: SignupReq, checked: &mut bool) -> ApiR
                 },
             )
             .optional()?;
-        if (import.is_some() || holder.is_some()) && g.locked_out(&db, &email)? {
-            return Err(imports::too_many_attempts());
-        }
-        (import, holder)
+        // An attempt at a taken email is counted before its check (one step with the lockout
+        // check), unless it is a restart of an unfinished sign-up old enough to need no
+        // password, which never counted.
+        let expired = holder.as_ref().is_some_and(|h| {
+            import.is_none()
+                && h.status == "pending"
+                && (h.created.max(0) as u64) + UNFINISHED_SIGNUP_MS < now_ms()
+        });
+        let attempt = match import.is_some() || holder.is_some() {
+            true => Some(
+                g.attempt_begin(&db, &email, !expired)?
+                    .ok_or_else(imports::too_many_attempts)?,
+            ),
+            false => None,
+        };
+        (import, holder, attempt)
     };
     // An unfinished ordinary sign-up (not a claim in progress, which is checked against its
     // import) is checked against its own password: still the one verification (§7 item 10).
@@ -914,26 +1060,25 @@ async fn signup_checked(g: &Arc<Gate>, r: SignupReq, checked: &mut bool) -> ApiR
         .as_ref()
         .filter(|h| import.is_none() && h.status == "pending");
     let hash = match &import {
-        Some(i) => Some(i.pw.clone()),
-        None => unfinished.map(|h| h.pw.clone()),
+        Some(i) => Some(i.pw.as_str()),
+        None => unfinished.map(|h| h.pw.as_str()),
     };
-    let verified = imports::check_password(hash, r.password.clone()).await;
+    let verified = g.check_password(hash, unfinished.is_some(), &r.password);
     *checked = true;
-    let taken = import.is_some() || holder.is_some();
     let claim = import.filter(|_| verified);
     // Start an unfinished sign-up over when the password matches it, or when it is more than
     // 15 minutes old (then the email is as good as free).
     let restart = unfinished
         .filter(|h| verified || (h.created.max(0) as u64) + UNFINISHED_SIGNUP_MS < now_ms())
         .map(|h| h.id.clone());
-    if taken {
+    if let Some(attempt) = &attempt {
         let db = g.db.lock().unwrap();
         if claim.is_some() || (restart.is_some() && verified) {
             g.attempt_cleared(&db, &email)?;
-        } else if restart.is_none() {
+        } else {
             g.attempt_failed(
                 &db,
-                &email,
+                attempt,
                 holder.as_ref().map(|h| h.id.as_str()),
                 "signup_refused",
             )?;
@@ -953,21 +1098,17 @@ async fn signup_checked(g: &Arc<Gate>, r: SignupReq, checked: &mut bool) -> ApiR
     }
     custody::check_signup(&email, &r.sign_pub, &r.box_pub, &r.entry).map_err(bad)?;
     key_of(&r.device.key, crypto::SIGN_PUB_LEN).ok_or_else(|| bad("bad device key"))?;
-    let pw = r.password.clone();
-    let hash = tokio::task::spawn_blocking(move || {
-        Argon2::default()
-            .hash_password(
-                pw.as_bytes(),
-                &SaltString::encode_b64(&crypto::random::<16>()).unwrap(),
-            )
-            .map(|h| h.to_string())
-    })
-    .await
-    .map_err(|e| bad(e.to_string()))?
-    .map_err(|e| bad(e.to_string()))?;
+    let hash = Argon2::default()
+        .hash_password(
+            r.password.as_bytes(),
+            &SaltString::encode_b64(&crypto::random::<16>()).unwrap(),
+        )
+        .map(|h| h.to_string())
+        .map_err(|e| bad(e.to_string()))?;
 
     // The account's rows go in one transaction, with the removal of any unfinished sign-up it
-    // replaces. The key-transparency entry and the log follow, as before.
+    // replaces. Nothing goes to the key-transparency log or the access log until
+    // `/signup/complete` (SPEC §7 item 16).
     let mut db = g.db.lock().unwrap();
     let tx = db.transaction()?;
     let policy = g.policy_in(&tx);
@@ -1025,19 +1166,6 @@ async fn signup_checked(g: &Arc<Gate>, r: SignupReq, checked: &mut bool) -> ApiR
     tx.execute("INSERT INTO devices(id, user_id, name, sign_pub, secret, status, created) VALUES(?1, ?2, ?3, ?4, ?5, 'active', ?6)", params![device, user, r.device.name, r.device.key, g.enc_secret(&device, &dsecret), now])?;
     let session = g.new_session(&tx, &user, Some(&device))?;
     tx.commit()?;
-    g.kt_append(&db, &user, &r.entry)?;
-    Gate::log_in(
-        &db,
-        &user,
-        "account_created",
-        "info",
-        json!({ "device": device, "device_name": r.device.name, "claimed": claim.is_some(), "restarted": restart.is_some() }),
-    )?;
-    drop(db);
-    let g2 = g.clone();
-    tokio::spawn(async move {
-        g2.sync_witnesses().await;
-    });
     Ok(Json(
         json!({ "user_id": user, "device_id": device, "session": session, "device_gate_secret": b64(&dsecret), "recovery_gate_secret": b64(&rsecret) }),
     ))
@@ -1050,6 +1178,9 @@ struct CompleteReq {
     recovery_wrap: String,
 }
 
+/// Finish a sign-up or claim. Only the session `/signup` issued for this device can (SPEC §7
+/// item 14): it is the only session tied to the device of an account still pending. The
+/// account then enters the key-transparency log and its access log (§7 item 16).
 async fn signup_complete(
     State(g): G,
     h: HeaderMap,
@@ -1057,19 +1188,23 @@ async fn signup_complete(
 ) -> ApiResult<Json<Value>> {
     let hash = session_hash(&h).ok_or_else(|| unauthorized("sign in required"))?;
     let mut db = g.db.lock().unwrap();
-    let user: String = db
+    let (user, tied): (String, Option<String>) = db
         .query_row(
-            "SELECT user_id FROM sessions WHERE hash=?1 AND expires>?2",
+            "SELECT user_id, device_id FROM sessions WHERE hash=?1 AND expires>?2",
             params![hash, now_ms() as i64],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?
         .ok_or_else(|| unauthorized(SESSION_EXPIRED))?;
     unb64(&r.device_wrap).map_err(|_| bad("bad wrap"))?;
     unb64(&r.recovery_wrap).map_err(|_| bad("bad wrap"))?;
+    if tied.as_deref() != Some(r.device_id.as_str()) {
+        return Err(bad("device already set up"));
+    }
     let tx = db.transaction()?;
     let n = tx.execute(
-        "UPDATE devices SET wrap=?3 WHERE id=?1 AND user_id=?2 AND wrap IS NULL",
+        "UPDATE devices SET wrap=?3 WHERE id=?1 AND user_id=?2 AND wrap IS NULL
+           AND EXISTS (SELECT 1 FROM users WHERE id=?2 AND status='pending')",
         params![r.device_id, user, r.device_wrap],
     )?;
     if n != 1 {
@@ -1088,15 +1223,42 @@ async fn signup_complete(
             None => Err(bad("device already set up")),
         };
     }
-    let activated = tx.execute(
+    tx.execute(
         "UPDATE users SET recovery_wrap=?2, status='active' WHERE id=?1 AND status='pending'",
         params![user, r.recovery_wrap],
     )?;
-    if activated == 1 {
-        // A claim is finished: the account is no longer an import (SPEC §7.4).
-        tx.execute("DELETE FROM imports WHERE id=?1", params![user])?;
-    }
+    // A claim is finished: the account is no longer an import (SPEC §7.4).
+    let claimed: Option<String> = tx
+        .query_row(
+            "DELETE FROM imports WHERE id=?1 RETURNING pw",
+            params![user],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let (entry, device_name): (String, String) = tx.query_row(
+        "SELECT u.entry, d.name FROM users u JOIN devices d ON d.user_id=u.id WHERE u.id=?1 AND d.id=?2",
+        params![user, r.device_id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
     tx.commit()?;
+    let entry: Claim = serde_json::from_str(&entry).map_err(|_| internal("stored entry"))?;
+    g.kt_append(&db, &user, &entry)?;
+    Gate::log_in(
+        &db,
+        &user,
+        "account_created",
+        "info",
+        json!({ "device": r.device_id, "device_name": device_name, "claimed": claimed.is_some() }),
+    )?;
+    drop(db);
+    if let Some(pw) = claimed {
+        let g2 = g.clone();
+        tokio::task::spawn_blocking(move || g2.dummy_after_removal(&pw));
+    }
+    let g2 = g.clone();
+    tokio::spawn(async move {
+        g2.sync_witnesses().await;
+    });
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -1106,20 +1268,50 @@ struct LoginReq {
     password: String,
 }
 
+/// What a sign-in's check came to.
+enum SignIn {
+    Session(String, String),
+    ClaimRequired,
+    Refused,
+}
+
 async fn login(State(g): G, Json(r): Json<LoginReq>) -> ApiResult<Json<Value>> {
+    let check = g.password_check().await?;
+    // The failure floor counts from the moment this request's check starts (§7 item 15).
     let started = tokio::time::Instant::now();
-    let email = r.email.trim().to_lowercase();
-    // Attempts are counted per email whether or not it exists, every sign-in does one hash
-    // verification, and every failure (and `claim_required`) is held to the failure floor, so an
-    // unknown or imported email answers like any other (SPEC §7.2-3, L7). An imported email is
-    // checked against its imported hash until its claim completes.
-    type Target = (Option<String>, Option<String>, Option<String>, bool);
-    let (user, hash, status, imported): Target = {
-        let db = g.db.lock().unwrap();
-        if g.locked_out(&db, &email)? {
-            return Err(imports::too_many_attempts());
+    let g2 = g.clone();
+    let out = check
+        .run(move || login_checked(&g2, &r))
+        .await
+        .unwrap_or_else(|| Err(internal("sign-in failed")));
+    match out? {
+        SignIn::Session(user, session) => Ok(Json(json!({ "user_id": user, "session": session }))),
+        SignIn::ClaimRequired => {
+            g.hold_failure(started).await;
+            Ok(Json(json!({ "claim_required": true })))
         }
-        match imports::import_for(&db, &email)? {
+        SignIn::Refused => {
+            g.hold_failure(started).await;
+            Err(unauthorized("email or password is incorrect"))
+        }
+    }
+}
+
+/// Sign-in proper, run under a password-check slot. Attempts are counted per email whether or
+/// not it exists, every sign-in does one hash verification, and every failure (and
+/// `claim_required`) is held to the failure floor, so an unknown or imported email answers like
+/// any other (SPEC §7.2-3, L7). An imported email is checked against its imported hash until
+/// its claim completes. An account whose sign-up was never completed is refused exactly as a
+/// wrong password is (§7 item 14).
+fn login_checked(g: &Gate, r: &LoginReq) -> ApiResult<SignIn> {
+    let email = r.email.trim().to_lowercase();
+    type Target = (Option<String>, Option<String>, Option<String>, bool);
+    let (attempt, (user, hash, status, imported)) = {
+        let db = g.db.lock().unwrap();
+        let attempt = g
+            .attempt_begin(&db, &email, true)?
+            .ok_or_else(imports::too_many_attempts)?;
+        let target: Target = match imports::import_for(&db, &email)? {
             Some(i) => (None, Some(i.pw), None, true),
             None => db
                 .query_row(
@@ -1129,26 +1321,31 @@ async fn login(State(g): G, Json(r): Json<LoginReq>) -> ApiResult<Json<Value>> {
                 )
                 .optional()?
                 .unwrap_or((None, None, None, false)),
-        }
+        };
+        (attempt, target)
     };
-    let ok = imports::check_password(hash, r.password.clone()).await;
-    if !ok {
+    let own = !imported && hash.is_some();
+    let ok = g.check_password(hash.as_deref(), own, &r.password);
+    let unfinished = status.as_deref() == Some("pending");
+    if ok && unfinished {
+        // Refused like a wrong password, at the same cost.
+        g.match_dummy_cost(&r.password);
+    }
+    if !ok || unfinished {
         g.attempt_failed(
             &g.db.lock().unwrap(),
-            &email,
+            &attempt,
             user.as_deref(),
             "login_failed",
         )?;
-        g.hold_failure(started).await;
-        return Err(unauthorized("email or password is incorrect"));
+        return Ok(SignIn::Refused);
     }
     g.attempt_cleared(&g.db.lock().unwrap(), &email)?;
     if imported {
-        g.hold_failure(started).await;
-        return Ok(Json(json!({ "claim_required": true })));
+        return Ok(SignIn::ClaimRequired);
     }
     let (Some(user), Some(status)) = (user, status) else {
-        return Err(unauthorized("email or password is incorrect")); // unreachable: it verified
+        return Ok(SignIn::Refused); // unreachable: it verified
     };
     if status == "suspended" || status == "deleted" {
         return Err(forbidden(format!(
@@ -1156,7 +1353,7 @@ async fn login(State(g): G, Json(r): Json<LoginReq>) -> ApiResult<Json<Value>> {
         )));
     }
     let session = g.new_session(&g.db.lock().unwrap(), &user, None)?;
-    Ok(Json(json!({ "user_id": user, "session": session })))
+    Ok(SignIn::Session(user, session))
 }
 
 async fn logout(State(g): G, h: HeaderMap) -> ApiResult<Json<Value>> {
@@ -1829,8 +2026,15 @@ async fn admin_overview(State(g): G, h: HeaderMap) -> ApiResult<Json<Value>> {
 #[derive(Deserialize)]
 struct UserQuery {
     q: Option<String>,
+    limit: Option<i64>,
+    offset: Option<i64>,
 }
 
+/// The most users `GET /admin/users` returns at once, and its default (SPEC §7 item 13).
+const USERS_PAGE: i64 = 500;
+
+/// `GET /admin/users?q&limit&offset`: `{users, total}`, where `total` counts every user
+/// matching `q`. `limit` is clamped to 0..=500 (default 500), `offset` to 0 or more.
 async fn admin_users(
     State(g): G,
     h: HeaderMap,
@@ -1839,19 +2043,26 @@ async fn admin_users(
     g.require_admin(&h)?;
     let db = g.db.lock().unwrap();
     let pat = format!("%{}%", q.q.unwrap_or_default().to_lowercase());
+    let limit = q.limit.unwrap_or(USERS_PAGE).clamp(0, USERS_PAGE);
+    let offset = q.offset.unwrap_or(0).max(0);
+    let total: i64 = db.query_row(
+        "SELECT COUNT(*) FROM users u WHERE (lower(u.email) LIKE ?1 OR lower(u.name) LIKE ?1)",
+        params![pat],
+        |r| r.get(0),
+    )?;
     let mut st = db.prepare(
         "SELECT u.id, u.email, u.name, u.status, u.created, u.last_seen,
                 (SELECT COUNT(*) FROM devices d WHERE d.user_id=u.id AND d.status='active'),
                 (SELECT COUNT(*) FROM events e WHERE e.user_id=u.id AND e.risk IN ('medium','high') AND e.at>?2)
-         FROM users u WHERE (lower(u.email) LIKE ?1 OR lower(u.name) LIKE ?1) ORDER BY u.created DESC LIMIT 500",
+         FROM users u WHERE (lower(u.email) LIKE ?1 OR lower(u.name) LIKE ?1) ORDER BY u.created DESC, u.id LIMIT ?3 OFFSET ?4",
     )?;
     let rows = st
-        .query_map(params![pat, (now_ms() - 7 * 86_400_000) as i64], |r| {
+        .query_map(params![pat, (now_ms() - 7 * 86_400_000) as i64, limit, offset], |r| {
             Ok(json!({ "id": r.get::<_, String>(0)?, "email": r.get::<_, String>(1)?, "name": r.get::<_, String>(2)?, "status": r.get::<_, String>(3)?,
                        "created": r.get::<_, i64>(4)?, "last_seen": r.get::<_, Option<i64>>(5)?, "devices": r.get::<_, i64>(6)?, "risk_7d": r.get::<_, i64>(7)? }))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(Json(json!({ "users": rows })))
+    Ok(Json(json!({ "users": rows, "total": total })))
 }
 
 async fn admin_user(State(g): G, h: HeaderMap, Path(id): Path<String>) -> ApiResult<Json<Value>> {
@@ -2060,29 +2271,38 @@ async fn admin_events(
     Ok(Json(json!({ "events": rows })))
 }
 
+/// The policy in force: the deletion limit never reads above the operator's ceiling, which
+/// may have been lowered since it was stored.
 async fn admin_get_policy(State(g): G, h: HeaderMap) -> ApiResult<Json<Policy>> {
     g.require_admin(&h)?;
-    Ok(Json(g.policy()))
+    let mut p = g.policy();
+    p.max_deletes_per_hour = p.max_deletes_per_hour.min(g.max_deletes_ceiling);
+    Ok(Json(p))
 }
 
-/// Replace the policy. A request without `max_deletes_per_hour` keeps the current value; the
-/// value can never exceed the operator's ceiling. Every change is a high-risk event.
+/// Change the policy. Fields the request leaves out keep their current values (the deletion
+/// limit as it reads, capped by the ceiling); the deletion limit can never exceed the
+/// operator's ceiling. Every change is a high-risk event.
 async fn admin_put_policy(
     State(g): G,
     h: HeaderMap,
-    Json(mut v): Json<Value>,
+    Json(v): Json<Value>,
 ) -> ApiResult<Json<Policy>> {
     g.require_admin(&h)?;
     let db = g.db.lock().unwrap();
     let old = g.policy_in(&db);
-    let obj = v
-        .as_object_mut()
+    let given = v
+        .as_object()
         .ok_or_else(|| bad("policy must be an object"))?;
-    if !obj.contains_key("max_deletes_per_hour") {
-        let kept = old.max_deletes_per_hour.min(g.max_deletes_ceiling);
-        obj.insert("max_deletes_per_hour".into(), json!(kept));
+    let mut merged = json!(Policy {
+        max_deletes_per_hour: old.max_deletes_per_hour.min(g.max_deletes_ceiling),
+        ..old.clone()
+    });
+    let fields = merged.as_object_mut().expect("a policy is an object");
+    for (k, val) in given {
+        fields.insert(k.clone(), val.clone());
     }
-    let p: Policy = serde_json::from_value(v).map_err(|e| bad(format!("bad policy: {e}")))?;
+    let p: Policy = serde_json::from_value(merged).map_err(|e| bad(format!("bad policy: {e}")))?;
     if p.max_unlocks_per_minute < 1
         || p.session_hours == 0
         || p.lock_after_failed_logins < 1
@@ -2175,6 +2395,14 @@ fn add_column(conn: &Connection, table: &str, column: &str, decl: &str) -> rusql
         conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {decl}"))?;
     }
     Ok(!present)
+}
+
+/// A configuration the gate refuses to start with.
+fn config_error(msg: &str) -> rusqlite::Error {
+    rusqlite::Error::SqliteFailure(
+        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_MISUSE),
+        Some(format!("Key Gate configuration: {msg}")),
+    )
 }
 
 pub fn schema_guard(conn: &Connection, version: i32, what: &str) -> rusqlite::Result<()> {

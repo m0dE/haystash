@@ -621,3 +621,107 @@ async fn a_gate_db_from_before_device_sessions_is_migrated() {
     assert!(t.alive(&after).await);
     assert_eq!(count(&db), 1);
 }
+
+/// N1: adding the sessions' device column and ending the sessions from before happen in one
+/// transaction. A start that fails between the two leaves the file as it was, so the next start
+/// still ends the old sessions.
+#[tokio::test]
+async fn the_device_session_migration_is_one_transaction() {
+    let t = start().await;
+    let (a, _, _) = t.account("ada@x.com").await;
+    let plain = t.login(&a).await;
+    let db = rusqlite::Connection::open(t.dir.join("gate.db")).unwrap();
+    db.execute_batch("DROP INDEX sessions_device; ALTER TABLE sessions DROP COLUMN device_id;")
+        .unwrap();
+    // The start fails right after the column is added: deleting the old sessions is refused.
+    db.execute_batch(
+        "CREATE TRIGGER refuse_delete BEFORE DELETE ON sessions BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+    )
+    .unwrap();
+    assert!(Gate::open(config(&t.dir)).is_err());
+    db.execute_batch("DROP TRIGGER refuse_delete").unwrap();
+    // The next start does the whole upgrade.
+    drop(Gate::open(config(&t.dir)).unwrap());
+    let left: i64 = db
+        .query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(left, 0, "the sessions from before the upgrade are ended");
+    assert!(!t.alive(&plain).await);
+}
+
+/// A device row that was enrolled but never received its wrap can unlock nothing; it is
+/// removed after 24 hours, with the sessions tied to it (SPEC §7 item 16; fix task A item 5).
+/// Revoked devices (no wrap either) are kept.
+#[tokio::test]
+async fn a_stranded_enrolment_is_removed_after_24_hours() {
+    let t = start().await;
+    let (a, _, _) = t.account("ada@x.com").await;
+    let (t, a) = (&t, &a);
+    let enrol = || async move {
+        let session = t.login(a).await;
+        let (st, r) = t.enroll_raw(a, &SigningKey::generate(), &session).await;
+        assert_eq!(st, 200, "{r}");
+        (r["device_id"].as_str().unwrap().to_string(), session)
+    };
+    let (stale, stale_session) = enrol().await;
+    let (fresh, _) = enrol().await;
+    let revoked = t.enroll(a, &t.login(a).await).await;
+    assert_eq!(
+        t.call(
+            "POST",
+            &format!("/admin/devices/{}/revoke", revoked.id),
+            None,
+            None
+        )
+        .await
+        .0,
+        200
+    );
+    let db = rusqlite::Connection::open(t.dir.join("gate.db")).unwrap();
+    db.execute(
+        "UPDATE devices SET created = created - 25 * 3600000 WHERE id IN (?1, ?2)",
+        rusqlite::params![stale, revoked.id],
+    )
+    .unwrap();
+    t.gate.remove_unfinished_signups().unwrap();
+    let devices: Vec<String> = db
+        .prepare("SELECT id FROM devices WHERE user_id=?1")
+        .unwrap()
+        .query_map([&a.user], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert!(!devices.contains(&stale), "the stranded device is gone");
+    assert!(devices.contains(&fresh), "a recent one stays");
+    assert!(devices.contains(&revoked.id), "a revoked one stays");
+    assert_eq!(devices.len(), 3, "and the account's first device");
+    assert!(!t.alive(&stale_session).await, "its session went with it");
+}
+
+/// Only the session that `/signup` issued can finish a sign-up (SPEC §7 item 14): a sign-in's
+/// session, even one tied to a device that still has no wrap, cannot use `/signup/complete`.
+#[tokio::test]
+async fn only_the_signup_session_can_complete_a_signup() {
+    let t = start().await;
+    let (a, _, _) = t.account("ada@x.com").await;
+    let session = t.login(&a).await;
+    let (st, r) = t.enroll_raw(&a, &SigningKey::generate(), &session).await;
+    assert_eq!(st, 200, "{r}");
+    let (st, _) = t
+        .call(
+            "POST",
+            "/signup/complete",
+            Some(&session),
+            Some(json!({ "device_id": r["device_id"], "device_wrap": b64(b"device wrap"), "recovery_wrap": b64(b"other recovery wrap") })),
+        )
+        .await;
+    assert_eq!(st, 400);
+    let (_, me) = t.call("GET", "/me", Some(&session), None).await;
+    let enrolled = me["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["id"] == r["device_id"])
+        .unwrap();
+    assert_eq!(enrolled["ready"], false, "no wrap was stored");
+}

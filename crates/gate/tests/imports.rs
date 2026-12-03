@@ -1042,3 +1042,165 @@ async fn concurrent_advances_never_reuse_a_version() {
         9
     );
 }
+
+/// SPEC §3 "After restoring a backup": `manifest_skip` signs the same list at the previous
+/// version plus `by`, in one transaction, and logs a high-risk event; it never drops a column
+/// or moves a state, and `advance` follows on from the new version.
+#[tokio::test]
+async fn manifest_skip_jumps_the_version_and_keeps_the_list() {
+    let t = start().await;
+    let g = &t.gate;
+    assert!(g.manifest_skip("p_one", 5).is_err(), "nothing to skip from");
+    g.manifest_advance("p_one", &[col("notes", "body", "locking")])
+        .unwrap();
+    let v2 = g
+        .manifest_advance(
+            "p_one",
+            &[
+                col("notes", "body", "locked"),
+                col("notes", "title", "locking"),
+            ],
+        )
+        .unwrap();
+    let b2 = body_of(g, &v2);
+
+    let skipped = g.manifest_skip("p_one", 1_000).unwrap();
+    let b = body_of(g, &skipped);
+    assert_eq!(b.version, 1_002);
+    assert_eq!(b.project, "p_one");
+    assert_eq!(b.columns, b2.columns, "the same list, unchanged");
+    assert_eq!(g.manifest(), Some(skipped.clone()));
+
+    for (project, by) in [("p_one", 0), ("p_one", 1_000_001), ("p_two", 1)] {
+        assert!(g.manifest_skip(project, by).is_err(), "{project} {by}");
+        assert_eq!(
+            g.manifest(),
+            Some(skipped.clone()),
+            "unchanged after a refusal"
+        );
+    }
+    let next = g
+        .manifest_advance("p_one", &[col("notes", "title", "locked")])
+        .unwrap();
+    assert_eq!(body_of(g, &next).version, 1_003);
+
+    let (_, ev) = t
+        .call("GET", "/admin/events?risk=elevated", None, None)
+        .await;
+    let logged: Vec<&Value> = ev["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["kind"] == "manifest_skipped")
+        .collect();
+    assert_eq!(logged.len(), 1, "{ev}");
+    assert_eq!(logged[0]["risk"], "high");
+    assert_eq!(
+        logged[0]["detail"],
+        json!({ "project": "p_one", "from": 2, "to": 1_002 })
+    );
+}
+
+/// `GET /admin/users?q&limit&offset` returns `{users, total}`: `total` counts every match,
+/// `limit` is at most 500 (SPEC §7 item 13).
+#[tokio::test]
+async fn admin_users_pages_and_counts() {
+    let t = start().await;
+    for i in 0..5 {
+        t.account(&format!("user{i}@x.com"), "a long enough password")
+            .await;
+    }
+    t.account("other@y.com", "a long enough password").await;
+    let get = |q: &'static str| t.call("GET", q, None, None);
+    let (st, all) = get("/admin/users").await;
+    assert_eq!(st, 200, "{all}");
+    assert_eq!(all["total"], 6);
+    assert_eq!(all["users"].as_array().unwrap().len(), 6);
+
+    let (_, page) = get("/admin/users?q=x.com&limit=2").await;
+    assert_eq!(page["total"], 5, "total counts every match, not the page");
+    assert_eq!(page["users"].as_array().unwrap().len(), 2);
+    let (_, rest) = get("/admin/users?q=x.com&limit=2&offset=4").await;
+    assert_eq!(rest["total"], 5);
+    assert_eq!(rest["users"].as_array().unwrap().len(), 1);
+    let mut seen: Vec<Value> = vec![];
+    for offset in [0, 2, 4] {
+        let (_, p) = t
+            .call(
+                "GET",
+                &format!("/admin/users?q=x.com&limit=2&offset={offset}"),
+                None,
+                None,
+            )
+            .await;
+        seen.extend(
+            p["users"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|u| u["id"].clone()),
+        );
+    }
+    seen.sort_by_key(|v| v.to_string());
+    seen.dedup();
+    assert_eq!(seen.len(), 5, "pages do not overlap");
+    // Out-of-range values are clamped, not refused.
+    let (st, big) = get("/admin/users?limit=100000").await;
+    assert_eq!((st, big["total"].clone()), (200, json!(6)));
+}
+
+/// Known minors: `GET /admin/policy` never shows a deletion limit above the operator's
+/// ceiling; a negative ceiling is refused at start; a policy update keeps every field the
+/// request leaves out.
+#[tokio::test]
+async fn policy_reads_are_capped_and_updates_keep_omitted_fields() {
+    let t = start().await;
+    t.set_policy(|p| {
+        p["session_hours"] = json!(12);
+        p["invite_only"] = json!(true);
+    })
+    .await;
+    let (st, r) = t
+        .call(
+            "PUT",
+            "/admin/policy",
+            None,
+            Some(json!({ "offline_grace_minutes": 5 })),
+        )
+        .await;
+    assert_eq!(st, 200, "{r}");
+    let (_, p) = t.call("GET", "/admin/policy", None, None).await;
+    assert_eq!(p["offline_grace_minutes"], 5);
+    assert_eq!(p["session_hours"], 12, "kept");
+    assert_eq!(p["invite_only"], true, "kept");
+    assert_eq!(p["max_deletes_per_hour"], 20);
+
+    // The operator lowers the ceiling: the stored 20 reads as the ceiling.
+    let lowered = Gate::open(GateConfig {
+        max_deletes_ceiling: 5,
+        ..config(&t.dir, t.master)
+    })
+    .unwrap();
+    let app = axum::Router::new().nest("/gate/v1", lowered.router());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/gate/v1", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let p: Value = t
+        .http
+        .get(format!("{base}/admin/policy"))
+        .header("x-admin-token", ADMIN)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    server.abort();
+    assert_eq!(p["max_deletes_per_hour"], 5);
+
+    assert!(Gate::open(GateConfig {
+        max_deletes_ceiling: -1,
+        ..config(&t.dir, t.master)
+    })
+    .is_err());
+}

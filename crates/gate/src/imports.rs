@@ -11,12 +11,12 @@ use argon2::Argon2;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
-use haystash_core::encoding::unb64;
+use haystash_core::encoding::{b64, unb64};
 use haystash_core::{crypto, hlc::now_ms};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use std::str::FromStr;
-use std::sync::OnceLock;
+use std::sync::Arc;
 
 /// One user to import (`Gate::import_users`).
 #[derive(Clone, Debug)]
@@ -59,6 +59,15 @@ const ATTEMPT_TTL_MS: u64 = 24 * 3_600_000;
 const MAX_BCRYPT_COST: u32 = 12;
 const MAX_ARGON2_KIB: u32 = 64 * 1024;
 const MAX_ARGON2_PASSES: u32 = 4;
+
+/// One attempt at an email, counted before its password is checked (`Gate::attempt_begin`).
+#[derive(Default)]
+pub(crate) struct Attempt {
+    fails: i64,
+    counted: bool,
+    /// This attempt reached the limit and locked the email.
+    locked: bool,
+}
 
 /// An import row, as the claim flow needs it.
 pub(crate) struct Import {
@@ -107,45 +116,195 @@ fn within_cost(hash: &str) -> bool {
     }
 }
 
-/// A hash of a random password, verified against when there is nothing to check, so that an
-/// unknown email costs the same work as a known one (§7.2).
-fn dummy_hash() -> &'static str {
-    static DUMMY: OnceLock<String> = OnceLock::new();
-    DUMMY.get_or_init(|| {
-        Argon2::default()
-            .hash_password(
-                &crypto::random::<32>(),
-                &SaltString::encode_b64(&crypto::random::<16>()).unwrap(),
-            )
-            .unwrap()
-            .to_string()
-    })
+/// Rough time to verify `hash` here, in microseconds, so that costs compare across algorithms.
+/// Measured on the development machine: bcrypt about 65 µs × 2^cost (cost 12: 267 ms), Argon2
+/// about 0.9 µs per KiB per pass (19 MiB × 2: 35 ms; 64 MiB × 4: 222 ms).
+fn cost_of(hash: &str) -> Option<u64> {
+    match hash_kind(hash)? {
+        HashKind::Bcrypt => bcrypt::HashParts::from_str(hash)
+            .ok()
+            .map(|h| 65u64 << h.get_cost()),
+        HashKind::Argon2 => PasswordHash::new(hash)
+            .ok()
+            .and_then(|h| argon2::Params::try_from(&h).ok())
+            .map(|p| u64::from(p.m_cost()) * u64::from(p.t_cost()) * 9 / 10),
+    }
 }
 
-fn verify_blocking(hash: Option<&str>, password: &str) -> bool {
-    match hash.and_then(|h| Some((h, hash_kind(h)?))) {
-        Some((h, HashKind::Bcrypt)) => bcrypt::verify(password, h).unwrap_or(false),
-        Some((h, HashKind::Argon2)) => PasswordHash::new(h)
+/// The part of a hash that fixes its algorithm and cost: `$2b$12$`, or an Argon2 PHC string
+/// without its salt and hash.
+fn params_prefix(hash: &str) -> Option<String> {
+    match hash_kind(hash)? {
+        HashKind::Bcrypt => hash.get(..7).map(str::to_string),
+        HashKind::Argon2 => hash.rsplitn(3, '$').nth(2).map(|head| format!("{head}$")),
+    }
+}
+
+/// The cost of the gate's own password hashes (Argon2 with its default parameters).
+fn own_cost() -> u64 {
+    let p = argon2::Params::default();
+    u64::from(p.m_cost()) * u64::from(p.t_cost()) * 9 / 10
+}
+
+/// What a password is checked against when there is nothing to check (§7 items 2 and 15): a
+/// hash of a random password with the algorithm and cost of the costliest imported hash on
+/// record, or of the gate's own Argon2 when there is none.
+pub(crate) struct Dummy {
+    hash: String,
+    cost: u64,
+    /// `params_prefix` of the imported hash it copies; empty for the default.
+    prefix: String,
+}
+
+impl Dummy {
+    /// A dummy like `like` (same algorithm and cost), or the default one.
+    pub(crate) fn like(like: Option<&str>) -> Dummy {
+        let password = b64(&crypto::random::<24>());
+        let salt =
+            SaltString::encode_b64(&crypto::random::<16>()).expect("16 bytes is a valid salt");
+        let made = like.and_then(|h| {
+            let hash = match hash_kind(h)? {
+                HashKind::Bcrypt => {
+                    let cost = bcrypt::HashParts::from_str(h).ok()?.get_cost();
+                    bcrypt::hash_with_result(&password, cost)
+                        .ok()?
+                        .format_for_version(bcrypt::Version::TwoB)
+                }
+                HashKind::Argon2 => {
+                    let parsed = PasswordHash::new(h).ok()?;
+                    let algorithm = argon2::Algorithm::try_from(parsed.algorithm).ok()?;
+                    let version = argon2::Version::try_from(parsed.version.unwrap_or(0x13)).ok()?;
+                    let params = argon2::Params::try_from(&parsed).ok()?;
+                    Argon2::new(algorithm, version, params)
+                        .hash_password(password.as_bytes(), &salt)
+                        .ok()?
+                        .to_string()
+                }
+            };
+            Some(Dummy {
+                cost: cost_of(h)?,
+                prefix: params_prefix(h)?,
+                hash,
+            })
+        });
+        made.unwrap_or_else(|| Dummy {
+            hash: Argon2::default()
+                .hash_password(password.as_bytes(), &salt)
+                .expect("the default parameters hash")
+                .to_string(),
+            cost: own_cost(),
+            prefix: String::new(),
+        })
+    }
+}
+
+fn verify_with(hash: &str, kind: HashKind, password: &str) -> bool {
+    match kind {
+        HashKind::Bcrypt => bcrypt::verify(password, hash).unwrap_or(false),
+        HashKind::Argon2 => PasswordHash::new(hash)
             .map(|h| {
                 Argon2::default()
                     .verify_password(password.as_bytes(), &h)
                     .is_ok()
             })
             .unwrap_or(false),
-        None => {
-            let dummy = PasswordHash::new(dummy_hash()).expect("dummy hash parses");
-            let _ = Argon2::default().verify_password(password.as_bytes(), &dummy);
-            false
-        }
     }
 }
 
-/// Exactly one hash verification, off the async runtime. `None` (no account, or a hash that is
-/// not a password hash) verifies against the dummy hash and is always false.
-pub(crate) async fn check_password(hash: Option<String>, password: String) -> bool {
-    tokio::task::spawn_blocking(move || verify_blocking(hash.as_deref(), &password))
-        .await
-        .unwrap_or(false)
+impl Gate {
+    fn dummy(&self) -> Arc<Dummy> {
+        self.dummy.lock().unwrap().clone()
+    }
+
+    fn check_dummy(&self, password: &str) {
+        let d = self.dummy();
+        if let Some(kind) = hash_kind(&d.hash) {
+            let _ = verify_with(&d.hash, kind, password);
+        }
+    }
+
+    /// Exactly one password check, to be run under a password-check slot (`pwlimit`), never
+    /// under the database lock. `None`, or a stored value that is not a password hash (a deleted
+    /// account's), is checked against the dummy and is false. `own` says `hash` is the gate's
+    /// own Argon2 hash of an ordinary account: a refused check of it is followed by the dummy
+    /// check when the dummy costs more (see [`Gate::match_dummy_cost`]).
+    pub(crate) fn check_password(&self, hash: Option<&str>, own: bool, password: &str) -> bool {
+        let Some((hash, kind)) = hash.and_then(|h| Some((h, hash_kind(h)?))) else {
+            self.check_dummy(password);
+            return false;
+        };
+        let ok = verify_with(hash, kind, password);
+        if !ok && own {
+            self.match_dummy_cost(password);
+        }
+        ok
+    }
+
+    /// After a check of an ordinary account's own hash that is answered as a failure: when an
+    /// imported hash costs more than the gate's own, also check the dummy, so the failure costs
+    /// at least what an unknown or imported email's does (§7 item 15). It then costs one
+    /// default Argon2 check more, about 35 ms, which the failure floor hides.
+    pub(crate) fn match_dummy_cost(&self, password: &str) {
+        if self.dummy().cost > own_cost() {
+            self.check_dummy(password);
+        }
+    }
+
+    /// Rebuild the dummy from the imports on record (at start and after an import), keeping the
+    /// current one when its algorithm and cost are still the costliest.
+    pub(crate) fn refresh_dummy(&self) {
+        let hashes: Vec<String> = {
+            let db = self.db.lock().unwrap();
+            let rows = db
+                .prepare("SELECT pw FROM imports WHERE deleted IS NULL")
+                .and_then(|mut q| {
+                    q.query_map([], |r| r.get::<_, String>(0))?
+                        .collect::<rusqlite::Result<Vec<_>>>()
+                });
+            match rows {
+                Ok(rows) => rows,
+                Err(e) => {
+                    tracing::warn!("password dummy not refreshed: {e}");
+                    return;
+                }
+            }
+        };
+        let costliest = hashes
+            .iter()
+            .filter_map(|h| Some((cost_of(h)?, h)))
+            .max_by_key(|(cost, _)| *cost)
+            .map(|(_, h)| h.as_str());
+        let prefix = costliest.and_then(params_prefix).unwrap_or_default();
+        if prefix == self.dummy().prefix {
+            return;
+        }
+        let dummy = Arc::new(Dummy::like(costliest));
+        *self.dummy.lock().unwrap() = dummy;
+    }
+
+    /// An import with `hash` was claimed or deleted: rebuild the dummy if it copied that kind of
+    /// hash and no other import of that kind is left.
+    pub(crate) fn dummy_after_removal(&self, hash: &str) {
+        let Some(prefix) = params_prefix(hash) else {
+            return;
+        };
+        if prefix != self.dummy().prefix {
+            return;
+        }
+        let others = self
+            .db
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT 1 FROM imports WHERE deleted IS NULL AND substr(pw, 1, length(?1))=?1 LIMIT 1",
+                params![prefix],
+                |_| Ok(()),
+            )
+            .optional();
+        if !matches!(others, Ok(Some(()))) {
+            self.refresh_dummy();
+        }
+    }
 }
 
 pub(crate) fn too_many_attempts() -> ApiError {
@@ -246,6 +405,11 @@ impl Gate {
             Err(e) => report
                 .skipped
                 .extend(imported.into_iter().map(|m| (m, format!("database: {e}")))),
+        }
+        drop(db);
+        if report.imported > 0 {
+            // The dummy follows the costliest imported hash (§7 item 15).
+            self.refresh_dummy();
         }
         report
     }
@@ -362,57 +526,79 @@ impl Gate {
         .to_vec()
     }
 
-    pub(crate) fn locked_out(&self, db: &Connection, email: &str) -> rusqlite::Result<bool> {
-        let until: Option<i64> = db
-            .query_row(
-                "SELECT locked_until FROM attempts WHERE email_hash=?1",
-                params![self.email_key(email)],
-                |r| r.get(0),
-            )
-            .optional()?;
-        Ok(until.is_some_and(|u| u as u64 > now_ms()))
-    }
-
-    /// Count a failed attempt; lock the email once the policy's limit is reached. `user` is the
-    /// account the email belongs to, if any, whose access log records it as `kind`.
-    pub(crate) fn attempt_failed(
+    /// The lockout check and the count of this attempt, as one transaction under the caller's
+    /// hold of the database lock and before the password is checked, so guesses sent in
+    /// parallel cannot all pass the check before any is counted. `None` when the email is
+    /// locked (answer 429). With `count` false only the check is made. A check that then
+    /// succeeds clears the count (`attempt_cleared`).
+    pub(crate) fn attempt_begin(
         &self,
         db: &Connection,
         email: &str,
-        user: Option<&str>,
-        kind: &str,
-    ) -> rusqlite::Result<()> {
+        count: bool,
+    ) -> rusqlite::Result<Option<Attempt>> {
         let key = self.email_key(email);
         let now = now_ms() as i64;
+        let tx = db.unchecked_transaction()?;
+        let until: Option<i64> = tx
+            .query_row(
+                "SELECT locked_until FROM attempts WHERE email_hash=?1",
+                params![key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if until.is_some_and(|u| u > now) {
+            return Ok(None);
+        }
+        if !count {
+            return Ok(Some(Attempt::default()));
+        }
         // Opportunistic prune: forget expired locks and stale counts.
-        db.execute(
+        tx.execute(
             "DELETE FROM attempts WHERE locked_until<?1 AND updated<?2",
             params![now, now - ATTEMPT_TTL_MS as i64],
         )?;
-        let fails: i64 = db.query_row(
+        let fails: i64 = tx.query_row(
             "INSERT INTO attempts(email_hash, fails, locked_until, updated) VALUES(?1, 1, 0, ?2)
              ON CONFLICT(email_hash) DO UPDATE SET fails = fails + 1, updated = ?2 RETURNING fails",
             params![key, now],
             |r| r.get(0),
         )?;
-        if fails >= self.policy_in(db).lock_after_failed_logins {
-            db.execute(
+        let locked = fails >= self.policy_in(&tx).lock_after_failed_logins;
+        if locked {
+            tx.execute(
                 "UPDATE attempts SET locked_until=?2, fails=0 WHERE email_hash=?1",
-                params![key, (now_ms() + LOCK_MS) as i64],
+                params![key, now + LOCK_MS as i64],
             )?;
-            if let Some(user) = user {
-                Gate::log_in(
-                    db,
-                    user,
-                    "login_locked",
-                    "high",
-                    json!({ "failed_attempts": fails }),
-                )?;
-            }
-        } else if let Some(user) = user {
-            Gate::log_in(db, user, kind, "low", json!({}))?;
         }
-        Ok(())
+        tx.commit()?;
+        Ok(Some(Attempt {
+            fails,
+            counted: true,
+            locked,
+        }))
+    }
+
+    /// Record a counted attempt that failed in the access log of `user`, the account the email
+    /// belongs to, if any: as `kind`, or as `login_locked` if it locked the email.
+    pub(crate) fn attempt_failed(
+        &self,
+        db: &Connection,
+        attempt: &Attempt,
+        user: Option<&str>,
+        kind: &str,
+    ) -> rusqlite::Result<()> {
+        match user {
+            Some(user) if attempt.locked => Gate::log_in(
+                db,
+                user,
+                "login_locked",
+                "high",
+                json!({ "failed_attempts": attempt.fails }),
+            ),
+            Some(user) if attempt.counted => Gate::log_in(db, user, kind, "low", json!({})),
+            _ => Ok(()),
+        }
     }
 
     pub(crate) fn attempt_cleared(&self, db: &Connection, email: &str) -> rusqlite::Result<()> {
@@ -457,16 +643,16 @@ pub(crate) async fn admin_delete_import(
 ) -> ApiResult<Json<Value>> {
     g.require_admin(&h)?;
     let mut db = g.db.lock().unwrap();
-    let live = db
+    let Some(hash) = db
         .query_row(
-            "SELECT 1 FROM imports WHERE id=?1 AND deleted IS NULL",
+            "SELECT pw FROM imports WHERE id=?1 AND deleted IS NULL",
             params![id],
-            |_| Ok(()),
+            |r| r.get::<_, String>(0),
         )
-        .optional()?;
-    if live.is_none() {
+        .optional()?
+    else {
         return Err(not_found("no such import"));
-    }
+    };
     g.deletion_allowed(&db, &id)?;
     let tx = db.transaction()?;
     tx.execute(
@@ -482,5 +668,95 @@ pub(crate) async fn admin_delete_import(
         json!({ "by": "platform", "imported": true }),
     )?;
     tx.commit()?;
+    drop(db);
+    tokio::task::spawn_blocking(move || g.dummy_after_removal(&hash));
     Ok(Json(json!({ "ok": true })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::GateConfig;
+
+    fn argon2_like(algorithm: argon2::Algorithm, m: u32, t: u32) -> String {
+        Argon2::new(
+            algorithm,
+            argon2::Version::V0x13,
+            argon2::Params::new(m, t, 1, None).unwrap(),
+        )
+        .hash_password(b"pw", &SaltString::encode_b64(&[1; 16]).unwrap())
+        .unwrap()
+        .to_string()
+    }
+
+    #[test]
+    fn the_dummy_copies_algorithm_and_cost() {
+        let bcrypt5 = bcrypt::hash_with_result("pw", 5)
+            .unwrap()
+            .format_for_version(bcrypt::Version::TwoY);
+        let d = Dummy::like(Some(&bcrypt5));
+        assert_eq!(cost_of(&d.hash), cost_of(&bcrypt5));
+        assert!(d.hash.starts_with("$2b$05$"));
+        assert_eq!(d.prefix, "$2y$05$");
+
+        let argon = argon2_like(argon2::Algorithm::Argon2i, 4096, 3);
+        let d = Dummy::like(Some(&argon));
+        assert_eq!(params_prefix(&d.hash), params_prefix(&argon));
+        assert_eq!(d.prefix, "$argon2i$v=19$m=4096,t=3,p=1$");
+        assert_ne!(d.hash, argon, "a new salt and password");
+
+        let d = Dummy::like(None);
+        assert_eq!((d.cost, d.prefix.as_str()), (own_cost(), ""));
+        assert_eq!(cost_of(&d.hash), Some(own_cost()));
+    }
+
+    /// The dummy follows the costliest import on record: it changes when a costlier one is
+    /// imported and when the last import of its kind is claimed or deleted.
+    #[test]
+    fn the_dummy_follows_the_costliest_import() {
+        let dir = std::env::temp_dir().join(format!("gate-dummy-{}", b64(&crypto::random::<9>())));
+        std::fs::create_dir_all(&dir).unwrap();
+        let g = Gate::open(GateConfig {
+            db_path: dir.join("gate.db"),
+            master_key: crypto::random::<32>(),
+            admin_token: "t".into(),
+            services: vec![],
+            witnesses: vec![],
+            rate_per_sec: 0.0,
+            trust_forwarded: false,
+            max_deletes_ceiling: 20,
+        })
+        .unwrap();
+        assert_eq!(g.dummy().prefix, "", "no imports: the default");
+        let row = |id: &str, hash: &str| ImportUser {
+            id: id.into(),
+            email: format!("{id}@x.com"),
+            name: None,
+            password_hash: hash.into(),
+        };
+        let cheap = bcrypt::hash_with_result("pw", 4)
+            .unwrap()
+            .format_for_version(bcrypt::Version::TwoB);
+        let costly = argon2_like(argon2::Algorithm::Argon2id, 8192, 3);
+        g.import_users(vec![row("a", &cheap), row("b", &cheap)]);
+        assert_eq!(g.dummy().prefix, "$2b$04$");
+        g.import_users(vec![row("c", &costly)]);
+        assert_eq!(g.dummy().prefix, params_prefix(&costly).unwrap());
+
+        let remove = |id: &str, hash: &str| {
+            g.db.lock()
+                .unwrap()
+                .execute("DELETE FROM imports WHERE id=?1", params![id])
+                .unwrap();
+            g.dummy_after_removal(hash);
+        };
+        remove("c", &costly);
+        assert_eq!(g.dummy().prefix, "$2b$04$", "the costliest left");
+        remove("a", &cheap);
+        assert_eq!(g.dummy().prefix, "$2b$04$", "one of its kind is left");
+        remove("b", &cheap);
+        assert_eq!(g.dummy().prefix, "", "none left: the default");
+        drop(g);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

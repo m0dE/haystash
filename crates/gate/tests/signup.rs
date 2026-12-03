@@ -7,8 +7,9 @@ use haystash_core::claim::Claim;
 use haystash_core::crypto::{self, SigningKey};
 use haystash_core::custody::{DirectoryEntry, UserKeys, KIND_DIRECTORY};
 use haystash_core::encoding::b64;
-use haystash_gate::{AccountState, Gate, GateConfig};
+use haystash_gate::{AccountState, Gate, GateConfig, FAILURE_FLOOR_MS};
 use serde_json::{json, Value};
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -21,6 +22,7 @@ struct TestGate {
     base: String,
     http: reqwest::Client,
     dir: PathBuf,
+    master: [u8; 32],
     server: tokio::task::JoinHandle<()>,
 }
 
@@ -31,32 +33,46 @@ impl Drop for TestGate {
     }
 }
 
-async fn start() -> TestGate {
-    let dir = std::env::temp_dir().join(format!("gate-signup-{}", b64(&crypto::random::<9>())));
-    std::fs::create_dir_all(&dir).unwrap();
-    let gate = Gate::open(GateConfig {
+fn config(dir: &std::path::Path, master: [u8; 32], trust_forwarded: bool) -> GateConfig {
+    GateConfig {
         db_path: dir.join("gate.db"),
-        master_key: crypto::random::<32>(),
+        master_key: master,
         admin_token: ADMIN.into(),
         services: vec![],
         witnesses: vec![],
         rate_per_sec: 0.0,
-        trust_forwarded: false,
+        trust_forwarded,
         max_deletes_ceiling: 20,
-    })
-    .unwrap();
+    }
+}
+
+async fn start() -> TestGate {
+    start_with(false).await
+}
+
+async fn start_with(trust_forwarded: bool) -> TestGate {
+    let dir = std::env::temp_dir().join(format!("gate-signup-{}", b64(&crypto::random::<9>())));
+    std::fs::create_dir_all(&dir).unwrap();
+    let master = crypto::random::<32>();
+    let gate = Gate::open(config(&dir, master, trust_forwarded)).unwrap();
     gate.set_failure_floor_ms(0);
     let app = axum::Router::new().nest("/gate/v1", gate.clone().router());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}/gate/v1", listener.local_addr().unwrap());
     let server = tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        .unwrap();
     });
     TestGate {
         gate,
         base,
         http: reqwest::Client::new(),
         dir,
+        master,
         server,
     }
 }
@@ -423,4 +439,169 @@ async fn refusals_at_an_unfinished_signup_are_held_to_the_floor() {
         assert!(at.elapsed().as_millis() >= floor, "{email}");
     }
     assert_eq!(t.signup("pending@x.com", PW).await.0, 200);
+}
+
+impl TestGate {
+    async fn login(&self, email: &str, password: &str) -> (u16, Value) {
+        self.call(
+            "POST",
+            "/login",
+            None,
+            Some(json!({ "email": email, "password": password })),
+        )
+        .await
+    }
+
+    /// Entries in the key-transparency log.
+    fn kt_size(&self) -> i64 {
+        self.db()
+            .query_row("SELECT COUNT(*) FROM kt", [], |r| r.get(0))
+            .unwrap()
+    }
+
+    /// `/signup` as sent through a trusted proxy that saw the client at `client`.
+    async fn signup_from(&self, client: &str, body: Value) -> u16 {
+        self.http
+            .post(format!("{}/signup", self.base))
+            .header("x-forwarded-for", client)
+            .json(&body)
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16()
+    }
+}
+
+/// An unfinished sign-up is removed after 24 hours with its device and session, by the clean-up
+/// and when the gate starts (SPEC §7 item 16). Finished accounts and younger sign-ups stay.
+#[tokio::test]
+async fn unfinished_signups_are_removed_after_24_hours() {
+    let t = start().await;
+    let (_, young) = t.signup("young@x.com", PW).await;
+    let (_, old) = t.signup("old@x.com", PW).await;
+    let (_, done) = t.signup("done@x.com", PW).await;
+    assert_eq!(t.complete(&done).await.0, 200);
+    t.age(&id(&old), 24 * 60 + 1);
+    t.age(&id(&done), 24 * 60 + 1);
+    t.age(&id(&young), 24 * 60 - 1);
+
+    t.gate.remove_unfinished_signups().unwrap();
+    assert_eq!(t.gate.account_state(&id(&old)), AccountState::Unknown);
+    assert_eq!(
+        t.leftovers(&id(&old)),
+        0,
+        "its device and session went with it"
+    );
+    assert_eq!(t.complete(&old).await.0, 401);
+    assert_eq!(t.gate.account_state(&id(&young)), AccountState::Pending);
+    assert_eq!(t.gate.account_state(&id(&done)), AccountState::Active);
+    // The email is free again.
+    assert_eq!(t.signup("old@x.com", OTHER).await.0, 200);
+
+    // At start too.
+    t.age(&id(&young), 2);
+    drop(Gate::open(config(&t.dir, t.master, false)).unwrap());
+    assert_eq!(t.gate.account_state(&id(&young)), AccountState::Unknown);
+    assert_eq!(t.leftovers(&id(&young)), 0);
+    assert_eq!(t.gate.account_state(&id(&done)), AccountState::Active);
+}
+
+/// Nothing is added to the key-transparency log before `/signup/complete` (SPEC §7 item 16).
+#[tokio::test]
+async fn unfinished_signups_add_nothing_to_the_transparency_log() {
+    let t = start().await;
+    let (_, a) = t.signup("alice@x.com", PW).await;
+    let (_, b) = t.signup("bob@x.com", PW).await;
+    // A restart of an unfinished sign-up adds nothing either.
+    let (_, b2) = t.signup("bob@x.com", PW).await;
+    assert_ne!(b["user_id"], b2["user_id"]);
+    assert_eq!(t.kt_size(), 0);
+    assert_eq!(t.complete(&a).await.0, 200);
+    assert_eq!(t.kt_size(), 1);
+    // An identical repeat of the completion adds nothing.
+    assert_eq!(t.complete(&a).await.0, 200);
+    assert_eq!(t.kt_size(), 1);
+    assert_eq!(t.complete(&b2).await.0, 200);
+    assert_eq!(t.kt_size(), 2);
+    // Both finished accounts are in the directory, with a proof from the log.
+    let (st, dir) = t
+        .call(
+            "GET",
+            "/directory?email=bob@x.com",
+            a["session"].as_str(),
+            None,
+        )
+        .await;
+    assert_eq!(st, 200, "{dir}");
+    assert_eq!(dir["id"], b2["user_id"]);
+    assert!(dir["kt"]["index"].is_number(), "{dir}");
+}
+
+/// One client address may start at most 100 sign-ups an hour (SPEC §7 item 16), counted with
+/// the gate's address rules: the proxy-added `x-forwarded-for` entry, IPv6 by its /64.
+#[tokio::test]
+async fn signups_are_limited_per_address() {
+    let t = start_with(true).await;
+    // Bad requests count too: each is a sign-up started.
+    let bad = json!({ "email": "not an email", "name": "x", "password": PW, "entry": signup_body("a@x.com", PW, None)["entry"],
+                      "sign_pub": "", "box_pub": "", "device": { "name": "d", "key": "" } });
+    for i in 0..100 {
+        let client = format!("203.0.113.1, 2001:db8:1:2::{i:x}");
+        assert_eq!(t.signup_from(&client, bad.clone()).await, 400, "{i}");
+    }
+    let same_64 = "2001:db8:1:2:ffff::1";
+    assert_eq!(
+        t.signup_from(same_64, signup_body("a@x.com", PW, None))
+            .await,
+        429
+    );
+    assert_eq!(
+        t.signup_from("2001:db8:1:3::1", signup_body("a@x.com", PW, None))
+            .await,
+        200,
+        "another /64 has its own budget"
+    );
+    // Without a trusted proxy the header is ignored: every request counts against the peer.
+    let t = start_with(false).await;
+    for i in 0..100 {
+        assert_eq!(
+            t.signup_from(&format!("192.0.2.{i}"), bad.clone()).await,
+            400
+        );
+    }
+    assert_eq!(
+        t.signup_from("198.51.100.1", signup_body("a@x.com", PW, None))
+            .await,
+        429
+    );
+}
+
+/// `/login` refuses an account whose sign-up was never completed with exactly the answer and
+/// the timing of a wrong password (SPEC §7 item 14), so a later sign-in cannot finish it; the
+/// person signs up again with the same password and that works.
+#[tokio::test]
+async fn login_refuses_an_unfinished_signup_like_a_wrong_password() {
+    let t = start().await;
+    let (_, first) = t.signup("alice@x.com", PW).await;
+    t.gate.set_failure_floor_ms(FAILURE_FLOOR_MS);
+    let floor = FAILURE_FLOOR_MS as u128;
+    let at = std::time::Instant::now();
+    let right = t.login("alice@x.com", PW).await;
+    assert!(at.elapsed().as_millis() >= floor);
+    let wrong = t.login("alice@x.com", OTHER).await;
+    assert_eq!(right, wrong);
+    assert_eq!(
+        right,
+        (401, json!({ "error": "email or password is incorrect" }))
+    );
+    t.gate.set_failure_floor_ms(0);
+    // Signing up again with the same password starts it over, and that account works.
+    let (st, second) = t.signup("alice@x.com", PW).await;
+    assert_eq!(st, 200, "{second}");
+    assert_eq!(t.gate.account_state(&id(&first)), AccountState::Unknown);
+    assert_eq!(t.complete(&second).await.0, 200);
+    let (st, r) = t.login("alice@x.com", PW).await;
+    assert_eq!(st, 200, "{r}");
+    assert_eq!(r["user_id"], second["user_id"]);
 }
