@@ -228,7 +228,10 @@ A request runs in one transaction:
 | No credentials | `SET LOCAL ROLE hs_anon` |
 | Service key | owner role, no `SET ROLE` (row-level security does not apply to the owner) |
 
-`statement_timeout` is 10 s for `hs_user` and `hs_anon`.
+`statement_timeout` is 10 s for `hs_user` and 3 s for `hs_anon`. The server's role must be
+able to `SET ROLE` to both; on Postgres 16 and later that needs `GRANT … WITH SET TRUE`, which
+the server issues itself. The server MUST work when its role is an ordinary database owner
+with `CREATEROLE`, not a superuser.
 
 ### 4.2 Metadata (schema `haystash`)
 
@@ -252,8 +255,11 @@ A table in `public` with no row in `haystash.tables` is `private`.
 
 `owner` and `public_read` require a column `owner text not null`. Its default is set to
 `current_setting('hs.uid', true)`. Changing a mode drops the server's policies and grants for
-that table and recreates them, in one transaction. Row-level security is always enabled on
-every table in `public` that the server knows about. A table with a locked column MUST be
+that table and recreates them, in one transaction. Row-level security is enabled on every table
+that has a row in `haystash.tables` or a locked column; the server changes no other table. A
+request from a user or anonymous caller for a table whose row-level security is off is refused,
+whatever its mode says. For `hs_user` the owner rule is also installed as a restrictive policy,
+so a policy a developer adds by hand cannot widen access to other users' rows. A table with a locked column MUST be
 `private` or `owner`.
 
 A user MUST NOT be able to read or change another user's rows through the API or by assuming
@@ -349,6 +355,12 @@ outside the server's reach; the console and docs say so.
 JSON in and out. Errors are `{"error": "<code>", "message": "<sentence>"}` with a fitting
 status. Identifiers are validated against the catalog and always quoted; values are always
 bound parameters. Request bodies are limited to 8 MiB.
+
+Limits, so one caller cannot stall the rest: at most 50 filters per request and 500 values in
+an `in` list (`400 too_many_filters`); a response larger than 32 MiB is refused
+(`400 response_too_large`, "select fewer rows or columns"); a request that waits more than 5 s
+for a database connection gets `503 busy`; `/v1` allows 50 requests per second per client
+address with a burst of 100 (`429 rate_limited`).
 
 ### 6.1 Callers
 
