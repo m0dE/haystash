@@ -1,0 +1,327 @@
+//! The gate-only account client against an in-process Key Gate on a random port.
+
+use haystash_core::crypto;
+use haystash_core::encoding::b64;
+use haystash_gate::{AccountState, Gate, GateConfig, ImportUser};
+use haystash_sdk::account::SignIn;
+use haystash_sdk::transport::native::Native;
+use haystash_sdk::{Account, Platform};
+use std::sync::Arc;
+
+const PW: &str = "a long enough password";
+
+struct TestGate {
+    gate: Arc<Gate>,
+    p: Platform,
+    dir: std::path::PathBuf,
+    server: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for TestGate {
+    fn drop(&mut self) {
+        self.server.abort();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+async fn start() -> TestGate {
+    let dir = std::env::temp_dir().join(format!("sdk-account-{}", b64(&crypto::random::<9>())));
+    std::fs::create_dir_all(&dir).unwrap();
+    let gate = Gate::open(GateConfig {
+        db_path: dir.join("gate.db"),
+        master_key: crypto::random::<32>(),
+        admin_token: "admin".into(),
+        services: vec![],
+        witnesses: vec![],
+        rate_per_sec: 0.0,
+        trust_forwarded: false,
+    })
+    .unwrap();
+    let app = axum::Router::new().nest("/gate/v1", gate.clone().router());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    TestGate {
+        gate,
+        p: Platform::new(&base, Native::new(std::time::Duration::from_secs(10))),
+        dir,
+        server,
+    }
+}
+
+fn signed_in(r: SignIn) -> (Account, Option<String>) {
+    match r {
+        SignIn::SignedIn {
+            account,
+            recovery_code,
+        } => (*account, recovery_code.map(|c| c.display())),
+        SignIn::NewDevice { .. } => panic!("expected to be signed in"),
+    }
+}
+
+fn new_device(r: SignIn) -> (String, String) {
+    match r {
+        SignIn::NewDevice { user_id, session } => (user_id, session),
+        SignIn::SignedIn { .. } => panic!("expected a new device"),
+    }
+}
+
+fn same_keys(a: &Account, b: &Account) -> bool {
+    a.keys().sign_public_b64() == b.keys().sign_public_b64()
+        && a.keys().box_public_b64() == b.keys().box_public_b64()
+}
+
+#[tokio::test]
+async fn sign_up_then_sign_in_same_device() {
+    let t = start().await;
+    let (a, _code) = Account::sign_up(&t.p, " Alice@X.com", "Alice", PW, "laptop")
+        .await
+        .unwrap();
+    assert_eq!(a.email, "alice@x.com");
+    assert_eq!(a.creds.user_id, a.user_id);
+    assert_eq!(t.gate.account_state(&a.user_id), AccountState::Active);
+    assert_eq!(
+        t.gate.box_public(&a.user_id),
+        Some(a.keys().boxk.public().to_vec())
+    );
+
+    let (again, code) = signed_in(
+        Account::sign_in(&t.p, "alice@x.com", PW, Some(a.creds.clone()), "laptop")
+            .await
+            .unwrap(),
+    );
+    assert!(code.is_none(), "no recovery code for an ordinary sign-in");
+    assert_eq!(again.user_id, a.user_id);
+    assert!(same_keys(&a, &again));
+    assert_ne!(again.session, a.session);
+
+    again.sign_out().await.unwrap();
+    assert_eq!(
+        t.p.gate("GET", "/me", Some(&again.session), None)
+            .await
+            .unwrap_err()
+            .status(),
+        Some(401)
+    );
+    let wrong = Account::sign_in(&t.p, "alice@x.com", "not my password", None, "laptop").await;
+    assert_eq!(wrong.err().and_then(|e| e.status()), Some(401));
+}
+
+#[tokio::test]
+async fn new_device_needs_approval_or_recovery() {
+    let t = start().await;
+    let (a, _) = Account::sign_up(&t.p, "alice@x.com", "Alice", PW, "laptop")
+        .await
+        .unwrap();
+    let (b, _) = Account::sign_up(&t.p, "bob@x.com", "Bob", PW, "phone")
+        .await
+        .unwrap();
+    let (user, session) = new_device(
+        Account::sign_in(&t.p, "alice@x.com", PW, None, "tablet")
+            .await
+            .unwrap(),
+    );
+    assert_eq!(user, a.user_id);
+    assert!(!session.is_empty());
+    // Another user's device credentials don't count as this user's device.
+    let (user, _) = new_device(
+        Account::sign_in(&t.p, "alice@x.com", PW, Some(b.creds.clone()), "tablet")
+            .await
+            .unwrap(),
+    );
+    assert_eq!(user, a.user_id);
+}
+
+#[tokio::test]
+async fn approval_code_flow() {
+    let t = start().await;
+    let (a, _) = Account::sign_up(&t.p, "alice@x.com", "Alice", PW, "laptop")
+        .await
+        .unwrap();
+    let (user, session) = new_device(
+        Account::sign_in(&t.p, "alice@x.com", PW, None, "tablet")
+            .await
+            .unwrap(),
+    );
+    let pending = Account::request_approval(&t.p, &session, "tablet")
+        .await
+        .unwrap();
+    assert!(
+        Account::complete_approval(&t.p, &session, &user, "alice@x.com", &pending)
+            .await
+            .unwrap()
+            .is_none(),
+        "not approved yet"
+    );
+    let waiting = a.pending_devices().await.unwrap();
+    assert_eq!(waiting.len(), 1);
+    assert_eq!(waiting[0]["id"], pending.id.as_str());
+    assert_eq!(waiting[0]["name"], "tablet");
+
+    assert!(a.approve_device(&pending.id, "000-000").await.is_err());
+    a.approve_device(&pending.id, &pending.code).await.unwrap();
+    let tablet = Account::complete_approval(&t.p, &session, &user, "alice@x.com", &pending)
+        .await
+        .unwrap()
+        .expect("approved");
+    assert!(same_keys(&a, &tablet));
+    assert_ne!(tablet.creds.device_id, a.creds.device_id);
+
+    let (again, _) = signed_in(
+        Account::sign_in(
+            &t.p,
+            "alice@x.com",
+            PW,
+            Some(tablet.creds.clone()),
+            "tablet",
+        )
+        .await
+        .unwrap(),
+    );
+    assert!(same_keys(&a, &again));
+    let me =
+        t.p.gate("GET", "/me", Some(&a.session), None)
+            .await
+            .unwrap();
+    assert!(me["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|d| d["name"] == "tablet" && d["ready"] == true));
+}
+
+#[tokio::test]
+async fn recover_with_code() {
+    let t = start().await;
+    let (a, code) = Account::sign_up(&t.p, "alice@x.com", "Alice", PW, "laptop")
+        .await
+        .unwrap();
+    let (user, session) = new_device(
+        Account::sign_in(&t.p, "alice@x.com", PW, None, "new laptop")
+            .await
+            .unwrap(),
+    );
+    let wrong = haystash_core::RecoveryCode::generate().display();
+    assert!(
+        Account::recover(&t.p, &session, &user, &wrong, "new laptop")
+            .await
+            .is_err()
+    );
+    let back = Account::recover(&t.p, &session, &user, &code.display(), "new laptop")
+        .await
+        .unwrap();
+    assert!(same_keys(&a, &back));
+    assert_eq!(back.email, "alice@x.com");
+
+    // A replacement code: the password is checked, the old code stops working.
+    assert!(back.new_recovery_code("not my password").await.is_err());
+    let fresh = back.new_recovery_code(PW).await.unwrap();
+    let (user, session) = new_device(
+        Account::sign_in(&t.p, "alice@x.com", PW, None, "third")
+            .await
+            .unwrap(),
+    );
+    assert!(
+        Account::recover(&t.p, &session, &user, &code.display(), "third")
+            .await
+            .is_err()
+    );
+    let third = Account::recover(&t.p, &session, &user, &fresh.display(), "third")
+        .await
+        .unwrap();
+    assert!(same_keys(&a, &third));
+}
+
+#[tokio::test]
+async fn imported_user_first_sign_in_returns_recovery_code() {
+    let t = start().await;
+    // bcrypt (cost 4) of "an imported password", as another system would have stored it.
+    let hash = "$2b$04$29K3EsX8yZLgC9y8j57vJ.tG8GIC5EwnNiYwwx3Dp4OTnAMcg6LVW";
+    let report = t.gate.import_users(vec![ImportUser {
+        id: "legacy-7".into(),
+        email: "Old@X.com".into(),
+        name: Some("Old Timer".into()),
+        password_hash: hash.into(),
+    }]);
+    assert_eq!(report.imported, 1);
+    let pw = "an imported password";
+    assert!(
+        Account::sign_in(&t.p, "old@x.com", "a wrong password", None, "laptop")
+            .await
+            .is_err()
+    );
+    assert_eq!(t.gate.account_state("legacy-7"), AccountState::Imported);
+
+    let (acct, code) = signed_in(
+        Account::sign_in(&t.p, "old@x.com", pw, None, "laptop")
+            .await
+            .unwrap(),
+    );
+    let code = code.expect("the first sign-in of an imported user returns a recovery code");
+    assert_eq!(acct.user_id, "legacy-7");
+    assert_eq!(acct.email, "old@x.com");
+    assert_eq!(t.gate.account_state("legacy-7"), AccountState::Active);
+    let me =
+        t.p.gate("GET", "/me", Some(&acct.session), None)
+            .await
+            .unwrap();
+    assert_eq!(me["name"], "Old Timer");
+
+    let (again, none) = signed_in(
+        Account::sign_in(&t.p, "old@x.com", pw, Some(acct.creds.clone()), "laptop")
+            .await
+            .unwrap(),
+    );
+    assert!(none.is_none(), "only the claiming sign-in returns a code");
+    assert!(same_keys(&acct, &again));
+    let (user, session) = new_device(
+        Account::sign_in(&t.p, "old@x.com", pw, None, "phone")
+            .await
+            .unwrap(),
+    );
+    let phone = Account::recover(&t.p, &session, &user, &code, "phone")
+        .await
+        .unwrap();
+    assert!(same_keys(&acct, &phone));
+}
+
+#[tokio::test]
+async fn revoked_device_cannot_unlock() {
+    let t = start().await;
+    let (laptop, code) = Account::sign_up(&t.p, "alice@x.com", "Alice", PW, "laptop")
+        .await
+        .unwrap();
+    let (user, session) = new_device(
+        Account::sign_in(&t.p, "alice@x.com", PW, None, "phone")
+            .await
+            .unwrap(),
+    );
+    let phone = Account::recover(&t.p, &session, &user, &code.display(), "phone")
+        .await
+        .unwrap();
+    t.p.gate(
+        "DELETE",
+        &format!("/devices/{}", laptop.creds.device_id),
+        Some(&phone.session),
+        None,
+    )
+    .await
+    .unwrap();
+    let refused = Account::sign_in(
+        &t.p,
+        "alice@x.com",
+        PW,
+        Some(laptop.creds.clone()),
+        "laptop",
+    )
+    .await;
+    assert_eq!(refused.err().and_then(|e| e.status()), Some(403));
+    let (still, _) = signed_in(
+        Account::sign_in(&t.p, "alice@x.com", PW, Some(phone.creds.clone()), "phone")
+            .await
+            .unwrap(),
+    );
+    assert!(same_keys(&laptop, &still));
+}

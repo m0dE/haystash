@@ -9,7 +9,7 @@
 //! device secret or recovery code), public keys, sealed key shares, consent grants, and a
 //! hash-chained, signed access log per user.
 
-use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
+use argon2::password_hash::{PasswordHasher, SaltString};
 use argon2::Argon2;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -22,8 +22,11 @@ use haystash_core::encoding::{b64, unb64};
 use haystash_core::kt::{self, Hash};
 
 pub mod custody;
+mod imports;
+mod manifest;
 use custody::DeviceRecord;
 use haystash_core::{crypto, hlc::now_ms};
+pub use imports::{AccountState, ImportReport, ImportUser};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -113,10 +116,17 @@ pub struct Policy {
     /// Haystash nodes), so they aren't locked out if this platform disappears.
     #[serde(default = "yes")]
     pub allow_escape_hatch: bool,
+    /// Admin user deletions allowed per hour; beyond it deletion answers 429 (a bulk-delete guard).
+    #[serde(default = "twenty")]
+    pub max_deletes_per_hour: i64,
 }
 
 fn yes() -> bool {
     true
+}
+
+fn twenty() -> i64 {
+    20
 }
 
 impl Default for Policy {
@@ -129,6 +139,7 @@ impl Default for Policy {
             session_hours: 24 * 7,
             lock_after_failed_logins: 8,
             allow_escape_hatch: true,
+            max_deletes_per_hour: twenty(),
         }
     }
 }
@@ -171,7 +182,10 @@ impl Gate {
              CREATE INDEX IF NOT EXISTS events_user ON events(user_id, seq);
              CREATE TABLE IF NOT EXISTS invites(code TEXT PRIMARY KEY, email TEXT NOT NULL, name TEXT NOT NULL, created INTEGER NOT NULL, used INTEGER);
              CREATE TABLE IF NOT EXISTS policy(k TEXT PRIMARY KEY, v TEXT NOT NULL);
-             CREATE TABLE IF NOT EXISTS kt(idx INTEGER PRIMARY KEY, user_id TEXT NOT NULL, entry BLOB NOT NULL, at INTEGER NOT NULL);",
+             CREATE TABLE IF NOT EXISTS kt(idx INTEGER PRIMARY KEY, user_id TEXT NOT NULL, entry BLOB NOT NULL, at INTEGER NOT NULL);
+             CREATE TABLE IF NOT EXISTS imports(id TEXT PRIMARY KEY, email TEXT UNIQUE NOT NULL, name TEXT, pw TEXT NOT NULL, created INTEGER NOT NULL);
+             CREATE TABLE IF NOT EXISTS attempts(email_hash BLOB PRIMARY KEY, fails INTEGER NOT NULL DEFAULT 0, locked_until INTEGER NOT NULL DEFAULT 0);
+             CREATE TABLE IF NOT EXISTS manifest(version INTEGER PRIMARY KEY, claim TEXT NOT NULL, created INTEGER NOT NULL);",
         )?;
         let sign = crypto::SigningKey::from_seed(&crypto::hkdf32(&cfg.master_key, "gate-sign"));
         let leaves: Vec<Hash> = {
@@ -560,6 +574,7 @@ impl Gate {
             .route("/admin/policy", get(admin_get_policy).put(admin_put_policy))
             .route("/admin/grants", get(admin_grants))
             .route("/admin/invites", post(admin_invite).get(admin_invites))
+            .route("/admin/imports", get(imports::admin_imports))
             .layer(axum::middleware::from_fn_with_state(
                 self.clone(),
                 gate_rate_limit,
@@ -679,10 +694,44 @@ async fn signup(State(g): G, Json(r): Json<SignupReq>) -> ApiResult<Json<Value>>
     if !valid_email(&email) {
         return Err(bad("enter a valid email address"));
     }
-    if r.password.len() < 10 {
+    // An imported email whose password verifies is a claim (SPEC §7.4). Any other attempt at a
+    // taken email counts as a failed sign-in and is then answered exactly as for an existing
+    // account, so an imported email can't be told from one without its password (§7.5, L7).
+    // Every signup does one hash verification, so none of these differ in work done.
+    let (import, holder) = {
+        let db = g.db.lock().unwrap();
+        let import = imports::import_for(&db, &email)?;
+        let holder: Option<String> = db
+            .query_row("SELECT id FROM users WHERE email=?1", params![email], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        if (import.is_some() || holder.is_some()) && g.locked_out(&db, &email)? {
+            return Err(imports::too_many_attempts());
+        }
+        (import, holder)
+    };
+    let verified =
+        imports::check_password(import.as_ref().map(|i| i.pw.clone()), r.password.clone()).await;
+    let taken = import.is_some() || holder.is_some();
+    let claim = import.filter(|_| verified);
+    if taken {
+        let db = g.db.lock().unwrap();
+        if claim.is_some() {
+            g.attempt_cleared(&db, &email)?;
+        } else {
+            g.attempt_failed(&db, &email, holder.as_deref(), "signup_refused")?;
+        }
+    }
+    if claim.is_none() && r.password.len() < 10 {
         return Err(bad("password must be at least 10 characters"));
     }
-    let name = r.name.trim();
+    // A claim keeps the imported name when there is one.
+    let name = claim
+        .as_ref()
+        .and_then(|i| i.name.as_deref())
+        .unwrap_or(&r.name)
+        .trim();
     if name.is_empty() || name.len() > 80 || r.device.name.len() > 80 {
         return Err(bad("name must be 1-80 characters"));
     }
@@ -703,7 +752,7 @@ async fn signup(State(g): G, Json(r): Json<SignupReq>) -> ApiResult<Json<Value>>
 
     let db = g.db.lock().unwrap();
     let policy = g.policy_in(&db);
-    if policy.invite_only {
+    if claim.is_none() && policy.invite_only {
         let code = r.invite.as_deref().unwrap_or("");
         let ok: Option<String> = db
             .query_row(
@@ -722,19 +771,29 @@ async fn signup(State(g): G, Json(r): Json<SignupReq>) -> ApiResult<Json<Value>>
             params![code, now_ms() as i64],
         )?;
     }
-    if db
-        .query_row("SELECT 1 FROM users WHERE email=?1", params![email], |_| {
-            Ok(())
-        })
-        .optional()?
-        .is_some()
-    {
-        return Err(ApiError(
+    let conflict = || {
+        ApiError(
             StatusCode::CONFLICT,
             "an account with this email already exists".into(),
-        ));
-    }
-    let user = new_id("u");
+        )
+    };
+    let user = match &claim {
+        Some(i) if imports::begin_claim(&db, &i.id, &email)? => i.id.clone(),
+        Some(_) => return Err(conflict()),
+        None => {
+            let taken = db
+                .query_row(
+                    "SELECT 1 FROM users WHERE email=?1 UNION ALL SELECT 1 FROM imports WHERE email=?1",
+                    params![email],
+                    |_| Ok(()),
+                )
+                .optional()?;
+            if taken.is_some() {
+                return Err(conflict());
+            }
+            new_id("u")
+        }
+    };
     let device = new_id("d");
     let dsecret = crypto::random::<32>();
     let rsecret = crypto::random::<32>();
@@ -751,7 +810,7 @@ async fn signup(State(g): G, Json(r): Json<SignupReq>) -> ApiResult<Json<Value>>
         &user,
         "account_created",
         "info",
-        json!({ "device": device, "device_name": r.device.name }),
+        json!({ "device": device, "device_name": r.device.name, "claimed": claim.is_some() }),
     )?;
     drop(db);
     let g2 = g.clone();
@@ -780,7 +839,7 @@ async fn signup_complete(
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
         .ok_or_else(|| unauthorized("sign in required"))?;
-    let db = g.db.lock().unwrap();
+    let mut db = g.db.lock().unwrap();
     let user: String = db
         .query_row(
             "SELECT user_id FROM sessions WHERE hash=?1 AND expires>?2",
@@ -791,17 +850,23 @@ async fn signup_complete(
         .ok_or_else(|| unauthorized("session expired"))?;
     unb64(&r.device_wrap).map_err(|_| bad("bad wrap"))?;
     unb64(&r.recovery_wrap).map_err(|_| bad("bad wrap"))?;
-    let n = db.execute(
+    let tx = db.transaction()?;
+    let n = tx.execute(
         "UPDATE devices SET wrap=?3 WHERE id=?1 AND user_id=?2 AND wrap IS NULL",
         params![r.device_id, user, r.device_wrap],
     )?;
     if n != 1 {
         return Err(bad("device already set up"));
     }
-    db.execute(
+    let activated = tx.execute(
         "UPDATE users SET recovery_wrap=?2, status='active' WHERE id=?1 AND status='pending'",
         params![user, r.recovery_wrap],
     )?;
+    if activated == 1 {
+        // A claim is finished: the account is no longer an import (SPEC §7.4).
+        tx.execute("DELETE FROM imports WHERE id=?1", params![user])?;
+    }
+    tx.commit()?;
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -813,63 +878,45 @@ struct LoginReq {
 
 async fn login(State(g): G, Json(r): Json<LoginReq>) -> ApiResult<Json<Value>> {
     let email = r.email.trim().to_lowercase();
-    let row: Option<(String, String, String, i64)> = {
+    // Attempts are counted per email whether or not it exists, and every sign-in does one hash
+    // verification, so an unknown or imported email answers like any other (SPEC §7.2-3, L7).
+    // An imported email is checked against its imported hash until its claim completes.
+    type Target = (Option<String>, Option<String>, Option<String>, bool);
+    let (user, hash, status, imported): Target = {
         let db = g.db.lock().unwrap();
-        db.query_row(
-            "SELECT id, pw, status, locked_until FROM users WHERE email=?1",
-            params![email],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-        )
-        .optional()?
+        if g.locked_out(&db, &email)? {
+            return Err(imports::too_many_attempts());
+        }
+        match imports::import_for(&db, &email)? {
+            Some(i) => (None, Some(i.pw), None, true),
+            None => db
+                .query_row(
+                    "SELECT id, pw, status FROM users WHERE email=?1",
+                    params![email],
+                    |r| Ok((Some(r.get(0)?), Some(r.get(1)?), Some(r.get(2)?), false)),
+                )
+                .optional()?
+                .unwrap_or((None, None, None, false)),
+        }
     };
-    let generic = || unauthorized("email or password is incorrect");
-    let Some((user, hash, status, locked)) = row else {
-        return Err(generic());
-    };
-    if locked as u64 > now_ms() {
-        return Err(ApiError(
-            StatusCode::TOO_MANY_REQUESTS,
-            "too many failed sign-ins; try again in a few minutes".into(),
-        ));
-    }
-    let pw = r.password.clone();
-    let ok = tokio::task::spawn_blocking(move || {
-        PasswordHash::new(&hash)
-            .map(|h| Argon2::default().verify_password(pw.as_bytes(), &h).is_ok())
-            .unwrap_or(false)
-    })
-    .await
-    .unwrap_or(false);
+    let ok = imports::check_password(hash, r.password.clone()).await;
     let db = g.db.lock().unwrap();
     if !ok {
-        let policy = g.policy_in(&db);
-        let fails: i64 = db.query_row("UPDATE users SET failed_logins = failed_logins + 1 WHERE id=?1 RETURNING failed_logins", params![user], |r| r.get(0))?;
-        if fails >= policy.lock_after_failed_logins {
-            db.execute(
-                "UPDATE users SET locked_until=?2, failed_logins=0 WHERE id=?1",
-                params![user, (now_ms() + 10 * 60_000) as i64],
-            )?;
-            Gate::log_in(
-                &db,
-                &user,
-                "login_locked",
-                "high",
-                json!({ "failed_attempts": fails }),
-            )?;
-        } else {
-            Gate::log_in(&db, &user, "login_failed", "low", json!({}))?;
-        }
-        return Err(generic());
+        g.attempt_failed(&db, &email, user.as_deref(), "login_failed")?;
+        return Err(unauthorized("email or password is incorrect"));
     }
+    g.attempt_cleared(&db, &email)?;
+    if imported {
+        return Ok(Json(json!({ "claim_required": true })));
+    }
+    let (Some(user), Some(status)) = (user, status) else {
+        return Err(unauthorized("email or password is incorrect")); // unreachable: it verified
+    };
     if status == "suspended" || status == "deleted" {
         return Err(forbidden(format!(
             "this account is {status}; contact the platform"
         )));
     }
-    db.execute(
-        "UPDATE users SET failed_logins=0 WHERE id=?1",
-        params![user],
-    )?;
     let session = g.new_session(&db, &user)?;
     Ok(Json(json!({ "user_id": user, "session": session })))
 }
@@ -1652,10 +1699,42 @@ async fn admin_delete_user(
 ) -> ApiResult<Json<Value>> {
     g.require_admin(&h)?;
     let db = g.db.lock().unwrap();
+    let exists = db
+        .query_row(
+            "SELECT 1 FROM users WHERE id=?1 AND status!='deleted'",
+            params![id],
+            |_| Ok(()),
+        )
+        .optional()?;
+    if exists.is_none() {
+        return Err(not_found("no such user"));
+    }
+    // Deletion guard (SPEC §7.8): a stolen admin token can't shred every account at once.
+    let limit = g.policy_in(&db).max_deletes_per_hour;
+    let recent: i64 = db.query_row(
+        "SELECT COUNT(*) FROM events WHERE kind='account_deleted' AND at>?1",
+        params![(now_ms() - 3_600_000) as i64],
+        |r| r.get(0),
+    )?;
+    if recent >= limit {
+        Gate::log_in(
+            &db,
+            &id,
+            "account_delete_refused",
+            "high",
+            json!({ "by": "platform", "reason": "deletion limit reached", "max_deletes_per_hour": limit }),
+        )?;
+        return Err(ApiError(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many account deletions in the last hour; try again later".into(),
+        ));
+    }
     let n = db.execute("UPDATE users SET status='deleted', recovery_secret=NULL, recovery_wrap=NULL, pw='!' WHERE id=?1 AND status!='deleted'", params![id])?;
     if n != 1 {
         return Err(not_found("no such user"));
     }
+    // An unfinished claim must not be claimable again once its account is deleted.
+    db.execute("DELETE FROM imports WHERE id=?1", params![id])?;
     let d = db.execute(
         "UPDATE devices SET status='revoked', secret=NULL, wrap=NULL WHERE user_id=?1",
         params![id],
@@ -1742,6 +1821,7 @@ async fn admin_put_policy(
     if p.max_unlocks_per_minute < 1
         || p.session_hours == 0
         || p.lock_after_failed_logins < 1
+        || p.max_deletes_per_hour < 0
         || p.offline_grace_minutes > 60 * 24 * 30
     {
         return Err(bad("policy values out of range"));

@@ -4,11 +4,13 @@
 //! call the very same code compiled to WebAssembly (`crates/wasm`). Only the transport
 //! differs. See `docs/DESIGN.md` for the rules it follows.
 
+pub mod account;
 pub mod net;
 pub mod session;
 pub mod transport;
 pub mod vault;
 
+pub use account::Account;
 pub use net::{wait_converged, Audit, Network, Node, PullOutcome, PushOutcome};
 pub use session::{
     DeviceCreds, Escaped, KeyEntry, NewRecoveryCode, Pending, Platform, Session, SignIn,

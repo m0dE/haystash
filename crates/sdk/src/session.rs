@@ -71,9 +71,13 @@ impl Platform {
         self.call(method, &format!("/gate/v1{path}"), session, body)
             .await
     }
+    /// The transport's clock (ms since epoch).
+    pub(crate) fn now(&self) -> u64 {
+        self.http.now()
+    }
 }
 
-fn s(v: &Value, k: &str) -> Result<String, Error> {
+pub(crate) fn s(v: &Value, k: &str) -> Result<String, Error> {
     v[k].as_str()
         .map(String::from)
         .ok_or_else(|| Error::Protocol(format!("missing {k}")))
@@ -92,12 +96,12 @@ pub struct DeviceCreds {
     pub device_seed: String,
 }
 
-struct DeviceKeys {
-    sign: SigningKey,
-    boxk: BoxKey,
+pub(crate) struct DeviceKeys {
+    pub(crate) sign: SigningKey,
+    pub(crate) boxk: BoxKey,
 }
 
-fn device_keys(seed: &Secret) -> DeviceKeys {
+pub(crate) fn device_keys(seed: &Secret) -> DeviceKeys {
     DeviceKeys {
         sign: SigningKey::from_seed(&seed.derive("device/sign")),
         boxk: BoxKey::from_seed(&seed.derive("device/box")),
@@ -117,15 +121,21 @@ pub struct Pending {
     pub id: String,
     pub code: String,
     seed: Secret,
+    /// The name this device asked to be enrolled under.
+    name: String,
 }
 
 impl Pending {
+    pub(crate) fn name(&self) -> &str {
+        &self.name
+    }
     /// No approval requested yet (the slot holds only the sign-in context).
     pub fn placeholder() -> Self {
         Pending {
             id: String::new(),
             code: String::new(),
             seed: Secret::random(),
+            name: String::new(),
         }
     }
 }
@@ -136,6 +146,270 @@ pub struct KeyEntry {
     pub kind: String,
     pub label: String,
     pub meta: Value,
+}
+
+// ---- the custody protocol with the gate, shared by `Session` and `Account` ---------------------
+
+/// What signing up leaves a device with. Show `code` to the user once.
+pub(crate) struct NewAccount {
+    pub(crate) user_id: String,
+    pub(crate) session: String,
+    pub(crate) keys: UserKeys,
+    pub(crate) creds: DeviceCreds,
+    pub(crate) code: RecoveryCode,
+}
+
+/// Sign up (or claim an imported account) at the gate, enrolling this device. `email` is
+/// already trimmed and lower-cased.
+pub(crate) async fn gate_signup(
+    p: &Platform,
+    email: &str,
+    name: &str,
+    password: &str,
+    device_name: &str,
+) -> Result<NewAccount, Error> {
+    let keys = UserKeys::generate();
+    let (seed, device_secret) = (Secret::random(), Secret::random());
+    let dk = device_keys(&seed);
+    let entry = Claim::sign(
+        &keys.signing,
+        custody::KIND_DIRECTORY,
+        &DirectoryEntry {
+            email: email.into(),
+            sign_pub: keys.sign_public_b64(),
+            box_pub: keys.box_public_b64(),
+        },
+    );
+    let r = p
+        .gate("POST", "/signup", None, Some(json!({ "email": email, "name": name, "password": password, "entry": entry, "sign_pub": keys.sign_public_b64(), "box_pub": keys.box_public_b64(), "device": { "name": device_name, "key": b64(dk.sign.public()) } })))
+        .await?;
+    let (user, device, session) = (s(&r, "user_id")?, s(&r, "device_id")?, s(&r, "session")?);
+    let (dgs, rgs) = (
+        Secret::from_b64(&s(&r, "device_gate_secret")?)?,
+        Secret::from_b64(&s(&r, "recovery_gate_secret")?)?,
+    );
+    let code = RecoveryCode::generate();
+    let device_wrap = Wrap::Device {
+        device_secret: &device_secret,
+        gate_secret: &dgs,
+        user: &user,
+        device: &device,
+    }
+    .seal(&keys);
+    let recovery_wrap = Wrap::Recovery {
+        code: &code,
+        gate_secret: &rgs,
+        user: &user,
+    }
+    .seal(&keys);
+    p.gate("POST", "/signup/complete", Some(&session), Some(json!({ "device_id": device, "device_wrap": device_wrap, "recovery_wrap": recovery_wrap }))).await?;
+    let creds = DeviceCreds {
+        user_id: user.clone(),
+        device_id: device,
+        device_secret: device_secret.export_factor(),
+        device_seed: seed.export_factor(),
+    };
+    Ok(NewAccount {
+        user_id: user,
+        session,
+        keys,
+        creds,
+        code,
+    })
+}
+
+/// Unlock with an enrolled device: the gate's factor plus the device's opens the user's keys.
+pub(crate) async fn gate_unlock(
+    p: &Platform,
+    session: &str,
+    creds: &DeviceCreds,
+    now: u64,
+) -> Result<UserKeys, Error> {
+    let dk = device_keys(&Secret::from_b64(&creds.device_seed)?);
+    let proof = Claim::sign(
+        &dk.sign,
+        custody::KIND_UNLOCK,
+        &UnlockProof {
+            user: creds.user_id.clone(),
+            device: creds.device_id.clone(),
+            ts: now,
+        },
+    );
+    let r = p
+        .gate(
+            "POST",
+            "/unlock",
+            Some(session),
+            Some(json!({ "device_id": creds.device_id, "proof": proof })),
+        )
+        .await?;
+    let gate = Secret::from_b64(&s(&r, "gate_secret")?)?;
+    let device_secret = Secret::from_b64(&creds.device_secret)?;
+    Ok(Wrap::Device {
+        device_secret: &device_secret,
+        gate_secret: &gate,
+        user: &creds.user_id,
+        device: &creds.device_id,
+    }
+    .open(&s(&r, "wrap")?)?)
+}
+
+/// Open the user's keys with the recovery code and the gate's recovery factor.
+pub(crate) async fn gate_recovery_keys(
+    p: &Platform,
+    session: &str,
+    user_id: &str,
+    code: &str,
+) -> Result<UserKeys, Error> {
+    let r = p.gate("POST", "/recover", Some(session), None).await?;
+    let code = RecoveryCode::parse(code)?;
+    let gate = Secret::from_b64(&s(&r, "recovery_gate_secret")?)?;
+    Wrap::Recovery {
+        code: &code,
+        gate_secret: &gate,
+        user: user_id,
+    }
+    .open(&s(&r, "recovery_wrap")?)
+    .map_err(|_| Error::Protocol("that recovery code doesn't match this account".into()))
+}
+
+/// Enroll this device for a user whose keys it holds.
+pub(crate) async fn gate_enroll(
+    p: &Platform,
+    session: &str,
+    user_id: &str,
+    keys: &UserKeys,
+    name: &str,
+) -> Result<DeviceCreds, Error> {
+    let (seed, device_secret) = (Secret::random(), Secret::random());
+    let dk = device_keys(&seed);
+    let key = b64(dk.sign.public());
+    let proof = Claim::sign(
+        &keys.signing,
+        custody::KIND_DEVICE,
+        &DeviceProof {
+            user: user_id.into(),
+            device_key: key.clone(),
+        },
+    );
+    let r = p
+        .gate(
+            "POST",
+            "/devices",
+            Some(session),
+            Some(json!({ "name": name, "key": key, "proof": proof })),
+        )
+        .await?;
+    let device = s(&r, "device_id")?;
+    let gate = Secret::from_b64(&s(&r, "gate_secret")?)?;
+    let wrap = Wrap::Device {
+        device_secret: &device_secret,
+        gate_secret: &gate,
+        user: user_id,
+        device: &device,
+    }
+    .seal(keys);
+    p.gate(
+        "PUT",
+        &format!("/devices/{device}/wrap"),
+        Some(session),
+        Some(json!({ "wrap": wrap })),
+    )
+    .await?;
+    Ok(DeviceCreds {
+        user_id: user_id.into(),
+        device_id: device,
+        device_secret: device_secret.export_factor(),
+        device_seed: seed.export_factor(),
+    })
+}
+
+/// The user's keys, once an existing device has approved this pending one; `None` until then.
+pub(crate) async fn gate_approved_keys(
+    p: &Platform,
+    session: &str,
+    pending: &Pending,
+) -> Result<Option<UserKeys>, Error> {
+    let r = p
+        .gate(
+            "GET",
+            &format!("/pending/{}", pending.id),
+            Some(session),
+            None,
+        )
+        .await?;
+    let Some(sealed) = r["sealed"].as_str() else {
+        return Ok(None);
+    };
+    Ok(Some(UserKeys::open_sealed_root(
+        &device_keys(&pending.seed).boxk,
+        &unb64(sealed)?,
+        &format!("approval|{}", pending.id),
+    )?))
+}
+
+/// From a device holding `keys`: approve a pending device after the user typed the code it shows.
+pub(crate) async fn gate_approve(
+    p: &Platform,
+    session: &str,
+    keys: &UserKeys,
+    pending_id: &str,
+    typed_code: &str,
+) -> Result<(), Error> {
+    let r = p.gate("GET", "/pending", Some(session), None).await?;
+    let pd = r["pending"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|p| p["id"] == pending_id)
+        .ok_or_else(|| Error::Protocol("no such pending device".into()))?;
+    let (sp, bp) = (
+        unb64(pd["sign_pub"].as_str().unwrap_or(""))?,
+        s(pd, "box_pub")?,
+    );
+    // Recompute the code from the keys themselves; never trust the server's copy.
+    if !custody::approval_code_matches(&sp, &unb64(&bp)?, typed_code) {
+        return Err(Error::Protocol(
+            "the codes don't match: don't approve this device".into(),
+        ));
+    }
+    let sealed = b64(&keys.seal_root_to(&unb64(&bp)?, &format!("approval|{pending_id}"))?);
+    let proof = Claim::sign(
+        &keys.signing,
+        custody::KIND_APPROVE,
+        &Approval {
+            pending: pending_id.into(),
+            box_pub: bp,
+        },
+    );
+    p.gate(
+        "POST",
+        &format!("/pending/{pending_id}/approve"),
+        Some(session),
+        Some(json!({ "sealed": sealed, "proof": proof })),
+    )
+    .await?;
+    Ok(())
+}
+
+/// Check the account password with the gate (a sign-in whose session is ended at once).
+pub(crate) async fn gate_check_password(
+    p: &Platform,
+    email: &str,
+    password: &str,
+) -> Result<(), Error> {
+    let check = p
+        .gate(
+            "POST",
+            "/login",
+            None,
+            Some(json!({ "email": email, "password": password })),
+        )
+        .await?;
+    let _ = p
+        .gate("POST", "/logout", Some(&s(&check, "session")?), None)
+        .await;
+    Ok(())
 }
 
 pub struct Session {
@@ -211,51 +485,17 @@ impl Session {
         device_name: &str,
     ) -> Result<(Session, RecoveryCode), Error> {
         let email = email.trim().to_lowercase();
-        let keys = UserKeys::generate();
-        let (seed, device_secret) = (Secret::random(), Secret::random());
-        let dk = device_keys(&seed);
-        let entry = Claim::sign(
-            &keys.signing,
-            custody::KIND_DIRECTORY,
-            &DirectoryEntry {
-                email: email.clone(),
-                sign_pub: keys.sign_public_b64(),
-                box_pub: keys.box_public_b64(),
-            },
-        );
-        let r = p
-            .gate("POST", "/signup", None, Some(json!({ "email": email, "name": name, "password": password, "entry": entry, "sign_pub": keys.sign_public_b64(), "box_pub": keys.box_public_b64(), "device": { "name": device_name, "key": b64(dk.sign.public()) } })))
-            .await?;
-        let (user, device, session) = (s(&r, "user_id")?, s(&r, "device_id")?, s(&r, "session")?);
-        let (dgs, rgs) = (
-            Secret::from_b64(&s(&r, "device_gate_secret")?)?,
-            Secret::from_b64(&s(&r, "recovery_gate_secret")?)?,
-        );
-        let code = RecoveryCode::generate();
-        let device_wrap = Wrap::Device {
-            device_secret: &device_secret,
-            gate_secret: &dgs,
-            user: &user,
-            device: &device,
-        }
-        .seal(&keys);
-        let recovery_wrap = Wrap::Recovery {
-            code: &code,
-            gate_secret: &rgs,
-            user: &user,
-        }
-        .seal(&keys);
-        p.gate("POST", "/signup/complete", Some(&session), Some(json!({ "device_id": device, "device_wrap": device_wrap, "recovery_wrap": recovery_wrap }))).await?;
+        let NewAccount {
+            user_id: user,
+            session,
+            keys,
+            creds,
+            code,
+        } = gate_signup(p, &email, name, password, device_name).await?;
         let escape = if escape_allowed(p).await? {
             Some(store_escape(net, &keys, &code, password, &email).await?)
         } else {
             None
-        };
-        let creds = DeviceCreds {
-            user_id: user.clone(),
-            device_id: device,
-            device_secret: device_secret.export_factor(),
-            device_seed: seed.export_factor(),
         };
         let mut me = Session::new(
             user,
@@ -317,33 +557,7 @@ impl Session {
         session: String,
         creds: DeviceCreds,
     ) -> Result<Session, Error> {
-        let dk = device_keys(&Secret::from_b64(&creds.device_seed)?);
-        let proof = Claim::sign(
-            &dk.sign,
-            custody::KIND_UNLOCK,
-            &UnlockProof {
-                user: creds.user_id.clone(),
-                device: creds.device_id.clone(),
-                ts: net.http().now(),
-            },
-        );
-        let r = p
-            .gate(
-                "POST",
-                "/unlock",
-                Some(&session),
-                Some(json!({ "device_id": creds.device_id, "proof": proof })),
-            )
-            .await?;
-        let gate = Secret::from_b64(&s(&r, "gate_secret")?)?;
-        let device_secret = Secret::from_b64(&creds.device_secret)?;
-        let keys = Wrap::Device {
-            device_secret: &device_secret,
-            gate_secret: &gate,
-            user: &creds.user_id,
-            device: &creds.device_id,
-        }
-        .open(&s(&r, "wrap")?)?;
+        let keys = gate_unlock(p, &session, &creds, net.http().now()).await?;
         let mut me = Session::new(
             creds.user_id.clone(),
             email.into(),
@@ -366,16 +580,7 @@ impl Session {
         code: &str,
         device_name: &str,
     ) -> Result<Session, Error> {
-        let r = p.gate("POST", "/recover", Some(session), None).await?;
-        let code = RecoveryCode::parse(code)?;
-        let gate = Secret::from_b64(&s(&r, "recovery_gate_secret")?)?;
-        let keys = Wrap::Recovery {
-            code: &code,
-            gate_secret: &gate,
-            user: user_id,
-        }
-        .open(&s(&r, "recovery_wrap")?)
-        .map_err(|_| Error::Protocol("that recovery code doesn't match this account".into()))?;
+        let keys = gate_recovery_keys(p, session, user_id, code).await?;
         Self::enroll(p, net, email, user_id, session, keys, device_name).await
     }
 
@@ -388,47 +593,7 @@ impl Session {
         keys: UserKeys,
         name: &str,
     ) -> Result<Session, Error> {
-        let (seed, device_secret) = (Secret::random(), Secret::random());
-        let dk = device_keys(&seed);
-        let key = b64(dk.sign.public());
-        let proof = Claim::sign(
-            &keys.signing,
-            custody::KIND_DEVICE,
-            &DeviceProof {
-                user: user_id.into(),
-                device_key: key.clone(),
-            },
-        );
-        let r = p
-            .gate(
-                "POST",
-                "/devices",
-                Some(session),
-                Some(json!({ "name": name, "key": key, "proof": proof })),
-            )
-            .await?;
-        let device = s(&r, "device_id")?;
-        let gate = Secret::from_b64(&s(&r, "gate_secret")?)?;
-        let wrap = Wrap::Device {
-            device_secret: &device_secret,
-            gate_secret: &gate,
-            user: user_id,
-            device: &device,
-        }
-        .seal(&keys);
-        p.gate(
-            "PUT",
-            &format!("/devices/{device}/wrap"),
-            Some(session),
-            Some(json!({ "wrap": wrap })),
-        )
-        .await?;
-        let creds = DeviceCreds {
-            user_id: user_id.into(),
-            device_id: device,
-            device_secret: device_secret.export_factor(),
-            device_seed: seed.export_factor(),
-        };
+        let creds = gate_enroll(p, session, user_id, &keys, name).await?;
         let mut me = Session::new(
             user_id.into(),
             email.into(),
@@ -455,6 +620,7 @@ impl Session {
             id: s(&r, "id")?,
             code: s(&r, "code")?,
             seed,
+            name: name.into(),
         })
     }
 
@@ -468,22 +634,9 @@ impl Session {
         pending: &Pending,
         name: &str,
     ) -> Result<Option<Session>, Error> {
-        let r = p
-            .gate(
-                "GET",
-                &format!("/pending/{}", pending.id),
-                Some(session),
-                None,
-            )
-            .await?;
-        let Some(sealed) = r["sealed"].as_str() else {
+        let Some(keys) = gate_approved_keys(p, session, pending).await? else {
             return Ok(None);
         };
-        let keys = UserKeys::open_sealed_root(
-            &device_keys(&pending.seed).boxk,
-            &unb64(sealed)?,
-            &format!("approval|{}", pending.id),
-        )?;
         Ok(Some(
             Self::enroll(p, net, email, user_id, session, keys, name).await?,
         ))
@@ -491,46 +644,14 @@ impl Session {
 
     /// Existing device: approve a pending device after the user typed the code it shows.
     pub async fn approve_device(&self, pending_id: &str, typed_code: &str) -> Result<(), Error> {
-        let r = self
-            .platform
-            .gate("GET", "/pending", Some(&self.session), None)
-            .await?;
-        let p = r["pending"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|p| p["id"] == pending_id)
-            .ok_or_else(|| Error::Protocol("no such pending device".into()))?;
-        let (sp, bp) = (
-            unb64(p["sign_pub"].as_str().unwrap_or(""))?,
-            s(p, "box_pub")?,
-        );
-        // Recompute the code from the keys themselves; never trust the server's copy.
-        if !custody::approval_code_matches(&sp, &unb64(&bp)?, typed_code) {
-            return Err(Error::Protocol(
-                "the codes don't match: don't approve this device".into(),
-            ));
-        }
-        let sealed = b64(&self
-            .keys
-            .seal_root_to(&unb64(&bp)?, &format!("approval|{pending_id}"))?);
-        let proof = Claim::sign(
-            &self.keys.signing,
-            custody::KIND_APPROVE,
-            &Approval {
-                pending: pending_id.into(),
-                box_pub: bp,
-            },
-        );
-        self.platform
-            .gate(
-                "POST",
-                &format!("/pending/{pending_id}/approve"),
-                Some(&self.session),
-                Some(json!({ "sealed": sealed, "proof": proof })),
-            )
-            .await?;
-        Ok(())
+        gate_approve(
+            &self.platform,
+            &self.session,
+            &self.keys,
+            pending_id,
+            typed_code,
+        )
+        .await
     }
 
     // ---- replacing the recovery code ---------------------------------------------------------
@@ -548,19 +669,7 @@ impl Session {
         password: &str,
     ) -> Result<NewRecoveryCode, Error> {
         // Re-check the password: a wrong one would silently break the escape hatch.
-        let check = self
-            .platform
-            .gate(
-                "POST",
-                "/login",
-                None,
-                Some(json!({ "email": self.email, "password": password })),
-            )
-            .await?;
-        let _ = self
-            .platform
-            .gate("POST", "/logout", Some(&s(&check, "session")?), None)
-            .await;
+        gate_check_password(&self.platform, &self.email, password).await?;
 
         let code = RecoveryCode::generate();
         let r = self

@@ -1,0 +1,690 @@
+//! Imported users, the claim flow, the shared lockout, the deletion guard and the manifest store
+//! (`docs/db/SPEC.md` §7, L7, L9), against a real gate on a random port.
+
+use argon2::password_hash::{PasswordHasher, SaltString};
+use argon2::Argon2;
+use haystash_core::claim::Claim;
+use haystash_core::crypto::{self, SigningKey};
+use haystash_core::custody::{DirectoryEntry, UserKeys, KIND_DIRECTORY};
+use haystash_core::encoding::{b64, unb64};
+use haystash_core::locked::{ManifestBody, ManifestColumn, KIND_MANIFEST};
+use haystash_gate::{AccountState, Gate, GateConfig, ImportUser};
+use serde_json::{json, Value};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+const ADMIN: &str = "admin-token";
+
+struct TestGate {
+    gate: Arc<Gate>,
+    base: String,
+    http: reqwest::Client,
+    dir: PathBuf,
+    master: [u8; 32],
+    server: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for TestGate {
+    fn drop(&mut self) {
+        self.server.abort();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn config(dir: &std::path::Path, master: [u8; 32]) -> GateConfig {
+    GateConfig {
+        db_path: dir.join("gate.db"),
+        master_key: master,
+        admin_token: ADMIN.into(),
+        services: vec![],
+        witnesses: vec![],
+        rate_per_sec: 0.0,
+        trust_forwarded: false,
+    }
+}
+
+async fn start() -> TestGate {
+    let dir = std::env::temp_dir().join(format!("gate-imports-{}", b64(&crypto::random::<9>())));
+    std::fs::create_dir_all(&dir).unwrap();
+    let master = crypto::random::<32>();
+    let gate = Gate::open(config(&dir, master)).unwrap();
+    let app = axum::Router::new().nest("/gate/v1", gate.clone().router());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/gate/v1", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    TestGate {
+        gate,
+        base,
+        http: reqwest::Client::new(),
+        dir,
+        master,
+        server,
+    }
+}
+
+impl TestGate {
+    async fn call(
+        &self,
+        method: &str,
+        path: &str,
+        auth: Option<&str>,
+        body: Option<Value>,
+    ) -> (u16, Value) {
+        let mut req = self.http.request(
+            reqwest::Method::from_bytes(method.as_bytes()).unwrap(),
+            format!("{}{path}", self.base),
+        );
+        if let Some(s) = auth {
+            req = req.header("authorization", format!("Bearer {s}"));
+        }
+        if path.starts_with("/admin") {
+            req = req.header("x-admin-token", ADMIN);
+        }
+        if let Some(b) = body {
+            req = req.json(&b);
+        }
+        let r = req.send().await.unwrap();
+        let status = r.status().as_u16();
+        (status, r.json().await.unwrap_or(Value::Null))
+    }
+
+    async fn login(&self, email: &str, password: &str) -> (u16, Value) {
+        self.call(
+            "POST",
+            "/login",
+            None,
+            Some(json!({ "email": email, "password": password })),
+        )
+        .await
+    }
+
+    async fn signup(&self, email: &str, password: &str) -> (u16, Value) {
+        self.call(
+            "POST",
+            "/signup",
+            None,
+            Some(signup_body(email, "Someone", password, None)),
+        )
+        .await
+    }
+
+    async fn complete(&self, r: &Value) -> (u16, Value) {
+        self.call(
+            "POST",
+            "/signup/complete",
+            r["session"].as_str(),
+            Some(json!({ "device_id": r["device_id"], "device_wrap": b64(b"device wrap"), "recovery_wrap": b64(b"recovery wrap") })),
+        )
+        .await
+    }
+
+    /// Signup + complete: an ordinary active account.
+    async fn account(&self, email: &str, password: &str) -> String {
+        let (st, r) = self.signup(email, password).await;
+        assert_eq!(st, 200, "{r}");
+        assert_eq!(self.complete(&r).await.0, 200);
+        r["user_id"].as_str().unwrap().to_string()
+    }
+
+    async fn set_policy(&self, f: impl FnOnce(&mut Value)) {
+        let (_, mut p) = self.call("GET", "/admin/policy", None, None).await;
+        f(&mut p);
+        let (st, r) = self.call("PUT", "/admin/policy", None, Some(p)).await;
+        assert_eq!(st, 200, "{r}");
+    }
+}
+
+fn signup_body(email: &str, name: &str, password: &str, invite: Option<&str>) -> Value {
+    let keys = UserKeys::generate();
+    let entry = Claim::sign(
+        &keys.signing,
+        KIND_DIRECTORY,
+        &DirectoryEntry {
+            email: email.trim().to_lowercase(),
+            sign_pub: keys.sign_public_b64(),
+            box_pub: keys.box_public_b64(),
+        },
+    );
+    let device = SigningKey::generate();
+    json!({ "email": email, "name": name, "password": password, "entry": entry, "sign_pub": keys.sign_public_b64(),
+            "box_pub": keys.box_public_b64(), "device": { "name": "laptop", "key": b64(device.public()) }, "invite": invite })
+}
+
+fn argon2_hash(pw: &str) -> String {
+    Argon2::default()
+        .hash_password(
+            pw.as_bytes(),
+            &SaltString::encode_b64(&crypto::random::<16>()).unwrap(),
+        )
+        .unwrap()
+        .to_string()
+}
+
+fn bcrypt_hash(pw: &str, version: bcrypt::Version) -> String {
+    bcrypt::hash_with_result(pw, 4)
+        .unwrap()
+        .format_for_version(version)
+}
+
+fn import(id: &str, email: &str, hash: String) -> ImportUser {
+    ImportUser {
+        id: id.into(),
+        email: email.into(),
+        name: Some("Imported Person".into()),
+        password_hash: hash,
+    }
+}
+
+const PW: &str = "the imported password";
+
+#[tokio::test]
+async fn import_accepts_bcrypt_and_argon2() {
+    let t = start().await;
+    let rows = vec![
+        import("u-2a", "a@x.com", bcrypt_hash(PW, bcrypt::Version::TwoA)),
+        import("u-2b", "b@x.com", bcrypt_hash(PW, bcrypt::Version::TwoB)),
+        import("u-2y", "c@x.com", bcrypt_hash(PW, bcrypt::Version::TwoY)),
+        import("u_argon", "d@x.com", argon2_hash(PW)),
+    ];
+    let report = t.gate.import_users(rows);
+    assert_eq!(report.imported, 4, "{:?}", report.skipped);
+    assert!(report.skipped.is_empty());
+    for (id, email) in [
+        ("u-2a", "a@x.com"),
+        ("u-2b", "b@x.com"),
+        ("u-2y", "c@x.com"),
+        ("u_argon", "d@x.com"),
+    ] {
+        assert_eq!(t.gate.account_state(id), AccountState::Imported);
+        assert_eq!(t.gate.box_public(id), None, "no keys before the claim");
+        let (st, r) = t.login(email, PW).await;
+        assert_eq!((st, r), (200, json!({ "claim_required": true })), "{email}");
+        assert_eq!(t.login(email, "not the password").await.0, 401);
+    }
+    let (st, r) = t.call("GET", "/admin/imports", None, None).await;
+    assert_eq!(st, 200);
+    assert_eq!(r["count"], 4);
+    assert_eq!(r["imports"].as_array().unwrap().len(), 4);
+    assert!(!r.to_string().contains("$2"), "hashes are never listed");
+}
+
+#[tokio::test]
+async fn import_is_idempotent() {
+    let t = start().await;
+    let existing = t.account("member@x.com", "a long enough password").await;
+    let rows = || {
+        vec![
+            import("u1", "one@x.com", argon2_hash(PW)),
+            import("u2", "two@x.com", bcrypt_hash(PW, bcrypt::Version::TwoB)),
+        ]
+    };
+    assert_eq!(t.gate.import_users(rows()).imported, 2);
+    let again = t.gate.import_users(rows());
+    assert_eq!(again.imported, 0);
+    assert_eq!(again.skipped.len(), 2);
+
+    let report = t.gate.import_users(vec![
+        import("u3", "  ONE@X.com ", argon2_hash(PW)),
+        import("u4", "Member@X.com", argon2_hash(PW)),
+        import(&existing, "fresh@x.com", argon2_hash(PW)),
+        import("u1", "other@x.com", argon2_hash(PW)),
+        import("u5", "dup@x.com", argon2_hash(PW)),
+        import("u6", "DUP@x.com", argon2_hash(PW)),
+    ]);
+    assert_eq!(report.imported, 1, "{:?}", report.skipped);
+    let skipped: Vec<&str> = report.skipped.iter().map(|(e, _)| e.as_str()).collect();
+    assert_eq!(
+        skipped,
+        [
+            "one@x.com",
+            "member@x.com",
+            "fresh@x.com",
+            "other@x.com",
+            "dup@x.com"
+        ]
+    );
+    assert!(report.skipped.iter().all(|(_, why)| !why.is_empty()));
+    assert_eq!(t.gate.account_state("u3"), AccountState::Unknown);
+    assert_eq!(t.gate.account_state("u5"), AccountState::Imported);
+    assert_eq!(t.gate.account_state(&existing), AccountState::Active);
+    assert_eq!(
+        t.call("GET", "/admin/imports", None, None).await.1["count"],
+        3
+    );
+}
+
+#[tokio::test]
+async fn import_rejects_bad_ids_and_unknown_hashes() {
+    let t = start().await;
+    let good = argon2_hash(PW);
+    let report = t.gate.import_users(vec![
+        import("", "e1@x.com", good.clone()),
+        import("has space", "e2@x.com", good.clone()),
+        import(&"a".repeat(65), "e3@x.com", good.clone()),
+        import("é", "e4@x.com", good.clone()),
+        import("x1", "e5@x.com", "plaintext password".into()),
+        import("x2", "e6@x.com", "$1$abcdefgh$md5cryptstuff".into()),
+        import("x3", "e7@x.com", "$2a$10$not-a-real-bcrypt-hash".into()),
+        import("x4", "e8@x.com", "$argon2id$v=19$broken".into()),
+        import(
+            "x5",
+            "e9@x.com",
+            "$pbkdf2-sha256$i=1000$c2FsdA$aGFzaA".into(),
+        ),
+        import("x6", "not-an-email", good.clone()),
+        import(&"b".repeat(64), "ok@x.com", good.clone()),
+    ]);
+    assert_eq!(report.imported, 1, "{:?}", report.skipped);
+    assert_eq!(report.skipped.len(), 10);
+    assert_eq!(t.gate.account_state("nope"), AccountState::Unknown);
+    assert_eq!(t.gate.box_public("nope"), None);
+    assert_eq!(
+        t.gate.account_state(&"b".repeat(64)),
+        AccountState::Imported
+    );
+    for id in ["x1", "x2", "x3", "x4", "x5", "x6"] {
+        assert_eq!(t.gate.account_state(id), AccountState::Unknown);
+    }
+    for (_, why) in &report.skipped {
+        assert!(
+            !why.contains(PW) && !why.contains("$"),
+            "reasons never echo hashes: {why}"
+        );
+    }
+}
+
+/// L7: without the password, an imported email looks like an unknown one at `/login` and like an
+/// existing account at `/signup`, and it is never claimed.
+#[tokio::test]
+async fn l7_claim_needs_the_password() {
+    let t = start().await;
+    t.set_policy(|p| p["lock_after_failed_logins"] = json!(1000))
+        .await;
+    t.account("member@x.com", "the member's password").await;
+    t.gate.import_users(vec![import(
+        "imp1",
+        "imported@x.com",
+        bcrypt_hash(PW, bcrypt::Version::TwoB),
+    )]);
+
+    let unknown = t.login("nobody@x.com", "some password guess").await;
+    let imported = t.login("imported@x.com", "some password guess").await;
+    assert_eq!(unknown.0, 401);
+    assert_eq!(imported, unknown, "imported email looks unknown at /login");
+
+    let cases: [(&str, &str); 2] = [("short", "400"), ("a long wrong password", "409")];
+    for (guess, want) in cases {
+        let existing = t.signup("member@x.com", guess).await;
+        let claim = t.signup("imported@x.com", guess).await;
+        assert_eq!(existing.0.to_string(), want, "{}", existing.1);
+        assert_eq!(
+            claim, existing,
+            "imported email looks existing at /signup ({guess})"
+        );
+    }
+
+    t.set_policy(|p| p["invite_only"] = json!(true)).await;
+    let existing = t.signup("member@x.com", "a long wrong password").await;
+    let claim = t.signup("imported@x.com", "a long wrong password").await;
+    assert_eq!(existing.0, 403, "{}", existing.1);
+    assert_eq!(
+        claim, existing,
+        "imported email looks existing on an invite-only gate"
+    );
+
+    assert_eq!(
+        t.gate.account_state("imp1"),
+        AccountState::Imported,
+        "never claimed"
+    );
+    assert_eq!(
+        t.login("imported@x.com", PW).await.1,
+        json!({ "claim_required": true })
+    );
+}
+
+/// L7: claim guesses at `/signup` and sign-ins share one lockout, and an unknown email locks the
+/// same way as a real one.
+#[tokio::test]
+async fn l7_lockout_counts_claims_and_unknown_emails() {
+    let t = start().await;
+    t.set_policy(|p| p["lock_after_failed_logins"] = json!(3))
+        .await;
+    t.gate
+        .import_users(vec![import("imp1", "imported@x.com", argon2_hash(PW))]);
+
+    for _ in 0..3 {
+        assert_eq!(
+            t.signup("imported@x.com", "a long wrong password").await.0,
+            409
+        );
+    }
+    let claim = t.signup("imported@x.com", PW).await;
+    assert_eq!(
+        claim.0, 429,
+        "the right password is refused while locked: {}",
+        claim.1
+    );
+    let login = t.login("imported@x.com", PW).await;
+    assert_eq!(
+        login.0, 429,
+        "claim guesses count toward the sign-in lockout"
+    );
+
+    for _ in 0..3 {
+        assert_eq!(t.login("nobody@x.com", "a guess").await.0, 401);
+    }
+    let unknown = t.login("nobody@x.com", "a guess").await;
+    assert_eq!(unknown, login, "an unknown email locks the same way");
+
+    // Mixed: sign-in guesses lock out claims too.
+    t.gate
+        .import_users(vec![import("imp2", "second@x.com", argon2_hash(PW))]);
+    for _ in 0..3 {
+        assert_eq!(t.login("second@x.com", "a guess").await.0, 401);
+    }
+    assert_eq!(t.signup("second@x.com", PW).await.0, 429);
+    assert_eq!(t.gate.account_state("imp1"), AccountState::Imported);
+    assert_eq!(t.gate.account_state("imp2"), AccountState::Imported);
+}
+
+#[tokio::test]
+async fn interrupted_claim_can_be_repeated() {
+    let t = start().await;
+    t.gate
+        .import_users(vec![import("imp1", "imported@x.com", argon2_hash(PW))]);
+    let (st, first) = t.signup("imported@x.com", PW).await;
+    assert_eq!(st, 200, "{first}");
+    assert_eq!(first["user_id"], "imp1");
+    // Never completed: still an import, still claimable, and not sealable to.
+    assert_eq!(t.gate.account_state("imp1"), AccountState::Imported);
+    assert_eq!(t.gate.box_public("imp1"), None);
+    assert_eq!(
+        t.login("imported@x.com", PW).await.1,
+        json!({ "claim_required": true })
+    );
+    // A wrong password still looks like an existing account.
+    assert_eq!(
+        t.signup("imported@x.com", "a long wrong password").await.0,
+        409
+    );
+
+    let (st, second) = t.signup("imported@x.com", PW).await;
+    assert_eq!(st, 200, "{second}");
+    assert_eq!(second["user_id"], "imp1");
+    assert_ne!(second["device_id"], first["device_id"]);
+    // The discarded attempt's session and device are gone.
+    assert_eq!(
+        t.call("GET", "/me", first["session"].as_str(), None)
+            .await
+            .0,
+        401
+    );
+    assert_eq!(t.complete(&first).await.0, 401);
+    assert_eq!(t.complete(&second).await.0, 200);
+    assert_eq!(t.gate.account_state("imp1"), AccountState::Active);
+    let (st, me) = t.call("GET", "/me", second["session"].as_str(), None).await;
+    assert_eq!(st, 200);
+    assert_eq!(me["devices"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn claim_keeps_the_imported_id() {
+    let t = start().await;
+    // A short imported password and an invite-only gate: a claim skips both checks.
+    t.set_policy(|p| p["invite_only"] = json!(true)).await;
+    t.gate.import_users(vec![import(
+        "legacy_42",
+        "Imported@X.com",
+        bcrypt_hash("short", bcrypt::Version::TwoY),
+    )]);
+    let (st, r) = t.signup("imported@x.com", "short").await;
+    assert_eq!(st, 200, "{r}");
+    assert_eq!(r["user_id"], "legacy_42");
+    assert_eq!(t.complete(&r).await.0, 200);
+    let (_, me) = t.call("GET", "/me", r["session"].as_str(), None).await;
+    assert_eq!(me["id"], "legacy_42");
+    assert_eq!(me["name"], "Imported Person", "the imported name is kept");
+    assert_eq!(t.gate.account_state("legacy_42"), AccountState::Active);
+    assert!(t
+        .gate
+        .box_public("legacy_42")
+        .is_some_and(|k| k.len() == crypto::BOX_PUB_LEN));
+}
+
+#[tokio::test]
+async fn claim_removes_the_import() {
+    let t = start().await;
+    t.gate.import_users(vec![
+        import("imp1", "imported@x.com", argon2_hash(PW)),
+        import("imp2", "other@x.com", argon2_hash(PW)),
+    ]);
+    let (_, r) = t.signup("imported@x.com", PW).await;
+    assert_eq!(
+        t.call("GET", "/admin/imports", None, None).await.1["count"],
+        2,
+        "kept until complete"
+    );
+    assert_eq!(t.complete(&r).await.0, 200);
+    let (_, list) = t.call("GET", "/admin/imports", None, None).await;
+    assert_eq!(list["count"], 1);
+    assert_eq!(list["imports"][0]["id"], "imp2");
+    let again = t
+        .gate
+        .import_users(vec![import("imp1", "imported@x.com", argon2_hash(PW))]);
+    assert_eq!(again.imported, 0, "a claimed account is a user now");
+    assert_eq!(t.gate.account_state("imp1"), AccountState::Active);
+}
+
+#[tokio::test]
+async fn claimed_user_can_sign_in_normally() {
+    let t = start().await;
+    t.gate.import_users(vec![import(
+        "imp1",
+        "imported@x.com",
+        bcrypt_hash(PW, bcrypt::Version::TwoA),
+    )]);
+    let (_, r) = t.signup("imported@x.com", PW).await;
+    t.complete(&r).await;
+    let (st, login) = t.login("imported@x.com", PW).await;
+    assert_eq!(st, 200, "{login}");
+    assert_eq!(login["user_id"], "imp1");
+    assert!(login.get("claim_required").is_none());
+    assert_eq!(
+        t.call("GET", "/me", login["session"].as_str(), None)
+            .await
+            .0,
+        200
+    );
+    assert_eq!(t.login("imported@x.com", "a wrong password").await.0, 401);
+    // Signing up again is an ordinary conflict, not a claim.
+    assert_eq!(t.signup("imported@x.com", PW).await.0, 409);
+}
+
+#[tokio::test]
+async fn deletion_guard_limits_bulk_deletes() {
+    let t = start().await;
+    t.set_policy(|p| p["max_deletes_per_hour"] = json!(2)).await;
+    let mut ids = vec![];
+    for i in 0..3 {
+        ids.push(
+            t.account(&format!("user{i}@x.com"), "a long enough password")
+                .await,
+        );
+    }
+    for id in &ids[..2] {
+        assert_eq!(
+            t.call("DELETE", &format!("/admin/users/{id}"), None, None)
+                .await
+                .0,
+            200
+        );
+        assert_eq!(t.gate.account_state(id), AccountState::Deleted);
+    }
+    let (st, r) = t
+        .call("DELETE", &format!("/admin/users/{}", ids[2]), None, None)
+        .await;
+    assert_eq!(st, 429, "{r}");
+    assert_eq!(
+        t.gate.account_state(&ids[2]),
+        AccountState::Active,
+        "nothing was deleted"
+    );
+    let (_, ev) = t
+        .call("GET", "/admin/events?risk=elevated", None, None)
+        .await;
+    assert!(
+        ev["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["user"] == ids[2].as_str()
+                && e["risk"] == "high"
+                && e["kind"] == "account_delete_refused"),
+        "a refused deletion is a high-risk event: {ev}"
+    );
+    assert_eq!(
+        t.call("DELETE", "/admin/users/no-such-user", None, None)
+            .await
+            .0,
+        404
+    );
+    t.set_policy(|p| p["max_deletes_per_hour"] = json!(3)).await;
+    assert_eq!(
+        t.call("DELETE", &format!("/admin/users/{}", ids[2]), None, None)
+            .await
+            .0,
+        200
+    );
+}
+
+fn col(table: &str, column: &str, state: &str) -> ManifestColumn {
+    ManifestColumn {
+        table: table.into(),
+        column: column.into(),
+        logical_type: "text".into(),
+        state: state.into(),
+        since: 0,
+    }
+}
+
+fn body_of(gate: &Gate, claim: &Claim) -> ManifestBody {
+    let key = crypto::VerifyKey::from_bytes(&unb64(&gate.public_key()).unwrap()).unwrap();
+    claim.open(KIND_MANIFEST, &key).expect("signed by the gate")
+}
+
+/// L9: whatever it is asked, the gate never signs a manifest that loses a column, moves a state
+/// backwards or reuses a version, and what it stored survives a restart.
+#[tokio::test]
+async fn l9_gate_never_shrinks_the_manifest() {
+    let t = start().await;
+    let g = &t.gate;
+    assert!(g.manifest().is_none());
+
+    let v1 = g
+        .manifest_advance("p_one", &[col("notes", "body", "locking")])
+        .unwrap();
+    let b1 = body_of(g, &v1);
+    assert_eq!(
+        (b1.project.as_str(), b1.version, b1.columns.len()),
+        ("p_one", 1, 1)
+    );
+    assert_eq!(g.manifest(), Some(v1.clone()));
+
+    let v2 = g
+        .manifest_advance(
+            "p_one",
+            &[
+                col("notes", "body", "locked"),
+                col("notes", "title", "locking"),
+            ],
+        )
+        .unwrap();
+    let b2 = body_of(g, &v2);
+    assert_eq!(b2.version, 2);
+    assert_eq!(
+        b2.columns
+            .iter()
+            .map(|c| (c.column.as_str(), c.state.as_str()))
+            .collect::<Vec<_>>(),
+        [("body", "locked"), ("title", "locking")]
+    );
+
+    // A change that names only one column still lists every earlier one.
+    let v3 = g
+        .manifest_advance("p_one", &[col("notes", "title", "locked")])
+        .unwrap();
+    let b3 = body_of(g, &v3);
+    assert_eq!(b3.version, 3);
+    assert_eq!(
+        b3.columns.len(),
+        2,
+        "no column is ever dropped from the list"
+    );
+
+    let refused: Vec<(&str, Vec<ManifestColumn>)> = vec![
+        ("p_one", vec![col("notes", "body", "locking")]), // backwards
+        ("p_one", vec![col("notes", "title", "locked")]), // no move at all
+        ("p_two", vec![col("other", "c", "locking")]),    // another project
+        ("p_one", vec![col("notes", "fresh", "dropped")]), // a new column can't start dropped
+        (
+            "p_one",
+            vec![ManifestColumn {
+                logical_type: "integer".into(),
+                ..col("notes", "body", "dropped")
+            }],
+        ), // type change
+        ("p_one", vec![]),
+    ];
+    for (project, changes) in refused {
+        assert!(
+            g.manifest_advance(project, &changes).is_err(),
+            "{project} {changes:?}"
+        );
+        assert_eq!(
+            g.manifest(),
+            Some(v3.clone()),
+            "the stored claim is unchanged after a refusal"
+        );
+    }
+
+    // Survives reopening the gate; the next version follows on.
+    let reopened = Gate::open(config(&t.dir, t.master)).unwrap();
+    assert_eq!(reopened.manifest(), Some(v3.clone()));
+    let v4 = reopened
+        .manifest_advance("p_one", &[col("notes", "body", "dropped")])
+        .unwrap();
+    let b4 = body_of(&reopened, &v4);
+    assert_eq!(b4.version, 4);
+    assert_eq!(b4.columns.len(), 2);
+    assert_eq!(b4.columns[0].since, b1.columns[0].since, "since is kept");
+}
+
+/// Two advances racing from the same version: exactly one version per call, none reused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_advances_never_reuse_a_version() {
+    let t = start().await;
+    t.gate
+        .manifest_advance("p", &[col("t", "c0", "locking")])
+        .unwrap();
+    let tasks: Vec<_> = (1..=8)
+        .map(|i| {
+            let g = t.gate.clone();
+            tokio::task::spawn_blocking(move || {
+                g.manifest_advance("p", &[col("t", &format!("c{i}"), "locking")])
+            })
+        })
+        .collect();
+    let mut versions = vec![];
+    for task in tasks {
+        versions.push(body_of(&t.gate, &task.await.unwrap().unwrap()).version);
+    }
+    versions.sort();
+    assert_eq!(versions, (2..=9).collect::<Vec<_>>());
+    assert_eq!(
+        body_of(&t.gate, &t.gate.manifest().unwrap()).columns.len(),
+        9
+    );
+}

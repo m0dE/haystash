@@ -17,3 +17,8 @@ thiserror.workspace = true
 futures.workspace = true
 reqwest = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
+
+[dev-dependencies]
+haystash-gate.workspace = true
+axum.workspace = true
+tokio.workspace = true
