@@ -69,7 +69,7 @@ services:
       - "${HAYSTASH_PUBLISH:-127.0.0.1:7400}:7400"
     volumes:
       - haystash-data:/data
-    stop_grace_period: 30s
+    stop_grace_period: 90s
 
 volumes:
   postgres-data:

@@ -240,6 +240,12 @@ cp -a "$HAYSTASH_DATA_DIR" backup-data            # all of it, including gate.db
 # start the server again
 ```
 
+Start the server only after `pg_dump` has finished: at start the server needs a brief lock on
+each table it manages, and a dump still running holds those tables, so the server gives up
+after 5 seconds with a message naming the table (a restart once the dump is done recovers).
+When stopping, the server finishes work in progress first, which can take up to about a minute;
+the Compose file allows 90 seconds.
+
 Backups made before a column was locked, or before it was scrubbed, still hold its earlier values
 in plaintext. Expire them on your own schedule.
 
