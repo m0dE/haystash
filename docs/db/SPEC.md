@@ -527,7 +527,16 @@ await db.from('notes').delete().eq('id', id)
 - Every call that reaches the network, queries and `db.auth` methods alike (and `recover`,
   `requestApproval` and its `done`), resolves to `{ data, error }`; nothing throws for an API
   error. Only a programming mistake (a missing argument) throws. `createClient` itself rejects
-  when the manifest is refused, since there is no client to return. `error` is
+  when the manifest is refused, since there is no client to return.
+- One exception to "one of `data` and `error`": when an account was created or claimed on the
+  server but the device could not save its factors, `signUp`/`signIn`/`newRecoveryCode` return
+  the recovery code in `data` together with a `storage_failed` error, so the code can still be
+  shown. An error on a write that was already stored carries `stored: true`.
+- **Order of auth calls.** `signUp`, `signIn`, `recover`, `requestApproval`, `resume` and
+  `newRecoveryCode` run one at a time, in the order called. `signOut` takes effect at once:
+  it clears the signed-in user and the stored session, and any auth call started before it
+  ends as `cancelled` and signs nobody in. `resume` does nothing when a user is already
+  signed in. Signing in as another user signs the previous one out first. `error` is
   `{ code, message, status }`.
 - Builder methods: `select insert update delete eq neq gt gte lt lte like ilike in is order
   limit range single maybeSingle`.
