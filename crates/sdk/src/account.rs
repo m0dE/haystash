@@ -168,7 +168,8 @@ impl Account {
         ))
     }
 
-    /// New device, step 1: ask an existing device to approve. Show `code` to the user.
+    /// New device, step 1: ask an existing device to approve. Show `code` to the user (made on
+    /// this device: see [`Session::request_approval`]).
     pub async fn request_approval(
         p: &Platform,
         session: &str,
@@ -177,7 +178,9 @@ impl Account {
         Session::request_approval(p, session, device_name).await
     }
 
-    /// New device, step 2: `None` until approved; then this device is enrolled.
+    /// New device, step 2: `None` until approved; then this device is enrolled. A root that does
+    /// not open with this request's code gives the request up: every later call fails, and the
+    /// person starts again with a new request.
     pub async fn complete_approval(
         p: &Platform,
         session: &str,
@@ -185,7 +188,7 @@ impl Account {
         email: &str,
         pending: &Pending,
     ) -> Result<Option<Account>, Error> {
-        let Some(keys) = gate_approved_keys(p, session, pending).await? else {
+        let Some(keys) = gate_approved_keys(p, session, user_id, pending).await? else {
             return Ok(None);
         };
         let creds = gate_enroll(p, session, user_id, &keys, pending.name()).await?;
@@ -204,6 +207,7 @@ impl Account {
             &self.platform,
             &self.session,
             &self.keys,
+            &self.user_id,
             pending_id,
             typed_code,
         )

@@ -50,8 +50,10 @@ export type ErrorCode =
   | 'not_signing_in'
   /** The recovery code was not accepted. */
   | 'recovery_failed'
-  /** An approval failed: the typed code does not match the new device's, or the request is gone. */
+  /** An approval failed: the typed code does not match the new device's, the request is gone, or the server answered with a request that is not this device's. */
   | 'approval_failed'
+  /** The new device received keys that do not open with the code it shows (mistyped second half, or forged): the request is given up; request approval again. */
+  | 'approval_abandoned'
   /** Sign-up failed on this device (not at the server). */
   | 'sign_up_failed'
   /** Unlocking this device's keys failed on this device. */
@@ -220,9 +222,11 @@ export type SignInResult =
       /** Never set here; listed so that `data?.recoveryCode` can be read on any result. */
       recoveryCode?: never;
       /**
-       * Ask a signed-in device to approve this one. Show `code` here; the user types it on the
+       * Ask a signed-in device to approve this one. Show `code` here (six groups of four,
+       * made on this device; the last two groups never leave it); the user types it on the
        * other device. `done` resolves once approved, or with the error that stopped it
-       * (`cancelled` if this device signed out, or a user was signed in here meanwhile).
+       * (`cancelled` if this device signed out, or a user was signed in here meanwhile;
+       * `approval_abandoned` if keys arrived that do not open with this code).
        */
       requestApproval(): Promise<Result<{ code: string; done: Promise<Result<{ user: User }>> }>>;
       /** Enroll this device with the recovery code. */

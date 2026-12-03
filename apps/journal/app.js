@@ -281,6 +281,8 @@ function authMessage(e) {
     case 'forbidden': return 'This account cannot be used at the moment. Contact whoever runs this journal.';
     case 'bad_request': return 'The server did not accept that. Check what you entered and try again.';
     case 'storage_failed': return 'This browser could not save what it needs (its storage is full or blocked).';
+    case 'approval_failed': return 'The server did not set up this approval properly. Try again; if it keeps happening, use your recovery code.';
+    case 'approval_abandoned': return 'The approval did not match the code shown here (perhaps the last part was mistyped), so it was stopped. Show a new code and type it again on your other device.';
     default: return `Something went wrong (${e.code}). Try again.`;
   }
 }
@@ -704,7 +706,7 @@ function devicesSheet() {
       if (list.dataset.ids === p.map(d => d.id).join()) return; // keep what is being typed
       list.dataset.ids = p.map(d => d.id).join();
       mount(list, h('ul', { class: 'pending-list' }, p.map(d => {
-        const input = h('input', { class: 'field mono', id: `code-${d.id}`, autocomplete: 'off', spellcheck: 'false', placeholder: 'XXXX-XXXX-XXXX-XXXX', value: drafts.get(d.id) ?? '' });
+        const input = h('input', { class: 'field mono', id: `code-${d.id}`, autocomplete: 'off', spellcheck: 'false', placeholder: 'XXXX-XXXX-XXXX-XXXX-XXXX-XXXX', value: drafts.get(d.id) ?? '' });
         input.addEventListener('input', () => drafts.set(d.id, input.value));
         const err = h('p', { class: 'form-error', role: 'alert' });
         const approve = h('button', { class: 'btn primary', type: 'submit' }, 'Approve');
@@ -716,7 +718,7 @@ function devicesSheet() {
           if (r.error) {
             if (r.error.code === 'unauthorized') return; // signed out: onChange showed sign-in
             err.textContent = r.error.code === 'approval_failed'
-              ? 'That code does not match the one on the new device. Check it again; if you are not holding that device, do not approve it.'
+              ? 'That code does not match the one on the new device. Check all six groups again; if you are not holding that device, do not approve it.'
               : r.error.code === 'network' ? 'The server could not be reached. Try again.' : `That device could not be approved (${r.error.code}).`;
             return;
           }

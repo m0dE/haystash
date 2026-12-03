@@ -7,8 +7,8 @@ use crate::Error;
 use haystash_core::claim::Claim;
 use haystash_core::crypto::{self, BoxKey, Secret, SigningKey, VerifyKey};
 use haystash_core::custody::{
-    self, Approval, DeviceProof, DirectoryEntry, RecoveryCode, RecoveryProof, UnlockProof,
-    UserKeys, Wrap, KIND_RECOVERY,
+    self, Approval, ApprovalSecret, DeviceProof, DirectoryEntry, RecoveryCode, RecoveryProof,
+    UnlockProof, UserKeys, Wrap, KIND_RECOVERY,
 };
 use haystash_core::encoding::{b64, unb64};
 use haystash_core::kt::{self, TreeHead};
@@ -16,6 +16,7 @@ use haystash_core::{Author, DocChange, HybridClock, Replica, StreamKeys};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 // ---- platform (Key Gate) client ----------------------------------------------------------
 
@@ -122,13 +123,21 @@ pub enum SignIn {
     },
 }
 
+/// A new device's request for approval (SPEC §8). `code` is what the device shows: the first
+/// part computed from its own keys, then a secret part the server never sees.
 pub struct Pending {
     pub id: String,
     pub code: String,
     seed: Secret,
+    secret: ApprovalSecret,
     /// The name this device asked to be enrolled under.
     name: String,
+    /// Set once a root that does not open with `secret` arrived: the request is given up.
+    abandoned: AtomicBool,
 }
+
+/// What a request that was given up answers, every time.
+const ABANDONED: &str = "this approval request received keys that do not open with the code this device shows, so it was given up: start again";
 
 impl Pending {
     pub(crate) fn name(&self) -> &str {
@@ -140,8 +149,14 @@ impl Pending {
             id: String::new(),
             code: String::new(),
             seed: Secret::random(),
+            secret: ApprovalSecret::random(),
             name: String::new(),
+            abandoned: AtomicBool::new(false),
         }
+    }
+    /// Was this request given up, after a root that did not open with its code?
+    pub fn abandoned(&self) -> bool {
+        self.abandoned.load(Ordering::SeqCst)
     }
 }
 
@@ -390,11 +405,17 @@ pub(crate) async fn gate_enroll(
 }
 
 /// The user's keys, once an existing device has approved this pending one; `None` until then.
+/// Only a root sealed for `user_id`, this request and the secret part of its code opens; after
+/// one that does not, the request is given up for good (SPEC §8).
 pub(crate) async fn gate_approved_keys(
     p: &Platform,
     session: &str,
+    user_id: &str,
     pending: &Pending,
 ) -> Result<Option<UserKeys>, Error> {
+    if pending.abandoned() {
+        return Err(Error::Protocol(ABANDONED.into()));
+    }
     let r = p
         .gate(
             "GET",
@@ -406,21 +427,32 @@ pub(crate) async fn gate_approved_keys(
     let Some(sealed) = r["sealed"].as_str() else {
         return Ok(None);
     };
-    Ok(Some(UserKeys::open_sealed_root(
-        &device_keys(&pending.seed).boxk,
-        &unb64(sealed)?,
-        &format!("approval|{}", pending.id),
-    )?))
+    let context = custody::approval_context(&pending.id, user_id, &pending.secret);
+    let opened = unb64(sealed).and_then(|raw| {
+        UserKeys::open_sealed_root(&device_keys(&pending.seed).boxk, &raw, &context)
+    });
+    match opened {
+        Ok(keys) => Ok(Some(keys)),
+        Err(_) => {
+            pending.abandoned.store(true, Ordering::SeqCst);
+            Err(Error::Protocol(ABANDONED.into()))
+        }
+    }
 }
 
-/// From a device holding `keys`: approve a pending device after the user typed the code it shows.
+/// From a device holding `keys` for `user_id`: approve a pending device after the user typed
+/// the code it shows. The first part of the code must match the keys the server lists for the
+/// request; the root is sealed with the second part, the user id and the request id bound in.
 pub(crate) async fn gate_approve(
     p: &Platform,
     session: &str,
     keys: &UserKeys,
+    user_id: &str,
     pending_id: &str,
     typed_code: &str,
 ) -> Result<(), Error> {
+    let mismatch = || Error::Protocol("the codes don't match: don't approve this device".into());
+    let (first, secret) = custody::split_approval_code(typed_code).map_err(|_| mismatch())?;
     let r = p.gate("GET", "/pending", Some(session), None).await?;
     let pd = r["pending"]
         .as_array()
@@ -433,12 +465,11 @@ pub(crate) async fn gate_approve(
         s(pd, "box_pub")?,
     );
     // Recompute the code from the keys themselves; never trust the server's copy.
-    if !custody::approval_code_matches(&sp, &unb64(&bp)?, typed_code) {
-        return Err(Error::Protocol(
-            "the codes don't match: don't approve this device".into(),
-        ));
+    if !custody::approval_code_matches(&sp, &unb64(&bp)?, &first) {
+        return Err(mismatch());
     }
-    let sealed = b64(&keys.seal_root_to(&unb64(&bp)?, &format!("approval|{pending_id}"))?);
+    let context = custody::approval_context(pending_id, user_id, &secret);
+    let sealed = b64(&keys.seal_root_to(&unb64(&bp)?, &context)?);
     let proof = Claim::sign(
         &keys.signing,
         custody::KIND_APPROVE,
@@ -685,7 +716,9 @@ impl Session {
         Ok(me)
     }
 
-    /// New device, step 1: ask an existing device to approve. Show `code` to the user.
+    /// New device, step 1: ask an existing device to approve. Show `code` to the user: it is
+    /// computed here, from this device's own keys and a secret part, never taken from the
+    /// server. A request whose code, as the server computed it, is not this device's is refused.
     pub async fn request_approval(
         p: &Platform,
         session: &str,
@@ -694,11 +727,19 @@ impl Session {
         let seed = Secret::random();
         let dk = device_keys(&seed);
         let r = p.gate("POST", "/pending", Some(session), Some(json!({ "name": name, "sign_pub": b64(dk.sign.public()), "box_pub": b64(dk.boxk.public()) }))).await?;
+        if !custody::approval_code_matches(dk.sign.public(), dk.boxk.public(), &s(&r, "code")?) {
+            return Err(Error::Protocol(
+                "the server answered with an approval request that is not this device's: start again".into(),
+            ));
+        }
+        let secret = ApprovalSecret::random();
         Ok(Pending {
             id: s(&r, "id")?,
-            code: s(&r, "code")?,
+            code: custody::full_approval_code(dk.sign.public(), dk.boxk.public(), &secret),
             seed,
+            secret,
             name: name.into(),
+            abandoned: AtomicBool::new(false),
         })
     }
 
@@ -712,7 +753,7 @@ impl Session {
         pending: &Pending,
         name: &str,
     ) -> Result<Option<Session>, Error> {
-        let Some(keys) = gate_approved_keys(p, session, pending).await? else {
+        let Some(keys) = gate_approved_keys(p, session, user_id, pending).await? else {
             return Ok(None);
         };
         Ok(Some(
@@ -726,6 +767,7 @@ impl Session {
             &self.platform,
             &self.session,
             &self.keys,
+            &self.user_id,
             pending_id,
             typed_code,
         )

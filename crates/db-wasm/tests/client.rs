@@ -989,7 +989,10 @@ async fn a_session_ended_on_the_server_is_unauthorized() {
     .unwrap();
     for e in [
         a.pending_devices().await.err().unwrap(),
-        a.approve_device("p_x", "AAAA").await.err().unwrap(),
+        a.approve_device("p_x", "AAAA-AAAA-AAAA-AAAA-AAAA-AAAA")
+            .await
+            .err()
+            .unwrap(),
         a.new_recovery_code(PW).await.err().unwrap(),
     ] {
         assert_eq!((e.code, e.status), ("unauthorized", 401));
@@ -1199,4 +1202,79 @@ async fn filters_on_any_manifest_column_are_refused() {
         code(c.check_columns("notes", &["old".into()])),
         "locked_column"
     );
+}
+
+/// Answers `GET /gate/v1/pending/{id}` with a root sealed to the box key the device sent, as a
+/// server that knows that key can; everything else goes through.
+struct PlantsRoot {
+    inner: haystash_sdk::Http,
+    box_pub: std::sync::Mutex<Option<Vec<u8>>>,
+}
+
+impl haystash_sdk::Transport for PlantsRoot {
+    fn request(
+        &self,
+        method: &str,
+        url: &str,
+        headers: Vec<(String, String)>,
+        body: Option<Vec<u8>>,
+    ) -> haystash_sdk::transport::Fut<Result<haystash_sdk::Response, String>> {
+        if method == "POST" && url.ends_with("/gate/v1/pending") {
+            let v: Value = serde_json::from_slice(body.as_deref().unwrap()).unwrap();
+            let boxp = haystash_core::encoding::unb64(v["box_pub"].as_str().unwrap()).unwrap();
+            *self.box_pub.lock().unwrap() = Some(boxp);
+        } else if let (Some(boxp), Some((_, id))) = (
+            self.box_pub.lock().unwrap().clone(),
+            url.split_once("/gate/v1/pending/"),
+        ) {
+            let planted = haystash_core::custody::UserKeys::generate();
+            let sealed = planted
+                .seal_root_to(&boxp, &format!("approval|{id}"))
+                .unwrap();
+            let body = json!({ "status": "approved", "sealed": b64(&sealed) });
+            return Box::pin(async move {
+                Ok(haystash_sdk::Response {
+                    status: 200,
+                    body: body.to_string().into_bytes(),
+                })
+            });
+        }
+        self.inner.request(method, url, headers, body)
+    }
+    fn sleep(&self, ms: u64) -> haystash_sdk::transport::Fut<()> {
+        self.inner.sleep(ms)
+    }
+    fn now(&self) -> u64 {
+        self.inner.now()
+    }
+}
+
+/// H1 (SPEC §8): a root that does not open with the device's code gives the request up, with
+/// its own code, every time after.
+#[tokio::test]
+async fn a_planted_root_abandons_the_approval() {
+    let t = start().await;
+    let a = t.client();
+    a.sign_up("ada@x.com", PW, "Ada", 0).await.unwrap();
+    let b = Client::new(
+        Platform::new(
+            &t.base,
+            Arc::new(PlantsRoot {
+                inner: Native::new(std::time::Duration::from_secs(5)),
+                box_pub: std::sync::Mutex::new(None),
+            }),
+        ),
+        ManifestState::default(),
+        Options {
+            device_name: "tablet".into(),
+            ..Options::default()
+        },
+    );
+    b.sign_in("ada@x.com", PW, None, 0).await.unwrap();
+    let (shown, id) = b.request_approval(0).await.unwrap();
+    assert_eq!(shown.len(), 29, "six groups of four");
+    for _ in 0..2 {
+        assert_eq!(code(b.poll_approval(0, id).await), "approval_abandoned");
+    }
+    assert!(b.user().is_none());
 }

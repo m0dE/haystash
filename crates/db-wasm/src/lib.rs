@@ -842,8 +842,9 @@ impl Client {
             .await)
     }
 
-    /// New device: ask a signed-in device to approve this one. Returns the code to show, and
-    /// the id of this new-device sign-in, for `poll_approval`.
+    /// New device: ask a signed-in device to approve this one. Returns the code to show (made
+    /// here, from this device's keys and a secret part; never one the server sent), and the id
+    /// of this new-device sign-in, for `poll_approval`.
     pub async fn request_approval(&self, generation: u32) -> Result<(String, u32), DbError> {
         let (p, device, n) = self.new_device(generation)?;
         let pending = Account::request_approval(&p, &n.session, &device)
@@ -863,7 +864,8 @@ impl Client {
 
     /// New device: `None` until approved; then this device is enrolled. `generation` and `id`
     /// are what `request_approval` was made in and returned. Cancelled once anyone is signed in
-    /// or that new-device sign-in was replaced or dropped.
+    /// or that new-device sign-in was replaced or dropped. `approval_abandoned` once keys that
+    /// do not open with this device's code arrived: the request is given up, for good.
     pub async fn poll_approval(
         &self,
         generation: u32,
@@ -882,7 +884,14 @@ impl Client {
             .ok_or_else(|| local("not_signing_in", "request approval first"))?;
         let account = Account::complete_approval(&p, &n.session, &n.user_id, &n.email, &pending)
             .await
-            .map_err(|e| self.failed(generation, gate_error(e, "approval_failed")))?;
+            .map_err(|e| {
+                let mut e = gate_error(e, "approval_failed");
+                // A root that does not open with this device's code: given up (SPEC §8).
+                if pending.abandoned() {
+                    e.code = "approval_abandoned";
+                }
+                self.failed(generation, e)
+            })?;
         Ok(match account {
             Some(a) => Some(
                 self.finish(a, None, generation, Source::NewDevice(n.id))

@@ -1,14 +1,16 @@
 //! The gate-only account client against an in-process Key Gate on a random port.
 
 use haystash_core::crypto;
-use haystash_core::encoding::b64;
+use haystash_core::custody::approval_code;
+use haystash_core::encoding::{b64, unb64};
 use haystash_gate::{AccountState, Gate, GateConfig, ImportUser};
 use haystash_sdk::account::SignIn;
 use haystash_sdk::transport::native::Native;
 use haystash_sdk::transport::{Fut, Response, Transport};
 use haystash_sdk::{Account, Error, Http, Platform};
+use serde_json::{json, Value};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 const PW: &str = "a long enough password";
 
@@ -164,8 +166,19 @@ async fn approval_code_flow() {
     assert_eq!(waiting[0]["id"], pending.id.as_str());
     assert_eq!(waiting[0]["name"], "tablet");
 
+    // The code: six groups of four, the first four from this device's own keys.
+    assert_eq!(pending.code.len(), 29);
+    assert_eq!(pending.code[..19], waiting[0]["code"].as_str().unwrap()[..]);
     assert!(a.approve_device(&pending.id, "000-000").await.is_err());
-    a.approve_device(&pending.id, &pending.code).await.unwrap();
+    assert!(
+        a.approve_device(&pending.id, &pending.code[..19])
+            .await
+            .is_err(),
+        "the first part alone is not the code"
+    );
+    a.approve_device(&pending.id, &pending.code.to_lowercase())
+        .await
+        .unwrap();
     let tablet = Account::complete_approval(&t.p, &session, &user, "alice@x.com", &pending)
         .await
         .unwrap()
@@ -610,4 +623,274 @@ async fn session_signup_reports_an_unconfirmed_signup_as_before() {
         .expect("no answer was ever heard");
     assert_eq!(completes.load(Ordering::SeqCst), 3);
     assert!(matches!(err, Error::Network(_)), "{err}");
+}
+
+/// What a malicious server does with one request on its way to the real gate.
+enum Act {
+    Pass,
+    /// Answer it instead of the gate (200, this JSON).
+    Answer(Value),
+    /// Send it to the gate with this `authorization` instead of the device's own.
+    As(String),
+}
+
+/// Decides what happens to a request, from its method, URL and JSON body.
+type Decide = Box<dyn Fn(&str, &str, &Value) -> Act + Send + Sync>;
+
+/// A malicious server in front of the real gate: `act` sees each request and decides.
+struct Malicious {
+    inner: Http,
+    act: Decide,
+}
+
+impl Transport for Malicious {
+    fn request(
+        &self,
+        method: &str,
+        url: &str,
+        mut headers: Vec<(String, String)>,
+        body: Option<Vec<u8>>,
+    ) -> Fut<Result<Response, String>> {
+        let json = body
+            .as_deref()
+            .and_then(|b| serde_json::from_slice(b).ok())
+            .unwrap_or(Value::Null);
+        match (self.act)(method, url, &json) {
+            Act::Pass => self.inner.request(method, url, headers, body),
+            Act::Answer(v) => Box::pin(async move {
+                Ok(Response {
+                    status: 200,
+                    body: v.to_string().into_bytes(),
+                })
+            }),
+            Act::As(auth) => {
+                headers.retain(|(k, _)| !k.eq_ignore_ascii_case("authorization"));
+                headers.push(("authorization".into(), auth));
+                self.inner.request(method, url, headers, body)
+            }
+        }
+    }
+    fn sleep(&self, ms: u64) -> Fut<()> {
+        self.inner.sleep(ms)
+    }
+    fn now(&self) -> u64 {
+        self.inner.now()
+    }
+}
+
+impl TestGate {
+    fn malicious(
+        &self,
+        act: impl Fn(&str, &str, &Value) -> Act + Send + Sync + 'static,
+    ) -> Platform {
+        let http: Http = Arc::new(Malicious {
+            inner: Native::new(std::time::Duration::from_secs(10)),
+            act: Box::new(act),
+        });
+        Platform::new(&self.p.base, http)
+    }
+}
+
+fn is_create_pending(method: &str, url: &str) -> bool {
+    method == "POST" && url.ends_with("/gate/v1/pending")
+}
+
+/// The server also fakes the enrolment that follows an approval, as the review's attack did,
+/// so that only the new device's own checks stand between it and a planted root.
+fn fake_enrolment(method: &str, url: &str) -> Option<Act> {
+    match method {
+        "POST" if url.ends_with("/gate/v1/devices") => Some(Act::Answer(
+            json!({ "device_id": "d_fake", "gate_secret": b64(&crypto::random::<32>()) }),
+        )),
+        "PUT" if url.contains("/gate/v1/devices/") && url.ends_with("/wrap") => {
+            Some(Act::Answer(json!({})))
+        }
+        _ => None,
+    }
+}
+
+/// C2 (security review; SPEC §8): the server answers the new device's request with another
+/// pending request, one made by the attacker's own device. The new device refuses a request
+/// whose code is not its own; and when the server names another request but sends this
+/// device's own code, the code shown is this device's, so the existing device refuses to
+/// approve the attacker's request with it.
+#[tokio::test]
+async fn a_new_device_never_shows_a_code_the_server_sent() {
+    let t = start().await;
+    let (a, _) = Account::sign_up(&t.p, "alice@x.com", "Alice", PW, "laptop")
+        .await
+        .unwrap();
+    // The attacker's device C (the server saw the password) asks for approval honestly.
+    let (_, c_session) = new_device(
+        Account::sign_in(&t.p, "alice@x.com", PW, None, "Chrome on Linux")
+            .await
+            .unwrap(),
+    );
+    let attacker = Account::request_approval(&t.p, &c_session, "Chrome on Linux")
+        .await
+        .unwrap();
+    let listed = a.pending_devices().await.unwrap();
+    let c_code = listed[0]["code"].as_str().unwrap().to_string();
+    let c_id = attacker.id.clone();
+
+    // 1. The server swaps in C's request: its id and its code.
+    let (id, code) = (c_id.clone(), c_code.clone());
+    let p = t.malicious(move |m, url, _| match is_create_pending(m, url) {
+        true => Act::Answer(json!({ "id": id, "code": code })),
+        false => Act::Pass,
+    });
+    let (user, session) = new_device(
+        Account::sign_in(&p, "alice@x.com", PW, None, "tablet")
+            .await
+            .unwrap(),
+    );
+    let refused = Account::request_approval(&p, &session, "tablet").await;
+    assert!(
+        matches!(&refused, Err(Error::Protocol(m)) if m.contains("not this device's")),
+        "a request whose code is not this device's is refused"
+    );
+
+    // 2. The server swaps in C's id but sends this device's own code (it knows the keys).
+    let seen = Arc::new(Mutex::new(Value::Null));
+    let (id, keys) = (c_id.clone(), seen.clone());
+    let p = t.malicious(move |m, url, body| {
+        if !is_create_pending(m, url) {
+            return Act::Pass;
+        }
+        *keys.lock().unwrap() = body.clone();
+        let k = |f: &str| unb64(body[f].as_str().unwrap()).unwrap();
+        Act::Answer(json!({ "id": id, "code": approval_code(&k("sign_pub"), &k("box_pub")) }))
+    });
+    let shown = Account::request_approval(&p, &session, "tablet")
+        .await
+        .unwrap();
+    let body = seen.lock().unwrap().clone();
+    let k = |f: &str| unb64(body[f].as_str().unwrap()).unwrap();
+    assert_eq!(
+        shown.code[..19],
+        approval_code(&k("sign_pub"), &k("box_pub"))[..],
+        "the code shown is computed from this device's own keys"
+    );
+    assert_ne!(shown.code[..19], c_code[..]);
+    // The person types it on A, against the request the server lists (C's): refused.
+    let e = a.approve_device(&c_id, &shown.code).await.unwrap_err();
+    assert!(
+        matches!(&e, Error::Protocol(m) if m.contains("the codes don't match")),
+        "{e:?}"
+    );
+    assert!(
+        Account::complete_approval(&t.p, &c_session, &user, "alice@x.com", &attacker)
+            .await
+            .unwrap()
+            .is_none(),
+        "the attacker's device got nothing"
+    );
+}
+
+/// H1 (security review; SPEC §8): the server hands the new device a root sealed to its box
+/// public key (which the server knows), here the attacker's own account's root, in the
+/// context the old protocol used. The new device opens only a root sealed with the secret part
+/// of its code, and gives up on the request after one that is not, even if a real approval
+/// follows.
+#[tokio::test]
+async fn a_new_device_opens_only_a_root_sealed_with_its_secret() {
+    let t = start().await;
+    let (a, _) = Account::sign_up(&t.p, "alice@x.com", "Alice", PW, "laptop")
+        .await
+        .unwrap();
+    let (m, _) = Account::sign_up(&t.p, "mallory@x.com", "Mallory", PW, "attacker")
+        .await
+        .unwrap();
+    let box_pub: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
+    let lying = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let (seen, on) = (box_pub.clone(), lying.clone());
+    let p = t.malicious(move |method, url, body| {
+        if let Some(act) = fake_enrolment(method, url) {
+            return act;
+        }
+        if is_create_pending(method, url) {
+            *seen.lock().unwrap() = Some(unb64(body["box_pub"].as_str().unwrap()).unwrap());
+            return Act::Pass;
+        }
+        match (method, url.split_once("/gate/v1/pending/")) {
+            ("GET", Some((_, id))) if on.load(Ordering::SeqCst) => {
+                let boxp = seen.lock().unwrap().clone().unwrap();
+                let sealed = m
+                    .keys()
+                    .seal_root_to(&boxp, &format!("approval|{id}"))
+                    .unwrap();
+                Act::Answer(json!({ "status": "approved", "sealed": b64(&sealed) }))
+            }
+            _ => Act::Pass,
+        }
+    });
+    let (user, session) = new_device(
+        Account::sign_in(&p, "alice@x.com", PW, None, "tablet")
+            .await
+            .unwrap(),
+    );
+    let pending = Account::request_approval(&p, &session, "tablet")
+        .await
+        .unwrap();
+    let e = Account::complete_approval(&p, &session, &user, "alice@x.com", &pending)
+        .await
+        .err()
+        .expect("a root not sealed with this device's secret is refused");
+    assert!(
+        matches!(&e, Error::Protocol(m) if m.contains("start again")),
+        "{e:?}"
+    );
+    assert!(pending.abandoned());
+
+    // The person approves the real request on A after all: this request stays abandoned.
+    lying.store(false, Ordering::SeqCst);
+    a.approve_device(&pending.id, &pending.code).await.unwrap();
+    assert!(
+        Account::complete_approval(&p, &session, &user, "alice@x.com", &pending)
+            .await
+            .is_err(),
+        "given up after one root that does not open"
+    );
+}
+
+/// H1, the review's own attack: the server relays the victim's new device's request under the
+/// attacker's account, and the attacker approves it, here even with the whole code (which in
+/// truth only the victim's screen shows). A root sealed for another user does not open: the
+/// user id is bound in.
+#[tokio::test]
+async fn an_approval_from_another_account_does_not_open() {
+    let t = start().await;
+    Account::sign_up(&t.p, "alice@x.com", "Alice", PW, "laptop")
+        .await
+        .unwrap();
+    let (m, _) = Account::sign_up(&t.p, "mallory@x.com", "Mallory", PW, "attacker")
+        .await
+        .unwrap();
+    let relay = format!("Bearer {}", m.session);
+    let p = t.malicious(move |method, url, _| {
+        if let Some(act) = fake_enrolment(method, url) {
+            return act;
+        }
+        match url.contains("/gate/v1/pending") {
+            true => Act::As(relay.clone()),
+            false => Act::Pass,
+        }
+    });
+    let (user, session) = new_device(
+        Account::sign_in(&p, "alice@x.com", PW, None, "tablet")
+            .await
+            .unwrap(),
+    );
+    let pending = Account::request_approval(&p, &session, "tablet")
+        .await
+        .unwrap();
+    let listed = m.pending_devices().await.unwrap();
+    assert_eq!(listed.len(), 1, "the request sits in Mallory's list");
+    m.approve_device(&pending.id, &pending.code).await.unwrap();
+    assert!(
+        Account::complete_approval(&p, &session, &user, "alice@x.com", &pending)
+            .await
+            .is_err(),
+        "a root sealed for another user does not open"
+    );
 }

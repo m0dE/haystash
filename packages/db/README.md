@@ -116,6 +116,15 @@ const pending = await db.auth.pendingDevices()
 if (!pending.error) await db.auth.approveDevice(pending.data[0].id, typedCode)
 ```
 
+The approval code is six groups of four characters, made on the new device: the first four
+groups come from its own keys, the last two are a secret that never leaves its screen. The
+signed-in device checks the first part against the request the server lists, and seals the
+user's keys with the second part, so a server can neither slip a device of its own into the
+approval nor hand the new device keys of its choosing. A typo in the first part is refused on
+the signed-in device (`approval_failed`); keys that arrive sealed with anything but this
+device's code (a typo in the second part, or a server's forgery) end the request with
+`approval_abandoned`: call `requestApproval()` again for a new code.
+
 `db.auth.newRecoveryCode(password)` replaces a lost or exposed recovery code.
 
 A device that was removed from the account (revoked by the user or the database owner) is not
@@ -199,7 +208,8 @@ users.
 | `storage_failed`, `storage_unreadable` | This device's storage is full, blocked, or unreadable. | Ask the person to free space, or clear the site's data and sign in as a new device. |
 | `session_refused`, `resume_failed` | `resume` was refused (the stored session is deleted), or could not finish. | Show sign-in; or retry `resume()`. |
 | `not_signed_in` | A locked value or an account call needs a signed-in user. | Show sign-in. |
-| `recovery_failed`, `approval_failed` | The recovery code, or the typed approval code, was not accepted. | Ask the person to check the code. |
+| `recovery_failed`, `approval_failed` | The recovery code, or the typed approval code, was not accepted (or the server answered with an approval request that is not this device's). | Ask the person to check the code. |
+| `approval_abandoned` | The new device received keys that do not open with the code it shows (the second half was mistyped, or the server forged them): the request is given up. | Ask for approval again: a new code is shown. |
 | `locked_column` | A filter or ordering on a locked column (in any state, dropped included), or a server refusal of a locked value. | Fix the query: filter on other columns. |
 | `locked_primary_key` | The server names a locked column as the table's primary key. Its rows are refused and nothing is settled, so no opened value can be sent back as a "key". | Stop and tell the operator: an honest server never does this. |
 | `bad_cell` | A locked value could not be opened: nothing is returned. | Report it; the data on the server is not what this user wrote. |

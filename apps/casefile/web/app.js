@@ -488,7 +488,7 @@ function renderSecurity() {
             e.preventDefault();
             try { await S.haystash.approveDevice(p.id, new FormData(e.target).get('code')); toast('Device approved.'); render(); } catch (x) { fail(x); }
           } }, h('div', { style: 'flex:1' }, h('b', {}, p.name), h('div', { class: 'small muted' }, `Asked ${ago(p.created)}. Type the code shown on that device.`)),
-          h('label', { class: 'field', style: 'max-width:160px' }, h('span', {}, 'Code'), h('input', { type: 'text', name: 'code', required: true, class: 'mono', autocomplete: 'off' })),
+          h('label', { class: 'field', style: 'max-width:300px' }, h('span', {}, 'Code'), h('input', { type: 'text', name: 'code', required: true, class: 'mono', autocomplete: 'off', placeholder: 'XXXX-XXXX-XXXX-XXXX-XXXX-XXXX' })),
           h('button', { class: 'btn primary', type: 'submit' }, 'Approve')))) : null,
         h('div', { class: 'panel' }, h('h2', {}, 'Your devices'), h('p', { class: 'lede' }, 'Each device holds half of your key. Removing a device makes its half useless.'),
           h('table', {}, h('thead', {}, h('tr', {}, h('th', {}, 'Device'), h('th', {}, 'Added'), h('th', {}, 'Last unlock'), h('th', {}))),
