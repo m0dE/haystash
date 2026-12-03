@@ -934,6 +934,10 @@ async fn purge(
     done(
         async {
             let body = body_or_empty(req.into_body()).await?;
+            if body.get("dry_run") == Some(&Value::Bool(true)) {
+                let plan = sealer::purge_plan(&st, &table, &column).await?;
+                return Ok(Json(plan).into_response());
+            }
             confirmed(&body, &format!("{table}.{column}"))?;
             let p = sealer::purge(&st, &table, &column).await?;
             tracing::warn!(

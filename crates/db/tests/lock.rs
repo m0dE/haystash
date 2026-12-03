@@ -642,6 +642,18 @@ async fn an_active_account_without_keys_is_reported_and_never_purged() {
         .admin(
             "POST",
             "/admin/tables/diary/columns/entry/purge",
+            Some(json!({ "dry_run": true })),
+        )
+        .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(
+        r.body,
+        json!({ "to_seal": 0, "to_remove": 1, "kept_for_active_users": 1 })
+    );
+    let r = s
+        .admin(
+            "POST",
+            "/admin/tables/diary/columns/entry/purge",
             Some(json!({ "confirm": "diary.entry" })),
         )
         .await;
@@ -799,6 +811,56 @@ async fn purge_requires_confirmation_and_completes_the_lock() {
         .await;
     assert_eq!(again.status, 409);
     assert_eq!(again.code(), "not_locking");
+}
+
+/// §6.3: a purge's dry run changes nothing, needs no confirmation, and its numbers are what the
+/// purge then does.
+#[tokio::test]
+async fn a_purge_dry_run_says_what_the_purge_does() {
+    let s = start().await;
+    let (alice, _) = s.sign_up("alice@example.com").await;
+    s.import_user("imp_bob", "bob@example.com").await;
+    s.import_user("imp_carol", "carol@example.com").await;
+    diary(&s).await;
+    diary_rows(
+        &s,
+        &[
+            (&alice.user_id, Some("a")),
+            ("imp_bob", Some("b1")),
+            ("imp_bob", Some("b2")),
+            ("imp_carol", Some("c1")),
+        ],
+    )
+    .await;
+    assert_eq!(lock(&s, "diary", "entry").await.body["state"], "locking");
+    sealer::pass(s.st()).await.unwrap();
+    // Carol claims after the pass: her cell waits, and she has keys.
+    s.claim("carol@example.com").await;
+    let before = snapshot(&s, "diary").await;
+    let version = s.st().manifest_version();
+    let path = "/admin/tables/diary/columns/entry/purge";
+    let r = s
+        .admin("POST", path, Some(json!({ "dry_run": true })))
+        .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(
+        r.body,
+        json!({ "to_seal": 1, "to_remove": 2, "kept_for_active_users": 0 })
+    );
+    assert_eq!(snapshot(&s, "diary").await, before, "nothing changed");
+    assert_eq!(s.st().manifest_version(), version);
+    let r = s
+        .admin("POST", path, Some(json!({ "confirm": "diary.entry" })))
+        .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(
+        (r.body["sealed"].clone(), r.body["purged"].clone()),
+        (json!(1), json!(2))
+    );
+    let r = s
+        .admin("POST", path, Some(json!({ "dry_run": true })))
+        .await;
+    assert_eq!((r.status, r.code()), (409, "not_locking"), "{}", r.body);
 }
 
 /// §2.5 (device review C1, server half): a primary key moved onto a locked column by hand is

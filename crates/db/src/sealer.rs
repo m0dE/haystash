@@ -688,6 +688,65 @@ pub(crate) async fn on_v1_request(st: &Arc<AppState>, headers: &HeaderMap) {
     }
 }
 
+/// What a purge would do (§6.3, `{"dry_run": true}`): Waiting cells it would seal first, those
+/// it would then remove, and those of active accounts without a key, which make it answer
+/// `409 purge_incomplete`.
+#[derive(Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub struct PurgePlan {
+    pub to_seal: u64,
+    pub to_remove: u64,
+    pub kept_for_active_users: u64,
+}
+
+/// `POST …/purge` with `{"dry_run": true}`: the Waiting cells of the `locking` column by their
+/// owners' accounts in the Key Gate, as the purge would treat them. Reads only.
+pub async fn purge_plan(st: &AppState, table: &str, column: &str) -> Result<PurgePlan, ApiError> {
+    let Some(t) = locking_table(st, table, column).await? else {
+        return Err(not_locking(table, column));
+    };
+    let rows = {
+        let mut conn = pg::admin_conn(st).await?;
+        let tx = conn.transaction().await?;
+        tx.batch_execute(&format!(
+            "SET TRANSACTION READ ONLY; {}; SET LOCAL statement_timeout = '{PASS_STATEMENT_TIMEOUT}'",
+            pg::LOCK_TIMEOUT
+        ))
+        .await?;
+        let qc = quote_ident(column);
+        let rows = tx
+            .query(
+                &format!(
+                    "SELECT \"owner\", count(*)::int8 FROM {} WHERE left({qc}, 4) = 'hs0.'
+                     GROUP BY \"owner\"",
+                    t.sql_name()
+                ),
+                &[],
+            )
+            .await?;
+        tx.commit().await?;
+        rows
+    };
+    let counts: Vec<(Option<String>, i64)> = rows.iter().map(|r| (r.get(0), r.get(1))).collect();
+    let fate_of = fates(st, counts.iter().filter_map(|(o, _)| o.clone()).collect()).await?;
+    let mut plan = PurgePlan::default();
+    for (owner, n) in counts {
+        let n = n as u64;
+        match owner.as_ref().and_then(|o| fate_of.get(o)) {
+            Some(OwnerFate::Seal(_)) => plan.to_seal += n,
+            Some(OwnerFate::NoKeys) => plan.kept_for_active_users += n,
+            _ => plan.to_remove += n,
+        }
+    }
+    Ok(plan)
+}
+
+fn not_locking(table: &str, column: &str) -> ApiError {
+    ApiError::conflict(
+        "not_locking",
+        format!("{table}.{column} is not a column being locked"),
+    )
+}
+
 /// What a purge did.
 pub struct Purged {
     pub sealed: u64,
@@ -701,12 +760,7 @@ pub struct Purged {
 /// to `NULL` and the lock is finished. An active account without a key is never purged: its
 /// cells are left and the purge answers `409 purge_incomplete`.
 pub async fn purge(st: &AppState, table: &str, column: &str) -> Result<Purged, ApiError> {
-    let not_locking = || {
-        ApiError::conflict(
-            "not_locking",
-            format!("{table}.{column} is not a column being locked"),
-        )
-    };
+    let not_locking = || not_locking(table, column);
     let lock = st.sealer.column_lock(table, column);
     let _held = lock.lock().await;
     let mut done = Sealed::default();
