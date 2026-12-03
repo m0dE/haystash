@@ -671,30 +671,40 @@ email at `/login` and like an existing account at `/signup` (L7).
       `201 {ticket, expires_in: 60}`. `id` is the app's own user id (`[A-Za-z0-9_-]{1,64}`)
       and is the Haystash user id (the value in `owner` columns). An id the Key Gate has never
       seen is recorded as a user who has no keys yet (exactly an imported user without a
-      password: a known owner whose values wait). `email` and `name` are for display only:
-      optional, never used to sign in, updated when a later mint gives different ones;
-      `409 email_taken` when the email belongs to another account. `400 invalid_id`;
-      `403 user_suspended`; `409 user_deleted` for an id that was deleted (ids are not
-      reused). A ticket is 256 random bits, kept only as a SHA-256 hash, good for 60 seconds
-      and for one use; at most 5 unused tickets per user (the oldest is dropped).
-    - **Redeem.** `POST /gate/v1/ticket {ticket}` → `{user_id, session, enrolled}`. The
-      session is an ordinary one that belongs to no device yet, as after `/login`. Unknown,
-      used or expired tickets all answer the same `401`; redemption is limited per client
-      address like `/login`, and takes the same time whether or not the ticket exists.
-    - **First device.** When `enrolled` is `false` the account has no keys: the device makes
-      the root key and enrols as the account's first device with the same exchange as
-      sign-up (the device's keys and wraps, the recovery code shown once), authorised by that
-      session in place of a password. For an imported user this is the claim (item 4): the
-      import row is consumed and its password hash, if any, discarded. An unfinished
-      enrolment can be started again with a fresh ticket.
-    - **Later sign-ins.** When `enrolled` is `true`: unlock with the device's stored factors,
-      or the new-device path (approval or recovery code), as after `/login`.
-    - **Where a password was asked again** (a new recovery code, and any other call that
-      re-checks the password): an account without a password is asked for a fresh ticket
-      instead.
-    - **Passwords.** An account made through tickets has no password; `/login` answers it as
-      an unknown email. An account that has a password can also be signed in with a ticket.
-      `HAYSTASH_PASSWORD_SIGNIN=off` turns `/signup` and `/login` off altogether.
+      password: a known owner whose values wait). `400 invalid_id`; `403 user_suspended`;
+      `409 user_deleted` for an id that was deleted (ids are not reused). A ticket is 256
+      random bits, kept only as a SHA-256 hash, good for 60 seconds and for one use; at most
+      5 unused tickets per user (the oldest is dropped).
+    - **Email and name are for display only** (the console's user list). They are optional,
+      are never used to sign in, and never make a mint fail. An account that has no password
+      takes the email and name of each mint that gives them; if that email is held by another
+      account without a password, that account loses it (the backend is the authority on its
+      own users' emails); if it is held by an account with a password (it is that account's
+      sign-in name), the mint leaves the email as it was. An account that has a password is
+      never changed by a mint. An account with no email is stored under the reserved form
+      `id:<user id>`, which is not a valid email, so nobody can sign up with it.
+    - **Redeem.** `POST /gate/v1/ticket {ticket}`. Unknown, used or expired tickets all
+      answer the same `401` (tickets are looked up by hash, so timing tells nothing);
+      `403` for a suspended account; redemption is limited per client address. A ticket is
+      consumed in the same step that reads it.
+      - The account has keys → `{user_id, enrolled: true, session}`: an ordinary session that
+        belongs to no device yet, as after `/login`. Then: unlock with the device's stored
+        factors, or the new-device path (approval or recovery code).
+      - The account has no keys yet (never signed in, imported, or an enrolment that was not
+        finished) → `{user_id, enrolled: false, enroll}`: a one-time enrolment pass, good for
+        5 minutes. No session exists for an account without keys.
+    - **First device.** `POST /gate/v1/enroll {enroll, sign_pub, box_pub, entry, device:
+      {name, key}}` → the answer of `/signup`; then `/signup/complete` as for any sign-up (the
+      recovery code is made on the device and shown once). The device makes the root key. The
+      directory entry names the account as `id:<user id>`. For an imported user this is the
+      claim (item 4): the import row is consumed and its password hash, if any, discarded. An
+      unfinished enrolment is started again by a fresh ticket.
+    - **Where a password was asked again** (a new recovery code): a fresh ticket for the same
+      user is redeemed instead, and its session ended at once.
+    - **Passwords.** An account made through tickets has no password; `/login` answers it
+      exactly as an unknown email and records nothing against it. An account that has a
+      password can also be signed in with a ticket. `HAYSTASH_PASSWORD_SIGNIN=off` turns
+      `/signup` and `/login` off altogether (`403 password_signin_off`).
     - **Importing such users.** `POST /admin/import/users` accepts `{id, email?, name?}`
       without `password_hash` when the row carries `"external": true`.
     - **What the platform can and cannot do with this.** The backend can mint a ticket for
@@ -764,12 +774,19 @@ await db.from('notes').delete().eq('id', id)
   `db.auth.signInWithTicket({ userId, ticket })` takes the place of `signUp` and `signIn`
   (§7 item 17). `userId` is the app's id for the person it signed in; the client refuses
   (`wrong_user`) when the server names anyone else, and keeps this device's factors under that
-  id. It resolves like `signIn`: `{ data: { user, recoveryCode? } }` (`recoveryCode` is present
-  the first time, when this device became the account's first) or
+  id, never under anything the server sends. It resolves like `signIn`:
+  `{ data: { user, recoveryCode? } }` (`recoveryCode` is present the first time, when this
+  device became the account's first) or
   `{ data: { status: 'new_device', requestApproval(), recover(code) } }`. `user` is
-  `{ id, email?, name? }`. `newRecoveryCode({ ticket })` for accounts without a password. A
-  stored session resumes as usual, so a ticket is needed only when there is none. On the
-  backend: `service.auth.createTicket({ id, email?, name? })` → `{ data: { ticket }, error }`.
+  `{ id, email: null }` (the app already knows its user's email). A device that holds factors
+  for `userId` never enrols over them: an answer of `enrolled: false` is then refused. A ticket
+  works once, so the client does not spend the session on factors the server already lists as
+  revoked: it asks `/me` first and treats those as refused; if the unlock is refused all the
+  same (`device_revoked`), the app asks its backend for a new ticket and calls again.
+  `newRecoveryCode({ ticket })` for accounts without a password. A stored session resumes as
+  usual, so a ticket is needed only when there is none; when the app signs a person out it
+  calls `signOut()`. On the backend:
+  `service.auth.createTicket({ id, email?, name? })` → `{ data: { ticket }, error }`.
 - **The approval code is made on the new device and half of it is a secret.** It is the
   80-bit code computed from the new device's own public keys, followed by 40 random bits the
   server never sees (six groups of four characters in all). The new device never shows a code
