@@ -526,7 +526,8 @@ Response shapes (the console relies on these names):
 - `GET /admin/tables` → `{tables: [Table]}`; `GET /admin/tables/{t}` → `Table`, where
   `Table = {name, access, pk, row_count, policies_intact, columns: [{name, type, nullable, default, lock}]}`.
   `policies_intact` is `false` when the table's access policies no longer match what the server
-  installed (the table is then unreachable for users until its access mode is set again).
+  installed, when a locked column's constraint is missing (`constraint_ok: false`), or when a
+  locked column has been made the primary key; `POST …/policies/repair` is the way back.
   `row_count`, the three row counts in `lock`, and the overview's `waiting_cells` are `null`
   when counting took longer than 10 s. `pk` is `null` when there is no single-column primary key; `type` is the logical type, or
   the Postgres spelling when there is none; `default` is the SQL text or `null`.
