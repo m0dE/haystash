@@ -997,7 +997,7 @@ async fn rename_and_unlock_are_refused() {
         put_lock_constraint(&tx, "notes", "body", "text", LockState::Locked)
             .await
             .unwrap();
-        rebuild_policies(&tx, &roles, "notes").await.unwrap();
+        rebuild_policies(&tx, &roles, None, "notes").await.unwrap();
         tx.commit().await.unwrap();
         pg.batch_execute("ALTER TABLE notes RENAME COLUMN body TO body2")
             .await
@@ -1298,7 +1298,9 @@ async fn interrupted_lock_is_repaired_at_startup() {
         put_lock_constraint(&tx, "diary", "note", "text", LockState::Locked)
             .await
             .unwrap();
-        rebuild_policies(&tx, &s.st().roles, "diary").await.unwrap();
+        rebuild_policies(&tx, &s.st().roles, s.st().manifest_body().as_ref(), "diary")
+            .await
+            .unwrap();
         tx.commit().await.unwrap();
     }
     assert_eq!(

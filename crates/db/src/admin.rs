@@ -14,7 +14,8 @@ use crate::lock::{self, Begin};
 use crate::manifest::{advance_manifest, schema_guard};
 use crate::schema::{
     check_new_name, complete_pending, create_table_locked, put_lock_constraint, rebuild_policies,
-    set_access_locked, ColumnSpec,
+    rebuild_policies_without, repair_locked, require_lock_constraints, set_access_locked,
+    ColumnSpec, Repair,
 };
 use crate::{keys, pg, sealer, AppState};
 use axum::body::Body;
@@ -132,6 +133,7 @@ pub fn router(st: Arc<AppState>) -> Router {
         .route("/tables/:t/columns", post(add_column))
         .route("/tables/:t/columns/:c", axum::routing::delete(drop_column))
         .route("/tables/:t/access", put(set_access))
+        .route("/tables/:t/policies/repair", post(repair_policies))
         .route("/tables/:t/columns/:c/lock", post(lock_column))
         .route("/tables/:t/columns/:c/purge", post(purge))
         .route("/tables/:t/scrub", post(scrub))
@@ -281,6 +283,7 @@ async fn table_json(
                     "waiting_rows": n(i),
                     "sealed_rows": n(i + 1),
                     "device_rows": n(i + 2),
+                    "constraint_ok": c.constraint_ok(),
                 });
                 i += 3;
                 v
@@ -305,9 +308,10 @@ async fn table_json(
 }
 
 /// Whether users and anonymous callers are served the table as its mode says: a table the
-/// server manages has row-level security on and its restrictive policies unaltered (§4.3).
+/// server manages has row-level security on and its restrictive policies unaltered (§4.3), and
+/// every locked column has its lock constraint (§4.4; `t` read with the manifest applied).
 pub(crate) fn policies_intact(t: &Table) -> bool {
-    !t.managed() || (t.rls && t.restrictive_in_place())
+    (!t.managed() || (t.rls && t.restrictive_in_place())) && t.broken_constraints().next().is_none()
 }
 
 /// One table as JSON, in a fresh transaction waiting at most 5 s for its lock.
@@ -533,6 +537,7 @@ async fn delete_table(State(st): St, Path(name): Path<String>, req: Request) -> 
             let t = catalog::table(&*tx, &name, st.manifest_body().as_ref())
                 .await?
                 .ok_or_else(|| no_table(&name))?;
+            require_lock_constraints(&t)?;
             let retired = lock::retired_by_drop(&st, &t);
             tx.batch_execute(&format!("DROP TABLE {}", t.sql_name()))
                 .await?;
@@ -602,6 +607,7 @@ async fn add_column(State(st): St, Path(table): Path<String>, req: Request) -> R
             let t = catalog::table(&*tx, &table, st.manifest_body().as_ref())
                 .await?
                 .ok_or_else(|| no_table(&table))?;
+            require_lock_constraints(&t)?;
             if t.column(&spec.name).is_some() {
                 return Err(ApiError::conflict(
                     "column_exists",
@@ -649,7 +655,7 @@ async fn add_column(State(st): St, Path(table): Path<String>, req: Request) -> R
             .await?;
             if spec.locked {
                 put_lock_constraint(&tx, &table, &spec.name, &spec.ty, LockState::Locked).await?;
-                rebuild_policies(&tx, &st.roles, &table).await?;
+                rebuild_policies(&tx, &st.roles, st.manifest_body().as_ref(), &table).await?;
             }
             tx.commit().await?;
             drop(conn);
@@ -683,12 +689,14 @@ async fn drop_column(
             if !catalog::lock_table(&tx, &table, "ACCESS EXCLUSIVE").await? {
                 return Err(no_table(&table));
             }
-            let t = catalog::table(&*tx, &table, st.manifest_body().as_ref())
+            let manifest = st.manifest_body();
+            let t = catalog::table(&*tx, &table, manifest.as_ref())
                 .await?
                 .ok_or_else(|| no_table(&table))?;
             let c = t
                 .column(&column)
                 .ok_or_else(|| no_column(&table, &column))?;
+            require_lock_constraints(&t)?;
             if t.pk.contains(&column) {
                 return Err(ApiError::bad(
                     "column_is_primary_key",
@@ -709,17 +717,26 @@ async fn drop_column(
                 confirmed(&body, &format!("{table}.{column}"))?;
             }
             let q = quote_ident(&column);
-            if c.constraint.is_some() {
+            if c.lock.is_some() {
                 // The server's policies name every locked column; take this one out of them
                 // first, or Postgres refuses the drop.
-                tx.batch_execute(&format!(
-                    "ALTER TABLE {} DROP CONSTRAINT {}",
-                    t.sql_name(),
-                    quote_ident(&format!("hs_lock_{column}"))
-                ))
-                .await?;
+                if c.constraint.is_some() {
+                    tx.batch_execute(&format!(
+                        "ALTER TABLE {} DROP CONSTRAINT {}",
+                        t.sql_name(),
+                        quote_ident(&format!("hs_lock_{column}"))
+                    ))
+                    .await?;
+                }
                 if t.registered {
-                    rebuild_policies(&tx, &st.roles, &table).await?;
+                    rebuild_policies_without(
+                        &tx,
+                        &st.roles,
+                        manifest.as_ref(),
+                        &table,
+                        Some(&column),
+                    )
+                    .await?;
                 }
             }
             tx.batch_execute(&format!("ALTER TABLE {} DROP COLUMN {q}", t.sql_name()))
@@ -758,6 +775,53 @@ async fn set_access(State(st): St, Path(table): Path<String>, req: Request) -> R
         }
         .await,
     )
+}
+
+/// `POST /admin/tables/{t}/policies/repair` (§4.4, §6.3): lock constraints put back, access rules
+/// installed again; the `Table`. `409 not_cells` (nothing changed) while a locked column holds
+/// values that are neither a cell nor null.
+async fn repair_policies(State(st): St, Path(table): Path<String>) -> Response {
+    done(
+        async {
+            let guard = schema_guard(&st).await?;
+            if let Repair::NotCells(columns) = repair_locked(&st, &guard, &table).await? {
+                let count: u64 = columns.iter().map(|(_, n)| n).sum();
+                let named: Vec<String> = columns
+                    .iter()
+                    .map(|(c, n)| format!("{} in {table}.{c}", values(*n)))
+                    .collect();
+                return Ok((
+                    StatusCode::CONFLICT,
+                    Json(json!({
+                        "error": "not_cells",
+                        "message": format!(
+                            "{} neither a cell nor null, so the lock constraint cannot be put back; \
+                             set them to null (or restore them from a backup) and repair again",
+                            named.join(", ")
+                        ),
+                        "count": count,
+                        "columns": columns
+                            .iter()
+                            .map(|(c, n)| json!({ "name": c, "count": n }))
+                            .collect::<Vec<_>>(),
+                    })),
+                )
+                    .into_response());
+            }
+            drop(guard);
+            Ok(Json(read_table(&st, &table).await?).into_response())
+        }
+        .await,
+    )
+}
+
+/// "1 value is", "2 values are".
+fn values(n: u64) -> String {
+    if n == 1 {
+        "1 value is".into()
+    } else {
+        format!("{n} values are")
+    }
 }
 
 // ---- Locking ---------------------------------------------------------------------------------

@@ -19,7 +19,7 @@ use crate::catalog::{self, quote_ident, Column, LockState, Table};
 use crate::error::ApiError;
 use crate::manifest::{advance_manifest, SchemaGuard};
 use crate::pg;
-use crate::schema::{put_lock_constraint, rebuild_policies};
+use crate::schema::{put_lock_constraint, rebuild_policies, require_lock_constraints};
 use crate::AppState;
 use axum::http::StatusCode;
 use haystash_core::locked::{ManifestColumn, MAX_VALUE_BYTES};
@@ -536,9 +536,11 @@ pub async fn begin_locked(
     if !catalog::lock_table(&tx, table, "ACCESS EXCLUSIVE").await? {
         return Err(missing());
     }
-    let t = catalog::table(&*tx, table, st.manifest_body().as_ref())
+    let manifest = st.manifest_body();
+    let t = catalog::table(&*tx, table, manifest.as_ref())
         .await?
         .ok_or_else(missing)?;
+    require_lock_constraints(&t)?;
     let r = report(st, &tx, &t, column).await?;
     if !r.blockers.is_empty() {
         return Ok(Begin::Blocked(r));
@@ -560,7 +562,7 @@ pub async fn begin_locked(
     ))
     .await?;
     put_lock_constraint(&tx, table, column, &logical, state).await?;
-    rebuild_policies(&tx, &st.roles, table).await?;
+    rebuild_policies(&tx, &st.roles, manifest.as_ref(), table).await?;
     tx.commit().await?;
     Ok(Begin::Started {
         state,
@@ -632,6 +634,7 @@ pub async fn finish_locked(
     let Some(c) = t.column(column) else {
         return Ok(Finish::NotLocking);
     };
+    require_lock_constraints(&t)?;
     let listed = manifest.as_ref().and_then(|m| {
         m.columns
             .iter()
@@ -715,7 +718,7 @@ pub async fn finish_locked(
         return Ok(Finish::Waiting);
     }
     put_lock_constraint(&tx, table, column, &logical, LockState::Locked).await?;
-    rebuild_policies(&tx, &st.roles, table).await?;
+    rebuild_policies(&tx, &st.roles, manifest.as_ref(), table).await?;
     tx.commit().await?;
     drop(conn);
     if listed.is_none() {

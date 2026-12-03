@@ -389,7 +389,7 @@ impl Server {
         put_lock_constraint(&tx, "letters", "body", "text", LockState::Locking)
             .await
             .unwrap();
-        rebuild_policies(&tx, &self.st().roles, "letters")
+        rebuild_policies(&tx, &self.st().roles, None, "letters")
             .await
             .unwrap();
         tx.commit().await.unwrap();

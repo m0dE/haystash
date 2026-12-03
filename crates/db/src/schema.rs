@@ -2,13 +2,13 @@
 //! the tests now and by the admin API.
 
 use crate::access::Access;
-use crate::catalog::{self, quote_ident, LockState, LOGICAL_TYPES};
+use crate::catalog::{self, quote_ident, LockState, Table, LOGICAL_TYPES};
 use crate::error::ApiError;
 use crate::manifest::{advance_manifest, reconcile_locked, schema_guard, SchemaGuard};
 use crate::pg::{self, ApiRoles};
 use crate::AppState;
 use axum::http::StatusCode;
-use haystash_core::locked::{ManifestColumn, CHECK_LOCKED, CHECK_LOCKING};
+use haystash_core::locked::{ManifestBody, ManifestColumn, CHECK_LOCKED, CHECK_LOCKING};
 use tokio_postgres::Transaction;
 
 /// One column of a new table (`POST /admin/tables`).
@@ -159,7 +159,7 @@ pub async fn create_table_locked(
         &[&name, &access.as_str()],
     )
     .await?;
-    rebuild_policies(&tx, &st.roles, name).await?;
+    rebuild_policies(&tx, &st.roles, st.manifest_body().as_ref(), name).await?;
     tx.commit().await?;
     drop(conn);
 
@@ -201,6 +201,125 @@ pub(crate) async fn complete_pending(st: &AppState, guard: &SchemaGuard<'_>) {
             e.message
         );
     }
+}
+
+/// §4.4: a schema change on a table whose lock constraint is missing or altered is refused with
+/// `409 manifest_mismatch` until the constraint is back (`POST …/policies/repair`). `t` is read
+/// with the manifest applied.
+pub(crate) fn require_lock_constraints(t: &Table) -> Result<(), ApiError> {
+    let broken: Vec<&str> = t.broken_constraints().map(|c| c.name.as_str()).collect();
+    if broken.is_empty() {
+        return Ok(());
+    }
+    Err(ApiError::conflict(
+        "manifest_mismatch",
+        format!(
+            "the lock constraint of {} in table {:?} is missing or not the server's; schema \
+             changes on this table are refused until it is back. POST /admin/tables/{}/policies/repair \
+             puts it back once every value in the column is a cell or null",
+            broken
+                .iter()
+                .map(|c| format!("column {c:?}"))
+                .collect::<Vec<_>>()
+                .join(", "),
+            t.name,
+            t.name
+        ),
+    ))
+}
+
+/// What [`repair_locked`] found.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Repair {
+    /// The lock constraints and the access rules are the server's again.
+    Done,
+    /// Nothing was changed: these locked columns hold values that are neither a cell nor null,
+    /// `(column, how many)`.
+    NotCells(Vec<(String, u64)>),
+}
+
+/// `POST /admin/tables/{t}/policies/repair` (§4.4, §6.3), for a caller holding the
+/// schema-change lock: put back each missing or altered lock constraint (every `hs_lock_`
+/// constraint on the column is replaced by the server's, for the state the manifest says), but
+/// only when every value in the column is a cell or null; then install the table's access rules
+/// again for its recorded mode, as setting the mode again does. A table the server does not
+/// manage and that has no locked column is left as it is.
+pub async fn repair_locked(
+    st: &AppState,
+    guard: &SchemaGuard<'_>,
+    table: &str,
+) -> Result<Repair, ApiError> {
+    complete_pending(st, guard).await;
+    let missing = || ApiError::not_found(format!("no table named {table:?}"));
+    let mut conn = pg::admin_conn(st).await?;
+    let tx = conn.transaction().await?;
+    tx.batch_execute(pg::LOCK_TIMEOUT).await?;
+    if !catalog::lock_table(&tx, table, "ACCESS EXCLUSIVE").await? {
+        return Err(missing());
+    }
+    let manifest = st.manifest_body();
+    let t = catalog::table(&*tx, table, manifest.as_ref())
+        .await?
+        .ok_or_else(missing)?;
+    let mut not_cells = Vec::new();
+    for c in t.broken_constraints() {
+        let regex = match c.lock {
+            Some(LockState::Locking) => CHECK_LOCKING,
+            _ => CHECK_LOCKED,
+        };
+        let q = quote_ident(&c.name);
+        let n: i64 = tx
+            .query_one(
+                &format!(
+                    "SELECT count(*)::int8 FROM {} WHERE {q} IS NOT NULL AND NOT ({q} ~ $1)",
+                    t.sql_name()
+                ),
+                &[&regex],
+            )
+            .await?
+            .get(0);
+        if n > 0 {
+            not_cells.push((c.name.clone(), n as u64));
+        }
+    }
+    if !not_cells.is_empty() {
+        return Ok(Repair::NotCells(not_cells));
+    }
+    let broken: Vec<_> = t.broken_constraints().cloned().collect();
+    for c in &broken {
+        let names = tx
+            .query(
+                "SELECT k.conname::text FROM pg_constraint k
+                 JOIN pg_attribute a ON a.attrelid = k.conrelid AND a.attnum = k.conkey[1]
+                 WHERE k.conrelid = to_regclass($1) AND k.contype = 'c'
+                   AND starts_with(k.conname::text, 'hs_lock_') AND a.attname = $2",
+                &[&t.sql_name(), &c.name],
+            )
+            .await?;
+        for k in names {
+            let k: String = k.get(0);
+            tx.batch_execute(&format!(
+                "ALTER TABLE {} DROP CONSTRAINT {}",
+                t.sql_name(),
+                quote_ident(&k)
+            ))
+            .await?;
+        }
+        let state = c.lock.unwrap_or(LockState::Locked);
+        let logical = c.logical_type.clone().unwrap_or_else(|| "text".into());
+        put_lock_constraint(&tx, table, &c.name, &logical, state).await?;
+        tracing::warn!(
+            "{table}.{}: lock constraint put back ({})",
+            c.name,
+            state.as_str()
+        );
+    }
+    tx.commit().await?;
+    drop(conn);
+    if t.managed() || t.locked_columns().next().is_some() {
+        set_access_locked(st, guard, table, t.access).await?;
+    }
+    Ok(Repair::Done)
 }
 
 /// The checks on a `create_table` request that need neither Postgres nor the manifest.
@@ -296,6 +415,7 @@ pub async fn set_access_locked(
     let t = catalog::table(&*tx, table, manifest.as_ref())
         .await?
         .ok_or_else(missing)?;
+    require_lock_constraints(&t)?;
     if access == Access::PublicRead && t.locked_columns().next().is_some() {
         return Err(ApiError::bad(
             "access_public_read",
@@ -321,7 +441,7 @@ pub async fn set_access_locked(
         ))
         .await?;
     }
-    rebuild_policies(&tx, &st.roles, table).await?;
+    rebuild_policies(&tx, &st.roles, manifest.as_ref(), table).await?;
     tx.commit().await?;
     // The policies are the server's again: warn afresh if they are ever altered.
     st.policy_warned.lock().unwrap().remove(table);
@@ -472,7 +592,9 @@ fn locked_checks(columns: &[String]) -> String {
 }
 
 /// Drop the server's policies (`hs_*`) and grants on `table` and recreate them from its access
-/// mode and its `hs_lock_` constraints (§4.3, §4.4). Row-level security is always enabled.
+/// mode and its locked columns: those `manifest` lists as well as those carrying an `hs_lock_`
+/// constraint, so a constraint dropped by hand does not take the column out of the policies
+/// (§4.3, §4.4). Row-level security is always enabled.
 /// For `hs_user` the owner rule is installed twice: as the permissive policy that grants
 /// access and as a restrictive one, so a permissive policy added by hand cannot widen access
 /// to other users' rows. Call it inside the transaction that changed the table; the table must
@@ -481,9 +603,22 @@ fn locked_checks(columns: &[String]) -> String {
 pub async fn rebuild_policies(
     tx: &Transaction<'_>,
     roles: &ApiRoles,
+    manifest: Option<&ManifestBody>,
     table: &str,
 ) -> Result<(), ApiError> {
-    let t = catalog::table(tx, table, None)
+    rebuild_policies_without(tx, roles, manifest, table, None).await
+}
+
+/// [`rebuild_policies`], leaving column `without` out of the policies: for a locked column about
+/// to be dropped, which Postgres will not drop while a policy names it.
+pub(crate) async fn rebuild_policies_without(
+    tx: &Transaction<'_>,
+    roles: &ApiRoles,
+    manifest: Option<&ManifestBody>,
+    table: &str,
+    without: Option<&str>,
+) -> Result<(), ApiError> {
+    let t = catalog::table(tx, table, manifest)
         .await?
         .ok_or_else(|| ApiError::not_found(format!("no table named {table:?}")))?;
     if !t.managed() {
@@ -511,9 +646,8 @@ pub async fn rebuild_policies(
          ALTER TABLE {name} ENABLE ROW LEVEL SECURITY;\n"
     ));
     let locked: Vec<String> = t
-        .columns
-        .iter()
-        .filter(|c| c.constraint.is_some())
+        .locked_columns()
+        .filter(|c| Some(c.name.as_str()) != without)
         .map(|c| c.name.clone())
         .collect();
     let mine = format!("\"owner\" = {UID}");
@@ -631,7 +765,7 @@ pub(crate) async fn rebuild_all(st: &AppState) -> anyhow::Result<()> {
     for (name, access) in managed {
         let tx = conn.transaction().await?;
         tx.batch_execute(pg::LOCK_TIMEOUT).await?;
-        match rebuild_policies(&tx, &st.roles, &name).await {
+        match rebuild_policies(&tx, &st.roles, st.manifest_body().as_ref(), &name).await {
             Ok(()) => {
                 tx.commit().await?;
                 // Tables made before the server indexed `owner` get their index now (§6).

@@ -36,10 +36,11 @@ pub struct Column {
     pub generated: bool,
     pub identity: bool,
     /// State given by the column's `hs_lock_<column>` constraint, if it has one. A constraint
-    /// that is neither of the two exact forms counts as `Locked` (fail closed) and sets
-    /// `constraint_malformed`.
+    /// that is neither of the two exact forms, or more than one `hs_lock_` constraint on the
+    /// column, counts as `Locked` (fail closed) and sets `constraint_malformed`.
     pub constraint: Option<LockState>,
-    /// The column has an `hs_lock_` constraint whose definition is not one the server makes.
+    /// The column has an `hs_lock_` constraint whose definition is not one the server makes, or
+    /// more than one.
     pub constraint_malformed: bool,
     /// The logical type recorded with that constraint (its comment), if any.
     pub constraint_type: Option<String>,
@@ -50,6 +51,23 @@ pub struct Column {
     /// The logical type: for a locked column the type before locking, otherwise the mapping of
     /// `pg_type` (§4.4), if it has one.
     pub logical_type: Option<String>,
+}
+
+impl Column {
+    /// The column's lock constraint is what its lock state needs (§4.4): present, one of the two
+    /// exact forms, the only `hs_lock_` constraint on the column, and not weaker than the
+    /// manifest says (a `locking` entry whose column already has the locked check is a finished
+    /// lock the manifest has not caught up with, which reconcile completes). `true` for a column
+    /// that is not locked. Meaningful once the manifest is applied.
+    pub fn constraint_ok(&self) -> bool {
+        match (self.lock, self.constraint) {
+            (None, _) => true,
+            (Some(_), None) => false,
+            _ if self.constraint_malformed => false,
+            (Some(LockState::Locked), Some(LockState::Locking)) => false,
+            _ => true,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -128,6 +146,12 @@ impl Table {
 
     pub fn locked_columns(&self) -> impl Iterator<Item = &Column> {
         self.columns.iter().filter(|c| c.lock.is_some())
+    }
+
+    /// Locked columns whose lock constraint is missing or not what it should be
+    /// ([`Column::constraint_ok`]).
+    pub fn broken_constraints(&self) -> impl Iterator<Item = &Column> {
+        self.columns.iter().filter(|c| !c.constraint_ok())
     }
 
     /// Merge the manifest into each column's lock state and logical type.
@@ -305,8 +329,11 @@ async fn load<C: GenericClient>(client: &C, name: Option<&str>) -> Result<Vec<Ta
         let columns = raw
             .into_iter()
             .map(|c| {
-                let lock = locks.iter().find(|l| l.column == c.name);
-                let state = lock.map(|l| constraint_state(&l.quoted, &l.def));
+                let mut mine = locks.iter().filter(|l| l.column == c.name);
+                let lock = mine.next();
+                // A second one could allow what the first forbids: not the server's.
+                let more = mine.next().is_some();
+                let state = lock.map(|l| constraint_state(&l.quoted, &l.def).filter(|_| !more));
                 Column {
                     constraint: state.map(|s| s.unwrap_or(LockState::Locked)),
                     constraint_malformed: state.is_some_and(|s| s.is_none()),

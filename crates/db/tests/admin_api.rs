@@ -196,7 +196,8 @@ async fn table_routes_have_the_pinned_shape() {
                 { "name": "title", "type": "text", "nullable": true, "default": null, "lock": null },
                 { "name": "n", "type": "integer", "nullable": true, "default": null, "lock": null },
                 { "name": "body", "type": "text", "nullable": true, "default": null,
-                  "lock": { "state": "locked", "since": since, "waiting_rows": 0, "sealed_rows": 0, "device_rows": 1 } },
+                  "lock": { "state": "locked", "since": since, "waiting_rows": 0, "sealed_rows": 0, "device_rows": 1,
+                            "constraint_ok": true } },
             ],
         })
     );
@@ -483,6 +484,206 @@ async fn access_route_and_altered_policies_are_reported() {
     assert_eq!(r.status, 200, "{}", r.body);
     assert_eq!(r.body["policies_intact"], true);
     assert_eq!(s.get("/v1/rows/notes", As::User(&alice)).await.status, 200);
+}
+
+/// The `WITH CHECK` of policy `policy` on `table`.
+async fn policy_check(s: &Server, table: &str, policy: &str) -> String {
+    s.pg()
+        .await
+        .query_one(
+            "SELECT coalesce(with_check, '') FROM pg_policies
+             WHERE schemaname = 'public' AND tablename = $1 AND policyname = $2",
+            &[&table, &policy],
+        )
+        .await
+        .unwrap()
+        .get(0)
+}
+
+/// M3 (§4.4): a lock constraint dropped by hand is shown (`constraint_ok`, `policies_intact`),
+/// every schema change on its table is refused with `409 manifest_mismatch`, the policies keep
+/// the column's check, and `…/policies/repair` puts the constraint back once every value is a
+/// cell or null. Two `hs_lock_` constraints on one column are a mismatch too.
+#[tokio::test]
+async fn a_missing_lock_constraint_is_shown_and_stops_schema_changes_until_repaired() {
+    let s = start().await;
+    s.notes().await;
+    let (alice, _) = s.sign_up("alice@example.com").await;
+    let r = s
+        .write(
+            "POST",
+            "/v1/rows/notes",
+            As::User(&alice),
+            Some(s.lock(&alice, "notes", json!({ "title": "t", "body": "secret" }))),
+        )
+        .await;
+    assert_eq!(r.status, 201, "{}", r.body);
+    let r = s
+        .admin(
+            "POST",
+            "/admin/tables",
+            Some(json!({ "name": "other", "access": "owner", "columns": [{ "name": "v", "type": "text" }] })),
+        )
+        .await;
+    assert_eq!(r.status, 201, "{}", r.body);
+    let body_lock = |t: &Value| {
+        t["columns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == "body")
+            .unwrap()["lock"]
+            .clone()
+    };
+    let t = s.admin("GET", "/admin/tables/notes", None).await.body;
+    assert_eq!(body_lock(&t)["constraint_ok"], true, "{t}");
+    assert_eq!(t["policies_intact"], true);
+
+    let pg = s.pg().await;
+    pg.batch_execute(
+        "ALTER TABLE notes DROP CONSTRAINT hs_lock_body;
+         UPDATE notes SET body = 'dba planted plaintext';",
+    )
+    .await
+    .unwrap();
+    let t = s.admin("GET", "/admin/tables/notes", None).await.body;
+    assert_eq!(body_lock(&t)["state"], "locked", "{t}");
+    assert_eq!(body_lock(&t)["constraint_ok"], false, "{t}");
+    assert_eq!(t["policies_intact"], false);
+    let listed = s.admin("GET", "/admin/tables", None).await.body;
+    let notes = listed["tables"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "notes")
+        .unwrap()
+        .clone();
+    assert_eq!(notes["policies_intact"], false);
+
+    // Every schema change on the table is refused; another table is not affected.
+    let refused = [
+        s.admin(
+            "PUT",
+            "/admin/tables/notes/access",
+            Some(json!({ "access": "owner" })),
+        )
+        .await,
+        s.admin(
+            "POST",
+            "/admin/tables/notes/columns",
+            Some(json!({ "name": "x", "type": "text" })),
+        )
+        .await,
+        s.admin(
+            "POST",
+            "/admin/tables/notes/columns/title/lock",
+            Some(json!({})),
+        )
+        .await,
+        s.admin("DELETE", "/admin/tables/notes/columns/n", Some(json!({})))
+            .await,
+        s.admin(
+            "DELETE",
+            "/admin/tables/notes",
+            Some(json!({ "confirm": "notes" })),
+        )
+        .await,
+    ];
+    for r in refused {
+        assert_eq!(
+            (r.status, r.code()),
+            (409, "manifest_mismatch"),
+            "{}",
+            r.body
+        );
+    }
+    let r = s
+        .admin(
+            "PUT",
+            "/admin/tables/other/access",
+            Some(json!({ "access": "owner" })),
+        )
+        .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+
+    // Policies rebuilt meanwhile (as at startup) still check the column: they come from the
+    // manifest as well as from the constraints.
+    {
+        let mut conn = s.st().admin_pool.get().await.unwrap();
+        let tx = conn.transaction().await.unwrap();
+        haystash_db::rebuild_policies(&tx, &s.st().roles, s.st().manifest_body().as_ref(), "notes")
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+    }
+    for policy in ["hs_owner", "hs_owner_only"] {
+        let check = policy_check(&s, "notes", policy).await;
+        assert!(check.contains("body"), "{policy}: {check}");
+    }
+
+    // Repair refuses while a value is not a cell, and says how many.
+    let repair = "/admin/tables/notes/policies/repair";
+    let r = s.admin("POST", repair, Some(json!({}))).await;
+    assert_eq!((r.status, r.code()), (409, "not_cells"), "{}", r.body);
+    assert_eq!(r.body["count"], 1, "{}", r.body);
+    assert!(
+        !r.body.to_string().contains("dba planted"),
+        "no value in the answer"
+    );
+    pg.batch_execute("UPDATE notes SET body = NULL")
+        .await
+        .unwrap();
+    let r = s.admin("POST", repair, Some(json!({}))).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(body_lock(&r.body)["constraint_ok"], true, "{}", r.body);
+    assert_eq!(r.body["policies_intact"], true);
+    let err = pg
+        .execute("UPDATE notes SET body = 'plain again'", &[])
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err.as_db_error().unwrap().constraint(),
+        Some("hs_lock_body")
+    );
+    let r = s
+        .admin(
+            "PUT",
+            "/admin/tables/notes/access",
+            Some(json!({ "access": "owner" })),
+        )
+        .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+
+    // A second hs_lock_ constraint on the column (here one that allows anything) is a mismatch
+    // as well, whichever Postgres lists first; repair leaves only the server's.
+    pg.batch_execute(
+        "ALTER TABLE notes ADD CONSTRAINT hs_lock_body_too CHECK (body IS NULL OR length(body) > 0)",
+    )
+        .await
+        .unwrap();
+    let t = s.admin("GET", "/admin/tables/notes", None).await.body;
+    assert_eq!(body_lock(&t)["constraint_ok"], false, "{t}");
+    let r = s.admin("POST", repair, None).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(body_lock(&r.body)["constraint_ok"], true, "{}", r.body);
+    let names: Vec<String> = pg
+        .query(
+            "SELECT conname::text FROM pg_constraint WHERE conrelid = 'notes'::regclass
+             AND starts_with(conname::text, 'hs_lock_')",
+            &[],
+        )
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| r.get(0))
+        .collect();
+    assert_eq!(names, ["hs_lock_body"]);
+    assert_eq!(
+        s.admin("POST", "/admin/tables/nope/policies/repair", None)
+            .await
+            .status,
+        404
+    );
 }
 
 #[tokio::test]
