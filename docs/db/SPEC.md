@@ -674,7 +674,10 @@ email at `/login` and like an existing account at `/signup` (L7).
       password: a known owner whose values wait). `400 invalid_id`; `403 user_suspended`;
       `409 user_deleted` for an id that was deleted (ids are not reused). A ticket is 256
       random bits, kept only as a SHA-256 hash, good for 60 seconds and for one use; at most
-      5 unused tickets per user (the oldest is dropped).
+      5 unused tickets per user (the oldest is dropped). Any other caller gets
+      `403 service_key_required`. The backend mints only for ids it assigned itself and only
+      for the person its own session proves: ids the Key Gate made (`u_…`) and app ids share
+      one namespace, so an id a user could choose must never be minted for.
     - **Email and name are for display only** (the console's user list). They are optional,
       are never used to sign in, and never make a mint fail. An account that has no password
       takes the email and name of each mint that gives them; if that email is held by another
@@ -682,7 +685,9 @@ email at `/login` and like an existing account at `/signup` (L7).
       own users' emails); if it is held by an account with a password (it is that account's
       sign-in name), the mint leaves the email as it was. An account that has a password is
       never changed by a mint. An account with no email is stored under the reserved form
-      `id:<user id>`, which is not a valid email, so nobody can sign up with it.
+      `id:<user id>`, which is not a valid email, so nobody can sign up with it. A display
+      email is never a lookup key: the directory finds only accounts that have a password.
+      When an account without a password is deleted its email goes back to `id:<user id>`.
     - **Redeem.** `POST /gate/v1/ticket {ticket}`. Unknown, used or expired tickets all
       answer the same `401` (tickets are looked up by hash, so timing tells nothing);
       `403` for a suspended account; redemption is limited per client address. A ticket is
@@ -698,7 +703,12 @@ email at `/login` and like an existing account at `/signup` (L7).
       recovery code is made on the device and shown once). The device makes the root key. The
       directory entry names the account as `id:<user id>`. For an imported user this is the
       claim (item 4): the import row is consumed and its password hash, if any, discarded. An
-      unfinished enrolment is started again by a fresh ticket.
+      unfinished enrolment is started again by a fresh ticket; an ordinary password sign-up
+      that is still in progress is never replaced this way (`409`).
+    - **A session that belongs to no device** (after a ticket or after `/login`, before the
+      device has unlocked or enrolled) cannot revoke a device, revoke a grant or send mail:
+      `403 device_required`. So neither a ticket nor a password alone can lock a user's
+      devices out.
     - **Where a password was asked again** (a new recovery code): a fresh ticket for the same
       user is redeemed instead, and its session ended at once.
     - **Passwords.** An account made through tickets has no password; `/login` answers it
@@ -779,7 +789,13 @@ await db.from('notes').delete().eq('id', id)
   device became the account's first) or
   `{ data: { status: 'new_device', requestApproval(), recover(code) } }`. `user` is
   `{ id, email: null }` (the app already knows its user's email). A device that holds factors
-  for `userId` never enrols over them: an answer of `enrolled: false` is then refused. A ticket
+  for `userId` never enrols over them: an answer of `enrolled: false` is then refused, with one
+  exception: a record the device itself marked unconfirmed (its first enrolment never heard
+  the server's last answer) may be replaced, when every record it holds for that user carries
+  that mark. The mark is the device's own and is cleared when the record unlocks. Factors the
+  device holds for the same user id under an email (an account that also has a password) are
+  offered too. `userId` must match `[A-Za-z0-9_-]{1,64}`; `signUp` and `signIn` refuse an
+  email that starts with `id:`. A ticket
   works once, so the client does not spend the session on factors the server already lists as
   revoked: it asks `/me` first and treats those as refused; if the unlock is refused all the
   same (`device_revoked`), the app asks its backend for a new ticket and calls again.
