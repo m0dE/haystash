@@ -37,13 +37,13 @@ Configuration, by flag or environment variable:
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `DATABASE_URL` | required | Postgres 14+ connection string. The role must own the database and be able to create roles. |
+| `DATABASE_URL` | required | Postgres 15+ connection string. The role must own the database and be able to create roles. |
 | `HAYSTASH_DATA_DIR` | `.haystash-db` | Holds `gate.db`, `gate.master.key`, `admin.token`, `service.key.hash`. Created with mode 0700; secrets 0600. |
 | `PORT` | `7400` | Listen port. |
 | `HAYSTASH_BIND` | `127.0.0.1` | Listen address. |
 | `HAYSTASH_ORIGINS` | none | Comma-separated browser origins allowed to call `/v1` and `/gate` (CORS). `*` allows any. `/admin` never sends CORS headers. |
 | `HAYSTASH_WEB_DIR` | repo root | Where `apps/` and `packages/` are found for static files. |
-| `HAYSTASH_TRUST_PROXY` | off | Set to `1` only behind a reverse proxy that sets `x-forwarded-for`: the per-address request limit then uses that header. |
+| `HAYSTASH_TRUST_PROXY` | off | Set to `1` only behind a reverse proxy that sets `x-forwarded-for`: the per-address request limits then use the last address in that header (the one the proxy added; earlier entries are chosen by the client). IPv6 clients are counted per /64. |
 
 ## 2. Cells
 
