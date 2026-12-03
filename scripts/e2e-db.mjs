@@ -19,7 +19,7 @@ const IMPORTED_PW = 'the imported password';
 const EMAIL = `e2e-${Date.now()}@journal.test`;
 const SECRET = `Booked the clinic for Tuesday ${Math.random().toString(36).slice(2, 8)}. Nobody else needs to know yet.`;
 
-const srv = await startServer();
+const srv = await startServer({ examples: true });
 const BASE = srv.url;
 const browser = await chromium.launch({ executablePath: process.env.CHROME || '/usr/bin/chromium', args: ['--no-sandbox'] });
 let failed = false;

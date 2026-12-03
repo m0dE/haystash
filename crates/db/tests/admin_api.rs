@@ -953,7 +953,9 @@ async fn static_files_are_served_safely() {
     std::fs::create_dir_all(web.join("packages/db/pkg")).unwrap();
     std::fs::create_dir_all(web.join("packages/db/test")).unwrap();
     std::fs::create_dir_all(web.join("packages/db/node_modules/x")).unwrap();
+    std::fs::create_dir_all(web.join("apps/journal")).unwrap();
     for (path, text) in [
+        ("apps/journal/index.html", "<!doctype html>journal"),
         ("apps/console/index.html", "<!doctype html>console"),
         ("apps/console/app.js", "export {}"),
         ("apps/console/views/lock.js", "export {}"),
@@ -1047,6 +1049,8 @@ async fn static_files_are_served_safely() {
         "/sdk/t.js",
         "/console/env.js",
         "/sdk/",
+        // The example app is off unless HAYSTASH_EXAMPLES=1 (L3).
+        "/journal",
         "/journal/",
         "/journal/index.html",
     ] {
@@ -1070,6 +1074,28 @@ async fn static_files_are_served_safely() {
         );
         assert_eq!(r.header("referrer-policy"), Some("no-referrer"), "{path}");
     }
+    drop(s);
+
+    // With the example app on, it comes with the console's protections: no framing and a
+    // content security policy (its own page's, which lets the SDK compile WebAssembly).
+    let web_dir = web.clone();
+    let s = start_configured(TestDb::create(), move |c| {
+        c.web_dir = web_dir;
+        c.examples = true;
+    })
+    .await;
+    for path in ["/journal/", "/journal/index.html"] {
+        let r = send(plain.get(format!("{}{path}", s.base))).await;
+        assert_eq!(r.status, 200, "{path}");
+        assert_eq!(r.header("x-frame-options"), Some("DENY"), "{path}");
+        let csp = r.header("content-security-policy").unwrap_or_default();
+        assert!(
+            csp.contains("frame-ancestors 'none'") && csp.contains("default-src 'none'"),
+            "{path}: {csp}"
+        );
+    }
+    let r = send(plain.get(format!("{}/journal", s.base))).await;
+    assert_eq!(r.header("location"), Some("/journal/"));
     drop(s);
     let _ = std::fs::remove_dir_all(&web);
 }

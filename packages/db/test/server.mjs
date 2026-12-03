@@ -70,7 +70,7 @@ process.once('SIGTERM', () => process.exit(143));
  * HAYSTASH_RATE_PER_SEC (the per-address limit on `/v1` and the Key Gate); without it the
  * server's own defaults apply.
  */
-export async function startServer({ origins, ratePerSec } = {}) {
+export async function startServer({ origins, ratePerSec, examples } = {}) {
   const bin = serverBinary();
   const db = `hs_it_${randomBytes(6).toString('hex')}`;
   psql(`CREATE DATABASE ${db}`);
@@ -84,6 +84,7 @@ export async function startServer({ origins, ratePerSec } = {}) {
       PORT: '0',
       ...(origins ? { HAYSTASH_ORIGINS: origins } : {}),
       ...(ratePerSec ? { HAYSTASH_RATE_PER_SEC: String(ratePerSec) } : {}),
+      ...(examples ? { HAYSTASH_EXAMPLES: '1' } : {}),
       RUST_LOG: 'info',
       NO_COLOR: '1',
     },

@@ -17,11 +17,15 @@ pub struct Config {
     pub origins: Vec<String>,
     /// Where `apps/` and `packages/` are found for static files.
     pub web_dir: PathBuf,
+    /// Serve the example app at `/journal/` (`HAYSTASH_EXAMPLES=1`). Off by default: it shares
+    /// the console's origin.
+    pub examples: bool,
     /// Behind a reverse proxy that sets `x-forwarded-for`: per-address limits use that header
     /// (`HAYSTASH_TRUST_PROXY=1`). Off by default.
     pub trust_proxy: bool,
     /// Requests per second each client address may send to `/v1` and to the Key Gate, bursts
-    /// of twice that (`HAYSTASH_RATE_PER_SEC`). `None`: 50 for `/v1` and 20 for the Key Gate.
+    /// of twice that (`HAYSTASH_RATE_PER_SEC`, 1 to 10000). `None`: 50 for `/v1` and 20 for the
+    /// Key Gate.
     pub rate_per_sec: Option<f64>,
     /// How often the sealer runs while a column is `locking` (§5): 60 s. Tests shorten it.
     pub sealer_interval: std::time::Duration,
@@ -45,6 +49,7 @@ impl std::fmt::Debug for Config {
             .field("port", &self.port)
             .field("origins", &self.origins)
             .field("web_dir", &self.web_dir)
+            .field("examples", &self.examples)
             .field("trust_proxy", &self.trust_proxy)
             .field("rate_per_sec", &self.rate_per_sec)
             .field("sealer_interval", &self.sealer_interval)
@@ -109,14 +114,18 @@ pub fn describe_database(url: &str) -> Option<String> {
     Some(parts.join(", "))
 }
 
+/// The values `HAYSTASH_RATE_PER_SEC` accepts: the limit can be raised, not switched off.
+const RATE_PER_SEC: std::ops::RangeInclusive<f64> = 1.0..=10_000.0;
+
 /// Flags and environment variables, flag first: `--database-url`/`DATABASE_URL` and so on.
-const SETTINGS: [(&str, &str); 8] = [
+const SETTINGS: [(&str, &str); 9] = [
     ("--database-url", "DATABASE_URL"),
     ("--data-dir", "HAYSTASH_DATA_DIR"),
     ("--port", "PORT"),
     ("--bind", "HAYSTASH_BIND"),
     ("--origins", "HAYSTASH_ORIGINS"),
     ("--web-dir", "HAYSTASH_WEB_DIR"),
+    ("--examples", "HAYSTASH_EXAMPLES"),
     ("--trust-proxy", "HAYSTASH_TRUST_PROXY"),
     ("--rate-per-sec", "HAYSTASH_RATE_PER_SEC"),
 ];
@@ -131,6 +140,7 @@ impl Config {
             port: 7400,
             origins: Vec::new(),
             web_dir: default_web_dir(),
+            examples: false,
             trust_proxy: false,
             rate_per_sec: None,
             sealer_interval: std::time::Duration::from_secs(60),
@@ -198,16 +208,18 @@ impl Config {
             cfg.web_dir = w.into();
         }
         if let Some(t) = get("--trust-proxy", "HAYSTASH_TRUST_PROXY") {
-            cfg.trust_proxy = match t.to_ascii_lowercase().as_str() {
-                "1" | "true" | "yes" | "on" => true,
-                "0" | "false" | "no" | "off" => false,
-                _ => bail!("HAYSTASH_TRUST_PROXY {t:?} must be 1 or 0"),
-            };
+            cfg.trust_proxy = switch("HAYSTASH_TRUST_PROXY", &t)?;
+        }
+        if let Some(e) = get("--examples", "HAYSTASH_EXAMPLES") {
+            cfg.examples = switch("HAYSTASH_EXAMPLES", &e)?;
         }
         if let Some(r) = get("--rate-per-sec", "HAYSTASH_RATE_PER_SEC") {
-            let rate = r.parse::<f64>().ok().filter(|v| v.is_finite() && *v > 0.0);
+            let rate = r.parse::<f64>().ok().filter(|v| RATE_PER_SEC.contains(v));
             cfg.rate_per_sec = Some(rate.with_context(|| {
-                format!("HAYSTASH_RATE_PER_SEC {r:?} must be a number above 0")
+                format!(
+                    "HAYSTASH_RATE_PER_SEC {r:?} must be a number from 1 to 10000 (requests per \
+                     second per client address)"
+                )
             })?);
         }
         Ok(cfg)
@@ -215,6 +227,15 @@ impl Config {
 
     pub fn from_env() -> anyhow::Result<Config> {
         Self::from_args_and_env(std::env::args().skip(1), |k| std::env::var(k).ok())
+    }
+}
+
+/// An on/off setting: `1`, `true`, `yes`, `on` or `0`, `false`, `no`, `off`.
+fn switch(name: &str, value: &str) -> anyhow::Result<bool> {
+    match value.to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Ok(true),
+        "0" | "false" | "no" | "off" => Ok(false),
+        _ => bail!("{name} {value:?} must be 1 or 0"),
     }
 }
 
@@ -435,6 +456,35 @@ mod tests {
     }
 
     #[test]
+    fn the_example_app_is_off_unless_asked_for() {
+        let e =
+            |v: &'static str| env(&[("DATABASE_URL", "postgres://x/y"), ("HAYSTASH_EXAMPLES", v)]);
+        assert!(!Config::new("x").examples);
+        let only_url = env(&[("DATABASE_URL", "postgres://x/y")]);
+        assert!(
+            !Config::from_args_and_env(args(&[]), only_url)
+                .unwrap()
+                .examples
+        );
+        assert!(
+            Config::from_args_and_env(args(&[]), e("1"))
+                .unwrap()
+                .examples
+        );
+        assert!(
+            !Config::from_args_and_env(args(&[]), e("0"))
+                .unwrap()
+                .examples
+        );
+        assert!(
+            Config::from_args_and_env(args(&["--examples", "1"]), e("0"))
+                .unwrap()
+                .examples
+        );
+        assert!(Config::from_args_and_env(args(&[]), e("sure")).is_err());
+    }
+
+    #[test]
     fn secrets_are_owner_only() {
         let dir = std::env::temp_dir().join(format!(
             "hs-db-config-{}",
@@ -457,7 +507,7 @@ mod tests {
     }
 
     #[test]
-    fn the_rate_limit_is_the_default_unless_set_to_a_positive_rate() {
+    fn the_rate_limit_is_the_default_unless_set_from_1_to_10000() {
         let e = |v: &'static str| {
             env(&[
                 ("DATABASE_URL", "postgres://x/y"),
@@ -469,11 +519,12 @@ mod tests {
         assert_eq!(c.rate_per_sec, Some(500.0));
         let c = Config::from_args_and_env(args(&["--rate-per-sec", "2.5"]), e("500")).unwrap();
         assert_eq!(c.rate_per_sec, Some(2.5));
-        for bad in ["0", "-1", "NaN", "inf", "lots"] {
-            assert!(
-                Config::from_args_and_env(args(&[]), e(bad)).is_err(),
-                "{bad}"
-            );
+        for ok in ["1", "10000"] {
+            assert!(Config::from_args_and_env(args(&[]), e(ok)).is_ok(), "{ok}");
+        }
+        for bad in ["0", "-1", "NaN", "inf", "lots", "0.5", "10000.5", "1e9"] {
+            let err = Config::from_args_and_env(args(&[]), e(bad)).unwrap_err();
+            assert!(format!("{err}").contains("1 to 10000"), "{bad}: {err}");
         }
     }
 }

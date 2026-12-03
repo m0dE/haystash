@@ -1,5 +1,6 @@
 //! Static files (`docs/db/SPEC.md` §1): `/console/` from `apps/console`, `/journal/` from
-//! `apps/journal`, `/sdk/` from `packages/db`, and `/` redirecting to `/console/`.
+//! `apps/journal` (only with `HAYSTASH_EXAMPLES=1`: it shares the console's origin), `/sdk/`
+//! from `packages/db`, and `/` redirecting to `/console/`.
 //!
 //! Only files of known static types are served, with their content type. Never a directory
 //! listing, a dot-file, a `*.mjs` development script, a test or screenshot directory, or
@@ -28,6 +29,12 @@ const CONSOLE_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'sel
     font-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; \
     form-action 'none'; frame-ancestors 'none'";
 
+/// The example app's own policy (as in its `index.html`: the SDK compiles WebAssembly), plus
+/// `frame-ancestors`, as for the console.
+const JOURNAL_CSP: &str = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; \
+    style-src 'self'; font-src 'self'; img-src 'self' data:; connect-src 'self'; \
+    base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+
 /// Directory names never served at any depth.
 const HIDDEN_DIRS: [&str; 5] = ["node_modules", "shots", "test", "tests", "target"];
 
@@ -55,26 +62,29 @@ fn content_type(name: &str) -> Option<&'static str> {
     })
 }
 
-/// The static routes.
+/// The static routes; `/journal/` only when the example app is switched on.
 pub fn router(st: Arc<AppState>) -> Router {
-    Router::new()
+    let mut r = Router::new()
         .route("/", get(|| async { Redirect::temporary("/console/") }))
         .route(
             "/console",
             get(|| async { Redirect::permanent("/console/") }),
         )
-        .route(
-            "/journal",
-            get(|| async { Redirect::permanent("/journal/") }),
-        )
         .route("/sdk", get(|| async { Redirect::permanent("/sdk/") }))
         .route("/console/", get(file))
         .route("/console/*rest", get(file))
-        .route("/journal/", get(file))
-        .route("/journal/*rest", get(file))
         .route("/sdk/", get(file))
-        .route("/sdk/*rest", get(file))
-        .with_state(st)
+        .route("/sdk/*rest", get(file));
+    if st.cfg.examples {
+        r = r
+            .route(
+                "/journal",
+                get(|| async { Redirect::permanent("/journal/") }),
+            )
+            .route("/journal/", get(file))
+            .route("/journal/*rest", get(file));
+    }
+    r.with_state(st)
 }
 
 fn not_found() -> Response {
@@ -216,11 +226,22 @@ async fn file(State(st): State<Arc<AppState>>, req: Request) -> Response {
     res
 }
 
-/// On every response: `nosniff` and `no-referrer`; on `/console/`, no framing; on `/sdk/`,
-/// `access-control-allow-origin: *`.
+/// On every response: `nosniff` and `no-referrer`; on `/console/` and `/journal/`, no framing
+/// and a content security policy; on `/sdk/`, `access-control-allow-origin: *`.
 pub(crate) async fn security_headers(req: Request, next: Next) -> Response {
-    let console = req.uri().path() == "/console" || req.uri().path().starts_with("/console/");
-    let sdk = req.uri().path() == "/sdk" || req.uri().path().starts_with("/sdk/");
+    let path = req.uri().path().to_string();
+    let under = |prefix: &str| {
+        path.strip_prefix(prefix)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    };
+    let csp = if under("/console") {
+        Some(CONSOLE_CSP)
+    } else if under("/journal") {
+        Some(JOURNAL_CSP)
+    } else {
+        None
+    };
+    let sdk = under("/sdk");
     let mut res = next.run(req).await;
     let h = res.headers_mut();
     h.insert(
@@ -237,11 +258,11 @@ pub(crate) async fn security_headers(req: Request, next: Next) -> Response {
             HeaderValue::from_static("*"),
         );
     }
-    if console {
+    if let Some(csp) = csp {
         h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
         h.insert(
             header::CONTENT_SECURITY_POLICY,
-            HeaderValue::from_static(CONSOLE_CSP),
+            HeaderValue::from_static(csp),
         );
     }
     res
