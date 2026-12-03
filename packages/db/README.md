@@ -173,6 +173,20 @@ Outside a browser nothing is kept unless you pass `storage` (`{ get, set, delete
 string values; `get` returns null only for a key never set). That storage receives the
 device's credentials (and with `persistSession`, the session) as they are, so protect it.
 
+In Node, `fileStorage(path)` keeps them in one file, so a script stays the same device from
+run to run (and, with `persistSession: true`, stays signed in):
+
+```js
+import { createClient, fileStorage } from '@haystash/db'
+
+const db = await createClient(url, { storage: fileStorage('./.haystash-device.json'), persistSession: true })
+```
+
+The file is created readable by its owner only (mode 0600) and replaced atomically on every
+write. It is not encrypted: anyone who can read it can act as this device (with the password,
+or with the stored session), so keep it out of version control and backups you share. Run
+one process per file at a time.
+
 ## Showing what the server stores
 
 ```js

@@ -6,9 +6,9 @@ import init, { DbClient } from './pkg/haystash_db_wasm.js';
 import {
   Connection, HaystashError, Query, createServiceClient, errorOf, fail, isLocked, normalizeUrl, ok, timed,
 } from './server.js';
-import { browserStorage, defaultStorage, deviceNameFor, memoryStorage } from './storage.js';
+import { browserStorage, defaultStorage, deviceNameFor, fileStorage, memoryStorage } from './storage.js';
 
-export { HaystashError, createServiceClient, isLocked, browserStorage, memoryStorage };
+export { HaystashError, createServiceClient, isLocked, browserStorage, fileStorage, memoryStorage };
 
 const isNode = typeof process !== 'undefined' && !!process.versions?.node && typeof window === 'undefined';
 const isBrowser = typeof indexedDB !== 'undefined';

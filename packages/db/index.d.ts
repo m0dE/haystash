@@ -355,3 +355,10 @@ export function memoryStorage(): Storage;
 
 /** Values encrypted under a non-extractable WebCrypto key, kept in IndexedDB. */
 export function browserStorage(dbName?: string): Storage;
+
+/**
+ * Node: values in one JSON file at `path` (mode 0600, replaced atomically), so a script keeps
+ * its device between runs. Not encrypted: protect the file. A file that cannot be read as
+ * stored values is `storage_unreadable`.
+ */
+export function fileStorage(path: string): Storage;

@@ -28,6 +28,76 @@ export function memoryStorage() {
 }
 
 /**
+ * Keeps values in one JSON file at `path`, for Node: a script keeps its device (and with
+ * `persistSession` its session) between runs. The file is created with mode 0600 and replaced
+ * atomically (written to a temporary file in the same directory, flushed, then renamed over
+ * it), so a crash leaves the old file or the new one, never half of one. Values are stored as
+ * they are, not encrypted: the file mode is their only protection. Operations from this
+ * storage run one at a time and each reads the file again, so another process's last write is
+ * seen; two processes writing at the same moment can still lose one write (the manifest state
+ * is read back and merged again, SPEC §3.1). A file that is there but cannot be read as such a
+ * map is `storage_unreadable`.
+ */
+export function fileStorage(path) {
+  if (typeof path !== 'string' || path === '') throw new TypeError('fileStorage needs a file path');
+  let fs = null;
+  let queue = Promise.resolve();
+  const unreadable = () => new HaystashError({ code: 'storage_unreadable', message: 'a value this device stored can no longer be read' });
+  const load = async () => {
+    fs ??= await import('node:fs/promises');
+    let text;
+    try {
+      text = await fs.readFile(path, 'utf8');
+    } catch (e) {
+      if (e?.code === 'ENOENT') return {};
+      throw e;
+    }
+    let m;
+    try { m = JSON.parse(text); } catch { throw unreadable(); }
+    if (m === null || typeof m !== 'object' || Array.isArray(m) || Object.values(m).some(v => typeof v !== 'string')) throw unreadable();
+    return m;
+  };
+  const save = async m => {
+    const tmp = `${path}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`;
+    const f = await fs.open(tmp, 'wx', 0o600);
+    try {
+      await f.writeFile(JSON.stringify(m));
+      await f.sync();
+    } finally {
+      await f.close();
+    }
+    try {
+      await fs.rename(tmp, path);
+    } catch (e) {
+      await fs.unlink(tmp).catch(() => {});
+      throw e;
+    }
+  };
+  const serial = op => {
+    const next = queue.then(op, op);
+    queue = next.catch(() => {});
+    return next;
+  };
+  return {
+    get: key => serial(async () => {
+      const m = await load();
+      return Object.hasOwn(m, key) ? m[key] : null;
+    }),
+    set: (key, value) => serial(async () => {
+      const m = await load();
+      m[key] = String(value);
+      await save(m);
+    }),
+    delete: key => serial(async () => {
+      const m = await load();
+      if (!Object.hasOwn(m, key)) return;
+      delete m[key];
+      await save(m);
+    }),
+  };
+}
+
+/**
  * Encrypts every value under a non-extractable AES-GCM key. `backend` holds structured-clone
  * values (the CryptoKey itself and `{ iv, ct }` boxes) and offers
  * `get(key)`, `set(key, value)`, `delete(key)` and `putIfAbsent(key, value)`, which stores the
