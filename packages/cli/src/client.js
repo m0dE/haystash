@@ -52,6 +52,8 @@ export class AdminClient {
     this.base = u.origin + u.pathname.replace(/\/+$/, '');
     this.host = u.host;
     this.insecure = u.protocol === 'http:' && !['localhost', '127.0.0.1', '[::1]'].includes(u.hostname);
+    this.connection = u.protocol === 'https:' ? 'https'
+      : this.insecure ? 'plain http to another host: the admin token crosses the network unencrypted' : 'http to this machine';
     // Kept off the instance's enumerable properties, so printing the client never shows it.
     Object.defineProperty(this, 'token', { value: token, enumerable: false });
     this.attempts = attempts;
@@ -125,9 +127,18 @@ export class AdminClient {
 
   createTable(spec) { return this.request('POST', '/admin/tables', spec); }
 
-  /** Bulk insert; `rowsJson` is the JSON array as a string (at most 5000 rows). */
-  insertRows(table, rowsJson) {
-    return this.request('POST', `/admin/tables/${encodeURIComponent(table)}/rows`, rowsJson);
+  /**
+   * Bulk insert; `rowsJson` is the JSON array as a string (at most 5000 rows). With
+   * `skipExisting`, rows whose primary key exists are left as they are; with
+   * `skipUnknownOwners`, rows whose owner the Key Gate does not know are left out.
+   * Answers `{inserted, existing, unknown_owner}`.
+   */
+  insertRows(table, rowsJson, { skipExisting = false, skipUnknownOwners = false } = {}) {
+    const q = new URLSearchParams();
+    if (skipExisting) q.set('on_conflict', 'skip');
+    if (skipUnknownOwners) q.set('unknown_owners', 'skip');
+    const query = q.size ? `?${q}` : '';
+    return this.request('POST', `/admin/tables/${encodeURIComponent(table)}/rows${query}`, rowsJson);
   }
 
   setAccess(table, access) {
@@ -145,20 +156,4 @@ export class AdminClient {
   }
 
   importUsers(users) { return this.request('POST', '/admin/import/users', users); }
-
-  /** The Key Gate's users (it answers at most 500). */
-  gateUsers() { return this.get('/gate/admin/users'); }
-
-  /** One Key Gate user, or `null`. */
-  async gateUser(id) {
-    try {
-      return await this.get(`/gate/admin/users/${encodeURIComponent(id)}`);
-    } catch (e) {
-      if (e.status === 404) return null;
-      throw e;
-    }
-  }
-
-  /** The Key Gate's imported users not yet claimed: `{count, imports}` (it lists at most 200). */
-  gateImports() { return this.get('/gate/admin/imports'); }
 }

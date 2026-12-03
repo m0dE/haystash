@@ -89,12 +89,12 @@ test('postgres_import_copies_schema_and_rows', async () => {
      "Weird Name" AS w1, weird_name AS w2 FROM notes ORDER BY id`);
   const after = await server.sql(`SET TimeZone = 'UTC'; SELECT ${cols}, raw::text AS raw, local_at::text AS local_at, tags::text AS tags,
      "Weird_Name_2" AS w1, weird_name AS w2 FROM notes ORDER BY id`);
-  // The one difference: the bulk insert route stores a JSON null in a jsonb column as SQL NULL
-  // (as the lock procedure does, SPEC §5). The tool says so.
+  // The one difference: Haystash stores a JSON null as SQL NULL, also in a jsonb column
+  // (SPEC §6.3). The summary counts it.
   assert.equal(before[1].meta, 'null');
   assert.equal(after[1].meta, null);
   before[1].meta = null;
-  assert.match(byTarget.notes.notes.join(' '), /1 JSON null value in jsonb columns was stored as SQL NULL/);
+  assert.match(byTarget.notes.notes.join(' '), /1 JSON null value in jsonb columns is stored as SQL NULL, as Haystash stores every JSON null/);
   assert.deepEqual(after, before);
   assert.equal(after[0].big, '9007199254740993', 'a bigint beyond 2^53 is exact');
   assert.equal(after[0].meta, '{"n": 12345678901234567890, "nested": {"a": [1, 2.5, null]}}', 'a JSON number beyond 2^64 is exact');
@@ -180,7 +180,8 @@ test('rerun_skips_existing', async () => {
   assert.equal(t.read, 5);
   assert.equal(t.written, 2);
   assert.equal(t.already_present, 3);
-  assert.match(t.notes.join(' '), /3 rows were already present/);
+  assert.equal(t.batches, 3, 'five rows in batches of two: three requests, none sent again');
+  assert.match(t.notes.join(' '), /3 rows were already there and were left as they are/);
   assert.equal((await server.get('/admin/tables/notes')).row_count, 5);
   assert.deepEqual(await server.sql('SELECT title FROM notes WHERE id > 3 ORDER BY id'), [{ title: 'fourth' }, { title: 'fifth' }]);
   assert.deepEqual(await server.sql('SELECT body FROM notes WHERE id = 1'), [{ body: 'changed in Haystash' }]);
@@ -231,6 +232,7 @@ test('no secret is printed, whatever goes wrong', async () => {
   // status works and prints the overview.
   const ok = await cli(['status'], { env: server.env });
   assert.match(ok.stdout, /Tables:\s+1/);
+  assert.match(ok.stdout, /Connection:\s+http to this machine/);
   // http to a host other than localhost is warned about (nothing listens there).
   const remote = await runCli(['status', '--url', 'http://0.0.0.0:1'], { env: { HAYSTASH_ADMIN_TOKEN: server.token } });
   assert.match(remote.stderr, /plain http/);

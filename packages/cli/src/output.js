@@ -69,10 +69,11 @@ export function render(r) {
 function renderStatus(o) {
   return [
     `Haystash DB at ${o.server}`,
+    `  Connection:        ${o.connection}`,
     `  Project:           ${o.project}`,
     `  Postgres:          ${o.postgres}`,
     `  Tables:            ${o.tables}`,
-    `  Locked columns:    ${o.locked_columns} locked${o.locking_columns ? `, ${o.locking_columns} still locking (${plural(o.waiting_cells, 'value')} waiting)` : ''}`,
+    `  Locked columns:    ${o.locked_columns} locked${o.locking_columns ? `, ${o.locking_columns} still locking (${o.waiting_cells === null ? 'waiting values not counted' : `${plural(o.waiting_cells, 'value')} waiting`})` : ''}`,
     `  Users:             ${o.users}`,
     `  Imported users:    ${o.imported_unclaimed} not signed in yet`,
     `  Manifest version:  ${o.manifest_version}`,
@@ -197,6 +198,14 @@ export function renderReport(rep) {
   return out.join('\n');
 }
 
+/** A count the server may leave `null` when counting took too long (SPEC §6.3). */
+const counted = (n, what) => (n === null || n === undefined ? `${what} values not counted` : `${n} ${what}`);
+
+function progressText(p) {
+  const sealed = p.sealed_rows === null || p.device_rows === null ? null : p.sealed_rows + p.device_rows;
+  return `${counted(sealed, 'sealed')}, ${counted(p.waiting_rows, 'waiting')}`;
+}
+
 function renderLock(r) {
   const out = [renderReport(r.report)];
   const target = `${r.table}.${r.column}`;
@@ -218,9 +227,9 @@ function renderLock(r) {
     out.push(`${target} is locking: ${p.sealed_rows + p.device_rows} values sealed, ${p.waiting_rows} waiting for their owners' first sign-in.`);
     out.push('The column becomes locked when the last of those users signs in. To finish sooner, purge the waiting values in the console (they are deleted).');
   } else if (r.stalled) {
-    out.push(`${target} is locking: ${p.waiting_rows} values are still waiting and the count stopped going down. The server keeps sealing every 60 s; check again with haystash lock ${target} --dry-run or in the console.`);
+    out.push(`${target} is locking: ${progressText(p)}. ${p.waiting_rows === null ? 'The server could not count the cells in time.' : 'The count of waiting values stopped going down.'} The server keeps sealing every 60 s; check again with haystash status or in the console.`);
   } else if (p) {
-    out.push(`${target} is ${r.state}: ${p.sealed_rows + p.device_rows} values sealed, ${p.waiting_rows} waiting. Follow it in the console or with haystash status.`);
+    out.push(`${target} is ${r.state}: ${progressText(p)}. Follow it in the console or with haystash status.`);
   } else {
     out.push(`${target} is ${r.state}.`);
   }

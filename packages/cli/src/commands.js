@@ -11,7 +11,7 @@ export const ACCESS_MODES = ['private', 'owner', 'public_read'];
 
 export async function status({ client }) {
   const o = await client.overview();
-  return { command: 'status', server: client.base, ...o };
+  return { command: 'status', server: client.base, connection: client.connection, ...o };
 }
 
 export async function access({ client, table, mode }) {

@@ -96,3 +96,31 @@ test('--skip-unknown-owners leaves out rows of people the Key Gate does not know
   assert.equal(after.body.rows_waiting, 3);
   assert.equal(after.body.owners_waiting, 2);
 });
+
+test('--skip-unknown-owners works with more than 200 imported users', async () => {
+  const server = await startServer();
+  const src = await createDatabase();
+  const hash = bcrypt.hashSync('a password', 4);
+  secrets.add(hash);
+  await sql(src.url, 'CREATE TABLE accounts (id text PRIMARY KEY, email text, pw text)');
+  await sql(src.url, "INSERT INTO accounts SELECT 'u' || i, 'user' || i || '@example.com', $1 FROM generate_series(1, 260) i", [hash]);
+  await sql(src.url, `CREATE TABLE posts (id int PRIMARY KEY, author text, body text);
+    INSERT INTO posts SELECT i, 'u' || i, 'post ' || i FROM generate_series(1, 260) i;
+    INSERT INTO posts VALUES (1001, 'stranger', 'x'), (1002, 'u999', 'y');`);
+  const users = await cli(['import', 'users', '--from', src.url, '--source', 'accounts', '--id', 'id', '--email', 'email', '--hash', 'pw', '--json'], { env: server.env });
+  assert.equal(users.json.imported, 260);
+  assert.equal((await server.get('/gate/admin/imports')).count, 260);
+
+  const r = await cli(['import', 'postgres', src.url, '--tables', 'posts', '--owner', 'posts=author', '--skip-unknown-owners', '--json'], { env: server.env });
+  const t = r.json.tables[0];
+  assert.equal(t.status, 'created');
+  assert.equal(t.read, 262);
+  assert.equal(t.written, 260, 'the rows of imported users 201 to 260 are kept too');
+  assert.deepEqual(t.skipped, { 'owner is not a user or imported user in the Key Gate (--skip-unknown-owners)': 2 });
+  assert.deepEqual(await server.sql("SELECT count(*)::int AS n, count(*) FILTER (WHERE owner IN ('u250', 'u260'))::int AS late FROM posts"), [{ n: 260, late: 2 }]);
+  // Running it again with --append: everything is already there; the unknown owners are still left out.
+  const again = await cli(['import', 'postgres', src.url, '--tables', 'posts', '--owner', 'posts=author', '--skip-unknown-owners', '--append', '--json'], { env: server.env });
+  assert.equal(again.json.tables[0].written, 0);
+  assert.equal(again.json.tables[0].already_present, 260);
+  assert.equal(again.json.tables[0].skipped['owner is not a user or imported user in the Key Gate (--skip-unknown-owners)'], 2);
+});

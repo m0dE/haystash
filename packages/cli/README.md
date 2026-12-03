@@ -46,6 +46,7 @@ Every command also takes `--json` to print its result as JSON.
 ```
 $ haystash status
 Haystash DB at http://127.0.0.1:7400
+  Connection:        http to this machine
   Project:           p_J066AZKSQ7NX1HQ3
   Postgres:          15.18
   Tables:            2
@@ -54,6 +55,10 @@ Haystash DB at http://127.0.0.1:7400
   Imported users:    2 not signed in yet
   Manifest version:  1
 ```
+
+`Connection` says whether the admin token travels over `https`, over `http` on this machine,
+or over plain `http` to another host (then it crosses the network unencrypted). Counts the
+server could not finish within 10 s are printed as "not counted".
 
 ### `haystash import users`
 
@@ -288,7 +293,9 @@ mapping to another column is refused rather than overwrite it.
 pass `--access owner`; the summary prints the `haystash access` command to run.
 
 `--skip-unknown-owners` leaves out rows whose owner is not a user or an imported user in the
-Key Gate, and counts them. Without it they are imported, and the lock dry run reports them as a
+Key Gate, and counts them. The server checks each batch's owners against the Key Gate
+(`unknown_owners=skip`), so it works however many users there are; rows with no owner value
+at all are left out by the tool before sending. Without it they are imported, and the lock dry run reports them as a
 blocker. Use it to move only the rows of users who can hold keys, and keep serving the others
 from your old database.
 
@@ -305,8 +312,8 @@ Everything skipped is counted, with its reason, in the summary:
 - a row larger than the server takes in one request (8 MiB);
 - users without a password hash, and users the Key Gate refuses.
 
-A JSON `null` stored as a whole `jsonb` value becomes SQL `NULL` (the server's bulk insert
-cannot tell them apart); the summary says how many.
+A JSON `null` stored as a whole `jsonb` value becomes SQL `NULL`: Haystash stores every JSON
+`null` that way. The summary says how many there were.
 
 The tool also warns when a table you import has a column that looks like password hashes: it
 would be copied as readable data.
@@ -314,12 +321,11 @@ would be copied as readable data.
 ## Running it again
 
 Every import can be run again. A table that already exists is reported and left alone. With
-`--append`, rows whose primary key is already there are counted as "already there" and left
-as they are (never updated); the others are added. The server has no "skip rows already
-present" option, so the tool finds them by sending a batch that conflicts again in halves;
-on a table that is mostly there already, that is one request per existing row. `--append` is
-refused for a table with a locked column (new values cannot be imported into it as plaintext),
-or whose columns no longer match the source.
+`--append`, rows whose primary key is already there are left as they are (never updated) and
+counted as "already there"; the others are added. The server skips them itself
+(`on_conflict=skip`), so a re-run costs one request per batch, like the first run. `--append`
+is refused for a table with a locked column (new values cannot be imported into it as
+plaintext), or whose columns no longer match the source.
 
 `import users` can be run again: users already imported are skipped.
 
@@ -328,9 +334,6 @@ or whose columns no longer match the source.
 - Rows are read with a cursor and sent at most 5000 rows or 4 MiB per request. A failed batch
   names the table and the row range (in read order), never the values.
 - Imports of large tables are slow on purpose: one request at a time.
-- `--skip-unknown-owners` cannot check owners when the Key Gate holds more than 200 imported
-  users that have not signed in yet: the Key Gate lists only the first 200 and cannot look one
-  up by id. It stops with that message. Beyond 500 users it looks users up one by one.
 - The tool does not create indexes, defaults or foreign keys; add what your app needs in
   Postgres after the import (not on columns you will lock).
 - Postgres sources: one schema at a time; partitions are read through their parent table.

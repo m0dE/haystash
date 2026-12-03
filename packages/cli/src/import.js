@@ -89,36 +89,6 @@ export function idString(s) {
 // ---- Owners ------------------------------------------------------------------------------------
 
 /**
- * The set of owner ids the Key Gate knows: users (not deleted) and imported users not yet
- * claimed. The Key Gate lists at most 500 users and 200 imports; beyond 500 users each unknown
- * id is looked up on its own, and beyond 200 imports there is no way to check, so this refuses.
- */
-export async function knownOwners(client) {
-  const [users, imports] = await Promise.all([client.gateUsers(), client.gateImports()]);
-  if (imports.count > imports.imports.length) {
-    throw new Error(
-      `--skip-unknown-owners cannot be used here: the Key Gate holds ${imports.count} imported users but lists only the first ${imports.imports.length}, ` +
-        'and has no way to look one up by id. Import without --skip-unknown-owners; the lock dry run then counts rows whose owner is unknown.',
-    );
-  }
-  const known = new Set();
-  const deleted = new Set();
-  for (const u of users.users) (u.status === 'deleted' ? deleted : known).add(u.id);
-  for (const i of imports.imports) known.add(i.id);
-  const complete = users.users.length < 500;
-  const asked = new Map();
-  return async id => {
-    if (known.has(id)) return true;
-    if (complete || deleted.has(id)) return false;
-    if (!asked.has(id)) {
-      const u = await client.gateUser(id);
-      asked.set(id, !!u && u.status !== 'deleted');
-    }
-    return asked.get(id);
-  };
-}
-
-/**
  * Add the owner column to a plan (SPEC §9: the mapped value, as text, goes to `owner`).
  * `field` is the source name of the mapped column. Returns an error message, or null.
  */
@@ -151,6 +121,8 @@ export function applyOwner(plan, field, { notNull }) {
 }
 
 /** Column names that usually hold password hashes. */
+const UNKNOWN_OWNER = 'owner is not a user or imported user in the Key Gate (--skip-unknown-owners)';
+
 const HASHY = /^(password|passwd|pw|pwd|pass)(_?hash(ed)?)?$|^(password|pw)_?digest$|^hash(ed)?_?password$|^encrypted_?password$/i;
 
 // ---- Rows --------------------------------------------------------------------------------------
@@ -174,8 +146,8 @@ function rowJson(keys, plan, rec) {
 }
 
 class Batcher {
-  constructor({ client, table, append, maxRows, maxBytes, io, result }) {
-    Object.assign(this, { client, table, append, maxRows, maxBytes, io, result });
+  constructor({ client, table, append, skipUnknown, maxRows, maxBytes, io, result }) {
+    Object.assign(this, { client, table, append, skipUnknown, maxRows, maxBytes, io, result });
     this.rows = [];
     this.bytes = 2;
     this.first = 1; // 1-based number of the first row in the batch, in read order
@@ -207,22 +179,11 @@ class Batcher {
 
   async send(rows, first) {
     try {
-      const r = await this.client.insertRows(this.table, `[${rows.join(',')}]`);
-      this.result.written += r?.inserted ?? rows.length;
+      const r = await this.client.insertRows(this.table, `[${rows.join(',')}]`, { skipExisting: this.append, skipUnknownOwners: this.skipUnknown });
+      this.result.written += r.inserted;
+      this.result.already_present += r.existing ?? 0;
+      if (r.unknown_owner) skip(this.result, UNKNOWN_OWNER, r.unknown_owner);
     } catch (e) {
-      if (this.append && e.code === 'unique_violation') {
-        // Some of these rows are there already. The server has no "skip existing" option, so
-        // find them by halving the batch until each conflicting row is on its own.
-        if (rows.length === 1) {
-          this.result.already_present++;
-          return;
-        }
-        this.result.conflict_splits++;
-        const half = Math.ceil(rows.length / 2);
-        await this.send(rows.slice(0, half), first);
-        await this.send(rows.slice(half), first + half);
-        return;
-      }
       const err = new Error(`rows ${first}–${first + rows.length - 1} (in read order) were refused: ${e.readable ?? e.message}`);
       err.cause = e;
       throw err;
@@ -252,7 +213,6 @@ function appendable(plan, table) {
  */
 export async function importTables({ client, adapter, selected, opts, io }) {
   const results = [];
-  let isKnown = null;
   for (const t of selected) {
     const result = {
       source: t.source,
@@ -263,7 +223,6 @@ export async function importTables({ client, adapter, selected, opts, io }) {
       already_present: 0,
       skipped: {},
       batches: 0,
-      conflict_splits: 0,
       columns: [],
       notes: [...(t.notes ?? [])],
       error: null,
@@ -317,7 +276,6 @@ export async function importTables({ client, adapter, selected, opts, io }) {
         result.status = existing ? 'would append' : 'planned';
         continue;
       }
-      if (ownerField && opts.skipUnknownOwners && !isKnown) isKnown = await knownOwners(client);
       if (!existing) {
         await client.createTable({
           name: t.name,
@@ -329,7 +287,8 @@ export async function importTables({ client, adapter, selected, opts, io }) {
       result.status = existing ? 'appended' : 'created';
       const keys = plan.columns.map(c => JSON.stringify(c.name));
       const batcher = new Batcher({
-        client, table: t.name, append: !!existing, maxRows: opts.batchRows, maxBytes: opts.batchBytes, io, result,
+        client, table: t.name, append: !!existing, skipUnknown: !!(ownerField && opts.skipUnknownOwners),
+        maxRows: opts.batchRows, maxBytes: opts.batchBytes, io, result,
       });
       for await (const rec of adapter.rows(plan)) {
         result.read++;
@@ -337,24 +296,20 @@ export async function importTables({ client, adapter, selected, opts, io }) {
           skip(result, rec.error);
           continue;
         }
-        if (ownerField && opts.skipUnknownOwners) {
-          if (rec.owner === null || rec.owner === undefined || rec.owner === '') {
-            skip(result, `no owner in ${ownerField} (--skip-unknown-owners)`);
-            continue;
-          }
-          if (!(await isKnown(rec.owner))) {
-            skip(result, `owner is not a user or imported user in the Key Gate (--skip-unknown-owners)`);
-            continue;
-          }
+        // Rows with no owner value at all are left out here; the server checks the others
+        // against the Key Gate (unknown_owners=skip) and counts them.
+        if (ownerField && opts.skipUnknownOwners && (rec.owner === null || rec.owner === undefined || rec.owner === '')) {
+          skip(result, `no owner in ${ownerField} (--skip-unknown-owners)`);
+          continue;
         }
         await batcher.add(rowJson(keys, plan, rec), result.read);
       }
       await batcher.flush();
       if (plan.jsonNulls) {
-        result.notes.push(`${plan.jsonNulls} JSON null value${plan.jsonNulls === 1 ? ' in jsonb columns was' : 's in jsonb columns were'} stored as SQL NULL (the server's bulk insert cannot store a JSON null)`);
+        result.notes.push(`${plan.jsonNulls} JSON null value${plan.jsonNulls === 1 ? ' in jsonb columns is' : 's in jsonb columns are'} stored as SQL NULL, as Haystash stores every JSON null`);
       }
-      if (result.conflict_splits) {
-        result.notes.push(`${result.already_present} rows were already present and were left as they are; to find them, batches that conflicted were sent again in halves (${result.conflict_splits} extra splits)`);
+      if (result.already_present) {
+        result.notes.push(`${result.already_present} rows were already there and were left as they are`);
       }
       if (opts.access && ownerField) {
         try {

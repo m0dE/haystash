@@ -66,10 +66,12 @@ export async function lockColumn({ client, table, column, opts, confirm, io }) {
     result.progress = lock;
     result.state = lock?.state ?? result.state;
     if (!lock || lock.state === 'locked') break;
-    io.progress(`${target}: ${lock.sealed_rows + lock.device_rows} sealed, ${lock.waiting_rows} waiting`);
+    const sealed = lock.sealed_rows === null || lock.device_rows === null ? 'not counted' : lock.sealed_rows + lock.device_rows;
+    io.progress(`${target}: ${sealed} sealed, ${lock.waiting_rows ?? 'not counted'} waiting`);
+    // A count is null when the server could not count in time (SPEC §6.3): keep polling.
     // Values of imported users who have not signed in wait for them; values whose owner has an
     // account without keys (a Key Gate anomaly the server logs) wait too.
-    if (lock.waiting_rows <= result.report.rows_waiting + (result.report.rows_owner_without_keys ?? 0)) {
+    if (lock.waiting_rows !== null && lock.waiting_rows <= result.report.rows_waiting + (result.report.rows_owner_without_keys ?? 0)) {
       result.waiting_for_users = lock.waiting_rows > 0;
       break;
     }
