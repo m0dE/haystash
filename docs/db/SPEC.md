@@ -530,6 +530,27 @@ Reads `HAYSTASH_URL` and `HAYSTASH_ADMIN_TOKEN`, or `--url` and `--admin-token`.
 
 Every import is re-runnable: existing tables are reported and skipped unless `--append`.
 
+Rules the importer follows:
+
+- **Ids are text, written one way.** A MongoDB ObjectId becomes its 24-character lowercase hex
+  string everywhere: in `id`, in an owner mapping, and in `import users --id`. A string that
+  already holds 24 hex characters is lowercased the same way, so the two spellings of one id
+  match.
+- **`--skip-unknown-owners`** (row imports with an owner mapping): rows whose owner is not a
+  user or an imported user in the Key Gate are left out and counted in the summary. Without
+  it they are imported, and the lock dry run later reports them as `rows_without_owner`.
+  This is how an app moves only the rows of users who can hold keys, and keeps serving the
+  others from its old database.
+- **`import users` skips, and says why:** a row with an empty hash (an account that signs in
+  some other way), a hash the Key Gate refuses (§7), an id or email already present. Running
+  it again, or against a second source, never replaces an earlier import, so import the
+  source whose passwords should win first.
+- **`import users --where <sql>`** (Postgres source) **or `--filter <json>`** (MongoDB source)
+  limits which accounts are read, for example to leave out erased accounts or accounts that
+  use a second factor the Key Gate cannot check at claim time.
+- The summary printed at the end names every table or collection with rows read, written and
+  skipped, and never prints a password hash.
+
 ## 10. Console
 
 Static files in `apps/console`: ES modules and CSS, no build step, no external requests (fonts
