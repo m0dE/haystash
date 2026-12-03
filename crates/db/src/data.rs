@@ -31,6 +31,8 @@ pub const MAX_RESPONSE: usize = 32 << 20;
 pub const MAX_ROWS: usize = 1000;
 /// The precondition header on writes and the freshness header on every response (§3.2).
 pub const MANIFEST_HEADER: &str = "x-haystash-manifest";
+/// How long cancelling an over-size query may take; the connection is closed either way.
+const CANCEL_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
 type St = State<Arc<AppState>>;
 
@@ -113,9 +115,12 @@ fn check_manifest_header(st: &AppState, headers: &HeaderMap, who: &Caller) -> Re
 /// The table, if this caller may reach it this way. Tables outside `public`, and tables the
 /// caller may not reach, are `404` as if they did not exist; anonymous writes are `401`.
 ///
-/// Inside the request's transaction, the table is locked `ACCESS SHARE` (waiting at most 5 s,
-/// else `409 busy`) before the catalog read that decides access, row-level security and the
-/// locked columns, so no schema change can land between those checks and the statement.
+/// Access is checked twice. First on the access mode and row-level security flag, read without
+/// touching the table, so a caller who could not reach it gets `404` at once, without waiting
+/// on (or learning of) a lock on it. Then, inside the
+/// request's transaction, the table is locked `ACCESS SHARE` (waiting at most 5 s, else
+/// `409 busy`) and the catalog read again: that second read decides access, row-level security
+/// and the locked columns, and no schema change can land between it and the statement.
 async fn reachable(
     st: &AppState,
     tx: &Transaction<'_>,
@@ -127,17 +132,16 @@ async fn reachable(
         return Err(ApiError::unauthorized("sign in to change data"));
     }
     let missing = || ApiError::not_found(format!("no table named {name:?}"));
-    let exists = tx
-        .query_opt(
-            "SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-             WHERE n.nspname = 'public' AND c.relname = $1 AND c.relkind IN ('r', 'p')
-               AND NOT c.relispartition",
-            &[&name],
-        )
-        .await?
-        .is_some();
-    if !exists {
-        return Err(missing());
+    let mode_allows = |access: Access| {
+        if write {
+            access.writable_by(who)
+        } else {
+            access.readable_by(who)
+        }
+    };
+    match catalog::access_of(tx, name).await? {
+        Some((access, rls)) if mode_allows(access) && (rls || *who == Caller::Service) => {}
+        _ => return Err(missing()),
     }
     tx.batch_execute(pg::LOCK_TIMEOUT).await?;
     let lock = format!(
@@ -155,8 +159,7 @@ async fn reachable(
             _ => e.into(),
         });
     }
-    let m = st.manifest_body();
-    match catalog::table(tx, name, m.as_ref()).await? {
+    match catalog::table(tx, name, st.manifest_body().as_ref()).await? {
         Some(t) if visible(&t, who, write) => Ok(t),
         _ => Err(missing()),
     }
@@ -244,7 +247,8 @@ async fn run(
         }
         if over {
             // Stop Postgres producing the rest, rather than only stop reading it.
-            let _ = tx.cancel_token().cancel_query(NoTls).await;
+            let token = tx.cancel_token();
+            let _ = tokio::time::timeout(CANCEL_WAIT, token.cancel_query(NoTls)).await;
             None
         } else {
             tx.commit().await?;
@@ -276,10 +280,15 @@ async fn schema(State(st): St, headers: HeaderMap) -> Response {
 
 async fn schema_inner(st: &AppState, headers: &HeaderMap) -> Result<Response, ApiError> {
     let who = caller(st, headers)?;
-    let conn = pg::conn(&st.pool).await?;
+    let mut conn = pg::conn(&st.pool).await?;
+    // Reading a table's definitions waits on a schema change holding it: 5 s at most.
+    let tx = conn.transaction().await?;
+    tx.batch_execute(pg::LOCK_TIMEOUT).await?;
     let m = st.manifest_body();
+    let tables = catalog::tables(&*tx, m.as_ref()).await?;
+    tx.commit().await?;
     let mut out = Map::new();
-    for t in catalog::tables(&**conn, m.as_ref()).await? {
+    for t in tables {
         if !visible(&t, &who, false) {
             continue;
         }

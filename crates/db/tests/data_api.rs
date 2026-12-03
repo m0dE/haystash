@@ -4,7 +4,10 @@ mod common;
 
 use common::*;
 use haystash_core::locked::{seal_for, waiting, CellCtx};
-use haystash_db::{create_table, reconcile, set_access, Access, ColumnSpec};
+use haystash_db::{
+    create_table, create_table_locked, reconcile, reconcile_locked, schema_guard, set_access,
+    set_access_locked, Access, ColumnSpec,
+};
 use serde_json::{json, Value};
 
 fn titles(r: &Response) -> Vec<String> {
@@ -1679,4 +1682,97 @@ async fn a_request_checks_the_table_definition_its_statement_runs_against() {
     // The request waited for the change and judged the table as it now is: not reachable.
     // Checked against the old definition, it would have run unprotected and shown b's row.
     assert_eq!(r.status, 404, "{}", r.body);
+}
+
+#[tokio::test]
+async fn a_caller_who_cannot_reach_a_table_is_not_kept_waiting_on_its_lock() {
+    let s = start().await;
+    create_table(s.st(), "vault", Access::Private, &[col("v", "text")], false)
+        .await
+        .unwrap();
+    let mut holder = s.pg().await;
+    let tx = holder.transaction().await.unwrap();
+    tx.batch_execute("LOCK TABLE vault IN ACCESS EXCLUSIVE MODE")
+        .await
+        .unwrap();
+    let started = std::time::Instant::now();
+    let r = s.get("/v1/rows/vault", As::Anon).await;
+    assert_eq!(r.status, 404, "{}", r.body);
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(2),
+        "waited {:?} on a table it can never reach",
+        started.elapsed()
+    );
+    let (a, _) = s.sign_up("a@example.com").await;
+    assert_eq!(s.get("/v1/rows/vault", As::User(&a)).await.status, 404);
+    assert!(started.elapsed() < std::time::Duration::from_secs(4));
+    tx.rollback().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_restrictive_policy_altered_by_hand_does_not_count() {
+    let s = start().await;
+    s.notes().await;
+    let (a, _) = s.sign_up("a@example.com").await;
+    assert_eq!(s.get("/v1/rows/notes", As::User(&a)).await.status, 200);
+    // Same name, same kind, but it lets every row through.
+    s.pg()
+        .await
+        .batch_execute(
+            "DROP POLICY hs_owner_only ON notes;
+             CREATE POLICY hs_owner_only ON notes AS RESTRICTIVE FOR ALL TO hs_user
+               USING (true) WITH CHECK (true);",
+        )
+        .await
+        .unwrap();
+    assert_eq!(s.get("/v1/rows/notes", As::User(&a)).await.status, 404);
+    set_access(s.st(), "notes", Access::Owner).await.unwrap();
+    assert_eq!(s.get("/v1/rows/notes", As::User(&a)).await.status, 200);
+    // Same expression for the wrong roles does not count either.
+    s.pg()
+        .await
+        .batch_execute(
+            "DROP POLICY hs_owner_only ON notes;
+             CREATE POLICY hs_owner_only ON notes AS RESTRICTIVE FOR SELECT TO hs_anon
+               USING (owner = nullif(current_setting('hs.uid', true), ''));",
+        )
+        .await
+        .unwrap();
+    assert_eq!(s.get("/v1/rows/notes", As::User(&a)).await.status, 404);
+}
+
+#[tokio::test]
+async fn the_schema_lock_waits_at_most_5_s_and_has_locked_variants() {
+    let s = start().await;
+    let guard = schema_guard(s.st()).await.unwrap();
+    // A caller holding the guard uses the _locked variants and does not wait on itself.
+    create_table_locked(
+        s.st(),
+        &guard,
+        "t1",
+        Access::Owner,
+        &[col("v", "text")],
+        false,
+    )
+    .await
+    .unwrap();
+    set_access_locked(s.st(), &guard, "t1", Access::PublicRead)
+        .await
+        .unwrap();
+    reconcile_locked(s.st(), &guard).await.unwrap();
+    // Anyone else waits at most 5 s, then gets 409 busy.
+    let started = std::time::Instant::now();
+    let e = create_table(s.st(), "t2", Access::Owner, &[col("v", "text")], false)
+        .await
+        .unwrap_err();
+    assert_eq!((e.status.as_u16(), e.code.as_str()), (409, "busy"));
+    let waited = started.elapsed();
+    assert!(
+        waited >= std::time::Duration::from_secs(5) && waited < std::time::Duration::from_secs(8),
+        "{waited:?}"
+    );
+    drop(guard);
+    create_table(s.st(), "t2", Access::Owner, &[col("v", "text")], false)
+        .await
+        .unwrap();
 }

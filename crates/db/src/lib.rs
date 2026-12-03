@@ -18,8 +18,12 @@ pub use access::Access;
 pub use auth::{Caller, ServiceKey};
 pub use config::Config;
 pub use error::ApiError;
-pub use manifest::{advance_manifest, reconcile, schema_guard, Manifest, SchemaGuard};
-pub use schema::{create_table, rebuild_policies, set_access, ColumnSpec};
+pub use manifest::{
+    advance_manifest, reconcile, reconcile_locked, schema_guard, Manifest, SchemaGuard,
+};
+pub use schema::{
+    create_table, create_table_locked, rebuild_policies, set_access, set_access_locked, ColumnSpec,
+};
 
 use anyhow::Context;
 use axum::extract::{Request, State};

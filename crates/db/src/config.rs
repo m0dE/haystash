@@ -22,11 +22,14 @@ pub struct Config {
     pub trust_proxy: bool,
 }
 
-/// Never prints the database password.
+/// Never prints the database URL, only what `describe_database` allows.
 impl std::fmt::Debug for Config {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Config")
-            .field("database_url", &redact_url(&self.database_url))
+            .field(
+                "database",
+                &describe_database(&self.database_url).unwrap_or_else(|| "(not shown)".into()),
+            )
             .field("data_dir", &self.data_dir)
             .field("bind", &self.bind)
             .field("port", &self.port)
@@ -37,34 +40,56 @@ impl std::fmt::Debug for Config {
     }
 }
 
-/// A connection string with any password replaced by `***`, in URL form
-/// (`postgres://user:pw@host`) and key-value form (`password=pw`, also as a URL query).
-///
-/// tokio-postgres takes a URL's user-info up to its first `@`, so a password may hold `/` or
-/// `?`. Redaction runs from the first `:` of the user-info to that `@`, or to a later `@` that
-/// still comes before the end of the host, so an unescaped `@` in a password is hidden too.
-pub fn redact_url(url: &str) -> String {
-    let mut out = url.to_string();
-    let prefix = ["postgres://", "postgresql://"]
-        .into_iter()
-        .find(|p| url.starts_with(p));
-    if let Some(prefix) = prefix {
-        let base = prefix.len();
-        let rest = &url[base..];
-        if let Some(first_at) = rest.find('@') {
-            let after = &rest[first_at + 1..];
-            let host_end = after.find(['/', '?']).unwrap_or(after.len());
-            let end = after[..host_end]
-                .rfind('@')
-                .map_or(first_at, |i| first_at + 1 + i);
-            if let Some(colon) = rest[..first_at].find(':') {
-                out.replace_range(base + colon + 1..base + end, "***");
-            }
+/// What may be printed about the database: user, host, port and database name, as
+/// tokio-postgres parses `url`, never the string itself. `None` when it does not parse, or when
+/// a URL is ambiguous enough that one of those fields might be part of a password (more than
+/// one `@`, or URL syntax inside a parsed field).
+pub fn describe_database(url: &str) -> Option<String> {
+    use tokio_postgres::config::Host;
+    let cfg: tokio_postgres::Config = url.parse().ok()?;
+    let is_url = url.starts_with("postgres://") || url.starts_with("postgresql://");
+    let hosts: Vec<String> = cfg
+        .get_hosts()
+        .iter()
+        .map(|h| match h {
+            Host::Tcp(h) => h.clone(),
+            #[cfg(unix)]
+            Host::Unix(p) => p.display().to_string(),
+        })
+        .collect();
+    if is_url {
+        let suspect = |v: &str| v.contains(['@', '/', '?', '=', '#']);
+        let tcp_hosts = cfg.get_hosts().iter().filter_map(|h| match h {
+            Host::Tcp(h) => Some(h.as_str()),
+            #[cfg(unix)]
+            Host::Unix(_) => None,
+        });
+        if url.matches('@').count() > 1
+            || cfg
+                .get_password()
+                .is_some_and(|p| p.iter().any(|b| b"/?#=@".contains(b)))
+            || cfg.get_user().is_some_and(suspect)
+            || cfg.get_dbname().is_some_and(suspect)
+            || tcp_hosts.clone().any(suspect)
+        {
+            return None;
         }
     }
-    let kv = regex::Regex::new(r"(?i)(password\s*=\s*)('(?:[^'\\]|\\.)*'|[^\s&]*)")
-        .expect("valid regex");
-    kv.replace_all(&out, "${1}***").into_owned()
+    let mut parts = Vec::new();
+    if let Some(u) = cfg.get_user() {
+        parts.push(format!("user {u}"));
+    }
+    if !hosts.is_empty() {
+        parts.push(format!("host {}", hosts.join(",")));
+    }
+    if !cfg.get_ports().is_empty() {
+        let ports: Vec<String> = cfg.get_ports().iter().map(u16::to_string).collect();
+        parts.push(format!("port {}", ports.join(",")));
+    }
+    if let Some(d) = cfg.get_dbname() {
+        parts.push(format!("database {d}"));
+    }
+    Some(parts.join(", "))
 }
 
 /// Flags and environment variables, flag first: `--database-url`/`DATABASE_URL` and so on.
@@ -310,63 +335,42 @@ mod tests {
     }
 
     #[test]
-    fn the_database_password_is_never_printed() {
+    fn only_parsed_fields_of_the_database_url_are_printed() {
         for (url, shown) in [
             (
                 "postgres://u:s3cret@h:5432/db",
-                "postgres://u:***@h:5432/db",
+                Some("user u, host h, port 5432, database db"),
             ),
             (
-                "postgres://u:s3cret@h/db?sslmode=require",
-                "postgres://u:***@h/db?sslmode=require",
+                "postgres://u@h/db?password=s3cret&sslmode=require",
+                Some("user u, host h, port 5432, database db"),
             ),
             (
-                "postgres://u@h/db?password=s3cret&x=1",
-                "postgres://u@h/db?password=***&x=1",
+                "host=h user=u password='s3 cret' dbname=d",
+                Some("user u, host h, database d"),
             ),
-            (
-                "host=h user=u password=s3cret dbname=d",
-                "host=h user=u password=*** dbname=d",
-            ),
-            (
-                "host=h password='s3 cret' dbname=d",
-                "host=h password=*** dbname=d",
-            ),
-            ("postgres://u@h/db", "postgres://u@h/db"),
-            // A password holding '/', '?' or '@' is redacted whole.
-            (
-                "postgres://u:s3/cr?et@h:5432/db",
-                "postgres://u:***@h:5432/db",
-            ),
-            (
-                "postgresql://u:s?3cret@h/db?sslmode=require",
-                "postgresql://u:***@h/db?sslmode=require",
-            ),
-            ("postgres://u:s3@cret@h/db", "postgres://u:***@h/db"),
-            (
-                "postgres://u:s3cret@h/db?application_name=a@b",
-                "postgres://u:***@h/db?application_name=a@b",
-            ),
-            (
-                "postgres://u@h:5432/db?application_name=a@b",
-                "postgres://u@h:5432/db?application_name=a@b",
-            ),
-            // Key/value and query forms, any case, quoted with escapes.
-            (
-                "postgres://h/db?sslmode=require&PASSWORD=s3cret",
-                "postgres://h/db?sslmode=require&PASSWORD=***",
-            ),
-            (
-                "host=h password = 's3\\' cret' dbname=d",
-                "host=h password = *** dbname=d",
-            ),
+            ("postgres://u:s3/cr?et@h/db", None),
+            ("postgres://h:5432/db?password=s@cret", None),
+            ("postgres://u:p@s/s@h/db", None),
+            ("postgres://u:s3@cret@h/db", None),
+            ("not a url at all = =", None),
         ] {
-            assert_eq!(redact_url(url), shown);
+            let got = describe_database(url);
+            assert_eq!(got.as_deref(), shown, "{url}");
+            for secret in ["s3cret", "cret", "s3 cret", "p@s/s", "s/s"] {
+                assert!(!got.clone().unwrap_or_default().contains(secret), "{url}");
+            }
         }
         let c = Config::new("postgres://u:s3cret@h/db");
         let debug = format!("{c:?}");
         assert!(
-            !debug.contains("s3cret") && debug.contains("u:***@h"),
+            !debug.contains("s3cret") && debug.contains("user u, host h, port 5432, database db"),
+            "{debug}"
+        );
+        let c = Config::new("postgres://h:5432/db?password=s@cret");
+        let debug = format!("{c:?}");
+        assert!(
+            !debug.contains("cret") && debug.contains("(not shown)"),
             "{debug}"
         );
     }

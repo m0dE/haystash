@@ -66,6 +66,9 @@ pub struct Table {
     pub registered: bool,
     /// Names of the restrictive `hs_` policies on the table.
     pub restrictive: Vec<String>,
+    /// The restrictive `hs_` policies (command, roles, expressions) are exactly the ones the
+    /// server last made, as recorded by `rebuild_policies` in `haystash.tables.policies`.
+    pub restrictive_intact: bool,
 }
 
 impl Table {
@@ -96,18 +99,21 @@ impl Table {
         self.registered || self.columns.iter().any(|c| c.constraint.is_some())
     }
 
-    /// The server's restrictive policies for the table's access mode are in place (§4.3), so a
-    /// permissive policy added by hand cannot widen what users reach. Users and anonymous
-    /// callers are not served a table without them; rebuilding its policies restores them.
+    /// The server's restrictive policies for the table's access mode are in place and unaltered
+    /// (§4.3), so a permissive policy added by hand cannot widen what users reach. Users and
+    /// anonymous callers are not served a table without them; rebuilding its policies (or a
+    /// restart) restores them.
     pub fn restrictive_in_place(&self) -> bool {
         let needed: &[&str] = match self.access {
             Access::Private => &[],
             Access::Owner => &["hs_owner_only"],
             Access::PublicRead => &["hs_insert_only", "hs_update_only", "hs_delete_only"],
         };
-        needed
-            .iter()
-            .all(|n| self.restrictive.iter().any(|r| r == n))
+        needed.is_empty()
+            || (self.restrictive_intact
+                && needed
+                    .iter()
+                    .all(|n| self.restrictive.iter().any(|r| r == n)))
     }
 
     pub fn locked_columns(&self) -> impl Iterator<Item = &Column> {
@@ -195,8 +201,32 @@ struct RawLock {
     logical_type: Option<String>,
 }
 
+/// The restrictive `hs_` policies of relation `c` as JSON: name, command, roles (sorted),
+/// `USING` and `WITH CHECK` as Postgres prints them. `rebuild_policies` records it in
+/// `haystash.tables.policies`; the catalog compares the live value with the record.
+macro_rules! restrictive_json {
+    () => {
+        r#"(SELECT coalesce(jsonb_agg(jsonb_build_object(
+      'name', p.polname::text, 'cmd', p.polcmd::text,
+      'roles', (SELECT jsonb_agg(n ORDER BY n) FROM (SELECT CASE WHEN r = 0 THEN 'public'
+                  ELSE r::regrole::text END AS n FROM unnest(p.polroles) AS r) q),
+      'using', pg_get_expr(p.polqual, p.polrelid),
+      'check', pg_get_expr(p.polwithcheck, p.polrelid)) ORDER BY p.polname), '[]'::jsonb)
+    FROM pg_policy p
+    WHERE p.polrelid = c.oid AND NOT p.polpermissive AND starts_with(p.polname::text, 'hs_'))"#
+    };
+}
+
+/// Record the restrictive policies of table `$2` (`public."name"`) for registered table `$1`.
+pub(crate) const RECORD_POLICIES_SQL: &str = concat!(
+    "UPDATE haystash.tables t SET policies = (SELECT ",
+    restrictive_json!(),
+    " FROM pg_class c WHERE c.oid = to_regclass($2)) WHERE t.name = $1"
+);
+
 /// One query for one table (`Some(name)`) or every table in `public` (`None`).
-const CATALOG_SQL: &str = r#"
+const CATALOG_SQL: &str = concat!(
+    r#"
 SELECT c.relname::text,
   coalesce((SELECT t.access FROM haystash.tables t WHERE t.name = c.relname), ''),
   coalesce((SELECT jsonb_agg(jsonb_build_object(
@@ -218,12 +248,16 @@ SELECT c.relname::text,
   c.relrowsecurity,
   coalesce((SELECT array_agg(p.polname::text ORDER BY p.polname) FROM pg_policy p
     WHERE p.polrelid = c.oid AND NOT p.polpermissive AND starts_with(p.polname::text, 'hs_')),
-    '{}'::text[])
+    '{}'::text[]),
+  coalesce("#,
+    restrictive_json!(),
+    r#" = (SELECT t.policies FROM haystash.tables t WHERE t.name = c.relname), false)
 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
 WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p') AND NOT c.relispartition
   AND ($1::text IS NULL OR c.relname = $1)
 ORDER BY c.relname
-"#;
+"#
+);
 
 /// The state of an `hs_lock_` constraint whose definition, as Postgres prints it, is exactly one
 /// of the two the server makes (§4.4), or `None` for anything else. `quoted` is the column name
@@ -285,6 +319,7 @@ async fn load<C: GenericClient>(client: &C, name: Option<&str>) -> Result<Vec<Ta
             rls: row.get(5),
             registered,
             restrictive: row.get(6),
+            restrictive_intact: row.get(7),
         });
     }
     Ok(out)
@@ -301,6 +336,44 @@ pub async fn table<C: GenericClient>(
         t.apply_manifest(m);
     }
     Ok(t)
+}
+
+/// Table `name` of `public`: its access mode (`private` when unregistered) and whether
+/// row-level security is on, or `None` if there is no such table. Reads only `pg_class` and
+/// `haystash.tables`, so unlike [`table`] it never waits on a lock held on the table itself
+/// (`pg_get_expr` opens the relation it prints for).
+pub async fn access_of<C: GenericClient>(
+    client: &C,
+    name: &str,
+) -> Result<Option<(Access, bool)>, ApiError> {
+    let row = client
+        .query_opt(
+            "SELECT coalesce(t.access, 'private'), c.relrowsecurity
+             FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+             LEFT JOIN haystash.tables t ON t.name = c.relname
+             WHERE n.nspname = 'public' AND c.relname = $1 AND c.relkind IN ('r', 'p')
+               AND NOT c.relispartition",
+            &[&name],
+        )
+        .await?;
+    row.map(|r| {
+        let access: String = r.get(0);
+        Access::parse(&access)
+            .map(|a| (a, r.get(1)))
+            .map_err(|_| ApiError::internal(format!("unknown access mode {access:?}")))
+    })
+    .transpose()
+}
+
+/// Every table of `public`, without the manifest, on a pooled connection, waiting at most 5 s
+/// for a table a schema change holds (`409 busy`).
+pub async fn tables_bounded(pool: &deadpool_postgres::Pool) -> Result<Vec<Table>, ApiError> {
+    let mut conn = crate::pg::conn(pool).await?;
+    let tx = conn.transaction().await?;
+    tx.batch_execute(crate::pg::LOCK_TIMEOUT).await?;
+    let all = tables(&*tx, None).await?;
+    tx.commit().await?;
+    Ok(all)
 }
 
 /// Every table of `public`, with the manifest applied, sorted by name.

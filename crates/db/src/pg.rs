@@ -131,6 +131,7 @@ pub async fn bootstrap(pool: &Pool) -> anyhow::Result<String> {
          CREATE TABLE IF NOT EXISTS haystash.meta(key text PRIMARY KEY, value jsonb NOT NULL);
          CREATE TABLE IF NOT EXISTS haystash.tables(name text PRIMARY KEY,
            access text NOT NULL CHECK (access IN ('private', 'owner', 'public_read')));
+         ALTER TABLE haystash.tables ADD COLUMN IF NOT EXISTS policies jsonb;
          REVOKE ALL ON ALL TABLES IN SCHEMA haystash FROM PUBLIC, hs_user, hs_anon;
          INSERT INTO haystash.meta VALUES ('schema_version', '1') ON CONFLICT DO NOTHING;",
     )

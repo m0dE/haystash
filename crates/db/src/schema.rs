@@ -65,7 +65,7 @@ fn check_logical_type(ty: &str) -> Result<(), ApiError> {
 /// Create a table in `public` (§6.3 `POST /admin/tables`). Unless `bare`, adds
 /// `id uuid primary key default gen_random_uuid()`, `owner text not null` and
 /// `created_at timestamptz not null default now()`. Columns created `locked` go straight to
-/// `locked` in the manifest (§5). Takes the schema-change lock.
+/// `locked` in the manifest (§5). Takes the schema-change lock; see [`create_table_locked`].
 pub async fn create_table(
     st: &AppState,
     name: &str,
@@ -75,8 +75,22 @@ pub async fn create_table(
 ) -> Result<(), ApiError> {
     check_new_name(name)?;
     validate_columns(access, columns, bare)?;
-    let guard = schema_guard(st).await;
-    complete_pending(st, &guard).await;
+    let guard = schema_guard(st).await?;
+    create_table_locked(st, &guard, name, access, columns, bare).await
+}
+
+/// [`create_table`] for a caller that already holds the schema-change lock.
+pub async fn create_table_locked(
+    st: &AppState,
+    guard: &SchemaGuard<'_>,
+    name: &str,
+    access: Access,
+    columns: &[ColumnSpec],
+    bare: bool,
+) -> Result<(), ApiError> {
+    check_new_name(name)?;
+    validate_columns(access, columns, bare)?;
+    complete_pending(st, guard).await;
     if st
         .manifest_body()
         .is_some_and(|m| m.columns.iter().any(|c| c.table == name))
@@ -241,10 +255,21 @@ fn owner_required() -> ApiError {
 
 /// Set a table's access mode (§4.3): its policies and grants are dropped and recreated in one
 /// transaction holding `ACCESS EXCLUSIVE` on the table, so it cannot interleave with a lock.
-/// Waits at most 5 s for the table (`409 busy`). Takes the schema-change lock.
+/// Waits at most 5 s for the table (`409 busy`). Takes the schema-change lock; see
+/// [`set_access_locked`].
 pub async fn set_access(st: &AppState, table: &str, access: Access) -> Result<(), ApiError> {
-    let guard = schema_guard(st).await;
-    complete_pending(st, &guard).await;
+    let guard = schema_guard(st).await?;
+    set_access_locked(st, &guard, table, access).await
+}
+
+/// [`set_access`] for a caller that already holds the schema-change lock.
+pub async fn set_access_locked(
+    st: &AppState,
+    guard: &SchemaGuard<'_>,
+    table: &str,
+    access: Access,
+) -> Result<(), ApiError> {
+    complete_pending(st, guard).await;
     let mut conn = pg::conn(&st.pool).await?;
     let tx = conn.transaction().await?;
     tx.batch_execute(pg::LOCK_TIMEOUT).await?;
@@ -399,6 +424,9 @@ pub async fn rebuild_policies(tx: &Transaction<'_>, table: &str) -> Result<(), A
         }
     }
     tx.batch_execute(&sql).await?;
+    // What the restrictive policies look like now, so a later hand edit is noticed (§4.3).
+    tx.execute(catalog::RECORD_POLICIES_SQL, &[&table, &name])
+        .await?;
     Ok(())
 }
 
@@ -450,13 +478,14 @@ pub async fn put_lock_constraint(
 /// server's policies (§4.3). No other table is touched. A table locked by someone else for more
 /// than 5 s stops startup with its name rather than hanging.
 pub(crate) async fn rebuild_all(st: &AppState) -> anyhow::Result<()> {
-    let mut conn = st.pool.get().await?;
-    let names: Vec<String> = catalog::tables(&**conn, None)
-        .await?
+    let names: Vec<String> = catalog::tables_bounded(&st.pool)
+        .await
+        .map_err(|e| anyhow::anyhow!("cannot read the tables of schema public: {}", e.message))?
         .into_iter()
         .filter(|t| t.managed())
         .map(|t| t.name)
         .collect();
+    let mut conn = st.pool.get().await?;
     for name in names {
         let tx = conn.transaction().await?;
         tx.batch_execute(pg::LOCK_TIMEOUT).await?;

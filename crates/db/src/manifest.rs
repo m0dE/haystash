@@ -3,10 +3,10 @@
 //! startup reconciles it with the `hs_lock_` constraints in Postgres.
 //!
 //! **The schema-change lock.** Every change to the schema or the manifest (create a table,
-//! change its access, each lock step, reconciliation) runs while holding [`schema_guard`], so a
-//! reconciliation never sees a schema change half done. Admin handlers take it once at the top
-//! and keep it until they have answered. The lock is not reentrant: while holding it, call
-//! [`reconcile_locked`], never [`reconcile`], `create_table` or `set_access` (which take it).
+//! change its access, each lock step, reconciliation) runs while holding a [`SchemaGuard`] from
+//! [`schema_guard`], so a reconciliation never sees a schema change half done. Admin handlers
+//! take it once at the top, keep it until they have answered, and call only the `_locked`
+//! functions (`reconcile_locked`, `create_table_locked`, `set_access_locked`) meanwhile.
 
 use crate::catalog::{self, LockState};
 use crate::error::ApiError;
@@ -110,12 +110,26 @@ pub async fn advance_manifest(st: &AppState, changes: &[ManifestColumn]) -> Resu
     Ok(version)
 }
 
-/// Proof that the schema-change lock is held. Drop it to release the lock.
-pub type SchemaGuard<'a> = tokio::sync::MutexGuard<'a, ()>;
+/// Proof that the schema-change lock is held; only [`schema_guard`] makes one. Drop it to
+/// release the lock.
+pub struct SchemaGuard<'a>(#[allow(dead_code)] tokio::sync::MutexGuard<'a, ()>);
 
-/// Take the schema-change lock, waiting for any schema change in progress to finish.
-pub async fn schema_guard(st: &AppState) -> SchemaGuard<'_> {
-    st.schema_lock.lock().await
+/// How long [`schema_guard`] waits for a schema change in progress.
+pub const SCHEMA_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Take the schema-change lock, waiting at most `SCHEMA_WAIT` for a schema change in progress
+/// (`409 busy` after that).
+///
+/// The lock lives in this process only. Two servers must never run against one database: the
+/// lock would not keep their schema changes and reconciliations apart.
+pub async fn schema_guard(st: &AppState) -> Result<SchemaGuard<'_>, ApiError> {
+    match tokio::time::timeout(SCHEMA_WAIT, st.schema_lock.lock()).await {
+        Ok(guard) => Ok(SchemaGuard(guard)),
+        Err(_) => Err(ApiError::conflict(
+            "busy",
+            "another schema change is in progress; try again shortly",
+        )),
+    }
 }
 
 /// A reconcile finding that must stop the server rather than guess.
@@ -131,7 +145,7 @@ fn mismatch(message: String) -> ApiError {
 /// Reconcile the manifest with the `hs_lock_` constraints in Postgres (§3, §5), taking the
 /// schema-change lock. Run at startup and before every schema change; see [`reconcile_locked`].
 pub async fn reconcile(st: &AppState) -> Result<(), ApiError> {
-    let guard = schema_guard(st).await;
+    let guard = schema_guard(st).await?;
     reconcile_locked(st, &guard).await
 }
 
@@ -153,9 +167,7 @@ pub async fn reconcile(st: &AppState) -> Result<(), ApiError> {
 /// so a column missing from the later catalog read really is gone.
 pub async fn reconcile_locked(st: &AppState, _held: &SchemaGuard<'_>) -> Result<(), ApiError> {
     let current = st.manifest();
-    let client = crate::pg::conn(&st.pool).await?;
-    let tables = catalog::tables(&**client, None).await?;
-    drop(client);
+    let tables = catalog::tables_bounded(&st.pool).await?;
     let listed = |t: &str, c: &str| {
         current.body.as_ref().and_then(|b| {
             b.columns
