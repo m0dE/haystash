@@ -2,6 +2,8 @@
 import { api } from '../api.js';
 import { h, mount, num, plural, date, ago, toast, confirmTyped, sheet, sheetHead } from '../ui.js';
 
+/** `GET /gate/admin/users` returns at most this many, newest first, with no total. */
+const GATE_LIST_LIMIT = 500;
 const STATUS = { active: 'Active', suspended: 'Suspended', pending: 'Signing up', deleted: 'Deleted' };
 
 export async function usersView(main) {
@@ -14,7 +16,9 @@ export async function usersView(main) {
     h('header', { class: 'page-head' }, h('h1', null, 'Users')),
     h('p', { class: 'lede' }, 'Accounts on this project’s Key Gate. From here you manage accounts and devices; you never see a user’s keys or their locked values.'),
     h('section', { class: 'block', 'aria-labelledby': 'u-h' },
-      h('div', { class: 'block-head' }, h('h2', { id: 'u-h' }, 'Accounts'), h('p', { class: 'help' }, `${plural(live.length, 'account')}${deleted ? `, plus ${num(deleted)} deleted` : ''}.`)),
+      h('div', { class: 'block-head' }, h('h2', { id: 'u-h' }, 'Accounts'), h('p', { class: 'help' }, users.length >= GATE_LIST_LIMIT
+          ? `The ${num(GATE_LIST_LIMIT)} most recently joined. The Key Gate lists no more than that; the overview has the total.`
+          : `${plural(live.length, 'account')}${deleted ? `, plus ${num(deleted)} deleted` : ''}.`)),
       live.length ? h('div', { class: 'table-wrap' }, h('table', { class: 'grid stack-grid users-grid' },
         h('thead', null, h('tr', null, ['User', 'Status', 'Devices', 'Last seen', 'Joined'].map(x => h('th', { scope: 'col', class: x === 'Devices' ? 'num' : null }, x)), h('th', { scope: 'col' }, h('span', { class: 'sr-only' }, 'Actions')))),
         h('tbody', null, live.map(u => h('tr', null,
