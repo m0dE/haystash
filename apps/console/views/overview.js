@@ -1,0 +1,73 @@
+import { api } from '../api.js';
+import { h, mount, num, plural, date, icon } from '../ui.js';
+import { stateTag, progressBar } from './parts.js';
+
+export async function overview(main, _r, ctx) {
+  const [o, m, tables] = await Promise.all([api.overview(), api.manifest(), api.tables()]);
+  ctx.overview = o; ctx.tables = tables;
+  const body = m.claim ? JSON.parse(m.claim.body) : { columns: [] };
+  const byName = new Map(tables.map(t => [t.name, t]));
+
+  const lede = o.locked_columns + o.locking_columns === 0
+    ? 'No column is locked yet. Every value in this database can be read by the server and by anyone with access to Postgres.'
+    : (o.locked_columns && o.locking_columns
+      ? `${plural(o.locked_columns, 'column is', 'columns are')} locked and ${num(o.locking_columns)} ${o.locking_columns === 1 ? 'is' : 'are'} locking`
+      : o.locked_columns ? `${plural(o.locked_columns, 'column is', 'columns are')} locked` : `${plural(o.locking_columns, 'column is', 'columns are')} locking`) + '. ' + (o.waiting_cells
+      ? `${plural(o.waiting_cells, 'value is', 'values are')} still readable, waiting for imported users to sign in.`
+      : 'No readable values are waiting.');
+
+  const facts = [
+    ['Project', h('span', { class: 'mono' }, o.project)],
+    ['Postgres', o.postgres],
+    ['Tables', num(o.tables)],
+    ['Users', num(o.users)],
+    ['Imported, not signed in', num(o.imported_unclaimed)],
+    ['Manifest version', num(o.manifest_version)],
+  ];
+
+  const entries = body.columns.map(c => {
+    const t = byName.get(c.table);
+    const live = t?.columns.find(x => x.name === c.column)?.lock;
+    const name = `${c.table}.${c.column}`;
+    return h('li', { class: ['ledger-row', c.state] },
+      h('div', { class: 'ledger-name' },
+        c.state === 'dropped' ? h('span', { class: 'mono' }, name) : h('a', { class: 'mono', href: `#/tables/${encodeURIComponent(c.table)}` }, name),
+        h('span', { class: 'ledger-type' }, c.type)),
+      h('div', { class: 'ledger-state' }, stateTag(c.state),
+        h('span', { class: 'ledger-since' }, c.state === 'dropped' ? 'Name retired' : `Since ${date(c.since)}`)),
+      c.state === 'locking' && live ? h('div', { class: 'ledger-progress' }, progressBar(live), h('p', { class: 'help' }, `${plural(live.waiting_rows, 'value')} waiting`)) : null);
+  });
+
+  const steps = [
+    ['Create a table', 'Tables get an id, an owner and a created_at column unless you import them.', o.tables > 0, '#/tables'],
+    ['Choose who can reach it', 'Private by default. Owner lets each signed-in user reach only their own rows.', tables.some(t => t.access !== 'private'), tables[0] ? `#/tables/${encodeURIComponent(tables[0].name)}/access` : '#/tables'],
+    ['Import existing users, if you have any', 'They keep their passwords. Their values wait, readable, until each signs in.', o.imported_unclaimed > 0 || o.users > 0, '#/connect'],
+    ['Lock a column', 'Run the dry run first. It tells you exactly what will happen and what blocks it.', o.locked_columns + o.locking_columns > 0, '#/tables'],
+    ['Connect your app', 'The client encrypts locked columns on each user’s device before anything is sent.', o.users > 0, '#/connect'],
+  ];
+
+  mount(main, h('div', { class: 'page' },
+    h('header', { class: 'page-head' }, h('h1', null, 'Overview')),
+    h('p', { class: 'lede' }, lede),
+    h('dl', { class: 'facts' }, facts.map(([k, v]) => h('div', null, h('dt', null, k), h('dd', null, v)))),
+    h('div', { class: 'split' },
+      h('section', { class: 'block', 'aria-labelledby': 'ledger-h' },
+        h('div', { class: 'block-head' },
+          h('h2', { id: 'ledger-h' }, 'Locked columns'),
+          h('p', { class: 'help' }, m.claim ? `From the signed manifest, version ${num(m.version)}. A column once listed stays listed.` : 'The manifest is created when the first column is locked.')),
+        entries.length ? h('ul', { class: 'ledger' }, entries) : h('p', { class: 'empty' }, 'Nothing is locked. Open a table and choose Lock on a column that holds personal data.')),
+      h('section', { class: 'block', 'aria-labelledby': 'start-h' },
+        h('div', { class: 'block-head' }, h('h2', { id: 'start-h' }, 'Getting started')),
+        h('ol', { class: 'checklist' }, steps.map(([title, line, done, href]) =>
+          h('li', { class: done ? 'done' : null },
+            h('span', { class: 'check-mark', 'aria-hidden': 'true' }, done ? icon('check') : null),
+            h('div', null, h('a', { href }, title), done ? h('span', { class: 'sr-only' }, ' (done)') : null, h('p', null, line))))))),
+    h('section', { class: 'block limits', 'aria-labelledby': 'limits-h' },
+      h('div', { class: 'block-head' }, h('h2', { id: 'limits-h' }, 'What locking does not cover')),
+      h('ul', { class: 'limit-list' },
+        h('li', null, 'Values that were readable before a column was locked can remain in backups, write-ahead logs and old database pages. Scrub removes old row versions from the table file; backups are outside the server’s reach.'),
+        h('li', null, 'A compromised server cannot read locked values, but it can replace one with a value of its own, as with any column.'),
+        h('li', null, 'A user who loses every device and their recovery code loses their locked values. No one can recover them.'),
+        h('li', null, 'The Key Gate database holds every user’s key material and email. If it is wiped, every user is locked out. Back it up.'),
+        h('li', null, 'Apps should pin their locked columns in code, so a device refuses a manifest that leaves one out.')))));
+}

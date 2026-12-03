@@ -1,0 +1,175 @@
+// Browser test of the console against the mock (starts and stops it).
+//   node apps/console/test.mjs            (port 7499, or PORT=…)
+import { chromium } from 'playwright-core';
+import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+
+const DIR = fileURLToPath(new URL('.', import.meta.url));
+const PORT = +(process.env.PORT || 7499);
+const BASE = `http://127.0.0.1:${PORT}`;
+const TOKEN = 'dev-admin-token';
+
+const mock = spawn(process.execPath, [DIR + 'dev-mock.mjs'], { env: { ...process.env, PORT: String(PORT), ADMIN_TOKEN: TOKEN, SEAL_TICK_MS: '150' }, stdio: ['ignore', 'pipe', 'inherit'] });
+await new Promise((res, rej) => { mock.stdout.once('data', res); mock.once('exit', c => rej(new Error('mock exited ' + c))); });
+const browser = await chromium.launch({ executablePath: process.env.CHROME || '/usr/bin/chromium', args: ['--no-sandbox'] });
+const finish = code => { browser.close().catch(() => {}).finally(() => { mock.kill(); process.exit(code); }); };
+
+const errors = [], offOrigin = [];
+let allow401 = false, passed = 0;
+const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+const page = await ctx.newPage();
+page.on('pageerror', e => errors.push('pageerror: ' + e.message));
+page.on('console', m => { if (m.type() === 'error' && !(allow401 && /401/.test(m.text()))) errors.push('console: ' + m.text()); });
+page.on('request', r => { const u = new URL(r.url()); if (!['http:', 'https:'].includes(u.protocol) ? u.protocol !== 'data:' : u.origin !== BASE) offOrigin.push(r.url()); });
+const requested = [];
+page.on('request', r => requested.push(new URL(r.url()).pathname));
+
+async function step(name, fn) {
+  const t = Date.now();
+  try { await fn(); passed++; console.log(`  ✓ ${name} (${Date.now() - t} ms)`); }
+  catch (e) {
+    console.log(`  ✗ ${name}\n    ${e.message.split('\n')[0]}`);
+    await page.screenshot({ path: '/tmp/console-test-fail.png' }).catch(() => {});
+    if (errors.length) console.log('Browser errors:\n  ' + errors.join('\n  '));
+    finish(1);
+    await new Promise(() => {});
+  }
+}
+function assert(cond, msg) { if (!cond) throw new Error(msg); }
+const dialog = () => page.locator('dialog[open]');
+async function go(hash) { await page.evaluate(h => { location.hash = h; }, hash); await page.waitForSelector('.main .page'); }
+
+console.log('Console against the mock');
+
+await step('Sign-in gate: no data request without a token, and a wrong token is refused', async () => {
+  await page.goto(BASE + '/console/#/tables/notes/data');
+  await page.waitForSelector('#token');
+  assert(!requested.some(p => p.startsWith('/admin/') || p.startsWith('/gate/')), 'an API request was made before sign-in');
+  assert(await page.locator('.main').count() === 0, 'the console shell rendered before sign-in');
+  allow401 = true;
+  await page.fill('#token', 'not-the-token');
+  await page.click('button[type=submit]');
+  await page.getByText('did not accept that token').waitFor();
+  allow401 = false;
+  assert(await page.evaluate(() => sessionStorage.length) === 0, 'a refused token was stored');
+});
+
+await step('Signing in keeps the token for the tab only and opens the requested screen', async () => {
+  await page.fill('#token', TOKEN);
+  await page.click('button[type=submit]');
+  await page.waitForSelector('.held-grid');
+  assert(await page.evaluate(() => localStorage.getItem('haystash.console.token')) === null, 'token was put in localStorage');
+  assert(await page.evaluate(() => sessionStorage.getItem('haystash.console.token')) === 'dev-admin-token', 'token not in sessionStorage');
+});
+
+await step('Table list renders every table with its access mode and lock summary', async () => {
+  await go('#/tables');
+  const rows = page.locator('.tables-grid tbody tr');
+  assert(await rows.count() === 5, `expected 5 tables, saw ${await rows.count()}`);
+  for (const n of ['notes', 'profiles', 'orders', 'articles', 'audit_events']) await page.locator('.tables-grid', { hasText: n }).waitFor();
+  const profiles = await page.locator('.tables-grid tr', { hasText: 'profiles' }).innerText();
+  assert(/Owner/.test(profiles) && /phone/.test(profiles) && /locking/.test(profiles), 'profiles row lacks access or lock summary: ' + profiles);
+});
+
+await step('What the database holds shows the stored ciphertext, not a placeholder', async () => {
+  await go('#/tables/profiles/data');
+  await page.waitForSelector('.held-grid .cell');
+  const sealed = page.locator('.held-grid .cell.sealed').first();
+  assert(/^hs1\.s\.1\.[A-Za-z0-9_-]{8}/.test(await sealed.textContent()), 'sealed cell does not show its ciphertext');
+  const waiting = page.locator('.held-grid .cell.waiting').first();
+  assert(/^hs0\."/.test(await waiting.textContent()) && /readable/.test(await waiting.textContent()), 'waiting cell is not shown readable and flagged');
+  await sealed.click();
+  const full = await dialog().locator('pre.cell-full').innerText();
+  assert(/^hs1\.s\.1\.[A-Za-z0-9_-]{100,}$/.test(full.trim()), 'cell sheet does not show the whole cell');
+  await page.keyboard.press('Escape');
+});
+
+await step('Lock dry run with blockers disables Confirm', async () => {
+  await go('#/tables/orders');
+  await page.locator('tr', { hasText: 'email' }).getByRole('button', { name: 'Lock' }).click();
+  await dialog().locator('.blockers').waitFor();
+  const text = await dialog().locator('.blockers').innerText();
+  assert(/index/i.test(text) && /no owner/i.test(text), 'blockers not listed: ' + text);
+  assert(await dialog().getByRole('button', { name: 'Lock column' }).isDisabled(), 'Lock column is enabled despite blockers');
+  assert(await dialog().locator('#lock-confirm').isDisabled(), 'confirmation input is enabled despite blockers');
+  await page.keyboard.press('Escape');
+});
+
+await step('A clean dry run needs the exact name typed, then shows progress to locked', async () => {
+  await go('#/tables/notes');
+  await page.locator('tr', { hasText: 'title' }).getByRole('button', { name: 'Lock' }).click();
+  await dialog().locator('.outcomes').waitFor();
+  const go_ = dialog().getByRole('button', { name: 'Lock column' });
+  assert(await go_.isDisabled(), 'Lock column enabled before typing');
+  await dialog().locator('#lock-confirm').fill('notes.titl');
+  assert(await go_.isDisabled(), 'Lock column enabled on a partial name');
+  await dialog().locator('#lock-confirm').fill('notes.title');
+  assert(await go_.isEnabled(), 'Lock column still disabled after typing the name');
+  await go_.click();
+  await dialog().locator('.steps').waitFor();
+  await dialog().getByText('notes.title is locked.').waitFor({ timeout: 15000 });
+  await page.keyboard.press('Escape');
+});
+
+await step('Purge needs the column name typed', async () => {
+  await go('#/tables/profiles');
+  await page.getByRole('button', { name: 'Purge waiting values' }).click();
+  const btn = dialog().getByRole('button', { name: 'Purge and complete the lock' });
+  assert(await btn.isDisabled(), 'Purge enabled before typing');
+  await dialog().locator('#confirm-phrase').fill('profiles');
+  assert(await btn.isDisabled(), 'Purge enabled with the wrong text');
+  await dialog().locator('#confirm-phrase').fill('profiles.phone');
+  await btn.click();
+  await dialog().waitFor({ state: 'detached' });
+  await page.locator('tr', { hasText: 'phone' }).locator('.tag.locked').waitFor();
+});
+
+await step('Delete table and delete user need typed confirmation', async () => {
+  await go('#/tables/articles');
+  await page.getByRole('button', { name: 'Delete table' }).click();
+  const del = dialog().getByRole('button', { name: 'Delete table' });
+  assert(await del.isDisabled(), 'Delete table enabled before typing');
+  await dialog().locator('#confirm-phrase').fill('Articles');
+  assert(await del.isDisabled(), 'Delete table enabled with the wrong case');
+  await dialog().locator('#confirm-phrase').fill('articles');
+  await del.click();
+  await page.waitForFunction(() => location.hash === '#/tables');
+  await page.waitForSelector('.tables-grid');
+  assert(await page.locator('.tables-grid tbody tr').count() === 4, 'articles still listed');
+
+  await go('#/users');
+  await page.getByRole('button', { name: 'Manage sam.whitfield@example.com' }).click();
+  await dialog().getByRole('button', { name: 'Delete user' }).click();
+  const confirm = page.locator('dialog[open]').last();
+  const btn = confirm.getByRole('button', { name: 'Delete user' });
+  assert(await btn.isDisabled(), 'Delete user enabled before typing');
+  await confirm.locator('#confirm-phrase').fill('sam.whitfield@example.com');
+  await btn.click();
+  await page.waitForFunction(() => !document.querySelector('dialog[open]'));
+  await page.waitForFunction(() => !document.querySelector('.users-grid').innerText.includes('sam.whitfield@example.com'));
+});
+
+await step('Every screen renders, and nothing says unlock', async () => {
+  for (const h of ['#/', '#/tables', '#/tables/notes', '#/tables/notes/data', '#/tables/notes/access', '#/users', '#/connect']) {
+    await go(h);
+    const text = await page.locator('body').innerText();
+    assert(!/unlock/i.test(text), `"unlock" appears on ${h}`);
+  }
+  await go('#/users');
+  await page.getByRole('button', { name: 'Manage ada.okafor@example.com' }).click();
+  await dialog().locator('.device-list').waitFor();
+  assert(!/unlock/i.test(await dialog().innerText()), '"unlock" appears in the user sheet');
+  await page.keyboard.press('Escape');
+});
+
+await step('Signing out forgets the token', async () => {
+  await page.getByRole('button', { name: 'Sign out' }).click();
+  await page.waitForSelector('#token');
+  assert(await page.evaluate(() => sessionStorage.getItem('haystash.console.token')) === null, 'token kept after sign-out');
+});
+
+await step('No request left the origin', async () => { assert(offOrigin.length === 0, 'off-origin requests: ' + offOrigin.join(', ')); });
+await step('No console errors', async () => { assert(errors.length === 0, errors.join('\n')); });
+
+console.log(`${passed} passed`);
+finish(0);

@@ -1,0 +1,76 @@
+// Every request the console makes goes through this module. The API lives at the same origin
+// as the console (`/admin/*` and `/gate/admin/*`), whatever path the console is served under.
+// The admin token is kept in sessionStorage: it lasts for this tab only.
+
+const KEY = 'haystash.console.token';
+const ROOT = new URL('/', location.href);
+
+export class ApiError extends Error {
+  constructor(status, code, message) { super(message); this.status = status; this.code = code; }
+}
+
+export const token = {
+  get: () => sessionStorage.getItem(KEY),
+  set: t => sessionStorage.setItem(KEY, t),
+  clear: () => sessionStorage.removeItem(KEY),
+};
+
+let onUnauthorized = () => {};
+export function whenUnauthorized(fn) { onUnauthorized = fn; }
+
+async function call(method, path, body, tok = token.get()) {
+  const headers = { accept: 'application/json' };
+  if (tok) headers['x-admin-token'] = tok;
+  if (body !== undefined) headers['content-type'] = 'application/json';
+  let r;
+  try {
+    r = await fetch(new URL(path.replace(/^\//, ''), ROOT), { method, headers, body: body === undefined ? undefined : JSON.stringify(body), credentials: 'omit', cache: 'no-store' });
+  } catch {
+    throw new ApiError(0, 'network', 'The server did not answer. Check that it is running.');
+  }
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) {
+    // Admin API errors are {error: code, message}; Key Gate errors are {error: sentence}.
+    const message = data.message || (data.error ? sentence(data.error) : `The server answered ${r.status}.`);
+    const err = new ApiError(r.status, data.message ? data.error : null, message);
+    if (r.status === 401 && tok === token.get()) onUnauthorized(err);
+    throw err;
+  }
+  return data;
+}
+const sentence = s => { s = String(s); return s.charAt(0).toUpperCase() + s.slice(1) + (/[.?]$/.test(s) ? '' : '.'); };
+const seg = s => encodeURIComponent(s);
+
+export const api = {
+  /** Checks a token without storing it. */
+  check: tok => call('GET', '/admin/overview', undefined, tok),
+
+  overview: () => call('GET', '/admin/overview'),
+  manifest: () => call('GET', '/admin/manifest'),
+  tables: () => call('GET', '/admin/tables').then(r => r.tables),
+  table: t => call('GET', `/admin/tables/${seg(t)}`),
+  createTable: spec => call('POST', '/admin/tables', spec),
+  deleteTable: (t, confirm) => call('DELETE', `/admin/tables/${seg(t)}`, { confirm }),
+  addColumn: (t, spec) => call('POST', `/admin/tables/${seg(t)}/columns`, spec),
+  dropColumn: (t, c, confirm) => call('DELETE', `/admin/tables/${seg(t)}/columns/${seg(c)}`, confirm ? { confirm } : {}),
+  setAccess: (t, access) => call('PUT', `/admin/tables/${seg(t)}/access`, { access }),
+  lockDryRun: (t, c) => call('POST', `/admin/tables/${seg(t)}/columns/${seg(c)}/lock`, { dry_run: true }),
+  lock: (t, c) => call('POST', `/admin/tables/${seg(t)}/columns/${seg(c)}/lock`, {}),
+  purge: (t, c, confirm) => call('POST', `/admin/tables/${seg(t)}/columns/${seg(c)}/purge`, { confirm }),
+  scrub: t => call('POST', `/admin/tables/${seg(t)}/scrub`, {}),
+  rows: (t, limit, offset) => call('GET', `/admin/tables/${seg(t)}/rows?limit=${limit}&offset=${offset}`),
+  keys: () => call('GET', '/admin/keys'),
+  rotateKey: () => call('POST', '/admin/keys/rotate', {}),
+
+  users: () => call('GET', '/gate/admin/users').then(r => r.users),
+  user: id => call('GET', `/gate/admin/users/${seg(id)}`),
+  imports: () => call('GET', '/gate/admin/imports'),
+  suspend: id => call('POST', `/gate/admin/users/${seg(id)}/suspend`, {}),
+  reactivate: id => call('POST', `/gate/admin/users/${seg(id)}/reactivate`, {}),
+  signOut: id => call('POST', `/gate/admin/users/${seg(id)}/signout`, {}),
+  deleteUser: id => call('DELETE', `/gate/admin/users/${seg(id)}`),
+  revokeDevice: id => call('POST', `/gate/admin/devices/${seg(id)}/revoke`, {}),
+
+  /** The origin the API is served from, for the Connect screen. */
+  origin: ROOT.origin,
+};
