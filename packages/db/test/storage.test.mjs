@@ -72,3 +72,23 @@ test('two tabs on a first run end up with one wrapping key', async () => {
   assert.equal(await tabA.get('b'), 'from B');
   assert.equal(await encryptedStorage(backend).get('a'), 'from A');
 });
+
+test('a wrapping key that cannot be loaded is a storage failure, not an unreadable value', async () => {
+  const backend = mapBackend();
+  await encryptedStorage(backend).set('manifest', '{"version":1}');
+  const get = backend.get;
+  backend.get = async k => {
+    if (k === 'wrap-key') throw new Error('IndexedDB is blocked by another tab');
+    return get(k);
+  };
+  await assert.rejects(encryptedStorage(backend).get('manifest'), e => e.code !== 'storage_unreadable');
+  // Through createClient: storage_failed, so the app can simply retry.
+  const { createClient } = await import('../db.js');
+  const { cannedFetch, emptyManifest } = await import('./support.mjs');
+  await assert.rejects(
+    createClient('https://db.test', { fetch: cannedFetch(() => emptyManifest), storage: encryptedStorage(backend) }),
+    e => e.code === 'storage_failed',
+  );
+  backend.get = get;
+  assert.equal(await encryptedStorage(backend).get('manifest'), '{"version":1}');
+});

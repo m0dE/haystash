@@ -251,9 +251,14 @@ export class Connection {
         status: r.status,
       });
     }
+    // From here on a write was stored: say so on any error, so the app does not write it twice.
     const rows = r.json?.rows;
     if (!Array.isArray(rows)) throw new HaystashError({ code: 'bad_response', message: 'the server sent no rows', stored: q.isWrite });
-    return this.openRows(q.table, rows);
+    try {
+      return this.openRows(q.table, rows);
+    } catch (e) {
+      throw q.isWrite ? new HaystashError({ ...errorOf(e), stored: true }) : e;
+    }
   }
 
   lockBody(table, body) {

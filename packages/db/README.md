@@ -17,16 +17,21 @@ const db = await createClient('https://db.example.com', {
   pinned: ['notes.body'],   // refuse to run unless notes.body is locked
 })
 
-// New user: the keys are made on this device. Show the recovery code once.
-const { data: { user, recoveryCode } } = await db.auth.signUp({ email, password, name })
+// New user: the keys are made on this device.
+const up = await db.auth.signUp({ email, password, name })
+if (up.data?.recoveryCode) showOnce(up.data.recoveryCode)   // even if up.error is set: see below
+if (up.error) return showError(up.error)
 
 // Or a returning user.
-const { data, error } = await db.auth.signIn({ email, password })
-if (data?.status === 'new_device') { /* see "A new device" below */ }
+const r = await db.auth.signIn({ email, password })
+if (r.error) return showError(r.error)
+if (r.data.status === 'new_device') { /* see "A new device" below */ }
 
-await db.from('notes').insert({ title: 'Monday', body: 'only I can read this' })
-const { data: notes } = await db.from('notes').select('*').order('created_at', { ascending: false }).limit(20)
-// notes[0].body === 'only I can read this'
+const { error } = await db.from('notes').insert({ title: 'Monday', body: 'only I can read this' })
+if (error) return showError(error)
+const notes = await db.from('notes').select('*').order('created_at', { ascending: false }).limit(20)
+if (notes.error) return showError(notes.error)
+// notes.data[0].body === 'only I can read this'
 ```
 
 Every query and every `db.auth` call resolves to `{ data, error }` and never throws for an
@@ -41,8 +46,13 @@ locked columns breaks a rule (below), or this device's stored state is there but
 server (the user then signs in again, as on a new device). Pin your locked columns so a device
 that starts over still refuses a server that claims they are not locked.
 
-If a write was stored but the newer list of locked columns could not be fetched afterwards,
-the error is `manifest_refresh_failed` with `error.stored === true`: do not write it again.
+If an error says `error.stored === true`, the write itself was stored and only what came
+after failed (`manifest_refresh_failed`, `bad_response` or `bad_cell`): do not write it again.
+
+A recovery code is created only once. If `signUp` (or an imported user's first `signIn`)
+succeeded on the server but this device then failed to save (`storage_failed`) or was
+overtaken by another sign-in or sign-out (`cancelled`), the result has both `data` and
+`error`: show `data.recoveryCode` to the user anyway.
 
 ## What "locked" means
 
@@ -71,16 +81,18 @@ either:
 
 ```js
 // With the recovery code the user saved at sign-up:
-await data.recover(recoveryCode)
+const recovered = await r.data.recover(recoveryCode)
+if (recovered.error) showError(recovered.error)
 
 // Or approved from a device that is already signed in:
-const { data: { code, done } } = await data.requestApproval()
-showToUser(code)        // the user types this code on the other device
-await done              // { data: { user } } once approved
+const asked = await r.data.requestApproval()
+if (asked.error) return showError(asked.error)
+showToUser(asked.data.code)            // the user types this code on the other device
+const approved = await asked.data.done // { data: { user } } once approved, or { error }
 
 // ...and on the signed-in device:
-const { data: [pending] } = await db.auth.pendingDevices()
-await db.auth.approveDevice(pending.id, typedCode)
+const pending = await db.auth.pendingDevices()
+if (!pending.error) await db.auth.approveDevice(pending.data[0].id, typedCode)
 ```
 
 `db.auth.newRecoveryCode(password)` replaces a lost or exposed recovery code.
@@ -93,8 +105,10 @@ after a reload with no password (`persistSession`, on by default in browsers, of
 The user's keys are never stored: resuming asks the server again, so signing the user out,
 suspending them or revoking the device from the server ends it, and the stored session is
 deleted. If the server could not be reached while resuming, `db.auth.user` is `null` and the
-session is kept; call `db.auth.resume()` to try again (`onChange` fires when it works).
-`signOut()` deletes the stored session; the device stays enrolled.
+session is kept; call `db.auth.resume()` to try again (`onChange` fires when it works). Only
+a refusal by the server deletes it. `signOut()` deletes the stored session (the device stays
+enrolled), and wins over a resume or sign-in still on its way. With `persistSession: false`,
+`createClient` deletes a session an earlier run stored.
 
 Outside a browser nothing is kept unless you pass `storage` (`{ get, set, delete }`, async,
 string values; `get` returns null only for a key never set). That storage receives the
@@ -106,7 +120,8 @@ device's credentials (and with `persistSession`, the session) as they are, so pr
 import { createServiceClient, isLocked } from '@haystash/db'
 
 const db = createServiceClient('https://db.example.com', process.env.HAYSTASH_SERVICE_KEY)
-const { data } = await db.from('notes').select('*')
+const { data, error } = await db.from('notes').select('*')
+if (error) throw new Error(error.message)
 isLocked(data[0].body) // true: a backend sees ciphertext, and can write only null there
 ```
 

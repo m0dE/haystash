@@ -21,7 +21,9 @@ function headersOf(h = {}) {
  * A `fetch` that records every request as `{ method, url, path, search, headers, body }` and
  * answers with `handler(request)` → `{ status?, body?, headers? }`. With `gateUrl`, requests
  * to the Key Gate and `/v1/manifest` go to the real test gate instead; set `f.down` to a
- * predicate on the request to make such a request fail as if the network were down.
+ * predicate on the request to make such a request fail as if the network were down, and
+ * `f.intercept` to an async function that may hold such a request (await something) and may
+ * answer it instead (return a response; `raw` is a body sent as it is, not as JSON).
  */
 export function cannedFetch(handler, gateUrl) {
   const calls = [];
@@ -38,11 +40,15 @@ export function cannedFetch(handler, gateUrl) {
     calls.push(req);
     if (gateUrl && url.startsWith(gateUrl) && (u.pathname.startsWith('/gate/') || u.pathname === '/v1/manifest')) {
       if (f.down?.(req)) throw new TypeError('fetch failed');
-      return fetch(url, init);
+      const instead = await f.intercept?.(req);
+      if (!instead) return fetch(url, init);
+      return answer(instead);
     }
-    const r = (await handler(req)) ?? {};
+    return answer((await handler(req)) ?? {});
+  };
+  const answer = r => {
     if (r.throw) throw new TypeError('fetch failed');
-    return new Response(JSON.stringify(r.body ?? {}), {
+    return new Response(r.raw ?? JSON.stringify(r.body ?? {}), {
       status: r.status ?? 200,
       headers: { 'content-type': 'application/json', ...(r.headers ?? {}) },
     });

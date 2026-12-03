@@ -269,11 +269,12 @@ export class DbClient {
         return ret;
     }
     /**
-     * `state`: the stored manifest state JSON, or "". `pins`: JSON array of "table.column".
+     * `state`: the stored manifest state JSON, or undefined if none was ever stored (present
+     * but empty or invalid is refused). `pins`: JSON array of "table.column".
      * @param {string} base
      * @param {Function} fetch
      * @param {Function} sleep
-     * @param {string} state
+     * @param {string | null | undefined} state
      * @param {string | null | undefined} gate_key
      * @param {string} pins
      * @param {string} device_name
@@ -281,8 +282,8 @@ export class DbClient {
     constructor(base, fetch, sleep, state, gate_key, pins, device_name) {
         const ptr0 = passStringToWasm0(base, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
         const len0 = WASM_VECTOR_LEN;
-        const ptr1 = passStringToWasm0(state, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-        const len1 = WASM_VECTOR_LEN;
+        var ptr1 = isLikeNone(state) ? 0 : passStringToWasm0(state, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        var len1 = WASM_VECTOR_LEN;
         var ptr2 = isLikeNone(gate_key) ? 0 : passStringToWasm0(gate_key, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
         var len2 = WASM_VECTOR_LEN;
         const ptr3 = passStringToWasm0(pins, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
@@ -660,7 +661,7 @@ function __wbg_get_imports() {
         const ret = false;
         return ret;
     };
-    imports.wbg.__wbindgen_closure_wrapper360 = function(arg0, arg1, arg2) {
+    imports.wbg.__wbindgen_closure_wrapper364 = function(arg0, arg1, arg2) {
         const ret = makeMutClosure(arg0, arg1, 89, __wbg_adapter_28);
         return ret;
     };

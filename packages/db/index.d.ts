@@ -6,8 +6,11 @@ export interface ErrorInfo {
   message: string;
   status: number;
   /**
-   * Set (to true) on `manifest_refresh_failed` when the write itself was stored: only the
-   * newer list of locked columns could not be fetched afterwards.
+   * Present (and true) only when a write was stored before the error happened, so the app
+   * must not send it again. Only these codes can carry it, and only on writes:
+   * `manifest_refresh_failed` (the newer list of locked columns could not be fetched after
+   * the write), `bad_response` (the server answered the stored write without rows) and
+   * `bad_cell` (the server's answer to the stored write holds a value this device cannot open).
    */
   stored?: true;
 }
@@ -22,6 +25,14 @@ export class HaystashError extends Error implements ErrorInfo {
 
 /** What every query resolves to. Exactly one of `data` and `error` is set. */
 export type Result<T> = { data: T; error: null } | { data: null; error: ErrorInfo };
+
+/**
+ * Like `Result`, except that when the server created a recovery code but this device then
+ * failed (`storage_failed` saving its factors, or `cancelled` because another sign-in or
+ * sign-out started meanwhile), `data` is set together with `error`. Show the recovery code to
+ * the user even then: it cannot be shown again.
+ */
+export type ResultWithCode<T> = Result<T> | { data: T; error: ErrorInfo };
 
 export type Row = Record<string, unknown>;
 
@@ -89,12 +100,18 @@ export type SignInResult =
 /** Every method resolves to `{ data, error }`; only a missing argument throws. */
 export interface Auth {
   /** Creates the account and its keys on this device. Show `recoveryCode` to the user once. */
-  signUp(credentials: { email: string; password: string; name?: string }): Promise<Result<{ user: User; recoveryCode: string }>>;
-  signIn(credentials: { email: string; password: string }): Promise<Result<SignInResult>>;
+  signUp(credentials: { email: string; password: string; name?: string }): Promise<ResultWithCode<{ user: User; recoveryCode: string }>>;
+  /** `data` comes with an error only for an imported user's first sign-in (see ResultWithCode). */
+  signIn(credentials: { email: string; password: string }): Promise<ResultWithCode<SignInResult>>;
   /**
    * With `persistSession`: sign in again with the stored session, no password. `createClient`
-   * already does this; call it to retry after a network failure. A refused session is deleted
-   * (`session_refused`). `data` is null when no session is stored.
+   * already does this; call it to retry (`network`, `resume_failed`). Only a refusal by the
+   * server (`session_refused`) deletes the stored session; if it was the session this client
+   * is signed in with, the client is signed out too (`onChange(null)`). `data` is null when no
+   * session is stored.
+   *
+   * Every auth call that signs in (this one, signIn, signUp, recover, an approval) gives way
+   * to one started after it: it then installs nothing and returns `cancelled`.
    */
   resume(): Promise<Result<{ user: User } | null>>;
   /** Forgets the keys on this device, the stored session, and ends the session at the server.

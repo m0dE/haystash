@@ -140,9 +140,13 @@ test('stored state that cannot be read stops the client; storage failures are co
   const f = cannedFetch(() => emptyManifest);
   const unreadable = { get: async () => { throw Object.assign(new Error('x'), { code: 'storage_unreadable' }); }, set: async () => {}, delete: async () => {} };
   await assert.rejects(createClient(URL_, { fetch: f, storage: unreadable }), e => e.name === 'HaystashError' && e.code === 'storage_unreadable');
-  const garbled = memoryStorage();
-  await garbled.set('haystash-db/v1/https://db.test/manifest', 'not json');
-  await assert.rejects(createClient(URL_, { fetch: f, storage: garbled }), e => e.code === 'storage_unreadable');
+  // A manifest state that is there but empty or not a valid state is never "no state".
+  for (const bad of ['not json', '', 'null', '{}', '[]', '{"gate_key":null,"project":null,"version":3,"seen":[]}',
+    '{"gate_key":"k","project":null,"version":0,"seen":[["notes","body"]]}']) {
+    const garbled = memoryStorage();
+    await garbled.set('haystash-db/v1/https://db.test/manifest', bad);
+    await assert.rejects(createClient(URL_, { fetch: f, storage: garbled }), e => e.code === 'storage_unreadable', JSON.stringify(bad));
+  }
   const garbledAccount = memoryStorage();
   await garbledAccount.set('haystash-db/v1/https://db.test/account', '{');
   await assert.rejects(createClient(URL_, { fetch: f, storage: garbledAccount }), e => e.code === 'storage_unreadable');

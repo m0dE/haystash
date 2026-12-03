@@ -182,13 +182,17 @@ class DeviceConnection extends Connection {
   }
 }
 
+const cancelled = () => new HaystashError({ code: 'cancelled', message: 'another sign-in, sign-up or sign-out on this device started meanwhile' });
+
+/** `{ data, error }` where `error` may come with data the app must still see (a recovery code). */
+const result = (data, error) => ({ data, error: error ? errorOf(error) : null });
+
 class Auth {
   constructor(wasm, store, persist) {
     this.wasm = wasm;
     this.store = store;
     this.persist = persist;
     this.listeners = new Set();
-    this.attempt = 0; // bumped by every sign-in and sign-out, to stop an older approval wait
   }
 
   /** The signed-in user, `{ id, email }`, or null. */
@@ -207,43 +211,52 @@ class Auth {
     }
   }
 
-  /** This device is enrolled: keep its factors (and, with persistSession, the session). */
+  /**
+   * This device was enrolled. Its factors are always kept. Unless the call was superseded
+   * (`cancelled`: Rust installed nothing), tell listeners and keep the session with
+   * persistSession. Resolves to the error to report, if any.
+   */
   async enrolled(r) {
     const token = this.wasm.session();
-    this.emit();
-    await this.store.updateAccount(a => {
-      a.devices[r.user.email] = r.creds;
-      a.session = this.persist ? { email: r.user.email, token } : null;
-    });
-    return r.user;
+    if (!r.cancelled) this.emit();
+    try {
+      await this.store.updateAccount(a => {
+        a.devices[r.user.email] = r.creds;
+        if (!r.cancelled) a.session = this.persist ? { email: r.user.email, token } : null;
+      });
+    } catch (e) {
+      if (!r.cancelled) return e;
+    }
+    return r.cancelled ? cancelled() : null;
   }
 
   forget() { return this.store.updateAccount(a => { a.session = null; }); }
 
+  /** Data comes back with a storage or cancellation error too: the recovery code must be shown. */
   async signUp(args) {
     need(args, 'email', 'password');
-    this.attempt++;
+    let r;
     try {
-      const r = await call(this.wasm, 'signUp', args.email, args.password, args.name ?? args.email.split('@')[0]);
-      return ok({ user: await this.enrolled(r), recoveryCode: r.recoveryCode });
+      r = await call(this.wasm, 'signUp', args.email, args.password, args.name ?? args.email.split('@')[0]);
     } catch (e) {
       return fail(e);
     }
+    return result({ user: r.user, recoveryCode: r.recoveryCode }, await this.enrolled(r));
   }
 
   async signIn(args) {
     need(args, 'email', 'password');
-    const attempt = ++this.attempt;
     let r;
     try {
       const creds = (await this.store.account()).devices[args.email.trim().toLowerCase()];
       r = await call(this.wasm, 'signIn', args.email, args.password, creds ? JSON.stringify(creds) : '');
-      if (r.status === 'signed_in') {
-        const user = await this.enrolled(r);
-        return ok(r.recoveryCode ? { status: 'signed_in', user, recoveryCode: r.recoveryCode } : { status: 'signed_in', user });
-      }
     } catch (e) {
       return fail(e);
+    }
+    if (r.status === 'signed_in') {
+      const error = await this.enrolled(r);
+      if (r.recoveryCode) return result({ status: 'signed_in', user: r.user, recoveryCode: r.recoveryCode }, error);
+      return error ? fail(error) : ok({ status: 'signed_in', user: r.user });
     }
     this.emit();
     return ok({
@@ -252,7 +265,9 @@ class Auth {
       recover: async recoveryCode => {
         if (typeof recoveryCode !== 'string') throw new TypeError('recoveryCode is required');
         try {
-          return ok({ user: await this.enrolled(await call(this.wasm, 'recover', recoveryCode)) });
+          const e = await call(this.wasm, 'recover', recoveryCode);
+          const error = await this.enrolled(e);
+          return error ? fail(error) : ok({ user: e.user });
         } catch (e) {
           return fail(e);
         }
@@ -268,12 +283,14 @@ class Auth {
           try {
             for (;;) {
               await sleep(APPROVAL_POLL_MS);
-              if (attempt !== this.attempt) throw new HaystashError({ code: 'cancelled', message: 'another sign-in started on this device' });
-              const enrolled = await call(this.wasm, 'pollApproval');
-              if (enrolled) return ok({ user: await this.enrolled(enrolled) });
+              const e = await call(this.wasm, 'pollApproval');
+              if (e) {
+                const error = await this.enrolled(e);
+                return error ? fail(error) : ok({ user: e.user });
+              }
             }
           } catch (e) {
-            return fail(e);
+            return fail(e); // includes a sign-in or sign-out that started meanwhile
           }
         })();
         return ok({ code, done });
@@ -283,10 +300,12 @@ class Auth {
 
   /**
    * With persistSession: sign in again with the stored session, no password. `createClient`
-   * does this itself; call it again if that failed for a network reason. A refused session is
-   * deleted. `data` is `{ user }`, or null when there is no stored session.
+   * does this itself; call it again if that failed for a network reason. Only a refusal by the
+   * gate deletes the stored session, and if it was the session this client is signed in
+   * with, this client is signed out too. `data` is `{ user }`, or null when none is stored.
    */
   async resume() {
+    const before = this.user;
     try {
       this.wasm.check();
       if (!this.persist) return ok(null);
@@ -298,17 +317,20 @@ class Auth {
         return ok(null);
       }
       const r = await call(this.wasm, 'resume', session.email, session.token, JSON.stringify(creds));
+      if (r.cancelled) return fail(cancelled());
       this.emit();
       return ok({ user: r.user });
     } catch (e) {
-      if (e?.code === 'session_refused') await this.forget().catch(() => {});
+      if (e?.code === 'session_refused') {
+        await this.forget().catch(() => {});
+        if (before && !this.user) this.emit();
+      }
       return fail(e);
     }
   }
 
   /** Forget the keys on this device and end the session. The device stays enrolled. */
   async signOut() {
-    this.attempt++;
     let error = null;
     try {
       await call(this.wasm, 'signOut');
@@ -369,9 +391,10 @@ export async function createClient(url, options = {}) {
   let wasm, conn;
   try {
     const state = await store.manifest();
-    await store.account(); // refuse to start on an unreadable record, as for the manifest state
+    // Refuse to start on an unreadable record, as for the manifest state.
+    if (!persist && (await store.account()).session) await store.updateAccount(a => { a.session = null; });
     wasm = new DbClient(
-      base, transport(fetch), sleep, state ?? '', options.gateKey ?? undefined,
+      base, transport(fetch), sleep, state ?? undefined, options.gateKey ?? undefined,
       JSON.stringify(options.pinned ?? []), options.deviceName ?? (isBrowser ? 'Web browser' : 'Node.js'),
     );
     conn = new DeviceConnection(base, fetch, wasm, store);

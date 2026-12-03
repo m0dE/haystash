@@ -692,3 +692,116 @@ async fn resume_with_a_stored_session() {
         "network"
     );
 }
+
+/// A call that would install an account installs nothing if another auth call started after it.
+#[tokio::test]
+async fn superseded_auth_calls_install_nothing() {
+    let t = start().await;
+    let a = t.client();
+    let up = a.sign_up("ada@x.com", PW, "Ada").await.unwrap();
+    let session = a.session().unwrap();
+    let other = t.client().sign_up("bob@x.com", PW, "Bob").await.unwrap();
+
+    // Sign-out while a resume is on its way.
+    let b = t.client();
+    let mut resuming = Box::pin(b.resume("ada@x.com", &session, up.creds.clone()));
+    assert!(futures::poll!(resuming.as_mut()).is_pending());
+    b.sign_out().await.unwrap();
+    let e = resuming.await.unwrap();
+    assert!(e.cancelled);
+    assert!(b.user().is_none() && b.session().is_none());
+    // Its session was ended on the gate.
+    assert_eq!(
+        code(
+            t.client()
+                .resume("ada@x.com", &session, up.creds.clone())
+                .await
+        ),
+        "session_refused"
+    );
+
+    // Another user signs in while a resume is on its way.
+    let ada = a
+        .sign_in("ada@x.com", PW, Some(up.creds.clone()))
+        .await
+        .unwrap();
+    let ada_session = a.session().unwrap();
+    drop(ada);
+    let c = t.client();
+    let mut resuming = Box::pin(c.resume("ada@x.com", &ada_session, up.creds.clone()));
+    assert!(futures::poll!(resuming.as_mut()).is_pending());
+    signed_in(
+        c.sign_in("bob@x.com", PW, Some(other.creds.clone()))
+            .await
+            .unwrap(),
+    );
+    assert!(resuming.await.unwrap().cancelled);
+    assert_eq!(c.user().unwrap(), other.user);
+
+    // A sign-up overtaken by a sign-out still hands back what must not be lost.
+    let d = t.client();
+    let mut signing_up = Box::pin(d.sign_up("cy@x.com", PW, "Cy"));
+    assert!(futures::poll!(signing_up.as_mut()).is_pending());
+    d.sign_out().await.unwrap();
+    let e = signing_up.await.unwrap();
+    assert!(e.cancelled && e.recovery_code.is_some());
+    assert!(d.user().is_none());
+}
+
+#[tokio::test]
+async fn resume_refuses_only_on_401_or_403() {
+    let t = start().await;
+    let a = t.client();
+    let up = a.sign_up("ada@x.com", PW, "Ada").await.unwrap();
+    let session = a.session().unwrap();
+    // A 404 (here: no gate at that path) can be retried; it is not a refusal.
+    let lost = Client::new(
+        Platform::new(
+            &format!("{}/elsewhere", t.base),
+            Native::new(std::time::Duration::from_secs(5)),
+        ),
+        ManifestState::default(),
+        Options::default(),
+    );
+    assert_eq!(
+        code(lost.resume("ada@x.com", &session, up.creds.clone()).await),
+        "resume_failed"
+    );
+
+    // Refusing the session this client is signed in with signs it out here.
+    let b = t.client();
+    b.resume("ada@x.com", &session, up.creds.clone())
+        .await
+        .unwrap();
+    assert!(b.user().is_some());
+    a.sign_out().await.unwrap();
+    assert_eq!(
+        code(b.resume("ada@x.com", &session, up.creds.clone()).await),
+        "session_refused"
+    );
+    assert!(b.user().is_none() && b.session().is_none());
+}
+
+#[test]
+fn stored_state_must_be_one_a_device_could_write() {
+    let parse = |s: &str| serde_json::from_str::<ManifestState>(s).unwrap();
+    for ok in [
+        r#"{"gate_key":null,"project":null,"version":0,"seen":[]}"#,
+        r#"{"gate_key":"k","project":null,"version":0,"seen":[]}"#,
+        r#"{"gate_key":"k","project":"p","version":2,"seen":[["notes","body"]]}"#,
+    ] {
+        assert!(haystash_db_wasm::check_state(&parse(ok)).is_ok(), "{ok}");
+    }
+    for bad in [
+        r#"{"gate_key":null,"project":"p","version":2,"seen":[]}"#,
+        r#"{"gate_key":"k","project":null,"version":2,"seen":[]}"#,
+        r#"{"gate_key":"k","project":null,"version":0,"seen":[["notes","body"]]}"#,
+        r#"{"gate_key":"k","project":"p","version":0,"seen":[]}"#,
+    ] {
+        assert_eq!(
+            code(haystash_db_wasm::check_state(&parse(bad))),
+            "storage_unreadable",
+            "{bad}"
+        );
+    }
+}

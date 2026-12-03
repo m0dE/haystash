@@ -95,7 +95,7 @@ fn parse(text: &str, what: &str) -> Result<Value, JsValue> {
 }
 
 fn enrolled(e: Enrolled) -> Value {
-    json!({ "user": e.user, "creds": e.creds, "recoveryCode": e.recovery_code })
+    json!({ "user": e.user, "creds": e.creds, "recoveryCode": e.recovery_code, "cancelled": e.cancelled })
 }
 
 /// The device client for one server. Every method that talks to the Key Gate returns a
@@ -117,27 +117,31 @@ macro_rules! promise {
 
 #[wasm_bindgen]
 impl DbClient {
-    /// `state`: the stored manifest state JSON, or "". `pins`: JSON array of "table.column".
+    /// `state`: the stored manifest state JSON, or undefined if none was ever stored (present
+    /// but empty or invalid is refused). `pins`: JSON array of "table.column".
     #[wasm_bindgen(constructor)]
     pub fn new(
         base: &str,
         fetch: Function,
         sleep: Function,
-        state: &str,
+        state: Option<String>,
         gate_key: Option<String>,
         pins: &str,
         device_name: String,
     ) -> Result<DbClient, JsValue> {
-        let state: ManifestState = if state.is_empty() {
-            ManifestState::default()
-        } else {
-            serde_json::from_str(state).map_err(|_| {
-                err(DbError {
-                    code: "storage_unreadable",
-                    message: "the stored manifest state is unreadable".into(),
-                    status: 0,
-                })
-            })?
+        let state: ManifestState = match state {
+            None => ManifestState::default(),
+            Some(text) => {
+                let state = serde_json::from_str(&text).map_err(|_| {
+                    err(DbError {
+                        code: "storage_unreadable",
+                        message: "the stored list of locked columns is unreadable".into(),
+                        status: 0,
+                    })
+                })?;
+                crate::check_state(&state).map_err(err)?;
+                state
+            }
         };
         let pins: Vec<String> = serde_json::from_str(pins).map_err(|_| {
             err(DbError {

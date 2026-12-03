@@ -50,8 +50,10 @@ export function encryptedStorage(backend) {
     async get(name) {
       const box = await backend.get(VALUE + name);
       if (box === undefined || box === null) return null;
+      // A key that cannot be loaded right now is a storage failure, not an unreadable value.
+      const k = await key();
       try {
-        const pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: box.iv, additionalData: te.encode(name) }, await key(), box.ct);
+        const pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: box.iv, additionalData: te.encode(name) }, k, box.ct);
         return td.decode(pt);
       } catch {
         throw new HaystashError({ code: 'storage_unreadable', message: 'a value this device stored can no longer be read' });

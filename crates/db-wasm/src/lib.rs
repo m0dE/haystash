@@ -35,6 +35,13 @@ impl std::fmt::Display for DbError {
     }
 }
 
+fn cancelled() -> DbError {
+    local(
+        "cancelled",
+        "another sign-in, sign-up or sign-out on this device started meanwhile",
+    )
+}
+
 fn local(code: &'static str, message: impl Into<String>) -> DbError {
     DbError {
         code,
@@ -88,13 +95,18 @@ pub struct User {
     pub email: String,
 }
 
-/// This device holds the user's keys. `creds` are the device's own factors, for the app's
-/// encrypted storage; `recovery_code` is shown to the user once (sign-up, or the first sign-in
-/// of an imported user).
+/// This device is enrolled. `creds` are the device's own factors, for the app's encrypted
+/// storage; `recovery_code` is shown to the user once (sign-up, or the first sign-in of an
+/// imported user).
+///
+/// `cancelled`: another sign-in, sign-up, resume or sign-out started while this call was on its
+/// way, so its account was not installed and its session was ended. The device is still
+/// enrolled (keep `creds`), and a recovery code must still be shown.
 pub struct Enrolled {
     pub user: User,
     pub creds: DeviceCreds,
     pub recovery_code: Option<String>,
+    pub cancelled: bool,
 }
 
 pub enum SignInOutcome {
@@ -116,6 +128,21 @@ pub struct Options {
     /// The app's `pinned` option: `"table.column"` that must be listed and not dropped.
     pub pins: Vec<String>,
     pub device_name: String,
+}
+
+/// A stored manifest state must be one a device could have written: once anything was
+/// accepted it has a gate key, and once a signed manifest was accepted it has a project.
+pub fn check_state(state: &ManifestState) -> Result<(), DbError> {
+    let signed = state.version > 0 || !state.seen.is_empty();
+    if (signed && (state.gate_key.is_none() || state.project.is_none()))
+        || (state.project.is_some() && !signed)
+    {
+        return Err(local(
+            "storage_unreadable",
+            "the stored list of locked columns is not valid",
+        ));
+    }
+    Ok(())
 }
 
 /// The app's `pinned` option: each entry `"table.column"`.
@@ -158,6 +185,9 @@ struct Inner {
     new_device: Option<NewDevice>,
     /// Set by the first refused manifest; returned by every call after (§3.1).
     poisoned: Option<DbError>,
+    /// Bumped by every call that signs in, signs up, resumes, recovers or signs out. A call that
+    /// installs an account does so only if nothing else started since it began.
+    generation: u64,
 }
 
 impl Inner {
@@ -267,6 +297,7 @@ impl Client {
                 account: None,
                 new_device: None,
                 poisoned: None,
+                generation: 0,
             })),
         }
     }
@@ -438,6 +469,18 @@ impl Client {
         Ok((i.platform.clone(), i.opts.device_name.clone()))
     }
 
+    /// An auth call that may install an account starts: it supersedes any still on its way.
+    fn begin(&self) -> Result<(Platform, String, u64), DbError> {
+        let (p, device) = self.platform()?;
+        let mut i = self.inner.borrow_mut();
+        i.generation += 1;
+        Ok((p, device, i.generation))
+    }
+
+    fn generation(&self) -> u64 {
+        self.inner.borrow().generation
+    }
+
     fn signed_in(&self) -> Result<Rc<Account>, DbError> {
         let i = self.inner.borrow();
         i.check()?;
@@ -446,18 +489,31 @@ impl Client {
             .ok_or_else(|| local("not_signed_in", "sign in first"))
     }
 
-    fn enrolled(&self, account: Account, recovery_code: Option<String>) -> Enrolled {
-        let e = Enrolled {
+    /// Install `account` if no other auth call started since `generation`. Otherwise end its
+    /// session (best effort) and report it as cancelled.
+    async fn finish(
+        &self,
+        account: Account,
+        recovery_code: Option<String>,
+        generation: u64,
+    ) -> Enrolled {
+        let mut e = Enrolled {
             user: User {
                 id: account.user_id.clone(),
                 email: account.email.clone(),
             },
             creds: account.creds.clone(),
             recovery_code,
+            cancelled: false,
         };
-        let mut i = self.inner.borrow_mut();
-        i.account = Some(Rc::new(account));
-        i.new_device = None;
+        if self.generation() == generation {
+            let mut i = self.inner.borrow_mut();
+            i.account = Some(Rc::new(account));
+            i.new_device = None;
+        } else {
+            let _ = account.sign_out().await;
+            e.cancelled = true;
+        }
         e
     }
 
@@ -467,34 +523,47 @@ impl Client {
         password: &str,
         name: &str,
     ) -> Result<Enrolled, DbError> {
-        let (p, device) = self.platform()?;
+        let (p, device, generation) = self.begin()?;
         let (account, code) = Account::sign_up(&p, email, name, password, &device)
             .await
             .map_err(|e| gate_error(e, "sign_up_failed"))?;
-        Ok(self.enrolled(account, Some(code.display())))
+        Ok(self.finish(account, Some(code.display()), generation).await)
     }
 
     /// Stay signed in: unlock with a stored session and this device's factors (SPEC §8,
-    /// `persistSession`). `session_refused` means the stored session is no good any more;
-    /// `network` means try again later.
+    /// `persistSession`). Only a 401 or 403 from the gate is `session_refused` (the stored
+    /// session is no good any more); anything else can be retried. A refusal of the session
+    /// this client is signed in with also signs it out here.
     pub async fn resume(
         &self,
         email: &str,
         session: &str,
         creds: DeviceCreds,
     ) -> Result<Enrolled, DbError> {
-        let (p, _) = self.platform()?;
-        let account = Account::resume(&p, email, session, creds)
-            .await
-            .map_err(|e| match e {
-                Error::Api(status @ (401 | 403 | 404), message) => DbError {
+        let (p, _, generation) = self.begin()?;
+        match Account::resume(&p, email, session, creds).await {
+            Ok(account) => Ok(self.finish(account, None, generation).await),
+            Err(Error::Api(status @ (401 | 403), message)) => {
+                let mut i = self.inner.borrow_mut();
+                if i.account.as_ref().is_some_and(|a| a.session == session) {
+                    i.account = None;
+                    i.generation += 1;
+                }
+                Err(DbError {
                     code: "session_refused",
                     message,
                     status,
+                })
+            }
+            Err(e) => Err(match gate_error(e, "resume_failed") {
+                DbError { code, .. } if code != "network" => DbError {
+                    code: "resume_failed",
+                    message: "could not resume the session; try again".into(),
+                    status: 0,
                 },
-                e => gate_error(e, "session_refused"),
-            })?;
-        Ok(self.enrolled(account, None))
+                e => e,
+            }),
+        }
     }
 
     /// `creds`: this device's stored factors for this email, if any.
@@ -504,7 +573,7 @@ impl Client {
         password: &str,
         creds: Option<DeviceCreds>,
     ) -> Result<SignInOutcome, DbError> {
-        let (p, device) = self.platform()?;
+        let (p, device, generation) = self.begin()?;
         let r = Account::sign_in(&p, email, password, creds, &device)
             .await
             .map_err(|e| gate_error(e, "unlock_failed"))?;
@@ -513,9 +582,14 @@ impl Client {
                 account,
                 recovery_code,
             } => Ok(SignInOutcome::SignedIn(
-                self.enrolled(*account, recovery_code.map(|c| c.display())),
+                self.finish(*account, recovery_code.map(|c| c.display()), generation)
+                    .await,
             )),
             SignIn::NewDevice { user_id, session } => {
+                if self.generation() != generation {
+                    let _ = p.gate("POST", "/logout", Some(&session), None).await;
+                    return Err(cancelled());
+                }
                 let user = User {
                     id: user_id.clone(),
                     email: email.trim().to_lowercase(),
@@ -544,18 +618,23 @@ impl Client {
     /// New device: enroll with the recovery code.
     pub async fn recover(&self, code: &str) -> Result<Enrolled, DbError> {
         let (p, device, n) = self.new_device()?;
+        let (_, _, generation) = self.begin()?;
         let account = Account::recover(&p, &n.session, &n.user_id, code, &device)
             .await
             .map_err(|e| gate_error(e, "recovery_failed"))?;
-        Ok(self.enrolled(account, None))
+        Ok(self.finish(account, None, generation).await)
     }
 
     /// New device: ask a signed-in device to approve this one. Returns the code to show.
     pub async fn request_approval(&self) -> Result<String, DbError> {
         let (p, device, n) = self.new_device()?;
+        let generation = self.generation();
         let pending = Account::request_approval(&p, &n.session, &device)
             .await
             .map_err(|e| gate_error(e, "approval_failed"))?;
+        if self.generation() != generation {
+            return Err(cancelled());
+        }
         let code = pending.code.clone();
         if let Some(n) = self.inner.borrow_mut().new_device.as_mut() {
             n.pending = Some(Rc::new(pending));
@@ -563,18 +642,22 @@ impl Client {
         Ok(code)
     }
 
-    /// New device: `None` until approved; then this device is enrolled.
+    /// New device: `None` until approved; then this device is enrolled. Polling does not
+    /// supersede anything, but anything that starts meanwhile supersedes it.
     pub async fn poll_approval(&self) -> Result<Option<Enrolled>, DbError> {
         let (p, _, n) = self.new_device()?;
+        let generation = self.generation();
         let pending = n
             .pending
             .ok_or_else(|| local("not_signing_in", "request approval first"))?;
         let account = Account::complete_approval(&p, &n.session, &n.user_id, &n.email, &pending)
             .await
             .map_err(|e| gate_error(e, "approval_failed"))?;
-        Ok(account.map(|a| self.enrolled(a, None)))
+        Ok(match account {
+            Some(a) => Some(self.finish(a, None, generation).await),
+            None => None,
+        })
     }
-
     /// Approve a waiting device with the code it shows.
     pub async fn approve_device(&self, id: &str, code: &str) -> Result<(), DbError> {
         self.signed_in()?
@@ -612,6 +695,7 @@ impl Client {
     pub async fn sign_out(&self) -> Result<(), DbError> {
         let account = {
             let mut i = self.inner.borrow_mut();
+            i.generation += 1;
             i.new_device = None;
             i.account.take()
         };
