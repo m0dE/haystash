@@ -17,7 +17,7 @@ real server.*
 | `/gate/admin/…` | Key Gate admin: users, devices, imports, policy | Admin token |
 | `/console/` | Console | Admin token, pasted in |
 | `/sdk/` | The JavaScript client, importable by a browser with no build step | None |
-| `/journal/` | Example app | — |
+| `/journal/` | Example app, only with `HAYSTASH_EXAMPLES=1` | — |
 | `/health` | `{"ok":true}` | None |
 
 | Credential | Header | Who |
@@ -110,13 +110,21 @@ $ curl -s -X PATCH "$U/v1/rows/memos?id=eq.1" -H "apikey: $K" -H 'content-type: 
 ```
 
 - A signed-in user cannot set or change `owner` to someone else (`403 owner_column`); leave it
-  out and it defaults to the user's id.
+  out and it defaults to the user's id. A signed-in user cannot change a row's primary key
+  (`400 immutable_column`).
+- A unique, primary-key or foreign-key violation answers a signed-in user or a visitor with
+  `409 conflict`, which names neither the constraint nor the value; the service key gets
+  `unique_violation` or `foreign_key_violation`. Postgres checks these constraints across every
+  user's rows, so even `conflict` says that some row, possibly another user's, holds the value:
+  make such constraints per owner (`UNIQUE (owner, x)`).
 
 ### `POST /v1/settle/{table}`
 
 The client writes Sealed and Waiting cells back as Device cells after reading them
 ([Concepts](CONCEPTS.md#what-the-database-stores-cells)). Session callers only; you do not call
-it yourself.
+it yourself. Each row is named by its primary key as the server sent it. A table whose primary
+key is a locked column has `"pk": null` in `/v1/schema` and cannot be settled
+(`400 locked_primary_key`); the client refuses to open its rows.
 
 ### Limits
 
@@ -130,21 +138,24 @@ it yourself.
 | Response size | 32 MiB | `400 response_too_large` ("select fewer rows or columns") |
 | Waiting for a database connection | 5 s | `503 busy` |
 | Query time | 10 s signed-in user, 3 s visitor, 60 s service key | `503 timeout` |
-| `/v1` requests per client address | 50 per second, bursts of 100 | `429 rate_limited` |
+| `/v1` requests per client address | 50 per second, bursts of 100 (`HAYSTASH_RATE_PER_SEC`) | `429 rate_limited` |
+| `/v1` requests in flight per client address | 8 at once | `429 rate_limited` |
 | Key Gate requests per client address | 20 per second | `429` |
+| Password checks waiting | a queue of 8 per CPU core, at most 2 places per client address | `429` |
+| Sign-ups started per client address | 100 per hour (`HAYSTASH_SIGNUPS_PER_HOUR`) | `429` |
 | A locked value | 1 MiB as JSON | refused by the client |
 
 ### Error codes
 
 | Status | Codes |
 |---|---|
-| 400 | `invalid_query` (bad `select`, `order`, `limit`), `invalid_filter`, `unknown_column`, `too_many_filters`, `locked_column` (filter or order on a locked column), `filter_required`, `invalid_json`, `invalid_body`, `invalid_value` (does not fit the column's type), `not_null_violation`, `check_violation`, `generated_column`, `response_too_large`, `invalid_manifest_header` |
+| 400 | `invalid_query` (bad `select`, `order`, `limit`), `invalid_filter`, `unknown_column`, `too_many_filters`, `locked_column` (filter or order on a locked column), `filter_required`, `invalid_json`, `invalid_body`, `invalid_value` (does not fit the column's type), `not_null_violation`, `check_violation`, `generated_column`, `immutable_column` (a user changing a primary key), `locked_primary_key` (a settle on a table keyed on a locked column), `response_too_large`, `invalid_manifest_header` |
 | 401 | `unauthorized`: the session is missing, ended or expired |
 | 403 | `forbidden`, `locked_column` (service key writing a value), `owner_column`, `account_not_active`, `session_required` |
 | 404 | `not_found`: no such table, or one the caller cannot reach (the two look the same) |
-| 409 | `manifest_stale`, `unique_violation`, `foreign_key_violation`, `busy` (the table is being changed) |
+| 409 | `manifest_stale`, `conflict` (users and visitors: a unique, primary-key or foreign-key violation), `unique_violation` and `foreign_key_violation` (the service key only), `busy` (the table is being changed) |
 | 413 | `body_too_large` |
-| 429 | `rate_limited` |
+| 429 | `rate_limited` (too many requests per second, or more than 8 at once, from one address) |
 | 503 | `busy`, `timeout` |
 | 500 | `internal`: details go to the server log only, never to the caller |
 
@@ -157,23 +168,26 @@ origin cannot call it. The full list, with response shapes, is [SPEC §6.3](SPEC
 
 | Route | Does |
 |---|---|
+| `GET /admin/whoami` | `{project}`. Counts nothing: the cheap way to check a token. |
 | `GET /admin/overview` | Project id, Postgres version, counts, manifest version |
-| `GET /admin/tables`, `GET /admin/tables/{t}` | Tables with columns, row counts and lock state |
+| `GET /admin/tables`, `GET /admin/tables/{t}` | Tables with columns, row counts and lock state. `lock.constraint_ok` is `false` when a locked column's constraint is missing or altered; `policies_intact` is `false` then too, or when the access rules were changed by hand. |
 | `POST /admin/tables` | Create a table: `{name, access?, columns: [{name, type, nullable?, locked?}], bare?}`. Unless `bare`, adds `id uuid` primary key, `owner text not null` and `created_at`. |
 | `DELETE /admin/tables/{t}` | Body `{"confirm": "<t>"}`. A table that held locked columns has its name retired. |
 | `POST /admin/tables/{t}/columns`, `DELETE /admin/tables/{t}/columns/{c}` | Add or drop a column; dropping a locked one needs `{"confirm": "<t>.<c>"}` and retires its name |
 | `PUT /admin/tables/{t}/access` | `{"access": "private" \| "owner" \| "public_read"}` |
+| `POST /admin/tables/{t}/policies/repair` | Puts back the table's access rules, and any missing lock constraint when every value in the column is a cell or null (`409 not_cells` with counts otherwise). Returns the table. |
 | `POST /admin/tables/{t}/columns/{c}/lock` | `{"dry_run": true}` for the report; `{}` to lock |
-| `POST /admin/tables/{t}/columns/{c}/purge` | `{"confirm": "<t>.<c>"}` |
-| `POST /admin/tables/{t}/scrub` | `VACUUM FULL` on the table |
+| `POST /admin/tables/{t}/columns/{c}/purge` | `{"confirm": "<t>.<c>"}`. `{"dry_run": true}` changes nothing and answers `{to_seal, to_remove, kept_for_active_users}`. |
+| `POST /admin/tables/{t}/scrub` | `VACUUM (FULL, ANALYZE)` on the table |
 | `GET /admin/tables/{t}/rows?limit&offset` | Rows exactly as stored (`limit` up to 200), plus `total` |
-| `POST /admin/tables/{t}/rows` | Bulk insert for imports (up to 5000 rows); locked columns accept only `null`; `?on_conflict=skip`, `?unknown_owners=skip` |
+| `POST /admin/tables/{t}/rows` | Bulk insert for imports (up to 5000 rows); locked columns accept only `null`; `?on_conflict=skip`. On a table with an `owner` column, rows whose owner the Key Gate does not know are refused by default (`400 unknown_owner`, nothing inserted); `?unknown_owners=skip` leaves them out, `?unknown_owners=allow` inserts them. |
 | `POST /admin/import/users` | `[{id, email, name?, password_hash}]` |
 | `GET /admin/keys`, `POST /admin/keys/rotate` | The service key's last four characters and creation time; rotate returns a new key once |
 | `GET /admin/manifest` | The signed manifest and its decoded body |
+| `POST /admin/manifest/skip` | `{"by": n, "confirm": "skip"}`: after restoring a backup, signs the same list at its version plus `n` (1 to 1,000,000). See [Self-hosting](SELF_HOSTING.md#restoring-a-backup). |
 
 ```
-$ T=$(cat .haystash-db/myapp/admin.token)
+$ T=$(cat .haystash-db/dev/admin.token)
 $ curl -s $U/admin/overview -H "x-admin-token: $T"
 {"imported_unclaimed":0,"locked_columns":0,"locking_columns":0,"manifest_version":0,"postgres":"15.18",
  "project":"p_P9QV4RM7QTFATC4T","tables":0,"users":0,"waiting_cells":0}
@@ -192,19 +206,34 @@ $ curl -s -X POST $U/admin/tables/notes/columns -H "x-admin-token: $T" -H 'conte
 $ curl -s -X PUT $U/admin/tables/notes/access -H "x-admin-token: $T" -H 'content-type: application/json' \
     -d '{"access":"public_read"}'
 {"error":"access_public_read","message":"a table with a locked column must be private or owner"}
+
+$ curl -s -X POST $U/admin/tables/memos/rows -H "x-admin-token: $T" -H 'content-type: application/json' \
+    -d '[{"owner":"u_grace","body":"eggs, flour"},{"owner":"u_grace","body":"blood test on Friday"},{"owner":"u_gone","body":"x"}]'
+{"count":1,"error":"unknown_owner","examples":["u_gone"],"message":"1 row has an owner that is not a user or imported user in the Key Gate, and would block every lock on this table; nothing was inserted. …"}
+$ curl -s -X POST "$U/admin/tables/memos/rows?unknown_owners=skip" …   (the same rows)
+{"existing":0,"inserted":2,"unknown_owner":1}
+
+$ curl -s -X POST $U/admin/tables/memos/columns/body/purge -H "x-admin-token: $T" -H 'content-type: application/json' \
+    -d '{"dry_run":true}'
+{"to_seal":0,"to_remove":2,"kept_for_active_users":0}
 ```
 
 Admin error codes, besides the data API's: `invalid_name`, `invalid_type`, `invalid_access`,
 `confirm_required`, `duplicate_column`, `table_exists`, `column_exists`, `name_retired`,
 `name_too_long`, `owner_column_required`, `no_owner_column`, `no_primary_key`,
 `invalid_primary_key`, `inconsistent_rows`, `has_dependents`, `lock_blocked` (with `blockers` and
-`report`), `purge_incomplete`, `not_locking`, and `503 manifest_pending` (the change is made and
+`report`), `purge_incomplete`, `not_locking`, `unknown_owner` (with `count` and up to five
+`examples`), `manifest_mismatch` (a lock constraint on the table is missing or altered: repair
+it first), `not_cells`, `invalid_skip`, `no_manifest` (a skip before anything was locked),
+`manifest_refused`, and `503 manifest_pending` (the change is made and
 enforced in Postgres; the signed list catches up on the server's next attempt). Ten wrong admin
 tokens from one address block that address for 2 seconds (`429 rate_limited`).
 
 The Key Gate's admin routes, used by the console's **Users** screen, are under `/gate/admin/`:
 `users`, `users/{id}` (`GET`, `DELETE`), `users/{id}/suspend`, `users/{id}/reactivate`,
 `users/{id}/signout`, `devices/{id}/revoke`, `imports`, `imports/{id}` (`DELETE`), `policy`.
+`GET /gate/admin/users?q&limit&offset` pages (`limit` up to 500, the default) and answers
+`{users, total}`, where `total` counts every user matching `q`.
 
 ## Key Gate endpoints a client uses
 
@@ -222,8 +251,11 @@ language, and then you should read [SPEC §7](SPEC.md#7-key-gate-changes) and th
 | `POST /gate/v1/devices`, `DELETE /gate/v1/devices/{id}` | Enrol, revoke |
 | `POST`/`GET /gate/v1/pending`, `POST /gate/v1/pending/{id}/approve` | New-device approval |
 
+The Key Gate's user directory is not served (`404`).
+
 A failed sign-in answers `401` after at least 500 ms, the same for a wrong password and an
-unknown email:
+unknown email. When too many password checks are already waiting, or this address already has
+two waiting, the answer is `429`, the same for every email:
 
 ```
 $ curl -s -X POST $U/gate/v1/login -H 'content-type: application/json' \
@@ -275,7 +307,7 @@ From a run with two devices of one user:
 // On the new device ("Zoe phone"):
 const r = await phone.auth.signIn({ email, password })        // r.data.status === 'new_device'
 const asked = await r.data.requestApproval()
-show(asked.data.code)                                          // the user types this on the other device
+show(asked.data.code)                                          // six groups of four characters; the user types it on the other device
 const approved = await asked.data.done                         // resolves once approved
 
 // On a device that is signed in ("Zoe laptop"):
@@ -289,6 +321,14 @@ pending on laptop: [ 'Zoe phone' ]
 approve: ok
 phone reads: [ { body: 'zoe secret', title: 'from the laptop' } ]
 ```
+
+The code is made on the new device: the first part comes from its own public keys, the second
+is a secret the server never sees. The approving device checks the first part against the
+device the server lists, and seals the user's root key with the second; the new device opens
+only a root sealed with its own secret. A mistyped first part is `approval_failed` on the
+signed-in device; anything that does not open on the new device ends the request with
+`approval_abandoned`, and `requestApproval()` again shows a new code. (This run was made before
+the code changed to its current form; the calls are the same.)
 
 ### A new device: recovery
 
@@ -327,8 +367,9 @@ await db.from('entries').update({ title: 'x' })      // error.code 'filter_requi
 Builder methods: `select insert update delete eq neq gt gte lt lte like ilike in is not order
 limit range single maybeSingle includeStored`. `in` values may not contain `,` `(` `)` or `"`.
 
-Include the primary key (or `*`) in reads of tables with locked columns: values the server sealed
-are moved under the device's own key only when the read returns the key.
+Values the server sealed are moved under the device's own key after a read (settling), whether
+or not the read selects the primary key: the client adds the key to the request itself.
+A filter or an order on any locked column, in any state, is refused before a request is built.
 
 ### What the server stores: `includeStored()`
 
@@ -353,6 +394,12 @@ laptop still works: ok
 phone signs in again: new_device
 ```
 
+The revoked phone keeps its stored factors until recovery or approval has finished: the client
+never deletes them on the server's word alone. If the app calls `signUp` for an email whose
+factors this device already holds (the account was deleted and made again), the new factors
+become current and the earlier ones are kept aside, so an account that still exists stays
+reachable from this device.
+
 React to `db.auth.onChange(user => …)`. A write that failed after it was stored carries
 `error.stored === true`: do not send it again. The full list of codes, and what an app should
 do for each, is in [`packages/db/README.md`](../../packages/db/README.md#errors).
@@ -361,25 +408,20 @@ do for each, is in [`packages/db/README.md`](../../packages/db/README.md#errors)
 
 Browsers keep the device's credentials and session in IndexedDB, encrypted under a key the page
 cannot read out, and resume the session after a reload. In Node nothing is kept unless you pass
-`storage`. A file is enough for a script; it holds the device's credentials as they are, so keep
-it private:
+`storage`. `fileStorage(path)` keeps it in one file, so a script stays the same device, signed
+in, from run to run:
 
 ```js
-import { readFile, writeFile } from 'node:fs/promises'
-
-function fileStorage(path) {
-  const load = async () => JSON.parse(await readFile(path, 'utf8').catch(() => '{}'))
-  const save = async data => writeFile(path, JSON.stringify(data), { mode: 0o600 })
-  return {
-    async get(key) { return (await load())[key] ?? null },
-    async set(key, value) { const d = await load(); d[key] = value; await save(d) },
-    async delete(key) { const d = await load(); delete d[key]; await save(d) },
-  }
-}
+import { createClient, fileStorage } from '@haystash/db'
 
 const db = await createClient(url, { storage: fileStorage('./device.json'), persistSession: true })
-if (!db.auth.user) await db.auth.signIn({ email, password })   // later runs resume: "resumed as …"
+if (!db.auth.user) await db.auth.signIn({ email, password })   // later runs resume
 ```
+
+The file is created with mode 0600 and replaced atomically on every write. It is not
+encrypted: anyone who can read it can act as this device, so keep it private and out of
+version control. Run one process per file at a time. The [quickstart](README.md#3-read-and-write-it-from-the-client)
+runs a script like this twice.
 
 Settling happens in the background after a read; a script that exits at once may leave it
 unfinished (it is retried on the next read).

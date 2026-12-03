@@ -18,8 +18,9 @@ writes for you.
 
 ## What it is not
 
-- **Not audited.** Nobody outside the project has reviewed the code. Do not put production data
-  in it until someone has.
+- **Not audited.** Nobody outside the project has reviewed the code. Two internal reviews were
+  run and what they found was fixed ([Security](SECURITY.md#independent-review)); that is not an
+  audit. Do not put production data in it until someone outside has reviewed it.
 - **Not a way to search private data.** The server cannot filter, sort, index, join or search on
   a locked column, because it cannot read it. See [Concepts](CONCEPTS.md#what-a-locked-column-cannot-do).
 - **Not protection against your own app.** The app's code runs on the device with the user's
@@ -33,46 +34,45 @@ writes for you.
 
 ## Try it in five minutes
 
-You need: this repository, Rust, Node 22, and Postgres 15 or later installed (the helper script
-uses its `initdb`, `pg_ctl` and `psql`). Every command below was run on Linux against a real
-server, with other role and database names and another port so as not to disturb other work on
+You need: this repository, Rust, Node 22, and Postgres 15 or later installed (the helper scripts
+use its `initdb`, `pg_ctl` and `psql`). Every command below was run on Linux against a real
+server, with another database name, data directory and port so as not to disturb other work on
 the same machine; the output is from that run.
 
 ### 1. Start Postgres and the server
 
 ```sh
-cargo build -p haystash-db                 # a debug build is fine for trying it
-
-scripts/pg-dev.sh start                    # a private Postgres on 127.0.0.1:54329
-# postgres://haystash@127.0.0.1:54329/haystash
-
-# A role for the server that owns its database and can create roles. Not a superuser, and not
-# named "haystash" (see Self-hosting).
-psql postgres://haystash@127.0.0.1:54329/postgres \
-  -c "CREATE ROLE app_owner LOGIN CREATEROLE" \
-  -c "CREATE DATABASE myapp OWNER app_owner"
-
-DATABASE_URL=postgres://app_owner@127.0.0.1:54329/myapp \
-HAYSTASH_DATA_DIR=.haystash-db/myapp \
-  target/debug/haystash-db
+scripts/db-dev.sh
 ```
 
-On its first start the server prints two secrets, once:
+This starts a private Postgres on `127.0.0.1:54329` (`scripts/pg-dev.sh`), creates a role
+`haystash_server` that can log in and create roles but is not a superuser, and a database
+`haystash_dev` owned by it, then builds the server (a debug build) and starts it with the
+example app on. On its first start the server prints two secrets:
 
 ```
-2026-12-03T15:00:08.984024Z  INFO haystash_db: haystash-db listening on http://127.0.0.1:7400
 Admin token: <32 characters>
-  (stored in .haystash-db/myapp/admin.token; read it there later)
+  (stored in .haystash-db/dev/admin.token; read it there later)
 Service key: hsk_<43 characters>
   (shown only this once: only its hash is kept; copy it now, or rotate it later in the console)
+
+Haystash DB is running
+  Console:     http://127.0.0.1:7400/console/
+  Example app: http://127.0.0.1:7400/journal/
+  API:         http://127.0.0.1:7400  (data API /v1, Key Gate /gate)
+  Admin token: <32 characters>
+  Data:        .haystash-db/dev
+Ctrl-C stops the server.
 ```
 
 The admin token opens the console and the admin API. The service key is for your backend. The
-data directory (`.haystash-db/myapp`) holds the Key Gate: users, devices and the signed list of
+data directory (`.haystash-db/dev`) holds the Key Gate: users, devices and the signed list of
 locked columns. **Losing it locks every user out of their locked data for good.**
 
-`scripts/db-dev.sh` does all of this in one command for development (it uses a superuser and
-prints the admin token at every start), but it was not run while writing this page.
+`HAYSTASH_DEV_DB`, `HAYSTASH_DEV_ROLE`, `HAYSTASH_DATA_DIR` and `PORT` change the names, the
+directory and the port. The script prints the admin token at every start, which is for
+development only. To run the server without it, see [Self-hosting](SELF_HOSTING.md#running-the-binary-yourself)
+and [the Postgres role it needs](SELF_HOSTING.md#the-postgres-role).
 
 ### 2. Create a table and lock a column in the console
 
@@ -94,7 +94,7 @@ On a table that already has rows, the column then shows its progress while value
 The same two steps without the console:
 
 ```sh
-TOKEN=$(cat .haystash-db/myapp/admin.token)
+TOKEN=$(cat .haystash-db/dev/admin.token)
 curl -s -X POST http://127.0.0.1:7400/admin/tables -H "x-admin-token: $TOKEN" \
   -H 'content-type: application/json' \
   -d '{"name":"notes","access":"owner","columns":[{"name":"title","type":"text"},{"name":"body","type":"text"}]}'
@@ -114,37 +114,58 @@ npm init -y && npm install /path/to/haystash/packages/db
 `quickstart.mjs`:
 
 ```js
-import { createClient } from '@haystash/db'
+import { createClient, fileStorage } from '@haystash/db'
 
 const db = await createClient(process.env.HAYSTASH_URL, {
-  pinned: ['notes.body'],          // refuse to run unless notes.body is locked
+  pinned: ['notes.body'],                     // refuse to run unless notes.body is locked
+  storage: fileStorage('./device.json'),      // this script stays one device between runs
+  persistSession: true,                       // and stays signed in
 })
 
-const up = await db.auth.signUp({ email: 'ada@example.com', password: 'correct horse battery', name: 'Ada' })
-if (up.error) throw new Error(up.error.message)
-console.log('recovery code (show it once):', up.data.recoveryCode.slice(0, 4) + '…')
+if (db.auth.user) {
+  console.log('resumed as', db.auth.user.email)
+} else {
+  const up = await db.auth.signUp({ email: 'ada@example.com', password: 'correct horse battery', name: 'Ada' })
+  if (up.error) throw new Error(up.error.message)
+  console.log('recovery code (show it once):', up.data.recoveryCode.slice(0, 4) + '…')
+}
 
-const ins = await db.from('notes').insert({ title: 'Monday', body: 'only I can read this' })
+const ins = await db.from('notes').insert({ title: new Date().toISOString(), body: 'only I can read this' })
 if (ins.error) throw new Error(ins.error.message)
 
-const { data, stored, error } = await db.from('notes').select('title, body').includeStored()
+const { data, stored, error } = await db.from('notes').select('title, body').order('title').includeStored()
 if (error) throw new Error(error.message)
-console.log(data[0])     // what the app sees
-console.log(stored[0])   // what the server sent, and what Postgres holds
+console.log(data.length, 'notes; the last one:')
+console.log(data.at(-1))     // what the app sees
+console.log(stored.at(-1))   // what the server sent, and what Postgres holds
 ```
 
+Run it twice:
+
 ```
-$ HAYSTASH_URL=http://127.0.0.1:7400 node quickstart.mjs
-recovery code (show it once): RSSE…
-{ body: 'only I can read this', title: 'Monday' }
+$ export HAYSTASH_URL=http://127.0.0.1:7400
+$ node quickstart.mjs
+recovery code (show it once): V043…
+1 notes; the last one:
+{ body: 'only I can read this', title: '2026-12-03T17:02:23.248Z' }
 {
-  title: 'Monday',
-  body: 'hs1.k.1.E92QpQnklcSQtzpqyWn4FLiiwTH-Pk2TPeVFxrUSA1GUb0DW4y0XHBjKw3Daya-kR9t7Knfg…'
+  title: '2026-12-03T17:02:23.248Z',
+  body: 'hs1.k.1._qmrOe7KdCJc5Owt--yPlRzOD_dboZL4Ls8SfZwORcsbrTWCd3-Sx81ekUuBf7a3RtA5kz50Sumd…'
+}
+$ node quickstart.mjs
+resumed as ada@example.com
+2 notes; the last one:
+{ body: 'only I can read this', title: '2026-12-03T17:02:23.458Z' }
+{
+  title: '2026-12-03T17:02:23.458Z',
+  body: 'hs1.k.1.xwnaPnNxR-T9kldefVg5zGoYC9MzoXvXEy0cB-ROhSyvIFoquuKeWCZtNziddvvdrOsIXEQpL70w…'
 }
 ```
 
-In Node nothing is kept between runs unless you pass `storage` (see [API](API.md#staying-signed-in-in-node)),
-so this script makes a new device each time; run it once.
+`fileStorage` keeps this device's credentials and session in `device.json`, so the second run
+is the same device, already signed in. The file is not encrypted (it is readable only by its
+owner): keep it out of version control. Without `storage`, Node keeps nothing between runs
+and every run would be a new device ([API](API.md#staying-signed-in-in-node)).
 
 In a browser, import the same client from the server itself, with no build step:
 
@@ -156,19 +177,21 @@ In a browser, import the same client from the server itself, with no build step:
 ```
 
 A page on another origin must be listed in `HAYSTASH_ORIGINS` (see [Self-hosting](SELF_HOSTING.md)).
-The server also serves an example app, a private journal, at <http://127.0.0.1:7400/journal/>;
-it needs a table `entries` with `title` and a locked `body`, which is exactly what the console's
-Create table dialog suggests.
+With `scripts/db-dev.sh` the server also serves an example app, a private journal, at
+<http://127.0.0.1:7400/journal/> (a server started any other way serves it only with
+`HAYSTASH_EXAMPLES=1`). It needs a table `entries` with `title` and a locked `body`, which is
+exactly what the console's Create table dialog suggests.
 
 ### 4. Look at what Postgres stores
 
 ```
-$ psql postgres://app_owner@127.0.0.1:54329/myapp -c "SELECT title, left(body, 40) AS body FROM notes"
- title  |                   body
---------+------------------------------------------
- Monday | hs1.k.1.E92QpQnklcSQtzpqyWn4FLiiwTH-Pk2T
+$ psql postgres://haystash_server@127.0.0.1:54329/haystash_dev -c "SELECT title, left(body, 40) AS body FROM notes ORDER BY title"
+          title           |                   body
+--------------------------+------------------------------------------
+ 2026-12-03T17:02:23.248Z | hs1.k.1._qmrOe7KdCJc5Owt--yPlRzOD_dboZL4
+ 2026-12-03T17:02:23.458Z | hs1.k.1.xwnaPnNxR-T9kldefVg5zGoYC9MzoXvX
 
-$ psql postgres://app_owner@127.0.0.1:54329/myapp \
+$ psql postgres://haystash_server@127.0.0.1:54329/haystash_dev \
     -c "INSERT INTO notes(owner, title, body) VALUES ('someone', 'x', 'plain text')"
 ERROR:  new row for relation "notes" violates check constraint "hs_lock_body"
 ```
@@ -178,7 +201,7 @@ The console's **What the database holds** tab shows the same rows as stored:
 
 ![What the database holds: locked cells shown as ciphertext](../../apps/console/shots/10-held-locked-desktop-dark.png)
 
-To stop: Ctrl-C the server. `scripts/pg-dev.sh stop` stops Postgres.
+To stop: Ctrl-C `scripts/db-dev.sh`, which stops the server. `scripts/pg-dev.sh stop` stops Postgres.
 
 ## How it compares
 
@@ -220,4 +243,12 @@ Not built yet, in rough order of what a real app needs (from a private pilot ass
 - exact-match lookup on a locked column (for example finding an account by email);
 - a second factor when an imported user claims their account;
 - the Key Gate and the API in separate processes;
-- more than one admin, with separate permissions.
+- more than one admin, with separate permissions;
+- `purge` and `scrub` commands in the `haystash` command-line tool (the console and the admin
+  API have both today);
+- proof of work or fair queueing for sign-in, so that many addresses together cannot fill the
+  password-check queue ([Security, limit 20](SECURITY.md#known-limits));
+- email verification at sign-up;
+- formal verification of the new device-approval flow (the models under `docs/proofs` predate
+  it);
+- an external security audit.

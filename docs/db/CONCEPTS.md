@@ -51,9 +51,10 @@ A cell is bound to its project, table, column and owner. Copied into another row
 project, or changed by one character, it does not open (guarantee L6 in [Security](SECURITY.md)).
 
 When a device reads a Sealed or Waiting cell, it re-encrypts the value as a Device cell and
-writes it back in the background (**settling**). Settling needs the row's primary key in the
-result, so a read that selects only some columns and leaves out the key opens the values but
-does not settle them.
+writes it back in the background (**settling**). The row is named by its primary key as the
+server sent it, and the client asks for the key itself when the app's read leaves it out.
+Settling sends only the new cell, never an opened value. A table whose primary key is a locked
+column cannot be settled, and the client refuses to open its rows.
 
 Values are padded before encryption, so a cell's length shows a size range, not the exact
 length. In one run, a short text was a 387-character Device cell and a 1,880-character Sealed
@@ -104,7 +105,9 @@ if the manifest:
 2. is for another project;
 3. has a lower version than one it has seen;
 4. leaves out a column it has seen;
-5. leaves out, or marks `dropped`, a column the app pinned with `pinned`.
+5. leaves out, or marks `dropped`, a column the app pinned with `pinned`;
+6. shows a column in an earlier state than the device has seen (`locked` back to `locking`);
+7. differs from a list the device has already accepted at the same version.
 
 This is what stops a compromised database, or a compromised server, from turning a lock off
 for devices: a server that stops listing `notes.body` would get plaintext from devices that
@@ -116,7 +119,9 @@ const db = await createClient(url, { pinned: ['notes.body'] })
 ```
 
 The device's record is kept per server address, survives sign-out, and is shared by every user
-of that browser profile.
+and every tab of that browser profile. Tabs never overwrite each other's record: each stores
+only a merge of what it knows with what is stored, and before every request a tab reads the
+stored record and fetches the list again if another tab has seen more.
 
 **What this means in practice.**
 
@@ -124,8 +129,9 @@ of that browser profile.
   used it refuse the new one: its manifest is for another project, or older. Clear the site's
   data in that browser. This is the protection working, not a bug.
 - Restoring the server from an older backup does the same for every device that saw a newer
-  manifest (tested by hand: a device that had seen version 25 refused a restored server at
-  version 24 with `manifest_rollback`). See [Self-hosting](SELF_HOSTING.md#backups).
+  manifest (`manifest_rollback`). The operator can recover: sign the same list at a higher
+  version (`POST /admin/manifest/skip`) and lock again what was locked after the backup. See
+  [Self-hosting](SELF_HOSTING.md#restoring-a-backup).
 
 ## Keys, devices and the recovery code
 
@@ -142,10 +148,10 @@ mechanism is the one Haystash already uses; it is described in
 |---|---|
 | Sign up | The device makes the keys. The user gets a **recovery code**, shown once. |
 | Sign in on a device used before | The device unlocks with its stored secret and the Key Gate's share. |
-| Sign in on a new device | The password is right, but the answer is `new_device`. The user either types a code shown on the new device into a device that is already signed in (**approval**), or enters the recovery code (**recovery**). |
+| Sign in on a new device | The password is right, but the answer is `new_device`. The user either types a code shown on the new device into a device that is already signed in (**approval**), or enters the recovery code (**recovery**). The approval code is made on the new device, and half of it is a secret the server never sees, so the server cannot approve a device of its own or hand the new device a root key it knows. |
 | Lost recovery code | A signed-in device makes a new one with the password (`newRecoveryCode`); the old one stops working. |
 | Lost every device and the recovery code | The locked values are gone. Nobody, including you, can get them back. |
-| A device is revoked (by its user, or by you in the console) | Its sessions end at once: its next request to the Key Gate or `/v1` is refused (`401`). The user's other devices stay signed in. Signing in again on the revoked device answers `new_device`. |
+| A device is revoked (by its user, or by you in the console) | Its sessions end at once: its next request to the Key Gate or `/v1` is refused (`401`). The user's other devices stay signed in. Signing in again on the revoked device answers `new_device`. The device keeps its stored factors until recovery or approval has finished, so a server that lies about a revocation cannot make it lose them. |
 | A user is suspended, signed out by you, or deleted | Their sessions end; `/v1` refuses them. |
 
 **Sessions belong to devices** ([SPEC §7, item 11](SPEC.md#7-key-gate-changes)): a session
@@ -174,8 +180,11 @@ server writes ([SPEC §4.3](SPEC.md#43-access-modes)).
 - A table with a locked column must be `private` or `owner`.
 - A table the API cannot reach looks like a table that does not exist (`404 not_found`).
 - A policy you add by hand cannot widen a user's access to other users' rows: the server's owner
-  rule is also installed as a restrictive policy. If you change the server's policies by hand,
-  the table becomes unreachable for users until you set its mode again (the console shows this).
+  rule is also installed as a restrictive policy. If you change the server's policies, or a
+  lock constraint, by hand, the table shows `policies_intact: false` and the console offers
+  **Repair** (`POST /admin/tables/{t}/policies/repair`).
+- Each project has its own two Postgres roles for these requests, `hs_user_<id>` and
+  `hs_anon_<id>`, so two projects on one Postgres cluster never share one.
 
 ## Locking a column
 
@@ -216,12 +225,15 @@ stateDiagram-v2
    created locked, goes straight to `locked`.
 6. **Purge (optional).** To finish without waiting, purge the column: the server first seals
    everything it can, then sets the remaining Waiting cells to `NULL`. **Those values are
-   deleted.** If an active user has values but no keys on record (an anomaly), purge refuses with
-   `purge_incomplete` rather than delete them. On a very large table, purge briefly holds the
-   table exclusively.
+   deleted.** A dry run (`{"dry_run": true}`) says how many would be sealed and removed, and
+   changes nothing. If an active user has values but no keys on record (an anomaly), purge
+   refuses with `purge_incomplete` rather than delete them. A user who signs in while a purge
+   runs keeps their values. Purge holds the table exclusively while it looks up the remaining
+   owners, which on a very large table takes a while.
 7. **Scrub (recommended).** Postgres keeps old versions of updated rows in the table file until
    it reuses the space, so the plaintext from before the lock can still be on disk. Scrub runs
-   `VACUUM FULL` on the table, which rewrites it. It needs free disk about the size of the table,
+   `VACUUM (FULL, ANALYZE)` on the table, which rewrites it and rebuilds its planner
+   statistics (Postgres keeps no statistics samples of a locked column). It needs free disk about the size of the table,
    locks the table while it runs, and may need running again if another transaction was open. It
    cannot reach backups, replicas, or write-ahead logs made before.
 

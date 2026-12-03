@@ -39,14 +39,24 @@ old database.
 ```
 
 The importer is `packages/cli` (`haystash`); its reference is
-[`packages/cli/README.md`](../../packages/cli/README.md). It only reads your source database.
+[`packages/cli/README.md`](../../packages/cli/README.md). It only reads your source database,
+with one caveat: the text of `--where` runs inside the tool's query as a single statement, so
+it cannot add a second statement, but a function it calls runs with the source role's rights.
+Use a source role that can only read.
 
 ```sh
 cd packages/cli && npm install       # once; or: npm link to put `haystash` on your PATH
 export HAYSTASH_URL=http://127.0.0.1:7400
-export HAYSTASH_ADMIN_TOKEN=$(cat .haystash-db/myapp/admin.token)
+export HAYSTASH_ADMIN_TOKEN=$(cat .haystash-db/dev/admin.token)
 alias haystash="node $PWD/bin/haystash.js"
 ```
+
+The examples below give the source database's URL as an argument, for readability. A URL with
+a password in it then shows in the process list and in your shell history (the tool warns).
+Instead, leave the argument out and set `HAYSTASH_SOURCE_URL`, or pass `--source-url-file
+<path>` naming a file that holds the URL. The tool never follows a redirect from the Haystash
+server, so the admin token is not sent elsewhere: use the server's final URL. Names read from
+the source are printed with control characters escaped.
 
 ## Users and their passwords
 
@@ -135,7 +145,11 @@ memos  ←  public.memos
 ```
 
 Then import, leaving out rows whose owner was not imported, and give users access to their own
-rows:
+rows. Without `--skip-unknown-owners`, the server refuses a batch that holds rows whose owner
+the Key Gate does not know, because such rows later block every lock on the table: the tool
+stops, says how many rows and gives up to five example owners. Import those users first and
+run again with `--append`, or pass `--skip-unknown-owners`, or pass `--allow-unknown-owners`
+to import them anyway (the lock dry run then reports them as `rows_without_owner`).
 
 ```
 $ haystash import postgres postgres://app@db.internal:5432/app --tables memos --owner memos=user_id \
@@ -228,7 +242,7 @@ The same report from the admin API (`POST /admin/tables/memos/columns/body/lock`
 A blocked dry run prints each blocker with a fix, and exits with code 2:
 
 ```
-$ haystash lock memos.body --dry-run          # imported without --skip-unknown-owners
+$ haystash lock memos.body --dry-run          # imported with --allow-unknown-owners
 …
 The lock cannot start: 1 blocker.
   - 1 rows have an owner that is empty or matches no user or imported user; import those users, change the rows' owner, or delete the rows first (1)
@@ -240,7 +254,7 @@ The lock cannot start: 1 blocker.
 | `no_primary_key` | The table has no single-column primary key. | Give it one in the source and import again. |
 | `no_owner_column` | No `owner` column. | Import again with `--owner <table>=<column>`. |
 | `access_public_read` | The table is `public_read`. | `haystash access <table> owner` (or `private`). |
-| `rows_without_owner` | Rows whose `owner` is empty or is not a user or imported user. | Import those users, re-import the table with `--skip-unknown-owners`, or delete those rows. |
+| `rows_without_owner` | Rows whose `owner` is empty or is not a user or imported user (possible only with `--allow-unknown-owners`, or rows added another way). | Import those users, re-import the table with `--skip-unknown-owners`, or delete those rows. |
 | `column_is_primary_key` | You asked to lock the primary key. | Lock another column. |
 | `column_is_owner` | You asked to lock `owner`. | Lock another column. |
 | `already_locked` | The column is already locked or locking. Starting a lock twice is refused, not ignored. | Nothing. |
@@ -273,8 +287,10 @@ memos.body is locking: 0 values sealed, 3 waiting for their owners' first sign-i
 The column becomes locked when the last of those users signs in. To finish sooner, purge the waiting values in the console (they are deleted).
 ```
 
-Without `--yes` it asks you to type `memos.body`. From now on every device encrypts new values for
-the column. What Postgres holds at this moment:
+Without `--yes` it asks you to type `memos.body`. The current version of the tool adds one line
+after these: "The waiting values stay readable in the database until each owner next signs in;
+see progress with haystash status." From now on every device encrypts new values for the
+column. What Postgres holds at this moment:
 
 ```
   owner  |   title   |                body
@@ -305,7 +321,17 @@ Follow progress in the console (the column shows sealed and waiting counts) or w
 ### Finishing: purge and scrub
 
 If some users will never come back, purge the column. It seals what it can first, then deletes
-the values still waiting:
+the values still waiting. A dry run first says how many values would be sealed, how many
+removed, and how many belong to active users with no keys on record (which would stop the
+purge), and changes nothing:
+
+```
+$ curl -s -X POST $HAYSTASH_URL/admin/tables/memos/columns/body/purge -H "x-admin-token: $HAYSTASH_ADMIN_TOKEN" \
+    -H 'content-type: application/json' -d '{"dry_run":true}'
+{"to_seal":0,"to_remove":2,"kept_for_active_users":0}
+```
+
+Then the purge itself:
 
 ```
 $ curl -s -X POST $HAYSTASH_URL/admin/tables/memos/columns/title/purge -H "x-admin-token: $HAYSTASH_ADMIN_TOKEN" \
@@ -315,7 +341,10 @@ $ curl -s -X POST $HAYSTASH_URL/admin/tables/memos/columns/title/purge -H "x-adm
 
 In the console it is **Purge waiting values**, with the same typed confirmation. Without
 `confirm` the answer is `400 confirm_required`. If an active user has values but no keys on
-record, purge answers `409 purge_incomplete` and removes nothing of theirs.
+record, purge answers `409 purge_incomplete` and removes nothing of theirs. A user who signs in
+while the purge runs keeps their values. The purge holds the table exclusively while it looks
+up the remaining owners: on a very large table, run it when the app is quiet. The tool has no
+`purge` or `scrub` command yet; use the console or the admin API.
 
 Then scrub the table, so the old row versions that still hold the earlier plaintext are removed
 from its file:
@@ -325,9 +354,10 @@ $ curl -s -X POST $HAYSTASH_URL/admin/tables/memos/scrub -H "x-admin-token: $HAY
 {"scrubbed":true}
 ```
 
-Scrub rewrites the table (`VACUUM FULL`): it needs free disk about the table's size, locks the
-table while it runs, and may need a second run if another transaction was open. It does not reach
-your backups, replicas or write-ahead logs. Expire those yourself.
+Scrub rewrites the table and rebuilds its planner statistics (`VACUUM (FULL, ANALYZE)`): it
+needs free disk about the table's size, locks the table while it runs, and may need a second
+run if another transaction was open. It does not reach your backups, replicas or write-ahead
+logs. Expire those yourself.
 
 ## Running an import again
 
@@ -336,7 +366,7 @@ your backups, replicas or write-ahead logs. Expire those yourself.
 | `import users` | Users already there are skipped (`id already imported`, `email belongs to an existing user`). |
 | `import postgres` / `import mongodb` on a table that exists | Reported as `exists` and skipped. |
 | The same with `--append` | Rows whose primary key is already there are left as they are; others are added. Refused for a table with a locked column ("new values cannot be imported into it as plaintext"). |
-| `haystash lock` on a column already locking or locked | Refused (`already_locked`, exit code 2), not ignored. |
+| `haystash lock` on a column already locking or locked | Refused (`already_locked`, exit code 2), not ignored. For a column still locking, the tool says how many values are sealed and waiting. |
 
 ```
 Source        Target  Result  Read  Written  Already there  Skipped

@@ -18,15 +18,17 @@ are about not losing every user's data.*
    /gate   Key Gate ───────────────────▶  gate.db, gate.master.key   users, devices, keys, signed list of locked columns
    /v1     data API                       admin.token, service.key.hash
    /admin  admin API
-   /console/  /sdk/  /journal/            static files
+   /console/  /sdk/                       static files (and /journal/ with HAYSTASH_EXAMPLES=1)
         │ SQL (TLS if sslmode=require)
         ▼
  Postgres 15 or later                     tables, metadata schema "haystash"
 ```
 
-- **One server process per database.** The lock that serialises schema changes lives in the
-  process. Do not run two servers against one database, and do not run a second copy for
-  failover.
+- **One server process per database, enforced.** The lock that serialises schema changes lives in
+  the process, so the server also holds a Postgres advisory lock on a connection of its own: a
+  second server started on the same database refuses to start ("another haystash-db server is
+  already running on this database"). If that connection drops and another server takes the
+  lock first, the running server stops. There is no failover.
 - **The data directory and Postgres belong together.** Back them up together and restore them
   together (see [Backups](#backups)).
 
@@ -87,12 +89,15 @@ An unknown flag, or a value that does not parse, stops the server with a message
 | Variable | Flag | Default | Meaning |
 |---|---|---|---|
 | `DATABASE_URL` | `--database-url` | required | Postgres 15+ connection string. See [The Postgres role](#the-postgres-role) and [TLS to Postgres](#tls-to-postgres). At start the server waits up to 60 s for Postgres to accept connections. |
-| `HAYSTASH_DATA_DIR` | `--data-dir` | `.haystash-db` | The data directory. Created with mode 0700; secret files 0600. |
+| `HAYSTASH_DATA_DIR` | `--data-dir` | `.haystash-db` | The data directory. Created with mode 0700; secret files 0600. Back up all of it together with Postgres. |
 | `PORT` | `--port` | `7400` | Listen port. |
 | `HAYSTASH_BIND` | `--bind` | `127.0.0.1` | Listen address. The Docker image sets `0.0.0.0`. |
 | `HAYSTASH_ORIGINS` | `--origins` | none | Comma-separated browser origins allowed to call `/v1` and `/gate` from another site (CORS), e.g. `https://app.example.com`. `*` allows any. `/admin` never sends CORS headers. `/sdk/` is always importable from any origin. |
 | `HAYSTASH_WEB_DIR` | `--web-dir` | the repository the binary was built from, else the current directory | Where `apps/` and `packages/` are found for the console, the client and the example app. |
+| `HAYSTASH_EXAMPLES` | `--examples` | `0` | `1` serves the example app at `/journal/`. It shares the console's origin, so it is off unless asked for; for trying the product, not for production. `scripts/db-dev.sh` turns it on. |
 | `HAYSTASH_TRUST_PROXY` | `--trust-proxy` | `0` | Set to `1` only behind a reverse proxy that sets `X-Forwarded-For`. The per-address limits then use the last address in that header. Without a proxy, leave it off: clients could choose their own address. |
+| `HAYSTASH_RATE_PER_SEC` | `--rate-per-sec` | unset | Requests per second from one client address, for `/v1` and the Key Gate alike, with bursts of twice that. 1 to 10000; the limit can be raised, not switched off. Unset: 50 for `/v1` and 20 for the Key Gate. |
+| `HAYSTASH_SIGNUPS_PER_HOUR` | `--signups-per-hour` | `100` | Sign-ups one client address may start per hour, 1 to 100000. Raise it when many people sign up from behind one shared address. |
 | `RUST_LOG` | | `info` | Log level (`warn`, `debug`, …). Logs go to standard output. |
 | `NO_COLOR` | | | Set to turn off coloured logs (they are only coloured on a terminal anyway). |
 
@@ -107,9 +112,22 @@ value; the same page at `http://localhost:27315` was blocked by the browser.
 ## The Postgres role
 
 The server's role must **own its database** and be able to **create roles** (`CREATEROLE`). At
-start it creates two roles if they are missing, `hs_user` and `hs_anon` (both `NOLOGIN`, used
-with `SET ROLE` for each request), a schema `haystash` for its metadata, and it removes
-`CREATE` on schema `public` from `PUBLIC`.
+start it:
+
+- creates this project's two API roles if they are missing, `hs_user_<id>` and `hs_anon_<id>`,
+  where `<id>` is the project id in lower case without its `p_` (both `NOLOGIN`, used with
+  `SET ROLE` for each request). Roles belong to the whole Postgres cluster, so each project has
+  its own; two projects on one cluster share none;
+- takes `CONNECT` and `TEMPORARY` on its database from `PUBLIC`, so no other role on the
+  cluster can connect to it. Another login role that should (a reporting tool, say) needs
+  `GRANT CONNECT ON DATABASE myapp TO that_role`;
+- refuses to start while any role other than its own is a member of its API roles (the message
+  names the role);
+- creates a schema `haystash` for its metadata, and removes `CREATE` on schema `public` from
+  `PUBLIC`;
+- moves a database from the earlier shared role names (`hs_user`, `hs_anon`) to its own roles:
+  policies and grants are rebuilt and the old roles lose their grants on it. Drop the old roles
+  once no database uses them.
 
 ```sql
 CREATE ROLE app_owner LOGIN CREATEROLE PASSWORD '…';
@@ -124,11 +142,14 @@ CREATE DATABASE myapp OWNER app_owner;
   `public` (checked: `CREATE TABLE docs_probe(x int)` as `haystash` went to schema `haystash`).
   The private cluster from `scripts/pg-dev.sh` uses a superuser named `haystash`; that is for
   development only.
-- `hs_user` and `hs_anon` exist once per Postgres cluster, shared by every database on it. On
-  Postgres 16 and later, a role needs `ADMIN` on a role to grant it, so if another owner role on
-  the same cluster created them first, your role cannot grant itself membership. Grant it once as
-  a superuser: `GRANT hs_user, hs_anon TO app_owner WITH SET TRUE;` ([SPEC §4.1](SPEC.md#41-roles)).
-  This was not tried here: the cluster used for these docs runs Postgres 15.
+- **Postgres 15 on a shared cluster.** On Postgres 15 a role with `CREATEROLE` can alter any
+  non-superuser role on the cluster, this server's included. Do not share a Postgres 15 cluster
+  with another `CREATEROLE` role, such as another project's server. From Postgres 16 this is no
+  longer so (the server grants itself `SET` on its roles there); that path was not run on the
+  machine these docs were written on, which runs Postgres 15 ([SPEC §4.1](SPEC.md#41-roles)).
+- `scripts/db-dev.sh` makes such a role for development: `haystash_server`, with `LOGIN
+  CREATEROLE NOSUPERUSER`, owning a database `haystash_dev` (both can be changed with
+  `HAYSTASH_DEV_ROLE` and `HAYSTASH_DEV_DB`).
 - The server only changes tables it manages: those with a row in `haystash.tables` or a locked
   column. Tables you create by hand in `public` are `private` (unreachable for users and
   visitors; the service key reaches them) until you set an access mode.
@@ -192,7 +213,12 @@ Set `sslmode` in `DATABASE_URL`. The server takes it out of the string and handl
 - The system's roots are `SSL_CERT_FILE`, else the usual bundle files (`/etc/ssl/certs/ca-certificates.crt`
   and others); the Docker image installs them.
 - A connection that cannot do TLS fails at once with a message naming the host and port, never
-  the URL (it may hold a password). An unknown `sslmode` is refused.
+  the URL (it may hold a password). An unknown `sslmode` is refused, with the list of accepted
+  values.
+- A plain connection to a host beyond the local network (not loopback, a Unix socket, or a
+  private or link-local address) is allowed, with a warning in the log at start.
+- The query cancel the server sends when a request is abandoned uses the same TLS settings as
+  the connection.
 
 Checked here: `require`, `verify-ca` and `verify-full` against a Postgres without TLS were each
 refused (`server does not support TLS`); a missing `sslrootcert` file was refused; `prefer` with
@@ -214,32 +240,107 @@ cp -a "$HAYSTASH_DATA_DIR" backup-data            # all of it, including gate.db
 # start the server again
 ```
 
-Restore both, from the same backup:
-
-```sh
-psql "$ADMIN_URL" -c "DROP DATABASE myapp WITH (FORCE)" -c "CREATE DATABASE myapp OWNER app_owner"
-pg_restore --no-owner -d postgres://app_owner@db-host:5432/myapp backup.dump
-rm -rf "$HAYSTASH_DATA_DIR" && cp -a backup-data "$HAYSTASH_DATA_DIR"
-```
-
-What a restore costs, as seen when this was run:
-
-- Everything since the backup is gone, including accounts created since (their locked data with
-  them) and locks started since.
-- **Every device that saw a newer list of locked columns refuses the restored server**
-  (`manifest_rollback`: a device that had seen version 25 refused the restored version 24). Those
-  users must clear the site's data and sign in again as on a new device. This is the protection
-  against a server that rolls a lock back, and it cannot tell a restore from an attack.
-
 Backups made before a column was locked, or before it was scrubbed, still hold its earlier values
 in plaintext. Expire them on your own schedule.
+
+## Restoring a backup
+
+A restore brings back an older Key Gate, which signs an older list of locked columns than some
+devices have already seen. Those devices refuse it (`manifest_rollback`), because they cannot
+tell a restore from a server rolling a lock back. The steps below let them accept the restored
+server again. They were run once for these docs, on a test server: a device that had seen
+version 2 refused the restored version 1, refused the list after the skip while a column was
+still missing (`manifest_downgrade`), and accepted it once that column was locked again.
+
+1. **Keep users away until step 5.** Stop the reverse proxy, or leave the server listening on
+   `127.0.0.1` only, so no device fetches the list halfway through.
+2. **Restore Postgres and the data directory together, from the same backup**, with the server
+   stopped:
+
+   ```sh
+   psql "$ADMIN_URL" -c "DROP DATABASE myapp WITH (FORCE)" -c "CREATE DATABASE myapp OWNER app_owner"
+   pg_restore --no-owner -d postgres://app_owner@db-host:5432/myapp backup.dump
+   rm -rf "$HAYSTASH_DATA_DIR" && cp -a backup-data "$HAYSTASH_DATA_DIR"
+   ```
+
+   Start the server. `GET /admin/manifest` shows the restored version.
+3. **Skip versions** past the highest one any device can have seen:
+
+   ```sh
+   curl -s -X POST $URL/admin/manifest/skip -H "x-admin-token: $TOKEN" \
+     -H 'content-type: application/json' -d '{"by": 1000, "confirm": "skip"}'
+   # {"manifest_version": <the restored version plus 1000>}
+   ```
+
+   This signs the same list again at the restored version plus `by` (1 to 1,000,000). It
+   cannot drop a column or move a state back. To choose `by`: if you know the version just
+   before the incident (from your logs, or a `GET /admin/manifest` you saved), use the
+   difference plus a margin; if not, use a generous number such as 1000. Too small a number
+   leaves some devices refusing; there is no harm in a large one. Skip **before** step 4, so
+   that no version number devices have seen is signed again with a different list (devices
+   refuse a second list at a version they have accepted, `manifest_equivocation`).
+4. **Redo every change to the list made after the backup.** Lock again each column that was
+   locked after it (in the console or with `POST …/lock`); drop again each locked column that
+   was dropped after it. Devices refuse a list that lacks a column they have seen, or shows it
+   in an earlier state.
+5. **Let users back in.** Restart the proxy.
+
+What users see:
+
+- Everything since the backup is gone, including accounts created since (their locked data with
+  them), devices enrolled since, and values written since.
+- A device that opened the app between step 2 and step 5 got an error (`manifest_rollback` or
+  `manifest_downgrade`) and stopped; reloading the app after step 5 works. With step 1, no
+  device sees this.
+- Devices enrolled since the backup are unknown to the restored Key Gate, so their users
+  approve or recover them again, as on a new device (what the design says; not tried here).
+
+Without the skip, every device that saw a newer list keeps refusing the server until its site
+data is cleared.
+
+## A lock constraint is missing
+
+Each locked column has a constraint `hs_lock_<column>` that makes Postgres refuse plaintext.
+Someone with direct access to Postgres can drop or change it.
+
+- **While the server runs**, it goes on refusing plaintext through the API, shows the column
+  with `constraint_ok: false` and the table with `policies_intact: false` (the console flags
+  both), and refuses schema changes on that table with `409 manifest_mismatch`. **Repair** in
+  the console, or `POST /admin/tables/{t}/policies/repair`, puts the constraint back when every
+  value in the column is a cell or null; otherwise it answers `409 not_cells` with how many are
+  not, and changes nothing.
+- **A server that starts** with a constraint missing refuses to start, naming the table and
+  column:
+
+  ```
+  haystash-db: column notes.body is locked in the manifest but has no hs_lock_body constraint in Postgres; the server will not treat a locked column as open. Restore the constraint (or the column from a backup)
+  ```
+
+  Put it back by hand, as the server's role, then start the server:
+
+  ```sql
+  ALTER TABLE notes ADD CONSTRAINT hs_lock_body
+    CHECK (body IS NULL OR body ~ '^hs1\.[ks]\.[0-9]{1,10}\.[A-Za-z0-9_-]+$');
+  ```
+
+  That is the form for a `locked` column ([SPEC §4.4](SPEC.md#44-locked-columns-in-sql)). For a
+  column that is still `locking`, the pattern also accepts Waiting cells:
+  `'^hs1\.[ks]\.[0-9]{1,10}\.[A-Za-z0-9_-]+$|^hs0\.'`. If Postgres refuses the constraint,
+  some value in the column is not a cell: find it with the same pattern
+  (`SELECT … WHERE body !~ '…'`), and set it to `NULL` or restore it from a backup.
+
+This was run once for these docs: the server refused to start with the message above, started
+after the `ALTER TABLE`, and showed `constraint_ok: true`.
 
 ## Upgrades
 
 1. Back up (above).
 2. Stop the server, replace the binary and the static files (`apps/`, `packages/db/`), start it.
 3. At start the server adds what is missing to its metadata schema and to the Key Gate database,
-   and checks every lock constraint against the signed list of locked columns.
+   and checks every lock constraint against the signed list of locked columns; a missing one
+   stops it ([A lock constraint is missing](#a-lock-constraint-is-missing)). A database that
+   used the earlier shared role names is moved to its own roles (see
+   [The Postgres role](#the-postgres-role)).
 
 There is one released version so far; an upgrade between versions has not been tested. There is
 no downgrade.
@@ -253,13 +354,18 @@ no downgrade.
 | Filters per request / values in one `in` | 50 / 500 |
 | Response size | 32 MiB |
 | Query time | 10 s signed-in user, 3 s visitor, 60 s service key |
+| Database connections | 16 for `/v1`; 4 more for the admin API and the background job, so a busy data API cannot stall them |
 | Waiting for a database connection | 5 s, then `503 busy` |
 | Schema changes waiting for a table in use | 5 s, then `409 busy` |
-| `/v1` rate per client address | 50 per second, bursts of 100 |
-| Key Gate rate per client address | 20 per second |
+| `/v1` rate per client address | 50 per second, bursts of 100 (`HAYSTASH_RATE_PER_SEC`) |
+| `/v1` requests in flight per client address | 8, then `429 rate_limited` |
+| Key Gate rate per client address | 20 per second (`HAYSTASH_RATE_PER_SEC`) |
+| Password checks | one per CPU core at a time, a queue of 8 per core, at most 2 places per client address; then `429` |
+| Sign-ups started per client address | 100 per hour (`HAYSTASH_SIGNUPS_PER_HOUR`) |
+| Unfinished sign-ups | removed after 24 hours |
 | Failed sign-ins per email | 8, then that email is locked for 10 minutes |
 | Wrong admin tokens per address | 10, then 2 s |
-| Failed sign-in answer | at least 500 ms |
+| Failed sign-in answer | at least 500 ms, counted from the start of the password check; raised to twice the slowest hashing time, at most 2 s, when hashing comes near it |
 | Sealer | right after a lock starts, then every 60 s while a column is locking |
 | Row counts in admin responses | `null` if counting takes over 10 s |
 | Startup wait for Postgres | 60 s |
