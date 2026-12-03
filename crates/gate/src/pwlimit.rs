@@ -13,10 +13,12 @@
 //! keep everyone else from signing in. Many addresses still can; that needs proof of work or an
 //! upstream filter.
 //!
-//! The limiter also records its longest check, so the gate can tell when checks come near the
-//! failure floor (SPEC §7 item 15).
+//! The limiter also records the longest time a check spent hashing (the work wrapped in
+//! [`hashing`], not waiting for a place or for the database), so the gate can tell when hashing
+//! comes near the failure floor (SPEC §7 item 15).
 
 use crate::ratelimit::client_key;
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -40,7 +42,7 @@ struct Inner {
     by_address: Mutex<HashMap<IpAddr, usize>>,
     running: AtomicUsize,
     peak: AtomicUsize,
-    /// The longest check so far, in microseconds.
+    /// The longest hashing time of one check so far, in microseconds.
     longest_us: AtomicU64,
     sem: Arc<Semaphore>,
 }
@@ -92,8 +94,8 @@ impl PasswordLimiter {
         })
     }
 
-    /// The longest check so far (the time its work held a slot).
-    pub fn longest_check(&self) -> Duration {
+    /// The longest time one check has spent hashing so far (the sum of its [`hashing`] calls).
+    pub fn longest_hashing(&self) -> Duration {
         Duration::from_micros(self.0.longest_us.load(Ordering::Acquire))
     }
 
@@ -170,16 +172,18 @@ impl Drop for Check {
 
 impl Check {
     /// Run `work` off the async runtime and hold the slot until it ends, even if the request
-    /// that started it is dropped (a client that hangs up cannot free its slot early). How long
-    /// `work` took counts toward [`PasswordLimiter::longest_check`]. `None` if `work` panicked.
+    /// that started it is dropped (a client that hangs up cannot free its slot early). The time
+    /// `work` spends inside [`hashing`] counts toward [`PasswordLimiter::longest_hashing`];
+    /// anything else it waits for (the database) does not. `None` if `work` panicked.
     pub async fn run<T: Send + 'static>(
         self,
         work: impl FnOnce() -> T + Send + 'static,
     ) -> Option<T> {
         tokio::task::spawn_blocking(move || {
-            let started = Instant::now();
+            HASHED.with(|h| h.set(Duration::ZERO));
             let out = work();
-            let took = started.elapsed().as_micros().try_into().unwrap_or(u64::MAX);
+            let took = HASHED.with(Cell::get);
+            let took = took.as_micros().try_into().unwrap_or(u64::MAX);
             self.ticket
                 .inner
                 .longest_us
@@ -190,6 +194,21 @@ impl Check {
         .await
         .ok()
     }
+}
+
+thread_local! {
+    /// Time spent in [`hashing`] by the check running on this thread.
+    static HASHED: Cell<Duration> = const { Cell::new(Duration::ZERO) };
+}
+
+/// Run `hash` (a password hash or verification) and count its time toward the check running on
+/// this thread, if any. Only this time is measured against the failure floor (SPEC §7 item 15).
+pub fn hashing<T>(hash: impl FnOnce() -> T) -> T {
+    let started = Instant::now();
+    let out = hash();
+    let took = started.elapsed();
+    HASHED.with(|h| h.set(h.get().saturating_add(took)));
+    out
 }
 
 #[cfg(test)]
@@ -229,15 +248,27 @@ mod tests {
         assert!(lim.0.by_address.lock().unwrap().is_empty(), "no entry left");
     }
 
+    /// Only the hashing is measured: other waits in the same check are not (review N1).
     #[tokio::test]
-    async fn the_longest_check_is_recorded() {
+    async fn only_hashing_time_is_recorded() {
         let lim = PasswordLimiter::new(1);
         let check = lim.admit(v4(1)).unwrap().start().await;
         check
-            .run(|| std::thread::sleep(Duration::from_millis(30)))
+            .run(|| {
+                std::thread::sleep(Duration::from_millis(200)); // a database wait
+                hashing(|| std::thread::sleep(Duration::from_millis(20)));
+                hashing(|| std::thread::sleep(Duration::from_millis(20)));
+            })
             .await
             .unwrap();
-        assert!(lim.longest_check() >= Duration::from_millis(30));
+        let longest = lim.longest_hashing();
+        assert!(longest >= Duration::from_millis(40), "{longest:?}");
+        assert!(longest < Duration::from_millis(200), "{longest:?}");
+        // Hashing outside a check does not leak into the next one.
+        hashing(|| std::thread::sleep(Duration::from_millis(300)));
+        let check = lim.admit(v4(1)).unwrap().start().await;
+        check.run(|| ()).await.unwrap();
+        assert!(lim.longest_hashing() < Duration::from_millis(200));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

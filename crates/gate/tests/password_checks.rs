@@ -163,16 +163,14 @@ fn median(mut v: Vec<i128>) -> i128 {
 /// The review's regression test for H2. Thirty clients keep wrong-password sign-ins at imported
 /// emails in flight; three more time wrong-password sign-ins at an imported, an unknown and an
 /// ordinary email, sent together in each round. The median of the per-round differences stays
-/// under 100 ms, and the server-side facts that make this hold on any machine are checked: no
-/// more checks than the limit ever ran at once, the longest check ended before the floor in
-/// force, and every held answer was held at least the floor from the moment its check started.
+/// under 100 ms. Every probe takes at least the floor, no more checks than the limit ever ran at
+/// once, and no check spent as long hashing as the floor in force. (That the floor counts from
+/// the moment a check starts, and holds every refusal, is pinned by the tests below.)
 ///
 /// To keep the run short this uses bcrypt cost 10 (about 65 ms alone) rather than 12. That
 /// still holds the assertion's meaning: without the limit and the matching dummy, 30 checks in
 /// flight on a few cores stretch an imported check far past the floor while an unknown email's
-/// cheaper dummy stays near it. The floor is the real 500 ms: with every core hashing, the
-/// load's own clients and other builds on a shared machine, a check here was seen to take up
-/// to 450 ms, and a lower floor would mostly test the self-raising floor.
+/// cheaper dummy stays near it. The floor is the real 500 ms.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn l7_timing_does_not_depend_on_load() {
     let t = start().await;
@@ -254,19 +252,14 @@ async fn l7_timing_does_not_depend_on_load() {
         limiter.peak(),
         limiter.slots()
     );
-    // Every check ended before the floor in force: the configured floor, or twice the longest
-    // check once that passed 80% of it (other work on a shared machine can slow a check).
+    // No check's hashing reached the floor in force (the configured floor, or twice the
+    // longest hashing time once that passed 80% of it, never more than 2 s).
     let in_force = Duration::from_millis(t.gate.failure_floor_in_force_ms());
     assert!(in_force >= Duration::from_millis(floor));
     assert!(
-        limiter.longest_check() < in_force,
-        "the longest check took {:?}; the floor in force is {in_force:?}",
-        limiter.longest_check()
-    );
-    assert!(
-        t.gate.shortest_held_answer() >= Duration::from_millis(floor),
-        "a held answer came {:?} after its check started",
-        t.gate.shortest_held_answer()
+        limiter.longest_hashing() < in_force,
+        "a check spent {:?} hashing; the floor in force is {in_force:?}",
+        limiter.longest_hashing()
     );
 }
 
@@ -464,26 +457,210 @@ async fn one_address_cannot_keep_others_from_signing_in() {
     assert!(refused.load(std::sync::atomic::Ordering::Relaxed) > 0);
 }
 
-/// M3: the limiter measures its longest check; once that passes 80% of the floor the floor in
-/// force becomes twice that measure, never less than the configured floor.
+/// N1: a long wait for the database during a sign-in is not hashing and does not raise the
+/// floor. The database lock is held for 1.5 s (as a long import or sweep holds it) while a
+/// sign-in is checked; timing the whole check would raise the floor to 2 s.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_database_wait_does_not_raise_the_floor() {
+    let t = start().await;
+    let http = client([127, 0, 0, 1]);
+    t.no_lockout(&http).await;
+    let floor = haystash_gate::FAILURE_FLOOR_MS;
+    t.gate.set_failure_floor_ms(floor);
+    let gate = t.gate.clone();
+    let holding =
+        tokio::task::spawn_blocking(move || gate.hold_database_lock(Duration::from_millis(1500)));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let at = Instant::now();
+    let (st, _) = login(&http, &t.base, "nobody@x.com", WRONG).await;
+    let took = at.elapsed();
+    holding.await.unwrap();
+    assert_eq!(st, 401);
+    assert!(took >= Duration::from_millis(1300), "it waited: {took:?}");
+    let hashing = t.gate.password_limiter().longest_hashing();
+    assert!(hashing < Duration::from_millis(1000), "{hashing:?}");
+    assert_eq!(t.gate.failure_floor_in_force_ms(), floor);
+}
+
+/// N1 and M3: a check that spends past 80% of the floor hashing (an injected slow hash) raises
+/// the floor in force to twice that time, and the next refusal is held that long.
 #[tokio::test]
-async fn the_floor_rises_when_checks_come_near_it() {
+async fn a_slow_hash_raises_the_floor_to_twice_its_time() {
     let t = start().await;
     let http = client([127, 0, 0, 1]);
     t.no_lockout(&http).await;
     t.gate.set_failure_floor_ms(500);
     assert_eq!(t.gate.failure_floor_in_force_ms(), 500);
-    // An injected slow check: 450 ms is past 80% of 500.
     t.gate.set_check_delay_ms(450);
     assert_eq!(login(&http, &t.base, "nobody@x.com", WRONG).await.0, 401);
     t.gate.set_check_delay_ms(0);
+    let hashing = t.gate.password_limiter().longest_hashing().as_millis() as u64;
+    assert!((450..1000).contains(&hashing), "{hashing}");
     let raised = t.gate.failure_floor_in_force_ms();
-    assert!(raised >= 900, "{raised}");
+    assert_eq!(raised, 2 * hashing);
     let at = Instant::now();
     assert_eq!(login(&http, &t.base, "nobody@x.com", WRONG).await.0, 401);
     assert!(
         at.elapsed() >= Duration::from_millis(raised),
         "{:?}",
         at.elapsed()
+    );
+}
+
+/// N1: however slow hashing gets, the floor in force stops at 2 s (SPEC §7 item 15).
+#[tokio::test]
+async fn a_very_slow_hash_raises_the_floor_to_two_seconds_at_most() {
+    let t = start().await;
+    let http = client([127, 0, 0, 1]);
+    t.no_lockout(&http).await;
+    t.gate.set_failure_floor_ms(500);
+    t.gate.set_check_delay_ms(1500);
+    assert_eq!(login(&http, &t.base, "nobody@x.com", WRONG).await.0, 401);
+    t.gate.set_check_delay_ms(0);
+    assert!(t.gate.password_limiter().longest_hashing() >= Duration::from_millis(1500));
+    assert_eq!(
+        t.gate.failure_floor_in_force_ms(),
+        haystash_gate::MAX_FAILURE_FLOOR_MS
+    );
+    let at = Instant::now();
+    assert_eq!(login(&http, &t.base, "nobody@x.com", WRONG).await.0, 401);
+    let took = at.elapsed();
+    assert!(took >= Duration::from_millis(2000), "{took:?}");
+    assert!(took < Duration::from_millis(2900), "{took:?}");
+}
+
+/// N2: the floor counts from the moment a request's check starts, not from its arrival. Every
+/// slot is held by a check of known length (400 ms) when a wrong-password sign-in arrives: it
+/// waits for a slot, so it answers no sooner than that wait plus the floor. Counted from
+/// arrival, it would answer at about the floor.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_floor_counts_from_the_start_of_the_check() {
+    let t = start().await;
+    let http = client([127, 0, 0, 1]);
+    t.no_lockout(&http).await;
+    let floor = haystash_gate::FAILURE_FLOOR_MS;
+    t.gate.set_failure_floor_ms(floor);
+    let limiter = t.gate.password_limiter();
+    let mut running = vec![];
+    for i in 0..limiter.slots() as u32 {
+        let ticket = limiter
+            .admit(std::net::IpAddr::from((0x0a00_0000 + i).to_be_bytes()))
+            .unwrap();
+        running.push(ticket.start().await);
+    }
+    let base = t.base.clone();
+    let queued = tokio::spawn(async move {
+        let at = Instant::now();
+        let (st, _) = login(&client([127, 0, 0, 2]), &base, "nobody@x.com", WRONG).await;
+        (st, at.elapsed())
+    });
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    drop(running);
+    let (st, took) = queued.await.unwrap();
+    assert_eq!(st, 401);
+    assert!(
+        took >= Duration::from_millis(400 + floor),
+        "answered {took:?} after arriving; it waited 400 ms for a slot"
+    );
+}
+
+/// N2: every refused or unfinished check is held to the floor, whatever the email: wrong
+/// passwords for a known, an imported and an unknown email, `claim_required`, and a refused
+/// sign-up at a taken or imported email. Without the hold each answers within the hash's time.
+#[tokio::test]
+async fn every_refusal_is_held_to_the_floor() {
+    let t = start().await;
+    let http = client([127, 0, 0, 1]);
+    t.no_lockout(&http).await;
+    t.account(&http, "known@x.com").await;
+    t.gate.import_users(vec![ImportUser {
+        id: "imp1".into(),
+        email: "imported@x.com".into(),
+        name: None,
+        password_hash: bcrypt::hash_with_result(PW, 4)
+            .unwrap()
+            .format_for_version(bcrypt::Version::TwoB),
+    }]);
+    let floor = haystash_gate::FAILURE_FLOOR_MS;
+    t.gate.set_failure_floor_ms(floor);
+    let held = |what: &str, at: Instant| {
+        let took = at.elapsed();
+        assert!(
+            took >= Duration::from_millis(floor),
+            "{what} answered after {took:?}"
+        );
+    };
+    for (email, pw, want) in [
+        ("known@x.com", WRONG, 401),
+        ("imported@x.com", WRONG, 401),
+        ("nobody@x.com", WRONG, 401),
+        ("imported@x.com", PW, 200),
+    ] {
+        let at = Instant::now();
+        let (st, r) = login(&http, &t.base, email, pw).await;
+        assert_eq!(st, want, "{email}: {r}");
+        held(&format!("/login {email} {r}"), at);
+    }
+    for email in ["known@x.com", "imported@x.com"] {
+        let at = Instant::now();
+        let (st, r) = call(
+            &http,
+            &t.base,
+            "POST",
+            "/signup",
+            Some(signup_body(email, WRONG)),
+        )
+        .await;
+        assert_eq!(st, 409, "{email}: {r}");
+        held(&format!("/signup {email}"), at);
+    }
+}
+
+/// N3: right after a start, the first password checks are made against a dummy like the
+/// costliest import on record, not the cheaper default that exists until it is built. The
+/// first check after reopening a gate with a bcrypt-12 import (about 270 ms, against 35 ms for
+/// the default) spends that long.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_first_checks_after_a_start_use_the_costly_dummy() {
+    let t = start().await;
+    let report = t.gate.import_users(vec![ImportUser {
+        id: "imp1".into(),
+        email: "imported@x.com".into(),
+        name: None,
+        password_hash: bcrypt::hash_with_result(PW, 12)
+            .unwrap()
+            .format_for_version(bcrypt::Version::TwoB),
+    }]);
+    assert_eq!(report.imported, 1);
+    let reopened = Gate::open(GateConfig {
+        db_path: t.dir.join("gate.db"),
+        master_key: crypto::random::<32>(),
+        admin_token: ADMIN.into(),
+        services: vec![],
+        witnesses: vec![],
+        rate_per_sec: 0.0,
+        trust_forwarded: false,
+        max_deletes_ceiling: 20,
+    })
+    .unwrap();
+    reopened.set_failure_floor_ms(0);
+    let app = axum::Router::new().nest("/gate/v1", reopened.clone().router());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/gate/v1", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+    let http = client([127, 0, 0, 1]);
+    assert_eq!(login(&http, &base, "nobody@x.com", WRONG).await.0, 401);
+    let hashing = reopened.password_limiter().longest_hashing();
+    server.abort();
+    assert!(
+        hashing >= Duration::from_millis(150),
+        "the first check spent {hashing:?} hashing: the default dummy, not the bcrypt-12 one"
     );
 }

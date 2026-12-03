@@ -5,7 +5,7 @@
 //! then, without the password, an imported email looks like an unknown email at `/login` and like
 //! an existing account at `/signup` (L7), and guesses are counted by the same lockout as sign-in.
 
-use crate::{not_found, ApiError, ApiResult, Gate, G};
+use crate::{not_found, pwlimit, ApiError, ApiResult, Gate, G};
 use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
 use argon2::Argon2;
 use axum::extract::{Path, State};
@@ -16,7 +16,7 @@ use haystash_core::{crypto, hlc::now_ms};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use std::str::FromStr;
-use std::sync::Arc;
+use std::sync::{Arc, MutexGuard};
 
 /// One user to import (`Gate::import_users`).
 #[derive(Clone, Debug)]
@@ -198,8 +198,9 @@ impl Dummy {
     }
 }
 
+/// One verification, measured as hashing (`pwlimit::hashing`).
 fn verify_with(hash: &str, kind: HashKind, password: &str) -> bool {
-    match kind {
+    pwlimit::hashing(|| match kind {
         HashKind::Bcrypt => bcrypt::verify(password, hash).unwrap_or(false),
         HashKind::Argon2 => PasswordHash::new(hash)
             .map(|h| {
@@ -208,7 +209,7 @@ fn verify_with(hash: &str, kind: HashKind, password: &str) -> bool {
                     .is_ok()
             })
             .unwrap_or(false),
-    }
+    })
 }
 
 impl Gate {
@@ -229,6 +230,7 @@ impl Gate {
     /// own Argon2 hash of an ordinary account: a refused check of it is followed by the dummy
     /// check when the dummy costs more (see [`Gate::match_dummy_cost`]).
     pub(crate) fn check_password(&self, hash: Option<&str>, own: bool, password: &str) -> bool {
+        pwlimit::hashing(|| self.test_delay());
         let Some((hash, kind)) = hash.and_then(|h| Some((h, hash_kind(h)?))) else {
             self.check_dummy(password);
             return false;
@@ -256,7 +258,12 @@ impl Gate {
     /// rebuild that read an older set cannot overwrite a newer one. It may hash: run it on the
     /// blocking pool (`Gate::in_blocking_pool`).
     pub(crate) fn refresh_dummy(&self) {
-        let _one_at_a_time = self.dummy_refresh.lock().unwrap();
+        let one_at_a_time = self.dummy_refresh.lock().unwrap();
+        self.refresh_dummy_locked(&one_at_a_time);
+    }
+
+    /// [`Gate::refresh_dummy`] for a caller that already holds `dummy_refresh`.
+    fn refresh_dummy_locked(&self, _one_at_a_time: &MutexGuard<'_, ()>) {
         let hashes: Vec<String> = {
             let db = self.db.lock().unwrap();
             let rows = db
@@ -294,11 +301,14 @@ impl Gate {
     }
 
     /// An import with `hash` was claimed or deleted: rebuild the dummy if it copied that kind of
-    /// hash and no other import of that kind is left. May hash: run it on the blocking pool.
+    /// hash and no other import of that kind is left. The whole decision is serialised with the
+    /// other rebuilds (review N4), so a removal that comes while an import's own step is still
+    /// building its dummy sees that dummy. May hash: run it on the blocking pool.
     pub(crate) fn dummy_after_removal(&self, hash: &str) {
         let Some(prefix) = params_prefix(hash) else {
             return;
         };
+        let one_at_a_time = self.dummy_refresh.lock().unwrap();
         if prefix != self.dummy().prefix {
             return;
         }
@@ -313,7 +323,7 @@ impl Gate {
             )
             .optional();
         if !matches!(others, Ok(Some(()))) {
-            self.refresh_dummy();
+            self.refresh_dummy_locked(&one_at_a_time);
         }
     }
 }
@@ -792,6 +802,38 @@ mod tests {
         assert_eq!(g.dummy().prefix, "$2b$10$", "one of its kind is left");
         remove("b", &mid);
         assert_eq!(g.dummy().prefix, "", "only a cheaper one left: the default");
+        drop(g);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Review N4: an import deleted while its own dummy step is still building waits for that
+    /// step and then steps the dummy back, instead of leaving the costlier dummy behind.
+    #[test]
+    fn a_removal_during_an_imports_dummy_build_is_not_lost() {
+        let dir = std::env::temp_dir().join(format!("gate-dummy-{}", b64(&crypto::random::<9>())));
+        std::fs::create_dir_all(&dir).unwrap();
+        let g = Gate::open(GateConfig {
+            db_path: dir.join("gate.db"),
+            master_key: crypto::random::<32>(),
+            admin_token: "t".into(),
+            services: vec![],
+            witnesses: vec![],
+            rate_per_sec: 0.0,
+            trust_forwarded: false,
+            max_deletes_ceiling: 20,
+        })
+        .unwrap();
+        // bcrypt 12 takes about 270 ms to build; the import row is already gone.
+        let costly = bcrypt::hash_with_result("pw", 12)
+            .unwrap()
+            .format_for_version(bcrypt::Version::TwoB);
+        std::thread::scope(|s| {
+            let building = s.spawn(|| g.dummy_after_import(std::slice::from_ref(&costly)));
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            g.dummy_after_removal(&costly);
+            building.join().unwrap();
+        });
+        assert_eq!(g.dummy().prefix, "", "no import left: the default");
         drop(g);
         let _ = std::fs::remove_dir_all(&dir);
     }

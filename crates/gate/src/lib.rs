@@ -64,6 +64,9 @@ pub struct GateConfig {
 /// is imported (SPEC §7 items 2 and 15, L7).
 pub const FAILURE_FLOOR_MS: u64 = 500;
 
+/// The floor in force never goes above this, however long hashing has taken (SPEC §7 item 15).
+pub const MAX_FAILURE_FLOOR_MS: u64 = 2000;
+
 /// An account whose sign-up was never completed, and a device that never received its wrap,
 /// are removed this long after they were made (SPEC §7 item 16).
 pub const UNFINISHED_TTL_MS: u64 = 24 * 3_600_000;
@@ -119,14 +122,25 @@ pub struct Gate {
     signups: ratelimit::RateLimiter,
     /// This gate, for work it hands to the blocking pool.
     me: OnceLock<Weak<Gate>>,
-    /// The longest check the floor was last raised for, in ms (a warning is logged once each).
+    /// The longest hashing time the floor was last raised for, in ms (a warning is logged once
+    /// each).
     floor_raised_for_ms: AtomicU64,
-    /// The shortest time, in µs, from a check's start to its held answer (for tests).
-    shortest_held_us: AtomicU64,
-    /// Test only: extra time every check takes, in ms.
+    /// Set once the dummy has been built from the imports on record at start; password checks
+    /// wait for it (review N3).
+    dummy_ready: tokio::sync::watch::Sender<bool>,
+    /// Test only: extra hashing time every check takes, in ms.
     check_delay_ms: AtomicU64,
     /// A request was counted under the unknown-address fallback (warned once).
     unknown_address_warned: AtomicBool,
+}
+
+/// Marks the start-up dummy as built when dropped, whether the build finished or panicked.
+struct Ready<'a>(&'a tokio::sync::watch::Sender<bool>);
+
+impl Drop for Ready<'_> {
+    fn drop(&mut self) {
+        self.0.send_replace(true);
+    }
 }
 
 #[derive(Debug)]
@@ -429,12 +443,18 @@ impl Gate {
             ),
             me: OnceLock::new(),
             floor_raised_for_ms: AtomicU64::new(0),
-            shortest_held_us: AtomicU64::new(u64::MAX),
+            dummy_ready: tokio::sync::watch::Sender::new(false),
             check_delay_ms: AtomicU64::new(0),
             unknown_address_warned: AtomicBool::new(false),
         });
         let _ = gate.me.set(Arc::downgrade(&gate));
-        gate.in_blocking_pool(|g| g.refresh_dummy());
+        // Password checks wait until the dummy matches the costliest import on record, so the
+        // first ones after a start are not checked against a cheaper one. Building it may hash,
+        // so it runs on the blocking pool; `Ready` lets the checks through even if it fails.
+        gate.in_blocking_pool(|g| {
+            let _ready = Ready(&g.dummy_ready);
+            g.refresh_dummy();
+        });
         gate.remove_unfinished_signups()?;
         gate.clone().sweep_on_a_timer();
         Ok(gate)
@@ -660,54 +680,66 @@ impl Gate {
                 "too many sign-in attempts right now; try again in a moment".into(),
             )
         })?;
+        // Only right after a start: wait for the dummy (the sender lives as long as `self`).
+        let _ = self.dummy_ready.subscribe().wait_for(|ready| *ready).await;
         Ok(ticket.start().await)
     }
 
     /// The failure floor in force (SPEC §7 item 15): the configured floor, or, once the longest
-    /// check has passed 80% of it, twice that check (logged once each time it grows). A floor
-    /// set to 0, which only tests do, stays 0.
+    /// time one check spent hashing has passed 80% of it, twice that time, never more than
+    /// [`MAX_FAILURE_FLOOR_MS`] (logged once each time it grows). Waiting for a place or for the
+    /// database is not hashing and never raises it. A floor set to 0, which only tests do,
+    /// stays 0.
     #[doc(hidden)]
     pub fn failure_floor_in_force_ms(&self) -> u64 {
         let floor = self.failure_floor_ms.load(Ordering::Relaxed);
-        let longest = self.passwords.longest_check().as_millis() as u64;
+        let longest = self.passwords.longest_hashing().as_millis() as u64;
         if floor == 0 || longest * 5 <= floor * 4 {
             return floor;
         }
+        let raised = floor.max((2 * longest).min(MAX_FAILURE_FLOOR_MS));
         if self
             .floor_raised_for_ms
             .fetch_max(longest, Ordering::Relaxed)
             < longest
         {
-            tracing::warn!(
-                "a password check took {longest} ms, past 80% of the {floor} ms failure floor; \
-                 failures are now held {} ms (the host may be overloaded or its imports costly)",
-                2 * longest
-            );
+            if 2 * longest > MAX_FAILURE_FLOOR_MS {
+                tracing::error!(
+                    "a password check spent {longest} ms hashing; failures are held at most \
+                     {raised} ms, which may no longer hide the cost of the hash checked (the \
+                     host is overloaded or an import's hashes are too costly)"
+                );
+            } else {
+                tracing::warn!(
+                    "a password check spent {longest} ms hashing, past 80% of the {floor} ms \
+                     failure floor; failures are now held {raised} ms until restart (the host \
+                     may be overloaded or its imports costly)"
+                );
+            }
         }
-        floor.max(2 * longest)
+        raised
     }
 
     /// Hold a failed sign-in or signup until the floor in force has passed since `started`.
     async fn hold_failure(&self, started: tokio::time::Instant) {
         let ms = self.failure_floor_in_force_ms();
         tokio::time::sleep_until(started + Duration::from_millis(ms)).await;
-        let held = started.elapsed().as_micros().try_into().unwrap_or(u64::MAX);
-        self.shortest_held_us.fetch_min(held, Ordering::Relaxed);
     }
 
-    /// The shortest time any held answer came after its check started (for tests).
+    /// Tests only: hold the database lock for `time`, as a long import or sweep does. Blocks.
     #[doc(hidden)]
-    pub fn shortest_held_answer(&self) -> Duration {
-        Duration::from_micros(self.shortest_held_us.load(Ordering::Relaxed))
+    pub fn hold_database_lock(&self, time: Duration) {
+        let _db = self.db.lock().unwrap();
+        std::thread::sleep(time);
     }
 
-    /// Tests only: make every password check take `ms` longer.
+    /// Tests only: make every password check spend `ms` longer hashing.
     #[doc(hidden)]
     pub fn set_check_delay_ms(&self, ms: u64) {
         self.check_delay_ms.store(ms, Ordering::Relaxed);
     }
 
-    /// The test-only delay, at the start of a check's work.
+    /// The test-only delay, counted as hashing by `Gate::check_password`.
     fn test_delay(&self) {
         let ms = self.check_delay_ms.load(Ordering::Relaxed);
         if ms > 0 {
@@ -1144,7 +1176,6 @@ fn discard_unfinished_signup(db: &Connection, id: &str) -> rusqlite::Result<()> 
 /// under the database lock). Sets `checked` once a password has been verified, after which
 /// every refusal is held to the failure floor by `signup`.
 fn signup_checked(g: &Gate, r: SignupReq, checked: &mut bool) -> ApiResult<Json<Value>> {
-    g.test_delay();
     let email = r.email.trim().to_lowercase();
     if !valid_email(&email) {
         return Err(bad("enter a valid email address"));
@@ -1231,13 +1262,15 @@ fn signup_checked(g: &Gate, r: SignupReq, checked: &mut bool) -> ApiResult<Json<
     }
     custody::check_signup(&email, &r.sign_pub, &r.box_pub, &r.entry).map_err(bad)?;
     key_of(&r.device.key, crypto::SIGN_PUB_LEN).ok_or_else(|| bad("bad device key"))?;
-    let hash = Argon2::default()
-        .hash_password(
-            r.password.as_bytes(),
-            &SaltString::encode_b64(&crypto::random::<16>()).unwrap(),
-        )
-        .map(|h| h.to_string())
-        .map_err(|e| bad(e.to_string()))?;
+    let hash = pwlimit::hashing(|| {
+        Argon2::default()
+            .hash_password(
+                r.password.as_bytes(),
+                &SaltString::encode_b64(&crypto::random::<16>()).unwrap(),
+            )
+            .map(|h| h.to_string())
+    })
+    .map_err(|e| bad(e.to_string()))?;
 
     // The account's rows go in one transaction, with the removal of any unfinished sign-up it
     // replaces. Nothing goes to the key-transparency log or the access log until
@@ -1447,7 +1480,6 @@ async fn login(
 /// its claim completes. An account whose sign-up was never completed is refused exactly as a
 /// wrong password is (§7 item 14).
 fn login_checked(g: &Gate, r: &LoginReq) -> ApiResult<SignIn> {
-    g.test_delay();
     let email = r.email.trim().to_lowercase();
     type Target = (Option<String>, Option<String>, Option<String>, bool);
     let (attempt, (user, hash, status, imported)) = {
