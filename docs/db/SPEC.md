@@ -128,6 +128,14 @@ When a device reads a Sealed or Waiting cell it re-encrypts the value as a Devic
 writes it back through `POST /v1/settle/{table}` (§6.2). Settling is how migrated data ends up
 under the column key. It is best-effort: a failed settle never fails the read.
 
+The row to settle is named by its primary key **as the server sent it**, taken from the row
+before anything was opened, and the pairing is made in Rust, not in JavaScript. A device MUST
+NOT settle, and MUST refuse to open the rows, when the column the server calls the primary key
+is a manifest column: otherwise a server could name a locked column as the key and receive its
+opened value back. The server for its part never reports a manifest column as a primary key
+(such a table has `pk: null` and cannot be settled) and refuses a settle whose key column is
+one.
+
 ### 2.6 What a cell does not protect
 
 A locked column guarantees confidentiality against everyone without the owner's keys. It does
@@ -181,7 +189,8 @@ constraint (§4.4).
 ### 3.1 Device rules
 
 A device keeps, in its local store, a **manifest state**: the gate key, the project id, the
-highest version seen, and every `(table, column)` it has ever seen in a manifest. Given a
+highest version seen, and every `(table, column)` it has ever seen in a manifest together with
+the furthest state it has seen it in. Given a
 manifest from the server it MUST refuse (L5), with a distinct error for each:
 
 1. **Bad signature:** the claim does not verify under the device's gate key. The gate key is
@@ -192,6 +201,9 @@ manifest from the server it MUST refuse (L5), with a distinct error for each:
 4. **Downgrade:** a `(table, column)` the device has seen is missing.
 5. **Pin missing:** a `"table.column"` listed in the app's `pinned` option is missing or
    `dropped`.
+6. **State moved backwards:** a column the device has seen is in an earlier state than the
+   furthest one seen (`locked` back to `locking`, `dropped` back to anything), or in a state
+   the device does not know.
 
 A response with `claim: null` (nothing locked yet) is not signed, so it is accepted only by a
 device that has never accepted a manifest and whose app pins no columns: otherwise it is a
@@ -199,7 +211,15 @@ rollback (rule 3) or a missing pin (rule 5). The gate-key rule applies to it as 
 response, and the project id is not stored from it.
 
 The manifest state is keyed by the server's URL, not by user. It survives sign-out and is
-shared by every user of that browser profile. A client with no persistent storage (a script,
+shared by every user of that browser profile, and by every tab. Tabs MUST NOT overwrite each
+other's knowledge: the stored state is only ever replaced by its **merge** with what a tab
+knows (`ManifestState::merge`: same gate key and project or refuse; the higher version; the
+union of columns, each at its furthest state), read, merged and written under one lock where
+the platform has one (Web Locks in browsers). Before every check of a manifest and before every
+write of rows, the client reads the stored state and merges it in, so a tab that was open
+before a column was locked learns of the lock from the tab that saw it: if the merged state is
+ahead of the manifest the tab holds, the tab fetches the manifest again before it sends
+anything, and refuses to write until it holds one at least that new. A client with no persistent storage (a script,
 a test) starts with no state each run, so it SHOULD pass `pinned`.
 
 When a check fails the client stops: no reads or writes are attempted for any table until the
@@ -216,6 +236,9 @@ not in JavaScript.
   `409 manifest_stale` if it is lower.
 - **Read:** for every manifest column, a non-null value is opened. A value that is not a cell
   is an error for that row, never returned as data.
+- **Nothing opened is ever sent.** No value the device has opened may appear in a request the
+  client builds on its own (settling, refreshing, retrying). A filter or an order on any
+  manifest column, whatever its state, is refused before a request is built.
 - **Freshness:** every `/v1` response carries `x-haystash-manifest: <version>`. If it is higher
   than the client's, the client fetches and checks the new manifest before using the response.
   A write rejected with `409 manifest_stale` is retried once after a refresh.
@@ -673,6 +696,19 @@ await db.from('notes').delete().eq('id', id)
   limit range single maybeSingle`.
 - `requestApproval()` resolves to `{ code, done }`: `code` is shown on the new device and
   typed on a signed-in one; `done` resolves to the user once approved.
+- **The approval code is made on the new device and half of it is a secret.** It is the
+  80-bit code computed from the new device's own public keys, followed by 40 random bits the
+  server never sees (six groups of four characters in all). The new device never shows a code
+  the server sent, and refuses when the server's copy of the first part differs. The approving
+  device checks the first part against the keys the server lists, then seals the user's root
+  key with the secret part, the user id and the request id bound in. The new device opens only
+  a root sealed with its own secret, and gives up on that request after one that is not (the
+  person starts again). So a server can neither swap in a device of its own nor hand the new
+  device a root key it knows.
+- **A server's word alone never deletes a device's factors.** When the server says a device is
+  revoked, or names another user for it, the client reports `new_device` but keeps the stored
+  factors until the person has finished recovery or approval; only then are they replaced.
+  Recovery stores the new factors under the email the person typed, never one the server sent.
 - Device factors are stored encrypted under a non-extractable WebCrypto key kept in IndexedDB
   (browser), or in the supplied `storage`.
 - **Staying signed in.** With `persistSession: true` (the default in browsers; off elsewhere)
