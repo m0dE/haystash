@@ -1,0 +1,351 @@
+# haystash
+
+The command-line tool for Haystash DB. It copies an existing Postgres or MongoDB database, and
+its users' password hashes, into Haystash DB, and locks columns.
+
+Locking a column means its values are encrypted on each user's device with keys the server
+never holds. This tool is how you get your existing data there first: import the users, import
+the tables with who owns each row, then lock the personal columns.
+
+It never changes your source database: it only reads it.
+
+## Install
+
+Node 22 or later.
+
+```sh
+cd packages/cli && npm install
+npm link            # optional: puts `haystash` on your PATH
+```
+
+Or run it in place: `node packages/cli/bin/haystash.js …`.
+
+It connects only to the URLs you give it. It sends no telemetry and checks for no updates.
+
+## Connecting
+
+```sh
+export HAYSTASH_URL=https://db.example.com
+export HAYSTASH_ADMIN_TOKEN=…        # from <data dir>/admin.token on the server
+```
+
+`--url` and `--admin-token` work too, but a token given as a flag ends up in your shell
+history, so the tool warns about it. It also warns when the URL is plain `http` to a machine
+other than your own, because the token would cross the network unencrypted.
+
+The admin token can do everything, so keep it out of scripts you share. The tool never prints
+it, never prints a source password, and never prints a password hash.
+
+## The six commands
+
+Each example below was run for real against a local test server; host names, ports and database names are replaced with readable placeholders.
+Every command also takes `--json` to print its result as JSON.
+
+### `haystash status`
+
+```
+$ haystash status
+Haystash DB at http://127.0.0.1:7400
+  Project:           p_J066AZKSQ7NX1HQ3
+  Postgres:          15.18
+  Tables:            2
+  Locked columns:    0 locked, 1 still locking (2 values waiting)
+  Users:             0
+  Imported users:    2 not signed in yet
+  Manifest version:  1
+```
+
+### `haystash import users`
+
+Run this first, so the rows you import next have owners the Key Gate knows.
+
+```
+$ haystash import users --from postgres://app@db.internal:5432/app --source accounts \
+    --id id --email email --hash password_hash --name display_name --where "deleted_at IS NULL"
+Users from postgres://db.internal:5432/app (accounts)
+  Read: 3   Sent to the Key Gate: 2   Imported: 2
+  Skipped:
+    1  empty password hash (an account that signs in another way; it cannot be claimed with a password)  e.g. cat@example.com
+  Imported users get their keys when they first sign in with their old password.
+```
+
+- `--from` is a `postgres://` URL or a `mongodb://` URI (with `--db` or the database in the
+  URI path). `--source` is the table or collection.
+- `--where <sql>` (Postgres) or `--filter <json>` (MongoDB, Extended JSON) limits which
+  accounts are read, e.g. to leave out erased accounts or accounts with a second factor the
+  Key Gate cannot check. The `--where` query runs in a read-only transaction.
+- Accepted hashes: bcrypt (`$2a$`, `$2b$`, `$2y$`, cost up to 12) and Argon2 (up to 64 MiB and
+  4 passes). The Key Gate checks this, not the tool.
+- Skipped, with the reason, grouped and counted: an empty hash (an account that signs in with
+  Google, Discord, a passkey…), a hash the Key Gate does not accept, an id or email already
+  there. Running it again, or from a second source, never replaces an earlier import, so import
+  the source whose passwords should win first.
+- Users are sent 1000 at a time.
+
+When an imported user first signs in with their old password, their account is claimed: they
+get keys and a recovery code, keeping their old id.
+
+### `haystash import postgres`
+
+```
+$ haystash import postgres postgres://app@db.internal:5432/app --tables notes --owner notes=user_id --dry-run
+Dry run: reading postgres://db.internal:5432/app. Nothing is created or changed.
+
+notes  ←  public.notes
+  source     column   type         null         notes
+  id         id       bigint       primary key  default nextval('notes_id_seq'::regclass) not copied
+  user_id    user_id  text         no
+  title      title    text         no
+  body       body     text         yes
+  created    created  timestamptz  no           timestamp without time zone: values read as UTC; default now() not copied
+  tags       tags     jsonb        yes          text[] copied as a JSON array
+  (user_id)  owner    text         no           added: the value of user_id, as text
+
+Source        Target  Result   Read  Written  Already there  Skipped
+public.notes  notes   planned     0        0              0        0
+```
+
+Without `--dry-run`, and with `--skip-unknown-owners`, on every table of the schema:
+
+```
+Source           Target    Result   Read  Written  Already there  Skipped
+public.accounts  accounts  created     4        4              0        0
+public.notes     notes     created     4        3              0        1
+public.pairs     pairs     refused     0        0              0        0
+
+accounts:
+  - password_hash looks like a column of password hashes: imported rows are readable by your backend and the admin API. Leave them out with --skip-columns, and use haystash import users for passwords
+
+notes:
+  - skipped 1: owner is not a user or imported user in the Key Gate (--skip-unknown-owners)
+
+pairs:
+  - Refused: public.pairs has a composite primary key (a, b). Haystash needs a single-column key to lock anything, and importing it with a made-up key would change the shape of the data; give the table a single-column key in the source (or skip it)
+
+Next:
+  haystash access notes owner
+  haystash lock notes.<column> --dry-run
+```
+
+Options: `--tables a,b` (default: every table in the schema), `--schema <name>` (default
+`public`), `--owner table=column` (repeatable), `--skip-unknown-owners`, `--access owner`,
+`--skip-columns table.column,…`, `--append`, `--dry-run`.
+
+### `haystash import mongodb`
+
+```
+$ haystash import mongodb mongodb://db.internal:27017/app --collections notes --owner notes=userId
+Importing from mongodb://db.internal:27017/app
+
+notes  ←  notes
+  source    column    type              null         notes
+  _id       id        text              primary key  _id as text (ObjectIds as 24-character lowercase hex)
+  at        at        timestamptz       yes
+  meta      meta      jsonb             yes
+  stars     stars     double precision  yes          numbers of several kinds (double, int)
+  tag.list  tag_list  jsonb             yes          renamed to tag_list: not a valid name (letters, digits and _ only, not starting with a digit)
+  title     title     text              yes
+  userId    userId    text              yes          ObjectIds written as 24-character hex
+  (userId)  owner     text              no           added: the value of userId, as text
+
+Source  Target  Result   Read  Written  Already there  Skipped
+notes   notes   created     2        2              0        0
+```
+
+Options: `--db <name>` (or the database in the URI path), `--collections a,b` (default:
+every collection except `system.*`), and the same `--owner`, `--skip-unknown-owners`,
+`--access owner`, `--skip-columns`, `--append`, `--dry-run` as for Postgres.
+
+Every document is read twice: once to decide each field's column type (all documents, not a
+sample), once to copy them.
+
+### `haystash lock <table>.<column>`
+
+```
+$ haystash lock notes.body --dry-run
+Locking notes.body (text)
+  3 rows; 1 is empty (NULL) and will stay empty.
+  0 values will be sealed right away: their owners have keys.
+  2 values will wait for a first sign-in by 2 users (imported, not signed in yet).
+    Until then the database still holds them readable, marked as waiting.
+
+No blockers.
+To lock it: haystash lock notes.body
+```
+
+Without `--dry-run` it shows the same report, asks you to type `notes.body` (or pass `--yes`),
+starts the lock and follows it:
+
+```
+$ haystash lock notes.body
+…
+Locking cannot be undone. Type notes.body to lock it: notes.body
+notes.body is locking: 0 values sealed, 2 waiting for their owners' first sign-in.
+The column becomes locked when the last of those users signs in. To finish sooner, purge the waiting values in the console (they are deleted).
+```
+
+When every owner already has keys, it waits until the column is `locked`. `--no-wait` returns
+as soon as the lock has started. A blocker (rows with no known owner, values that cannot be
+stored exactly, an index on the column, …) is printed with what to do about it, and nothing
+changes.
+
+Exit codes: 0 when the column is locked or locking, 2 when there are blockers, 1 on an error.
+
+### `haystash access <table> <mode>`
+
+```
+$ haystash access notes owner
+notes: access is now owner.
+Each signed-in user can read and change only the rows whose owner is their id.
+```
+
+Modes: `private` (only your backend and the admin API), `owner` (each user their own rows),
+`public_read` (everyone reads, users change their own rows). `owner` and `public_read` need a
+not-null `owner` column.
+
+## How types are mapped
+
+Haystash has ten column types: `text integer bigint numeric boolean timestamptz date jsonb uuid
+double precision`.
+
+### From Postgres
+
+| Source type | Haystash type | |
+|---|---|---|
+| `text`, `varchar(n)`, `char(n)`, `citext` | `text` | `char(n)` keeps its padding |
+| `smallint`, `integer` | `integer` | |
+| `bigint` | `bigint` | exact, also beyond 2^53 |
+| `numeric(p,s)` | `numeric` | exact |
+| `real`, `double precision` | `double precision` | NaN and infinities kept |
+| `boolean`, `date`, `uuid` | the same | |
+| `timestamptz` | `timestamptz` | microseconds kept |
+| `timestamp` (without time zone) | `timestamptz` | read as UTC; noted |
+| `json`, `jsonb` | `jsonb` | numbers kept exactly; `json` is normalised by Postgres |
+| an array of any of these, or of an enum | `jsonb` | a JSON array; noted |
+| an enum | `text` | the label; noted |
+| a domain | its base type | noted |
+| anything else (`bytea`, `interval`, `time`, geometric, network, range, `money`, `xml`, …) | refused | the table is refused, naming each column; `--skip-columns table.column` leaves it out |
+
+Values are read as Postgres prints them and parsed again by Haystash's Postgres, so nothing
+passes through a JavaScript number or date.
+
+`NOT NULL` is kept, and a single-column primary key. Not copied: defaults (including serial
+and identity sequences), other unique constraints, indexes, foreign keys, check constraints,
+generated expressions (their values are copied), triggers, views. Each dropped default is
+noted.
+
+A table without a primary key, or with a composite one, is refused: Haystash needs a
+single-column key to lock anything, and a re-run needs one to recognise rows already copied.
+
+### From MongoDB
+
+| Field holds (in every document) | Haystash type |
+|---|---|
+| `_id` | `id text primary key` |
+| strings, ObjectIds | `text` (ObjectIds as 24-character lowercase hex) |
+| booleans | `boolean` |
+| whole numbers within ±2^53, `Long` | `bigint` |
+| any fraction, or a whole number beyond ±2^53 | `double precision` |
+| `Decimal128`, or fractions together with `Long`s beyond ±2^53 | `numeric` (exact) |
+| `Date` | `timestamptz` |
+| UUID (Binary subtype 4) | `uuid` |
+| documents, arrays | `jsonb` |
+| several of these kinds (say strings and numbers) | `jsonb`, noted |
+| other Binary, Timestamp, regular expressions, code, MinKey, MaxKey, DBRef | refused; `--skip-columns collection.field` leaves it out |
+
+A missing field, or `null`, is `NULL`.
+
+Inside `jsonb` values: an ObjectId becomes its hex string, a Date its ISO 8601 string (UTC,
+milliseconds), `Long` and `Decimal128` exact JSON numbers (a `Decimal128` NaN or infinity a
+string), a NaN or infinite double the string `"NaN"`, `"Infinity"` or `"-Infinity"`, a UUID its
+string, other Binary a base64 string, and anything else its MongoDB Extended JSON (relaxed)
+form.
+
+`_id`: an ObjectId becomes its hex; a string of 24 hex characters is lowercased; a number its
+digits. A collection whose `_id` is a document is refused.
+
+### Names
+
+Table and column names must be letters, digits and `_`, not start with a digit, and be at most
+55 bytes. Names that already are keep their spelling. Others are renamed by one rule: every
+other character becomes `_`, a leading digit gets a `_` in front, the result is cut to 55
+bytes. A name equal to one already taken, ignoring case, gets `_2`, `_3`, …: valid names are
+given out first, in code-point order, then renamed ones. Two fields never merge into one column.
+For MongoDB, `id` is taken by `_id`, so a field called `id` becomes `id_2`. Every rename is
+printed.
+
+## Owners
+
+`--owner table=column` copies that column's value, as text, into a column `owner` that the
+tool adds (the original column stays). This is the user id the row belongs to; it must match
+the ids given to `import users --id`. ObjectIds, and strings of 24 hex characters, are written
+as lowercase hex in both places, so they match.
+
+If the source already has a column called `owner`, map that one (`--owner table=owner`); a
+mapping to another column is refused rather than overwrite it.
+
+`owner` is `NOT NULL` unless some rows have no owner value. Access stays `private` unless you
+pass `--access owner`; the summary prints the `haystash access` command to run.
+
+`--skip-unknown-owners` leaves out rows whose owner is not a user or an imported user in the
+Key Gate, and counts them. Without it they are imported, and the lock dry run reports them as a
+blocker. Use it to move only the rows of users who can hold keys, and keep serving the others
+from your old database.
+
+## What is skipped, and why
+
+Everything skipped is counted, with its reason, in the summary:
+
+- tables that already exist in Haystash DB (unless `--append`);
+- tables refused: no primary key, a composite key, a column with no Haystash type, an
+  `owner` column that is not the mapped one;
+- rows whose owner is unknown, with `--skip-unknown-owners`;
+- a MongoDB document that changed between the two reads so that it no longer fits the
+  columns (import again with `--append` to add it);
+- a row larger than the server takes in one request (8 MiB);
+- users without a password hash, and users the Key Gate refuses.
+
+A JSON `null` stored as a whole `jsonb` value becomes SQL `NULL` (the server's bulk insert
+cannot tell them apart); the summary says how many.
+
+The tool also warns when a table you import has a column that looks like password hashes: it
+would be copied as readable data.
+
+## Running it again
+
+Every import can be run again. A table that already exists is reported and left alone. With
+`--append`, rows whose primary key is already there are counted as "already there" and left
+as they are (never updated); the others are added. The server has no "skip rows already
+present" option, so the tool finds them by sending a batch that conflicts again in halves;
+on a table that is mostly there already, that is one request per existing row. `--append` is
+refused for a table with a locked column (new values cannot be imported into it as plaintext),
+or whose columns no longer match the source.
+
+`import users` can be run again: users already imported are skipped.
+
+## Limits
+
+- Rows are read with a cursor and sent at most 5000 rows or 4 MiB per request. A failed batch
+  names the table and the row range (in read order), never the values.
+- Imports of large tables are slow on purpose: one request at a time.
+- `--skip-unknown-owners` cannot check owners when the Key Gate holds more than 200 imported
+  users that have not signed in yet: the Key Gate lists only the first 200 and cannot look one
+  up by id. It stops with that message. Beyond 500 users it looks users up one by one.
+- The tool does not create indexes, defaults or foreign keys; add what your app needs in
+  Postgres after the import (not on columns you will lock).
+- Postgres sources: one schema at a time; partitions are read through their parent table.
+- MongoDB sources: views are not imported; an `_id` that is a document is refused.
+- Locking cannot be undone, and a value is protected only from the moment it is sealed. Values
+  that wait for a user's first sign-in stay readable in the database until then; old copies can
+  remain in the table file until a scrub, and in backups made before.
+
+## Tests
+
+```sh
+cargo build -p haystash-db
+scripts/pg-dev.sh start
+node --test packages/cli/test/
+```
+
+The tests start their own Haystash DB servers, use fresh databases on the `pg-dev.sh` Postgres
+(port 54329) and start a private `mongod` on a free port; everything is removed afterwards.

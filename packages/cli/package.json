@@ -1,0 +1,28 @@
+{
+  "name": "haystash",
+  "version": "0.1.0",
+  "description": "Command-line tool for Haystash DB: import an existing Postgres or MongoDB database and its users, and lock columns.",
+  "type": "module",
+  "bin": {
+    "haystash": "bin/haystash.js"
+  },
+  "files": [
+    "bin/",
+    "src/",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "test": "node --test test/"
+  },
+  "license": "Apache-2.0",
+  "dependencies": {
+    "mongodb": "^7.9.1",
+    "pg": "^8.23.1"
+  },
+  "devDependencies": {
+    "bcryptjs": "^3.0.3"
+  }
+}
