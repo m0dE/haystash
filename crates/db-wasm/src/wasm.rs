@@ -320,7 +320,9 @@ impl DbClient {
                     v["status"] = json!("signed_in");
                     v
                 }
-                SignInOutcome::NewDevice(user) => json!({ "status": "new_device", "user": user }),
+                SignInOutcome::NewDevice { user, refused } => {
+                    json!({ "status": "new_device", "user": user, "refused": refused })
+                }
                 SignInOutcome::Unconfirmed(e) => {
                     let mut v = enrolled(e);
                     v["status"] = json!("unconfirmed");

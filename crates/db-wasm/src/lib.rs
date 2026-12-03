@@ -132,7 +132,13 @@ pub struct Enrolled {
 pub enum SignInOutcome {
     SignedIn(Enrolled),
     /// The password was right but this device is not enrolled: recover or request approval.
-    NewDevice(User),
+    /// `refused`: factors were given for this email and the server refused them (said the
+    /// device is revoked, or named another user). They are the server's word alone, so the
+    /// caller keeps them, marked refused, until recovery or approval completes (§8).
+    NewDevice {
+        user: User,
+        refused: bool,
+    },
     /// A claim whose last step could not be confirmed: nobody is signed in (see [`Enrolled`]).
     Unconfirmed(Enrolled),
 }
@@ -824,8 +830,9 @@ impl Client {
     ) -> Result<SignInOutcome, DbError> {
         let (p, device) = self.start(generation)?;
         let r = match Account::sign_in(&p, email, password, creds.clone(), &device).await {
-            // This device was revoked: its factors open nothing any more, and the gate ended
-            // that sign-in's session. Sign in again as a new device (§8, "A revoked device").
+            // The server says this device was revoked, and that sign-in's session is ended. Sign
+            // in again as a new device (§8, "A revoked device"); the factors are reported as
+            // refused, not dropped: the server's word alone never deletes them.
             Err(e) if creds.is_some() && e.code() == Some("device_revoked") => {
                 Account::sign_in(&p, email, password, None, &device).await
             }
@@ -877,7 +884,10 @@ impl Client {
                 if let Some(n) = replaced {
                     end_session(&p, &n.session).await;
                 }
-                Ok(SignInOutcome::NewDevice(user))
+                Ok(SignInOutcome::NewDevice {
+                    user,
+                    refused: creds.is_some(),
+                })
             }
         }
     }
@@ -890,10 +900,11 @@ impl Client {
         Ok((p, device, n))
     }
 
-    /// New device: enroll with the recovery code.
+    /// New device: enroll with the recovery code. The factors are kept under the email typed
+    /// for the sign-in, never one the server sends (§8).
     pub async fn recover(&self, code: &str, generation: u32) -> Result<Enrolled, DbError> {
         let (p, device, n) = self.new_device(generation)?;
-        let account = Account::recover(&p, &n.session, &n.user_id, code, &device)
+        let account = Account::recover(&p, &n.session, &n.user_id, &n.email, code, &device)
             .await
             .map_err(|e| self.failed(generation, gate_error(e, "recovery_failed")))?;
         Ok(self

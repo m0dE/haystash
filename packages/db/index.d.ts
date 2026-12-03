@@ -252,8 +252,9 @@ export interface Auth {
    * even when `error` is set (see ResultWithCode and Unconfirmed). */
   signUp(credentials: { email: string; password: string; name?: string }): Promise<ResultWithCode<{ user: User; recoveryCode: string }> | Unconfirmed>;
   /** Show `data.recoveryCode` when present (an imported user's first sign-in), even when
-   * `error` is set (see ResultWithCode and Unconfirmed). On a device that was revoked, the
-   * right password answers `new_device` (its old factors are deleted). */
+   * `error` is set (see ResultWithCode and Unconfirmed). On a device that was revoked (or
+   * when the server names another user), the right password answers `new_device`; the old
+   * factors are kept until recovery or approval completes, and only then replaced. */
   signIn(credentials: { email: string; password: string }): Promise<ResultWithCode<SignInResult> | Unconfirmed>;
   /**
    * With `persistSession`: sign in again with the stored session, no password. `createClient`

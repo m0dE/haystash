@@ -148,20 +148,22 @@ impl Account {
         ))
     }
 
-    /// New device: open the keys with the recovery code and enroll this device.
+    /// New device: open the keys with the recovery code and enroll this device. `email` is the
+    /// one the person typed to sign in: the account is kept under it, never under an email the
+    /// server sends (SPEC §8).
     pub async fn recover(
         p: &Platform,
         session: &str,
         user_id: &str,
+        email: &str,
         code: &str,
         device_name: &str,
     ) -> Result<Account, Error> {
         let keys = gate_recovery_keys(p, session, user_id, code).await?;
         let creds = gate_enroll(p, session, user_id, &keys, device_name).await?;
-        let me = p.gate("GET", "/me", Some(session), None).await?;
         Ok(Self::from_parts(
             p,
-            s(&me, "email")?,
+            email.trim().to_lowercase(),
             session.into(),
             keys,
             creds,

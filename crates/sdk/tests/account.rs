@@ -222,13 +222,20 @@ async fn recover_with_code() {
     );
     let wrong = haystash_core::RecoveryCode::generate().display();
     assert!(
-        Account::recover(&t.p, &session, &user, &wrong, "new laptop")
+        Account::recover(&t.p, &session, &user, "alice@x.com", &wrong, "new laptop")
             .await
             .is_err()
     );
-    let back = Account::recover(&t.p, &session, &user, &code.display(), "new laptop")
-        .await
-        .unwrap();
+    let back = Account::recover(
+        &t.p,
+        &session,
+        &user,
+        "alice@x.com",
+        &code.display(),
+        "new laptop",
+    )
+    .await
+    .unwrap();
     assert!(same_keys(&a, &back));
     assert_eq!(back.email, "alice@x.com");
 
@@ -240,14 +247,26 @@ async fn recover_with_code() {
             .await
             .unwrap(),
     );
-    assert!(
-        Account::recover(&t.p, &session, &user, &code.display(), "third")
-            .await
-            .is_err()
-    );
-    let third = Account::recover(&t.p, &session, &user, &fresh.display(), "third")
-        .await
-        .unwrap();
+    assert!(Account::recover(
+        &t.p,
+        &session,
+        &user,
+        "alice@x.com",
+        &code.display(),
+        "third"
+    )
+    .await
+    .is_err());
+    let third = Account::recover(
+        &t.p,
+        &session,
+        &user,
+        "alice@x.com",
+        &fresh.display(),
+        "third",
+    )
+    .await
+    .unwrap();
     assert!(same_keys(&a, &third));
 }
 
@@ -298,7 +317,7 @@ async fn imported_user_first_sign_in_returns_recovery_code() {
             .await
             .unwrap(),
     );
-    let phone = Account::recover(&t.p, &session, &user, &code, "phone")
+    let phone = Account::recover(&t.p, &session, &user, "old@x.com", &code, "phone")
         .await
         .unwrap();
     assert!(same_keys(&acct, &phone));
@@ -315,9 +334,16 @@ async fn revoked_device_cannot_unlock() {
             .await
             .unwrap(),
     );
-    let phone = Account::recover(&t.p, &session, &user, &code.display(), "phone")
-        .await
-        .unwrap();
+    let phone = Account::recover(
+        &t.p,
+        &session,
+        &user,
+        "alice@x.com",
+        &code.display(),
+        "phone",
+    )
+    .await
+    .unwrap();
     t.p.gate(
         "DELETE",
         &format!("/devices/{}", laptop.creds.device_id),
@@ -572,7 +598,7 @@ async fn an_unconfirmed_signup_keeps_the_device_factors_and_the_code() {
             .await
             .unwrap(),
     );
-    let phone = Account::recover(&t.p, &session, &user, &code, "phone")
+    let phone = Account::recover(&t.p, &session, &user, "alice@x.com", &code, "phone")
         .await
         .unwrap();
     assert!(same_keys(&a, &phone));

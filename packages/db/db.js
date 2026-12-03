@@ -57,8 +57,9 @@ function need(args, ...names) {
 
 /**
  * This device's two records for one server: the manifest state, and one account record
- * `{ devices: { [email]: factors }, session: { email, token } | null }`, so no email appears
- * in a key name. Storage failures become coded errors.
+ * `{ devices: { [email]: factors }, refused: { [email]: true }, session: { email, token } | null }`,
+ * so no email appears in a key name. `refused` marks factors the server last refused (§8: kept
+ * all the same). Storage failures become coded errors.
  */
 class Store {
   constructor(storage, base) {
@@ -98,10 +99,10 @@ class Store {
 
   async account() {
     const raw = await this.use(() => this.storage.get(this.accountKey));
-    if (raw === null) return { devices: {}, session: null };
+    if (raw === null) return { devices: {}, refused: {}, session: null };
     try {
       const a = JSON.parse(raw);
-      return { devices: a.devices ?? {}, session: a.session ?? null };
+      return { devices: a.devices ?? {}, refused: a.refused ?? {}, session: a.session ?? null };
     } catch {
       throw new HaystashError({ code: 'storage_unreadable', message: 'a value this device stored can no longer be read' });
     }
@@ -337,6 +338,7 @@ class Auth {
     try {
       await this.store.updateAccount(a => {
         a.devices[r.user.email] = r.creds;
+        delete a.refused[r.user.email];
         const token = this.wasm.session();
         a.session = this.persist && token ? { email: this.user.email, token } : null;
       });
@@ -436,9 +438,16 @@ class Auth {
       const creds = (await this.store.account()).devices[email];
       const r = await call(this.wasm, 'signIn', args.email, args.password, creds ? JSON.stringify(creds) : '', g);
       if (r.status === 'new_device') {
-        // The factors kept for this email open nothing (the device was revoked, or they were
-        // another account's): forget them, so this device is new to the account (§8).
-        if (creds) await this.store.updateAccount(a => { delete a.devices[email]; }).catch(() => {});
+        // The server refused the factors kept for this email (said the device is revoked, or
+        // named another user). Its word alone never deletes them (§8): they are kept, marked
+        // refused, still tried at the next sign-in, and replaced only when recovery or
+        // approval completes. The mark is best effort.
+        if (r.refused) {
+          await this.store.updateAccount(a => {
+            if (a.refused[email]) return false;
+            a.refused[email] = true;
+          }).catch(() => {});
+        }
         return ok({
           status: 'new_device',
           user: r.user,

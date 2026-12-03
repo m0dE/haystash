@@ -136,8 +136,12 @@ device's code (a typo in the second part, or a server's forgery) end the request
 `db.auth.newRecoveryCode(password)` replaces a lost or exposed recovery code.
 
 A device that was removed from the account (revoked by the user or the database owner) is not
-stuck: the next `signIn` with the right password deletes its old factors and answers
-`new_device`, so the person recovers or is approved again, as on any new device.
+stuck: the next `signIn` with the right password answers `new_device`, so the person recovers
+or is approved again, as on any new device. Its old factors are not deleted on the server's
+word: they are kept (marked refused, and still tried at the next sign-in, in case the server
+lied) until recovery or approval completes, which replaces them. The same holds when the
+server names another user for this email. Recovery stores the new factors under the email the
+person typed, never one the server sends.
 
 The name the other device sees in `pendingDevices()` is `deviceName`, by default the browser
 and system ("Chrome on Linux", "Safari on iPhone"), or "Node.js".

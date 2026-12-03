@@ -480,7 +480,10 @@ async fn new_device_by_recovery_code_and_by_approval() {
         .await
         .unwrap()
     {
-        SignInOutcome::NewDevice(u) => assert_eq!(u, up.user),
+        SignInOutcome::NewDevice { user, refused } => {
+            assert_eq!(user, up.user);
+            assert!(!refused, "no factors were given");
+        }
         _ => panic!("expected a new device"),
     }
     assert!(
@@ -508,7 +511,7 @@ async fn new_device_by_recovery_code_and_by_approval() {
         c.sign_in("ada@x.com", PW, None, c.generation())
             .await
             .unwrap(),
-        SignInOutcome::NewDevice(_)
+        SignInOutcome::NewDevice { .. }
     ));
     let (shown, attempt) = c.request_approval(c.generation()).await.unwrap();
     assert!(c
@@ -1048,7 +1051,13 @@ async fn a_revoked_device_signs_in_again_as_a_new_device() {
         .await
         .unwrap()
     {
-        SignInOutcome::NewDevice(u) => assert_eq!(u, up.user),
+        SignInOutcome::NewDevice { user, refused } => {
+            assert_eq!(user, up.user);
+            assert!(
+                refused,
+                "the stored factors are reported refused, to keep (§8)"
+            );
+        }
         _ => panic!("expected a new device"),
     }
     assert!(b.user().is_none());
