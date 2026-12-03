@@ -148,8 +148,8 @@ mechanism is the one Haystash already uses; it is described in
 |---|---|
 | Sign up | The device makes the keys. The user gets a **recovery code**, shown once. |
 | Sign in on a device used before | The device unlocks with its stored secret and the Key Gate's share. |
-| Sign in on a new device | The password is right, but the answer is `new_device`. The user either types a code shown on the new device into a device that is already signed in (**approval**), or enters the recovery code (**recovery**). The approval code is made on the new device, and half of it is a secret the server never sees, so the server cannot approve a device of its own or hand the new device a root key it knows. |
-| Lost recovery code | A signed-in device makes a new one with the password (`newRecoveryCode`); the old one stops working. |
+| Sign in on a new device | The password (or the app's ticket, below) is right, but the answer is `new_device`. The user either types a code shown on the new device into a device that is already signed in (**approval**), or enters the recovery code (**recovery**). The approval code is made on the new device, and half of it is a secret the server never sees, so the server cannot approve a device of its own or hand the new device a root key it knows. |
+| Lost recovery code | A signed-in device makes a new one with the password, or with a fresh ticket for an account without one (`newRecoveryCode`); the old one stops working. |
 | Lost every device and the recovery code | The locked values are gone. Nobody, including you, can get them back. |
 | A device is revoked (by its user, or by you in the console) | Its sessions end at once: its next request to the Key Gate or `/v1` is refused (`401`). The user's other devices stay signed in. Signing in again on the revoked device answers `new_device`. The device keeps its stored factors until recovery or approval has finished, so a server that lies about a revocation cannot make it lose them. |
 | A user is suspended, signed out by you, or deleted | Their sessions end; `/v1` refuses them. |
@@ -157,11 +157,52 @@ mechanism is the one Haystash already uses; it is described in
 **Sessions belong to devices** ([SPEC §7, item 11](SPEC.md#7-key-gate-changes)): a session
 records the device it was unlocked or enrolled on, so revoking the device ends it. The Key
 Gate's error body carries a stable `code` where a client must tell cases apart:
-`email_taken`, `device_revoked`, `device_incomplete`, `session_expired` (item 12).
+`email_taken`, `device_revoked`, `device_incomplete`, `session_expired` (item 12),
+`password_signin_off` (item 17).
 
 Imported users (from another system, with their old password hashes) have no keys until they
 first sign in. That first sign-in **claims** the account: the device makes the keys and the user
 gets a recovery code. See [Migrating](MIGRATING.md#users-and-their-passwords).
+
+### Sign-in by your app (tickets)
+
+An app that already signs its users in (Google, Discord, its own passwords) can keep doing so
+([SPEC §7, item 17](SPEC.md#7-key-gate-changes)). After its own login check, the app's backend
+asks the server, with the service key, for a **ticket** for that user. The browser gives the
+ticket to the client, which hands it to the Key Gate in place of a password.
+
+**A ticket says who the user is, and nothing more.** It opens no key and replaces none. It is
+good for 60 seconds and for one use; the Key Gate keeps only a hash of it. The user id in it is
+the app's own id for that person, and is the value in `owner` columns.
+
+**What holds the keys does not change.** The same three things as with a password:
+
+- the **device**: its own stored secret plus the Key Gate's share for that device;
+- the **recovery code**: the code plus the Key Gate's recovery secret;
+- an **approval**: a code shown on the new device and typed on one that is already signed in.
+
+So a ticket on a device used before unlocks with that device's stored secret; on a new device
+it gets the answer `new_device`, and the person approves it or types their recovery code, as
+after a password sign-in.
+
+**The first sign-in.** When the account has no keys yet (a user the Key Gate has never seen,
+or one imported with `haystash import users --external`), the ticket does not give a session.
+It gives a one-time enrolment pass, good for five minutes. With it, the device makes the
+user's root key, the device is enrolled as the account's first, and the person is shown a
+recovery code once, exactly as at a sign-up. For an imported user this is the claim: their
+waiting values are then sealed to them. If that first sign-in is not finished, the next
+ticket starts it again.
+
+**Passwords.** An account made through tickets has no password, and the password sign-in
+treats it as an unknown email. An account that has a password can also sign in with a ticket.
+`HAYSTASH_PASSWORD_SIGNIN=off` closes the password sign-up and sign-in altogether.
+
+The email and name the backend sends with a ticket are for the console's user list only. An
+account without an email is listed under `id:<user id>`, which the console shows as "no
+email".
+
+What this lets the backend do, and what it cannot, is in
+[Security](SECURITY.md#sign-in-by-your-app-tickets).
 
 ## Access modes
 

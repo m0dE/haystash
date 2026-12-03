@@ -30,7 +30,7 @@ real server.*
 Errors are JSON, `{"error": "<code>", "message": "<sentence>"}`, with a fitting status. Branch on
 `error`; the message is for developers and logs. Key Gate errors are
 `{"error": "<sentence>", "code": "<code>"}`, with `code` only where a client must tell cases apart
-(`email_taken`, `device_revoked`, `device_incomplete`, `session_expired`).
+(`email_taken`, `device_revoked`, `device_incomplete`, `session_expired`, `password_signin_off`).
 
 ## Data API (`/v1`)
 
@@ -126,6 +126,33 @@ it yourself. Each row is named by its primary key as the server sent it. A table
 key is a locked column has `"pk": null` in `/v1/schema` and cannot be settled
 (`400 locked_primary_key`); the client refuses to open its rows.
 
+### `POST /v1/auth/ticket`
+
+Service key only. For apps that sign their users in themselves: after its own login check, the
+backend gets a one-time ticket for that user, and the browser signs in with it
+([README](README.md#your-app-keeps-its-own-sign-in), [SPEC §7, item 17](SPEC.md#7-key-gate-changes)).
+
+```
+POST /v1/auth/ticket   apikey: hsk_…
+{"id": "u_4182", "email": "grace@example.com", "name": "Grace"}
+→ 201 {"ticket": "…", "expires_in": 60}
+```
+
+- `id` is your app's user id (`[A-Za-z0-9_-]{1,64}`) and becomes the Haystash user id (the
+  value in `owner` columns). An id the Key Gate has never seen is recorded as a user with no
+  keys yet, like an imported user.
+- `email` and `name` are optional and for display only (the console's user list). They never
+  make a mint fail. An account without a password takes the email and name of each mint that
+  gives them; an account that has a password is never changed by a mint. An account with no
+  email is listed as `id:<user id>`.
+- The ticket works once, for 60 seconds. At most five unused tickets are kept per user (the
+  oldest is dropped).
+- Errors: `400 invalid_id` (not `[A-Za-z0-9_-]{1,64}`), `403 user_suspended`, `409
+  user_deleted` (the id belonged to a deleted account; ids are not reused).
+
+From Node, `createServiceClient(url, key).auth.createTicket({ id, email, name })` makes this
+call ([Backends](#backends)).
+
 ### Limits
 
 | Limit | Value | Error |
@@ -151,9 +178,10 @@ key is a locked column has `"pk": null` in `/v1/schema` and cannot be settled
 |---|---|
 | 400 | `invalid_query` (bad `select`, `order`, `limit`), `invalid_filter`, `unknown_column`, `too_many_filters`, `locked_column` (filter or order on a locked column), `filter_required`, `invalid_json`, `invalid_body`, `invalid_value` (does not fit the column's type), `not_null_violation`, `check_violation`, `generated_column`, `immutable_column` (a user changing a primary key), `locked_primary_key` (a settle on a table keyed on a locked column), `response_too_large`, `invalid_manifest_header` |
 | 401 | `unauthorized`: the session is missing, ended or expired |
-| 403 | `forbidden`, `locked_column` (service key writing a value), `owner_column`, `account_not_active`, `session_required` |
+| 400 | `invalid_id` (`POST /v1/auth/ticket`: the id is not `[A-Za-z0-9_-]{1,64}`) |
+| 403 | `forbidden`, `locked_column` (service key writing a value), `owner_column`, `account_not_active`, `session_required`, `user_suspended` (a ticket for a suspended account) |
 | 404 | `not_found`: no such table, or one the caller cannot reach (the two look the same) |
-| 409 | `manifest_stale`, `conflict` (users and visitors: a unique, primary-key or foreign-key violation), `unique_violation` and `foreign_key_violation` (the service key only), `busy` (the table is being changed) |
+| 409 | `manifest_stale`, `conflict` (users and visitors: a unique, primary-key or foreign-key violation), `unique_violation` and `foreign_key_violation` (the service key only), `busy` (the table is being changed), `user_deleted` (a ticket for a deleted account) |
 | 413 | `body_too_large` |
 | 429 | `rate_limited` (too many requests per second, or more than 8 at once, from one address) |
 | 503 | `busy`, `timeout` |
@@ -181,7 +209,7 @@ origin cannot call it. The full list, with response shapes, is [SPEC §6.3](SPEC
 | `POST /admin/tables/{t}/scrub` | `VACUUM (FULL, ANALYZE)` on the table |
 | `GET /admin/tables/{t}/rows?limit&offset` | Rows exactly as stored (`limit` up to 200), plus `total` |
 | `POST /admin/tables/{t}/rows` | Bulk insert for imports (up to 5000 rows); locked columns accept only `null`; `?on_conflict=skip`. On a table with an `owner` column, rows whose owner the Key Gate does not know are refused by default (`400 unknown_owner`, nothing inserted); `?unknown_owners=skip` leaves them out, `?unknown_owners=allow` inserts them. |
-| `POST /admin/import/users` | `[{id, email, name?, password_hash}]` |
+| `POST /admin/import/users` | `[{id, email, name?, password_hash}]`, or, for apps that sign users in themselves, `[{id, email?, name?, "external": true}]` with no hash (`haystash import users --external`). A row needs either a hash or `"external": true`. |
 | `GET /admin/keys`, `POST /admin/keys/rotate` | The service key's last four characters and creation time; rotate returns a new key once |
 | `GET /admin/manifest` | The signed manifest and its decoded body |
 | `POST /admin/manifest/skip` | `{"by": n, "confirm": "skip"}`: after restoring a backup, signs the same list at its version plus `n` (1 to 1,000,000). See [Self-hosting](SELF_HOSTING.md#restoring-a-backup). |
@@ -250,8 +278,14 @@ language, and then you should read [SPEC §7](SPEC.md#7-key-gate-changes) and th
 | `POST /gate/v1/recover`, `POST /gate/v1/recovery/new`, `PUT /gate/v1/recovery` | Recovery code |
 | `POST /gate/v1/devices`, `DELETE /gate/v1/devices/{id}` | Enrol, revoke |
 | `POST`/`GET /gate/v1/pending`, `POST /gate/v1/pending/{id}/approve` | New-device approval |
+| `POST /gate/v1/ticket` | Sign in with a ticket from `POST /v1/auth/ticket`: `{ticket}` → `{user_id, enrolled: true, session}` when the account has keys (then unlock, or the new-device path), or `{user_id, enrolled: false, enroll}` when it has none yet: a one-time enrolment pass, good for 5 minutes, and no session |
+| `POST /gate/v1/enroll` | The first device of an account without keys: `{enroll, sign_pub, box_pub, entry, device: {name, key}}` → the answer of `/signup`, then `/signup/complete` as for a sign-up |
 
 The Key Gate's user directory is not served (`404`).
+
+`/gate/v1/ticket` gives one `401` for an unknown, used or expired ticket, and `403` for a
+suspended account; it is limited per client address. With `HAYSTASH_PASSWORD_SIGNIN=off`,
+`/gate/v1/signup` and `/gate/v1/login` answer `403` with code `password_signin_off`.
 
 A failed sign-in answers `401` after at least 500 ms, the same for a wrong password and an
 unknown email. When too many password checks are already waiting, or this address already has
@@ -298,6 +332,28 @@ if (r.data.status === 'new_device') { /* approval or recovery, below */ }
 ```
 
 A wrong password and an unknown email both answer `invalid_credentials`.
+
+### Sign in with your app's own sign-in
+
+When your app signs its users in itself, its backend mints a ticket
+([`POST /v1/auth/ticket`](#post-v1authticket)) and the browser signs in with it, in place of
+`signUp` and `signIn`:
+
+```js
+const r = await db.auth.signInWithTicket({ userId, ticket })   // userId: your app's id for this person
+if (r.data?.recoveryCode) showOnce(r.data.recoveryCode)        // the first time: this device made the keys
+if (r.error) return showError(r.error)                         // wrong_user, …
+if (r.data.status === 'new_device') { /* approval or recovery, below */ }
+```
+
+It resolves as `signIn` does: `{ data: { user, recoveryCode? } }`, or `{ data: { status:
+'new_device', requestApproval(), recover(code) } }`. `user` is `{ id, email: null }`. The client
+refuses with `wrong_user` when the server names anyone other than `userId`, and keeps this
+device's factors under `userId`, never under an id the server sends. A ticket works once: when a
+sign-in fails because the ticket was used or expired, or with `device_revoked`, ask your
+backend for a new one and call again. A stored session resumes as usual, so a ticket is needed only when there is none;
+call `signOut()` when your app signs the person out. `db.auth.newRecoveryCode({ ticket })`
+replaces a lost recovery code for an account without a password.
 
 ### A new device: approval
 
@@ -436,4 +492,7 @@ const { data } = await svc.from('entries').select('title, body').eq('title', 'Tu
 isLocked(data[0].body)                                            // true: a cell
 await svc.from('entries').update({ body: 'from the backend' }).eq('title', 'Tuesday')
 // error: { code: 'locked_column', status: 403 }
+
+const t = await svc.auth.createTicket({ id: 'u_4182', email: 'grace@example.com' })
+// data: { ticket }   or error.code: invalid_id, user_suspended, user_deleted
 ```

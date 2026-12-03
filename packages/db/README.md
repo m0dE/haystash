@@ -68,7 +68,7 @@ the account was not finished: call `signUp` again with the same password. An unf
 sign-up can be started again with its password at once, or with any password after 15
 minutes.
 
-`signUp`, `signIn`, `recover`, `requestApproval`, `resume` and `newRecoveryCode` run one at a
+`signUp`, `signIn`, `signInWithTicket`, `recover`, `requestApproval`, `resume` and `newRecoveryCode` run one at a
 time, in the order called. `signOut` takes effect at once: it clears the user and the stored
 session, and any auth call made before it ends as `cancelled` and signs nobody in (a
 recovery code the server already issued is still returned). `signIn`
@@ -137,7 +137,9 @@ the signed-in device (`approval_failed`); keys that arrive sealed with anything 
 device's code (a typo in the second part, or a server's forgery) end the request with
 `approval_abandoned`: call `requestApproval()` again for a new code.
 
-`db.auth.newRecoveryCode(password)` replaces a lost or exposed recovery code.
+`db.auth.newRecoveryCode(password)` replaces a lost or exposed recovery code. For an account
+that signs in through your app (below) there is no password: pass a fresh ticket instead,
+`db.auth.newRecoveryCode({ ticket })`.
 
 A device that was removed from the account (revoked by the user or the database owner) is not
 stuck: the next `signIn` with the right password answers `new_device`, so the person recovers
@@ -153,6 +155,54 @@ belongs to the account the server names, so the old account stays reachable too;
 
 The name the other device sees in `pendingDevices()` is `deviceName`, by default the browser
 and system ("Chrome on Linux", "Safari on iPhone"), or "Node.js".
+
+## Your app's own sign-in (tickets)
+
+If your app signs its users in itself (Google, Discord, its own passwords), it can keep doing
+that and skip `signUp` and `signIn`. After your own login check, your backend asks for a
+one-time **ticket** for that user, and the browser signs in with it. A ticket says who the user
+is, works once, for 60 seconds, and opens no key: keys still come from this device, the
+recovery code or an approval.
+
+On the backend:
+
+```js
+import { createServiceClient } from '@haystash/db'
+
+const service = createServiceClient('https://db.example.com', process.env.HAYSTASH_SERVICE_KEY)
+// `me` is the user YOUR session proves; never take the id from the request.
+const { data, error } = await service.auth.createTicket({ id: me.id, email: me.email, name: me.name })
+// data.ticket goes to that user's browser; error.code: invalid_id, user_suspended, user_deleted, …
+```
+
+`id` is your app's user id (letters, digits, `_` and `-`, up to 64 characters); it is the
+Haystash user id, the value in `owner` columns. `email` and `name` are optional and only shown
+in the console.
+
+In the browser:
+
+```js
+const r = await db.auth.signInWithTicket({ userId, ticket })
+if (r.data?.recoveryCode) showOnce(r.data.recoveryCode)   // the first time only; even if r.error is set
+if (r.error) return showError(r.error)                    // wrong_user, …
+if (r.data.status === 'new_device') { /* approval or recovery, as in "A new device" */ }
+```
+
+It resolves like `signIn`. `recoveryCode` is there the first time, when this device became the
+account's first. `db.auth.user` is `{ id, email: null }`: your app already knows the email. The
+client refuses with `wrong_user` when the server names anyone other than `userId`, and keeps
+this device's factors under `userId`, never under an id the server sends. A device that holds
+factors for `userId` never starts the account over: a server answer that it has no keys is
+refused.
+
+A ticket works once. If the sign-in fails because the ticket was used or had expired, or with
+`device_revoked`, ask your backend for a new ticket and call again. A stored session resumes as
+usual, so a ticket is needed only when there is none. When your app signs the person out, call
+`db.auth.signOut()`: the Haystash session does not end with yours.
+
+Anyone with the service key can mint a ticket for any user; read the Security page's section
+on tickets ([`docs/db/SECURITY.md`](../../docs/db/SECURITY.md#sign-in-by-your-app-tickets))
+before relying on this.
 
 ## Staying signed in
 
@@ -220,6 +270,9 @@ if (error) throw new Error(error.message)
 isLocked(data[0].body) // true: a backend sees ciphertext, and can write only null there
 ```
 
+`db.auth.createTicket({ id, email, name })` mints a one-time sign-in ticket for a user of an app
+that signs its users in itself (see [Your app's own sign-in](#your-apps-own-sign-in-tickets)).
+
 ## Errors
 
 `error.code` is one of these (typed in `index.d.ts`); `status` is the HTTP status, or 0 when
@@ -229,6 +282,9 @@ users.
 | Code | When | What the app should do |
 |---|---|---|
 | `invalid_credentials` | Wrong email or password (an unknown email looks the same). 401. | Say the email and password do not match. |
+| `wrong_user` | `signInWithTicket`: the server named a user other than `userId`. Nobody is signed in. | Check that your backend minted the ticket for this user; get a new ticket. |
+| `password_signin_off` | `signUp` or `signIn` on a server with `HAYSTASH_PASSWORD_SIGNIN=off`. 403. | Sign in through your app with a ticket. |
+| `invalid_id`, `user_suspended`, `user_deleted` | `service.auth.createTicket`: the id is not valid (400), the account is suspended (403), or it was deleted (409; ids are not reused). | Do not sign this person in to Haystash; for `invalid_id`, fix the id you send. |
 | `email_taken` | `signUp` with an email that already has an account. 409. | Offer to sign in instead. |
 | `too_many_attempts` | Too many failed attempts for this email, or too many requests. 429. | Ask the person to wait a few minutes. |
 | `unauthorized` | The session ended on the server (signed out, suspended, device revoked, expired). 401. The client has signed out. | Show sign-in (react to `onChange(null)`). |

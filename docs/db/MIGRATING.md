@@ -1,7 +1,8 @@
 # Migrating an existing app
 
 *This page is for a developer moving an existing app's data into Haystash DB: from Postgres or
-MongoDB, with existing users and their password hashes, then locking columns on live data. It
+MongoDB, with existing users (with their password hashes, or signed in by your app itself),
+then locking columns on live data. It
 walks through each step with the commands and what they print, explains every blocker the dry
 run can report, and says what can and cannot be undone. a private pilot assessment is a worked
 assessment of a real app; read it first if you are unsure what fits.*
@@ -14,16 +15,18 @@ database names are replaced with readable placeholders; the counts are real.
 
 A column fits if **only the row's owner ever needs to read it**, and your server never needs to
 filter, sort, search, join or process it. Each row must have an owner, and that owner must be a
-user who can sign in to Haystash with a password.
+user who can sign in to Haystash: with a password, or through your app's own sign-in (tickets).
 
 | Fits | Does not fit (in this version) |
 |---|---|
 | A user's private notes, journal, health log, saved addresses, settings only they see | Email addresses used for sign-in or lookups; anything a backend job, webhook, moderator or admin reads; values two users share (messages); balances or counts the server computes; anything you search |
 
 Users who sign in only with Google, Discord, a passkey or another provider have no password
-hash to import, so they cannot get keys; a lock will not start while they own rows in the
-column. You can leave their rows behind (`--skip-unknown-owners`) and keep serving them from the
-old database.
+hash to import. If your app keeps its own sign-in, import everyone without hashes instead and
+sign them in with tickets ([Apps with their own sign-in](#apps-with-their-own-sign-in)).
+Otherwise they cannot get keys, and a lock will not start while they own rows in the column:
+you can leave their rows behind (`--skip-unknown-owners`) and keep serving them from the old
+database.
 
 ## The steps
 
@@ -35,6 +38,7 @@ old database.
             haystash lock t.col --dry-run      (fix blockers, repeat)
             haystash lock t.col                (values wait for their owners)
             users sign in with their old password: keys made, values sealed
+              (or, with --external, through your app with a ticket)
             purge what is left (optional), then scrub the table
 ```
 
@@ -68,7 +72,7 @@ $ haystash import users --from postgres://app@db.internal:5432/app --source acco
 Users from postgres://db.internal:5432/app (accounts)
   Read: 3   Sent to the Key Gate: 2   Imported: 2
   Skipped:
-    1  empty password hash (an account that signs in another way; it cannot be claimed with a password)  e.g. oauth@example.com
+    1  empty password hash: the account signs in another way and cannot be claimed with a password (use --external if your app signs users in itself)  e.g. oauth@example.com
   Imported users get their keys when they first sign in with their old password.
 ```
 
@@ -81,7 +85,7 @@ $ haystash import users --from mongodb://db.internal:27017/shop --source users \
 Users from mongodb://db.internal:27017/shop (users)
   Read: 2   Sent to the Key Gate: 1   Imported: 1
   Skipped:
-    1  empty password hash (an account that signs in another way; it cannot be claimed with a password)  e.g. sam@example.com
+    1  empty password hash: the account signs in another way and cannot be claimed with a password (use --external if your app signs users in itself)  e.g. sam@example.com
 ```
 
 **Accepted hashes:** bcrypt (`$2a$`, `$2b$`, `$2y$`) up to cost 12, and Argon2 in PHC form
@@ -125,6 +129,46 @@ What to expect:
 - An import can be deleted in the console (**Users**) or with `DELETE /gate/admin/imports/{id}`:
   its hash is wiped, its rows count as belonging to a deleted account, and its id and email
   cannot be imported again.
+
+## Apps with their own sign-in
+
+If your app signs people in itself (Google, Discord, or passwords it checks itself) and you
+want to keep it that way, no password hash has to leave your old system. Your app keeps its
+sign-in; after it, your backend gets a one-time ticket for that user and the browser signs in
+to Haystash with it ([README](README.md#your-app-keeps-its-own-sign-in)). The route:
+
+1. **Import the users without hashes:**
+
+   ```
+   $ haystash import users --from postgres://app@db.internal:5432/app --source accounts \
+       --id id --email email --name display_name --external
+   ```
+
+   Every row with an id is sent as `{id, email, name, external: true}`. No hash is read
+   (`--hash` together with `--external` is refused: choose one), and a row without an email is
+   kept. The ids must be the ones your app uses for its users: they become the Haystash user
+   ids, and your backend will mint tickets with them. `--dry-run`, `--where` and `--filter`
+   work as above. (This command is shown without output: it had not been run against a server
+   when this page was written.)
+2. **Import the rows,** with `--owner table=column` pointing at the same ids (next sections).
+3. **Lock the columns** (dry run first, as below). Values wait, readable, for their owners.
+4. **Mint tickets.** Add the backend route and the browser call from the
+   [README](README.md#your-app-keeps-its-own-sign-in). A user's first sign-in through your app
+   makes their keys on that device and shows them a recovery code once; their waiting values
+   are then sealed to them, as for a password claim.
+
+Differences from the password route:
+
+- Nothing from your old system can sign anyone in to Haystash: there are no imported hashes to
+  steal or guess against, and the claim is whatever your own sign-in checks (including a
+  second factor, if yours has one).
+- Your backend, and anyone with the service key, can mint a ticket for any user. Mint only for
+  the user your own session proves, and read [Security](SECURITY.md#sign-in-by-your-app-tickets)
+  before you go live.
+- To close the server's own password sign-up and sign-in, set `HAYSTASH_PASSWORD_SIGNIN=off`
+  ([Self-hosting](SELF_HOSTING.md#settings)).
+- The email and name are only shown in the console's user list. An account without an email is
+  listed as "no email".
 
 ## Tables from Postgres
 

@@ -203,6 +203,76 @@ The console's **What the database holds** tab shows the same rows as stored:
 
 To stop: Ctrl-C `scripts/db-dev.sh`, which stops the server. `scripts/pg-dev.sh stop` stops Postgres.
 
+## Your app keeps its own sign-in
+
+The quickstart signs people in to Haystash with an email and a password. If your app already
+signs people in (Google, Discord, or passwords it checks itself), it can keep doing that. After
+your own login check, your backend asks Haystash for a **ticket** for that person, and the
+browser hands the ticket to the client. A ticket only says who the person is: it works once,
+for 60 seconds, and opens no key. Keys still come from the device, the recovery code or an
+approval, exactly as with a password ([Concepts](CONCEPTS.md#sign-in-by-your-app-tickets)).
+
+On your backend, after your own login check (here an Express-style route):
+
+```js
+import { createServiceClient } from '@haystash/db'
+
+const haystash = createServiceClient(process.env.HAYSTASH_URL, process.env.HAYSTASH_SERVICE_KEY)
+
+app.post('/api/haystash-ticket', async (req, res) => {
+  const me = req.session.user                  // who YOUR session says this is; never an id from the request
+  if (!me) return res.status(401).end()
+  const { data, error } = await haystash.auth.createTicket({ id: me.id, email: me.email, name: me.name })
+  if (error) return res.status(502).json({ code: error.code })   // invalid_id, user_suspended, user_deleted, …
+  res.json({ userId: me.id, ticket: data.ticket })
+})
+```
+
+`id` is your own user id (letters, digits, `_` and `-`, up to 64 characters), and it becomes the
+Haystash user id, the value in `owner` columns. `email` and `name` are optional and only shown in
+the console; nobody signs in with them.
+
+In the browser:
+
+```js
+const db = await createClient('https://db.example.com', { pinned: ['notes.body'] })
+
+if (!db.auth.user) {                               // a stored session resumes without a ticket
+  const { userId, ticket } = await (await fetch('/api/haystash-ticket', { method: 'POST' })).json()
+  const r = await db.auth.signInWithTicket({ userId, ticket })
+  if (r.data?.recoveryCode) showOnce(r.data.recoveryCode)   // the first time only: this device made the keys
+  if (r.error) return showError(r.error)                    // wrong_user; a used or expired ticket: fetch a new one
+  if (r.data.status === 'new_device') {
+    // The account has keys, but not on this device: as after a password sign-in,
+    // the person approves it from a signed-in device, or types their recovery code.
+    const asked = await r.data.requestApproval()             // or: await r.data.recover(recoveryCode)
+    if (asked.error) return showError(asked.error)
+    showToUser(asked.data.code)
+    await asked.data.done
+  }
+}
+
+// When your app signs the person out, sign them out of Haystash too:
+await db.auth.signOut()
+```
+
+`db.auth.user` is then `{ id, email: null }`: your app already knows the email. The client
+refuses (`wrong_user`) a ticket the server says belongs to anyone other than `userId`. A lost
+recovery code is replaced with a fresh ticket: `db.auth.newRecoveryCode({ ticket })`.
+
+What to know before using it:
+
+- Your backend, and anyone who holds the service key, can get a ticket for any user. That lets
+  them act as that user for data that is not locked (they already can, with the service key)
+  and take over an account that has never signed in. It does not let them read anything a
+  user's device has locked. [Security](SECURITY.md#sign-in-by-your-app-tickets) has the details.
+- Mint a ticket only for the person your own session proves, and call `signOut()` when your app
+  signs them out.
+- With `HAYSTASH_PASSWORD_SIGNIN=off` the server's own email-and-password sign-up and sign-in
+  are closed, so tickets are the only way in ([Self-hosting](SELF_HOSTING.md#settings)).
+- Moving existing users: `haystash import users --external` imports them without password
+  hashes ([Migrating](MIGRATING.md#apps-with-their-own-sign-in)).
+
 ## How it compares
 
 | | Postgres with row-level security (for example Supabase) | Encrypting in your app yourself | Haystash DB |
@@ -224,7 +294,7 @@ To stop: Ctrl-C `scripts/db-dev.sh`, which stops the server. `scripts/pg-dev.sh 
 |---|---|
 | [Concepts](CONCEPTS.md) | You want to know how locking works: cells, the list of locked columns, keys and devices, access modes, the lock procedure, what a locked column cannot do. |
 | [Security](SECURITY.md) | You are deciding whether the claims are honest: threat model, each guarantee with its test, every known limit, how to report a problem. |
-| [Migrating](MIGRATING.md) | You have an existing Postgres or MongoDB database and users with passwords. |
+| [Migrating](MIGRATING.md) | You have an existing Postgres or MongoDB database, and users with passwords or your own sign-in. |
 | [API](API.md) | You are writing code: the data API, the admin API, the JavaScript client by example, errors. |
 | [Self-hosting](SELF_HOSTING.md) | You are running it: Docker Compose, every setting, TLS, backups, upgrades, limits, tests. |
 | [SPEC.md](SPEC.md) | You need the exact contract (cell format, manifest rules, every route). |
@@ -237,7 +307,8 @@ importer's is [`packages/cli/README.md`](../../packages/cli/README.md).
 
 Not built yet, in rough order of what a real app needs (from a private pilot assessment):
 
-- sign-in without a password (OAuth-only users cannot hold keys today);
+- sign-in with Google, Discord or a passkey run by Haystash itself (today your app runs it and
+  hands Haystash a ticket: [Your app keeps its own sign-in](#your-app-keeps-its-own-sign-in));
 - sharing a locked value with another user (so no private messages between two people yet);
 - write-only services (a webhook or backend that adds locked data without reading it);
 - exact-match lookup on a locked column (for example finding an account by email);

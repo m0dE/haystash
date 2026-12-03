@@ -149,6 +149,53 @@ table above). What the fixes left open, or what was not fixed, is in the known l
 had the same repository and documents as the authors, and may share their blind spots. The
 formal models under `docs/proofs` predate the new approval flow and do not cover it.
 
+## Sign-in by your app (tickets)
+
+An app that signs its users in itself gets a one-time **ticket** for a user from its backend
+(`POST /v1/auth/ticket`, service key only) and the client hands it to the Key Gate in place of a
+password ([Concepts](CONCEPTS.md#sign-in-by-your-app-tickets), [SPEC §7, item 17](SPEC.md#7-key-gate-changes)).
+A ticket says who the user is; it never releases or replaces a key.
+
+**Review status: this path is newer than the reviews above. It has had one AI security review
+at most, and no outside audit.**
+
+**What the platform can and cannot do with this.** Whoever holds the service key (your backend,
+and so anyone who takes it, and the server operator) can get a ticket for any user, including
+users who sign in with a password. With it they can:
+
+- act as that user for data that is not locked. They could already: the service key reads and
+  writes every row.
+- enrol the first device of a user who has never signed in. The real user then finds the
+  account taken and cannot get in. That is visible to them, not silent, but it is a takeover:
+  values waiting for that user would then be sealed to the attacker's device (while they
+  waited, the service key could read them anyway).
+- start a request to approve a new device. It goes through only if the real user types the
+  code shown on that device into one of their own devices.
+
+They cannot unlock a device's keys without that device, cannot open a recovery wrap without
+the recovery code, and so cannot read anything a user's own device has locked.
+
+This holds whether or not your app uses tickets: the route is there for every server, and the
+service key is enough.
+
+What else is true of tickets, and what your app must do:
+
+- A ticket is 256 random bits, good for 60 seconds and for one use. The Key Gate keeps only its
+  SHA-256 hash, and at most five unused tickets per user (the oldest is dropped). Unknown, used
+  and expired tickets get the same answer, and redemption is limited per client address.
+- **Your backend must mint a ticket only for the user its own session proves.** Take the id
+  from your session, never from the request. A backend that mints for whatever id it is sent
+  lets anyone sign in as anyone (to everything not locked, and to the keys of accounts that
+  have never signed in).
+- **Sign the person out of Haystash when your app signs them out:** call `signOut()` on the
+  client. A Haystash session is separate from yours; it does not end when your cookie does.
+- With `HAYSTASH_PASSWORD_SIGNIN=off` the Key Gate's own password routes (`/gate/v1/signup` and
+  `/gate/v1/login`) are closed (`403 password_signin_off`), so nobody can create an account
+  with a password beside the ones your app manages. An account made through tickets has no
+  password, and `/login` answers it as an unknown email.
+- The email and name sent with a ticket are for display in the console. They never sign anyone
+  in, and a mint never changes an account that has a password.
+
 ## Known limits
 
 From the design (the design notes):
@@ -249,6 +296,10 @@ Found by the reviews, or left by their fixes:
     storage cannot take a lock: each write of the list's state is read back and merged again if
     another wrote meanwhile, and a tab's knowledge of locked columns can lag until its next
     request, which reads the stored state first.
+29. **The service key can sign in as any user through tickets** (see
+    [Sign-in by your app](#sign-in-by-your-app-tickets)): it can take an account that has
+    never signed in, and start device-approval requests the real user must confirm. It cannot
+    read locked values. This path has had one AI security review at most, and no outside audit.
 
 What is planned next is listed in the [README](README.md#whats-next).
 
