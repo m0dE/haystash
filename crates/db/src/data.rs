@@ -602,6 +602,12 @@ async fn settle_inner(st: &AppState, name: &str, req: Request) -> Result<Respons
             format!("table {name:?} has no locked columns"),
         ));
     }
+    if t.key_is_locked() {
+        return Err(ApiError::bad(
+            "locked_primary_key",
+            format!("table {name:?} is keyed on a locked column, so its cells cannot be settled"),
+        ));
+    }
     let pk = t.single_pk().ok_or_else(|| {
         ApiError::bad(
             "no_primary_key",

@@ -311,9 +311,12 @@ async fn table_json(
 
 /// Whether users and anonymous callers are served the table as its mode says: a table the
 /// server manages has row-level security on and its restrictive policies unaltered (§4.3), and
-/// every locked column has its lock constraint (§4.4; `t` read with the manifest applied).
+/// every locked column has its lock constraint (§4.4; `t` read with the manifest applied), and
+/// the primary key is not a locked column (§2.5).
 pub(crate) fn policies_intact(t: &Table) -> bool {
-    (!t.managed() || (t.rls && t.restrictive_in_place())) && t.broken_constraints().next().is_none()
+    (!t.managed() || (t.rls && t.restrictive_in_place()))
+        && t.broken_constraints().next().is_none()
+        && !t.key_is_locked()
 }
 
 /// One table as JSON, in a fresh transaction waiting at most 5 s for its lock.

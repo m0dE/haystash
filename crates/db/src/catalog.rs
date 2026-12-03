@@ -94,12 +94,21 @@ impl Table {
         self.columns.iter().find(|c| c.name == name)
     }
 
-    /// The primary key when it is a single column.
+    /// The primary key when it is a single column that is not locked. A locked (manifest) column
+    /// is never reported or used as the key (§2.5): a table keyed on one has none, and cannot be
+    /// settled.
     pub fn single_pk(&self) -> Option<&str> {
         match self.pk.as_slice() {
-            [one] => Some(one),
+            [one] if !self.key_is_locked() => Some(one),
             _ => None,
         }
+    }
+
+    /// A column of the primary key is locked (§2.5): someone moved the key onto a locked column.
+    pub fn key_is_locked(&self) -> bool {
+        self.pk
+            .iter()
+            .any(|k| self.column(k).is_some_and(|c| c.lock.is_some()))
     }
 
     pub fn has_owner(&self) -> bool {

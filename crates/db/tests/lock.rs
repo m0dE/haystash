@@ -801,6 +801,64 @@ async fn purge_requires_confirmation_and_completes_the_lock() {
     assert_eq!(again.code(), "not_locking");
 }
 
+/// §2.5 (device review C1, server half): a primary key moved onto a locked column by hand is
+/// never reported as the key (`pk: null` in `/v1/schema` and the admin `Table`, which is flagged
+/// as not intact), and a settle on that table is refused.
+#[tokio::test]
+async fn a_locked_column_is_never_reported_as_the_primary_key() {
+    let s = start().await;
+    s.notes().await;
+    let (alice, _) = s.sign_up("alice@example.com").await;
+    let row = s.lock(&alice, "notes", json!({ "title": "t", "body": "secret" }));
+    let cell = row["body"].clone();
+    let r = s
+        .write("POST", "/v1/rows/notes", As::User(&alice), Some(row))
+        .await;
+    assert_eq!(r.status, 201, "{}", r.body);
+    let pk = |schema: &Value| schema["tables"]["notes"]["pk"].clone();
+    assert_eq!(pk(&s.get("/v1/schema", As::User(&alice)).await.body), "id");
+
+    s.pg()
+        .await
+        .batch_execute(
+            "ALTER TABLE notes DROP CONSTRAINT notes_pkey;
+             ALTER TABLE notes ADD PRIMARY KEY (body);",
+        )
+        .await
+        .unwrap();
+    let schema = s.get("/v1/schema", As::User(&alice)).await;
+    assert_eq!(schema.status, 200, "{}", schema.body);
+    assert_eq!(pk(&schema.body), Value::Null, "{}", schema.body);
+    let other = encrypt(
+        alice.keys(),
+        &CellCtx {
+            project: &s.st().project,
+            table: "notes",
+            column: "body",
+            owner: &alice.user_id,
+        },
+        &json!("other"),
+    )
+    .unwrap();
+    let r = s
+        .write(
+            "POST",
+            "/v1/settle/notes",
+            As::User(&alice),
+            Some(json!([{ "pk": cell, "set": { "body": other } }])),
+        )
+        .await;
+    assert_eq!(
+        (r.status, r.code()),
+        (400, "locked_primary_key"),
+        "{}",
+        r.body
+    );
+    let t = s.admin("GET", "/admin/tables/notes", None).await.body;
+    assert_eq!(t["pk"], Value::Null, "{t}");
+    assert_eq!(t["policies_intact"], false, "{t}");
+}
+
 /// L1 (§5): a purge removes only the cells of owners it looked up and decided to remove. A user
 /// who completes a claim after the purge looked owners up, and before it removes anything,
 /// keeps their values: they are sealed on the purge's next round, not set to NULL.
