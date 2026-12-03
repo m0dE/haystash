@@ -933,7 +933,7 @@ async fn postgres_errors_map_to_codes_without_sql_or_values() {
     let r = s
         .write("POST", "/v1/rows/people", As::User(&a), Some(row))
         .await;
-    assert_eq!((r.status, r.code()), (409, "unique_violation"));
+    assert_eq!((r.status, r.code()), (409, "conflict"));
     errors.push(r);
     let r = s
         .write(
@@ -977,6 +977,154 @@ async fn postgres_errors_map_to_codes_without_sql_or_values() {
             assert!(!text.contains(leak), "{leak} in {text}");
         }
     }
+}
+
+/// M1 (§6): a unique, primary-key or foreign-key violation is a generic `409 conflict` for a
+/// signed-in caller (it may be about another user's row); the service key and the admin API get
+/// the detailed form. A signed-in caller cannot change a primary key.
+#[tokio::test]
+async fn conflicts_are_generic_for_users_and_detailed_for_the_service_key() {
+    let s = start().await;
+    for name in ["parents", "kids"] {
+        create_table(
+            s.st(),
+            name,
+            Access::Owner,
+            &[col("handle", "text"), col("parent", "uuid")],
+            false,
+        )
+        .await
+        .unwrap();
+    }
+    s.pg()
+        .await
+        .batch_execute(
+            "CREATE UNIQUE INDEX parents_handle_key ON parents (handle);
+             ALTER TABLE kids ADD CONSTRAINT kids_parent_fk FOREIGN KEY (parent) REFERENCES parents (id);",
+        )
+        .await
+        .unwrap();
+    let (a, _) = s.sign_up("a@example.com").await;
+    let r = s
+        .write(
+            "POST",
+            "/v1/rows/parents",
+            As::User(&a),
+            Some(json!({ "handle": "h1" })),
+        )
+        .await;
+    assert_eq!(r.status, 201, "{}", r.body);
+    let id = r.rows()[0]["id"].as_str().unwrap().to_string();
+    let missing = "00000000-0000-4000-8000-000000000000";
+    let cases = [
+        (
+            "parents",
+            json!({ "handle": "h1" }),
+            "unique_violation",
+            "parents_handle_key",
+        ),
+        (
+            "parents",
+            json!({ "id": id, "handle": "h2" }),
+            "unique_violation",
+            "parents_pkey",
+        ),
+        (
+            "kids",
+            json!({ "parent": missing }),
+            "foreign_key_violation",
+            "kids_parent_fk",
+        ),
+    ];
+    let mut generic = Vec::new();
+    for (table, row, code, constraint) in &cases {
+        let path = format!("/v1/rows/{table}");
+        let r = s
+            .write("POST", &path, As::User(&a), Some(row.clone()))
+            .await;
+        assert_eq!((r.status, r.code()), (409, "conflict"), "{}", r.body);
+        let text = r.body.to_string();
+        assert!(!text.contains(constraint) && !text.contains("h1"), "{text}");
+        generic.push(r.body);
+
+        let mut row = row.clone();
+        row["owner"] = json!(a.user_id);
+        let r = s.write("POST", &path, As::Service, Some(row.clone())).await;
+        assert_eq!((r.status, r.code()), (409, *code), "{}", r.body);
+        assert!(
+            r.body["message"].as_str().unwrap().contains(constraint),
+            "{}",
+            r.body
+        );
+        let r = s
+            .admin(
+                "POST",
+                &format!("/admin/tables/{table}/rows"),
+                Some(json!([row])),
+            )
+            .await;
+        assert_eq!((r.status, r.code()), (409, *code), "{}", r.body);
+    }
+    assert!(generic.iter().all(|g| *g == generic[0]), "{generic:?}");
+
+    // A user's update that would break a reference is generic too.
+    let r = s
+        .write(
+            "POST",
+            "/v1/rows/kids",
+            As::User(&a),
+            Some(json!({ "parent": id })),
+        )
+        .await;
+    assert_eq!(r.status, 201, "{}", r.body);
+    let r = s
+        .write(
+            "PATCH",
+            "/v1/rows/kids?handle=is.null",
+            As::User(&a),
+            Some(json!({ "parent": missing })),
+        )
+        .await;
+    assert_eq!(r.body, generic[0]);
+
+    // The primary key: immutable for a user, not for the service key.
+    let by_id = format!("/v1/rows/parents?id=eq.{id}");
+    let r = s
+        .write(
+            "PATCH",
+            &by_id,
+            As::User(&a),
+            Some(json!({ "id": missing })),
+        )
+        .await;
+    assert_eq!(
+        (r.status, r.code()),
+        (400, "immutable_column"),
+        "{}",
+        r.body
+    );
+    let r = s
+        .write(
+            "PATCH",
+            &by_id,
+            As::User(&a),
+            Some(json!({ "handle": "h3" })),
+        )
+        .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let r = s
+        .write(
+            "PATCH",
+            "/v1/rows/kids?handle=is.null",
+            As::Service,
+            Some(json!({ "parent": null })),
+        )
+        .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let r = s
+        .write("PATCH", &by_id, As::Service, Some(json!({ "id": missing })))
+        .await;
+    assert_eq!(r.status, 200, "{}", r.body);
 }
 
 #[tokio::test]

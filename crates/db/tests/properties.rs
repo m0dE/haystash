@@ -461,6 +461,29 @@ async fn users_are_isolated(s: &Server) {
         s.get(&by_id, As::User(&b)).await.rows().is_empty(),
         "nor through the API"
     );
+
+    // M1 (§6): unique and primary-key checks see every user's rows. B, writing A's unique
+    // value or A's id, gets one generic answer that names neither the constraint nor the value.
+    pg.batch_execute("CREATE UNIQUE INDEX notes_title_key ON notes (title)")
+        .await
+        .unwrap();
+    let taken = [
+        json!({ "title": "a's" }),
+        json!({ "id": a_id, "title": "fresh" }),
+    ];
+    let mut answers = Vec::new();
+    for row in taken {
+        let r = s
+            .write("POST", "/v1/rows/notes", As::User(&b), Some(row))
+            .await;
+        assert_eq!((r.status, r.code()), (409, "conflict"), "{}", r.body);
+        let text = r.body.to_string();
+        for secret in ["notes_title_key", "notes_pkey", "a's", &a_id, "title", "id"] {
+            assert!(!text.contains(secret), "{secret} in {text}");
+        }
+        answers.push(r.body);
+    }
+    assert_eq!(answers[0], answers[1], "both answers are the same");
 }
 
 /// `/gate/v1/signup` without `/signup/complete`: a session for a pending account.

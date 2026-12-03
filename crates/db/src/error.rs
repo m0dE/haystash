@@ -61,6 +61,25 @@ impl ApiError {
             "this write was made against an older list of locked columns; refresh the manifest and retry",
         )
     }
+    /// What a signed-in or anonymous caller is told (§6). A unique, primary-key or foreign-key
+    /// check sees every user's rows, so naming the constraint, or answering differently for
+    /// each, would tell one user about another's data: all three become one generic
+    /// `409 conflict`. The service key and the admin API keep the detailed form.
+    pub fn for_caller(self, who: &crate::auth::Caller) -> Self {
+        let leaky = matches!(
+            self.code.as_str(),
+            "unique_violation" | "foreign_key_violation"
+        );
+        if leaky && *who != crate::auth::Caller::Service {
+            Self::conflict(
+                "conflict",
+                "this change conflicts with data already stored (a unique value or a reference); \
+                 nothing was changed",
+            )
+        } else {
+            self
+        }
+    }
     /// A Postgres data exception (bad value for a column's type), naming the column when known.
     pub fn invalid_value(column: Option<&str>) -> Self {
         match column {

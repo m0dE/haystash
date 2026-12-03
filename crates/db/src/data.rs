@@ -241,8 +241,21 @@ fn check_row(
 
 /// Run `sql` for `who` in one transaction on table `name` and return the rows (JSON text).
 /// Rows are read one at a time; past `MAX_RESPONSE` bytes the request is refused, the query
-/// cancelled in Postgres and its connection closed.
+/// cancelled in Postgres and its connection closed. Errors are as `who` may see them
+/// ([`ApiError::for_caller`]).
 async fn run(
+    st: &AppState,
+    who: &Caller,
+    name: &str,
+    write: bool,
+    build: impl FnOnce(&Table) -> Result<Sql, ApiError>,
+) -> Result<Vec<String>, ApiError> {
+    run_unfiltered(st, who, name, write, build)
+        .await
+        .map_err(|e| e.for_caller(who))
+}
+
+async fn run_unfiltered(
     st: &AppState,
     who: &Caller,
     name: &str,
@@ -493,6 +506,12 @@ async fn update_inner(
     }
     let rows = run(st, &who, name, true, |t| {
         q.check(t)?;
+        if let (Caller::User(_), Some(k)) = (&who, set.keys().find(|k| t.pk.contains(k))) {
+            return Err(ApiError::bad(
+                "immutable_column",
+                format!("column {k:?} is the primary key: a row's key cannot be changed"),
+            ));
+        }
         check_row(t, &who, &set, false)?;
         let mut sql = Sql::default();
         let p = sql.bind(Param::Json(Value::Object(set.clone())));
@@ -637,7 +656,10 @@ async fn settle_inner(st: &AppState, name: &str, req: Request) -> Result<Respons
     act_as(&tx, &st.roles, &who).await?;
     let mut settled = 0u64;
     for sql in &statements {
-        settled += tx.execute(&sql.text, &sql.refs()).await?;
+        settled += tx
+            .execute(&sql.text, &sql.refs())
+            .await
+            .map_err(|e| ApiError::from(e).for_caller(&who))?;
     }
     tx.commit().await?;
     Ok(Json(json!({ "settled": settled })).into_response())
