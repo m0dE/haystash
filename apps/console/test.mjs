@@ -203,6 +203,30 @@ await step('An imported user can be deleted, with typed confirmation', async () 
   await page.waitForFunction(() => !document.querySelector('dialog[open]') && !document.querySelector('.imports-grid').innerText.includes('zara.ahmed@example.com'));
 });
 
+await step('An account or import without an email shows "no email", muted, and its id', async () => {
+  // `id:<user id>` is how the Key Gate stores an account with no email (SPEC §7 item 17).
+  const add = (url, key, item) => page.route(url, async r => {
+    const res = await r.fetch();
+    const body = await res.json();
+    body[key].unshift(item);
+    await r.fulfill({ response: res, json: body });
+  });
+  await add('**/gate/admin/users?*', 'users', { id: 'player_77', email: 'id:player_77', name: null, status: 'active', devices: 1, risk_7d: 0, last_seen: null, created: Date.now() });
+  await add('**/gate/admin/imports', 'imports', { id: 'player_88', email: 'id:player_88', name: 'Rin', created: Date.now() });
+  await go('#/'); // the previous step ends on #/users; leave it so the view loads again
+  await go('#/users');
+  for (const [grid, id] of [['.users-grid', 'player_77'], ['.imports-grid', 'player_88']]) {
+    const row = page.locator(`${grid} tbody tr`, { hasText: id });
+    await row.waitFor();
+    const text = await row.innerText();
+    assert(!text.includes('id:'), `${grid} shows the id: form as an email: ${text}`);
+    assert(await row.locator('.muted', { hasText: 'no email' }).count() === 1, `${grid} does not say "no email" in the muted style: ${text}`);
+  }
+  assert(await page.getByRole('button', { name: 'Manage player_77' }).count() === 1, 'the account is not named by its id');
+  await page.unroute('**/gate/admin/users?*');
+  await page.unroute('**/gate/admin/imports');
+});
+
 await step('Delete table and delete user need typed confirmation', async () => {
   await go('#/tables/articles');
   await page.getByRole('button', { name: 'Delete table' }).click();

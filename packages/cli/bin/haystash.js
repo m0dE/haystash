@@ -18,6 +18,7 @@ Usage:
   haystash import postgres [<source-url>] [--tables a,b] [--owner table=column …]
   haystash import mongodb [<uri>] --db <name> [--collections a,b] [--owner collection=field …]
   haystash import users [--from <postgres-url|mongodb-uri>] --source <table> --id <f> --email <f> --hash <f> [--name <f>]
+  haystash import users [--from <postgres-url|mongodb-uri>] --source <table> --id <f> [--email <f>] [--name <f>] --external
   haystash lock <table>.<column> [--dry-run] [--yes] [--no-wait]
   haystash access <table> <private|owner|public_read>
 
@@ -41,6 +42,9 @@ Imports:
   --db <name>               MongoDB database (or put it in the URI path)
   --where <sql>             import users: only rows matching this condition (Postgres)
   --filter <json>           import users: only documents matching this filter (MongoDB)
+  --external                import users: your app signs its users in itself (Google, Discord, its own
+                            passwords) and will sign them in to Haystash with tickets; no password hash
+                            is read, and a user without an email is kept
 
 Output:
   --json                    print the result as JSON
@@ -66,6 +70,7 @@ const OPTIONS = {
   id: { type: 'string' },
   email: { type: 'string' },
   hash: { type: 'string' },
+  external: { type: 'boolean' },
   name: { type: 'string' },
   where: { type: 'string' },
   filter: { type: 'string' },
@@ -83,7 +88,7 @@ const ALLOWED = {
   status: [],
   'import postgres': [...ROWS, 'tables', 'schema'],
   'import mongodb': [...ROWS, 'collections', 'db'],
-  'import users': ['from', 'source-url-file', 'source', 'id', 'email', 'hash', 'name', 'where', 'filter', 'db', 'schema', 'dry-run'],
+  'import users': ['from', 'source-url-file', 'source', 'id', 'email', 'hash', 'name', 'where', 'filter', 'db', 'schema', 'dry-run', 'external'],
   lock: ['dry-run', 'yes', 'no-wait'],
   access: [],
 };
@@ -235,12 +240,17 @@ async function main(argv) {
     }
     case 'import users': {
       if (pos.length !== 2) throw new UsageError('haystash import users takes its source as --from <url>');
-      for (const f of ['source', 'id', 'email', 'hash']) if (!o[f]) throw new UsageError(`haystash import users needs --${f}`);
+      if (o.external && o.hash !== undefined) {
+        throw new UsageError('--external and --hash cannot be used together: choose one (--external when your app signs users in itself, --hash to import their passwords)');
+      }
+      for (const f of o.external ? ['source', 'id'] : ['source', 'id', 'email']) if (!o[f]) throw new UsageError(`haystash import users needs --${f}`);
+      if (!o.external && !o.hash) throw new UsageError('haystash import users needs --hash (or --external, if your app signs users in itself)');
       result = await importUsersCommand({
         client,
         opts: {
           from: sourceUrl, table: o.source, id: o.id, email: o.email, hash: o.hash, name: o.name,
           where: o.where, filter: o.filter, db: o.db, schema: o.schema ?? 'public', dryRun: !!o['dry-run'],
+          external: !!o.external,
         },
         io,
       });

@@ -42,7 +42,7 @@ test('users_import_then_claim', async () => {
   assert.equal(r.json.sent, 4);
   assert.equal(r.json.imported, 2);
   const reasons = Object.fromEntries(r.json.skipped.map(s => [s.reason, s.count]));
-  assert.equal(reasons['empty password hash (an account that signs in another way; it cannot be claimed with a password)'], 2);
+  assert.equal(reasons['empty password hash: the account signs in another way and cannot be claimed with a password (use --external if your app signs users in itself)'], 2);
   assert.equal(reasons['unrecognised password hash'], 1);
   assert.equal(reasons['email already imported'], 1);
   const human = await cli([...args], { env: server.env });

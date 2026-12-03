@@ -168,7 +168,11 @@ function renderUsers(r) {
     out.push('  Skipped:');
     out.push(indent(table(r.skipped.map(s => [s.count, s.reason, s.examples.length ? `e.g. ${s.examples.join(', ')}` : '']), { right: [0] }), 4));
   }
-  if (!r.dry_run && r.imported) out.push('  Imported users get their keys when they first sign in with their old password.');
+  if (!r.dry_run && r.imported) {
+    out.push(r.external
+      ? '  Imported users get their keys when they first sign in through your app (with a ticket from your backend).'
+      : '  Imported users get their keys when they first sign in with their old password.');
+  }
   if (r.next?.length) {
     out.push('');
     out.push('Next:');

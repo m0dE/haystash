@@ -1,7 +1,8 @@
 # haystash
 
 The command-line tool for Haystash DB. It copies an existing Postgres or MongoDB database, and
-its users' password hashes, into Haystash DB, and locks columns.
+its users (with their password hashes, or without them when your app signs users in itself),
+into Haystash DB, and locks columns.
 
 Locking a column means its values are encrypted on each user's device with keys the server
 never holds. This tool is how you get your existing data there first: import the users, import
@@ -92,7 +93,7 @@ $ haystash import users --from postgres://app@db.internal:5432/app --source acco
 Users from postgres://db.internal:5432/app (accounts)
   Read: 3   Sent to the Key Gate: 2   Imported: 2
   Skipped:
-    1  empty password hash (an account that signs in another way; it cannot be claimed with a password)  e.g. cat@example.com
+    1  empty password hash: the account signs in another way and cannot be claimed with a password (use --external if your app signs users in itself)  e.g. cat@example.com
   Imported users get their keys when they first sign in with their old password.
 ```
 
@@ -114,6 +115,32 @@ Users from postgres://db.internal:5432/app (accounts)
 
 When an imported user first signs in with their old password, their account is claimed: they
 get keys and a recovery code, keeping their old id.
+
+#### `--external`: your app signs its users in itself
+
+If your app keeps its own sign-in (Google, Discord, or passwords it checks itself) and signs
+people in to Haystash with one-time tickets from its backend, no password hash needs to leave
+your old system. Import the accounts with `--external`:
+
+```
+$ haystash import users --from postgres://app@db.internal:5432/app --source accounts \
+    --id id --email email --name display_name --external
+```
+
+(This example has not been run against a server yet, so no output is shown: the server's side
+of `external` rows was still being built when it was written.)
+
+- Each row is sent as `{id, email, name, external: true}`. No hash is read. `--hash` is
+  refused together with `--external`: choose one.
+- `--email` and `--name` are optional, and a row without an email is kept. The email and name
+  are only shown in the console's user list; nobody signs in with them.
+- A row without an id is still skipped.
+- `--dry-run`, `--where` and `--filter` work as above.
+- When such a user is first signed in through your app, their device gets their keys and they
+  are shown a recovery code. See `docs/db/README.md`, "Your app keeps its own sign-in".
+
+Without `--external`, a row with an empty hash is skipped, and the reason says to use
+`--external` if your app signs users in itself.
 
 ### `haystash import postgres`
 
@@ -365,7 +392,7 @@ Everything skipped is counted, with its reason, in the summary:
 - a MongoDB document that changed between the two reads so that it no longer fits the
   columns (import again with `--append` to add it);
 - a row larger than the server takes in one request (8 MiB);
-- users without a password hash, and users the Key Gate refuses.
+- users without a password hash (unless `--external`), and users the Key Gate refuses.
 
 A JSON `null` stored as a whole `jsonb` value becomes SQL `NULL`: Haystash stores every JSON
 `null` that way. The summary says how many there were.
