@@ -519,6 +519,14 @@ email at `/login` and like an existing account at `/signup` (L7).
     `unconfirmed` error; the person then signs in (the account was created) or signs up again
     (it was not).
 
+11. **Sessions belong to devices.** A session records the device it was unlocked or enrolled
+    on. Revoking a device (by its user or by an admin) ends that device's sessions at once, so
+    its next request to the Key Gate or `/v1` answers 401. Other devices stay signed in.
+12. **Error codes.** Besides the sentence in `error`, the Key Gate's error body carries a
+    stable `code` where a client must tell cases apart: `email_taken` (sign-up),
+    `device_revoked` and `device_incomplete` (unlock), `session_expired` (any call with a
+    session that has ended). Other errors carry no code and are told apart by status.
+
 ## 8. JavaScript client (`@haystash/db`)
 
 No cryptography and no protocol decisions in JavaScript; it supplies fetch, storage and the
@@ -585,6 +593,19 @@ await db.from('notes').delete().eq('id', id)
 - `is(column, null)` sends `is.null`; `not(column, 'is', null)` sends `not.is.null` (the only
   `not` form in this version). `in` values containing `,` `(` `)` or `"` are refused by the
   client (`bad_filter`). `update` and `delete` without a filter are refused before any request.
+- **When the session ends on the server** (signed out by an admin, suspended, device revoked,
+  expired): the call that discovers it returns `unauthorized` (401), and the client signs
+  itself out: `db.auth.user` becomes `null`, the stored session is deleted and `onChange(null)`
+  fires once. Every source of this (Key Gate or `/v1`) gives the same code.
+- **A revoked device** is not stuck: at the next `signIn` with the right password the client
+  discards the revoked device's stored factors and answers `new_device`, so the person can
+  recover or be approved again.
+- **Seeing what the server stores.** `select(...).includeStored()` adds `stored` to the result:
+  the same rows, in the same order, exactly as the server sent them (cells unopened), from the
+  same response. For showing users or developers what a breach would expose.
+- `error.code` is one of a documented list (typed in `index.d.ts`, explained in the README);
+  messages are for developers, not for showing to users. The default `deviceName` in a browser
+  names the browser and system ("Chrome on Linux").
 - A read that returns a value the device cannot open (not a cell, wrong key, damaged) fails as
   a whole with `bad_cell`; no partial rows are returned.
 - `createServiceClient(url, serviceKey)` is the same builder for backends. Locked values come
