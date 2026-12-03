@@ -403,7 +403,8 @@ pub fn unpad(padded: &[u8]) -> Result<&[u8]> {
         return Err(Error::Crypto("bad padding"));
     }
     let n = u32::from_be_bytes(padded[..4].try_into().unwrap()) as usize;
-    padded.get(4..4 + n).ok_or(Error::Crypto("bad padding"))
+    let end = 4usize.checked_add(n).ok_or(Error::Crypto("bad padding"))?; // overflows on 32-bit
+    padded.get(4..end).ok_or(Error::Crypto("bad padding"))
 }
 
 #[cfg(test)]
@@ -474,5 +475,13 @@ mod tests {
         assert_eq!(pad(&[1u8; 70000]).len(), 131072);
         let d = vec![7u8; 5000];
         assert_eq!(unpad(&pad(&d)).unwrap(), &d[..]);
+    }
+
+    #[test]
+    fn unpad_refuses_a_length_past_the_end() {
+        let mut p = u32::MAX.to_be_bytes().to_vec();
+        p.extend_from_slice(&[0u8; 16]);
+        assert!(unpad(&p).is_err());
+        assert!(unpad(&[0, 0, 0]).is_err());
     }
 }

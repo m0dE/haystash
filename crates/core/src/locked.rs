@@ -27,16 +27,15 @@ const DEVICE: &str = "hs1.k.";
 const SEALED: &str = "hs1.s.";
 const WAITING: &str = "hs0.";
 
-/// Logical types a locked column may have (§6.3), plus `timestamp with time zone`, which is
-/// how Postgres' `format_type` prints `timestamptz` (§4.4).
-const LOGICAL_TYPES: [&str; 11] = [
+/// The ten logical types a locked column may have (§6.3). The server maps Postgres's own
+/// spellings to these names before they reach a manifest (§4.4).
+const LOGICAL_TYPES: [&str; 10] = [
     "text",
     "integer",
     "bigint",
     "numeric",
     "boolean",
     "timestamptz",
-    "timestamp with time zone",
     "date",
     "jsonb",
     "uuid",
@@ -219,6 +218,8 @@ pub enum ManifestError {
     Downgrade { table: String, column: String },
     #[error("the pinned column {pin} is missing or dropped")]
     PinMissing { pin: String },
+    #[error("the manifest lists a column more than once")]
+    Malformed,
 }
 
 impl ManifestState {
@@ -243,6 +244,14 @@ impl ManifestState {
         let body: ManifestBody = claim
             .open(KIND_MANIFEST, &key)
             .map_err(|_| ManifestError::BadSignature)?;
+        let mut listed = BTreeSet::new();
+        if !body
+            .columns
+            .iter()
+            .all(|c| listed.insert((&c.table, &c.column)))
+        {
+            return Err(ManifestError::Malformed);
+        }
         if self.project.as_ref().is_some_and(|p| *p != body.project) {
             return Err(ManifestError::WrongProject);
         }
@@ -368,7 +377,7 @@ fn is_decimal(s: &str, fraction: bool) -> bool {
 /// Does `value` (not null) have the JSON shape of `logical_type` (§2.2)?
 fn fits(logical_type: &str, value: &Value) -> bool {
     match logical_type {
-        "text" | "uuid" | "date" | "timestamptz" | "timestamp with time zone" => value.is_string(),
+        "text" | "uuid" | "date" | "timestamptz" => value.is_string(),
         "integer" => value.as_i64().is_some_and(|n| i32::try_from(n).is_ok()),
         "double precision" => value.is_number(),
         "bigint" => value
@@ -382,6 +391,7 @@ fn fits(logical_type: &str, value: &Value) -> bool {
 }
 
 /// Replace every non-null `locking`/`locked` manifest column of `table` in `row` with a Device cell; refuse a value that does not fit the column's logical type (§2.2) or any value for a `dropped` column.
+/// `owner` must be the row's own `owner` value: it is part of every cell's context.
 pub fn lock_row(
     keys: &UserKeys,
     m: &ManifestBody,
@@ -421,6 +431,7 @@ pub fn lock_row(
 }
 
 /// Open every manifest column of `table` in `row`. Returns the columns that were Sealed or Waiting, re-encrypted as Device cells (for settling).
+/// `owner` must be the row's own `owner` value: it is part of every cell's context.
 pub fn open_row(
     keys: &UserKeys,
     m: &ManifestBody,
@@ -453,11 +464,11 @@ pub fn open_row(
             owner,
         };
         let (value, origin) = open(keys, &ctx, cell)?;
+        // Settling is best-effort (§2.5): a value that cannot be re-encrypted is still read.
         if origin != Origin::Device && c.state != "dropped" {
-            settle.insert(
-                c.column.clone(),
-                Value::String(encrypt(keys, &ctx, &value)?),
-            );
+            if let Ok(cell) = encrypt(keys, &ctx, &value) {
+                settle.insert(c.column.clone(), Value::String(cell));
+            }
         }
         opened.push((c.column.clone(), value));
     }
@@ -819,6 +830,17 @@ mod tests {
                 ManifestError::PinMissing { pin: pin.into() },
             );
         }
+        // Malformed: a column listed twice, even if signed.
+        let mut twice = v3.clone();
+        twice.columns.push(col("notes", "body", "text", "dropped"));
+        refuse(
+            &mut st,
+            &sign(&twice),
+            &g.public,
+            None,
+            &[],
+            ManifestError::Malformed,
+        );
         assert!(st
             .accept(&sign(&v3), &g.public, None, &["notes.body".into()])
             .is_ok());
@@ -981,12 +1003,6 @@ mod tests {
             ),
             ("date", json!("2026-12-03"), json!(20261203)),
             ("timestamptz", json!("2026-12-03T10:00:00+00:00"), json!([])),
-            // How `format_type` prints timestamptz (§4.4).
-            (
-                "timestamp with time zone",
-                json!("2026-12-03 10:00:00+00"),
-                json!(1),
-            ),
             ("integer", json!(-2147483648), json!(2147483648i64)),
             ("integer", json!(7), json!(1.5)),
             ("double precision", json!(1.5), json!("1.5")),
@@ -1015,7 +1031,10 @@ mod tests {
             assert!(try_lock(ty, ok.clone()).is_ok(), "{ty} accepts {ok}");
             assert!(try_lock(ty, bad.clone()).is_err(), "{ty} refuses {bad}");
         }
-        assert!(try_lock("money", json!("1")).is_err(), "unknown type");
+        // Only the ten names of §6.3; the server maps Postgres's own spellings to them (§4.4).
+        for ty in ["money", "timestamp with time zone", "numeric(10,2)"] {
+            assert!(try_lock(ty, json!("1")).is_err(), "unknown type {ty}");
+        }
     }
 
     fn notes_manifest() -> ManifestBody {
@@ -1106,6 +1125,46 @@ mod tests {
             open(a, &ctx("score"), settle["score"].as_str().unwrap()).unwrap(),
             (json!(3), Origin::Device)
         );
+    }
+
+    /// §2.5: settling is best-effort. A value that opens but cannot be re-encrypted (here a
+    /// Waiting cell whose compact re-encoding exceeds 1 MiB) is still returned, just not settled.
+    #[test]
+    fn settle_failure_does_not_fail_the_read() {
+        let (a, _) = users();
+        let m = notes_manifest();
+        let n = MAX_VALUE_BYTES / 4 - 2;
+        let raw = format!("[{}1e9]", "1e9,".repeat(n)); // each 1e9 re-encodes as 1000000000.0
+        assert!(raw.len() <= MAX_VALUE_BYTES);
+        let mut r = row(json!({
+            "body": encrypt(a, &CTX, &json!("kept")).unwrap(),
+            "score": format!("hs0.{raw}"),
+        }));
+        let settle = open_row(a, &m, "notes", "u1", &mut r).unwrap();
+        assert_eq!(r["body"], json!("kept"));
+        assert_eq!(r["score"].as_array().unwrap().len(), n + 1);
+        assert!(settle.is_empty());
+    }
+
+    #[test]
+    fn epoch_is_bound_and_any_epoch_reads() {
+        let (a, _) = users();
+        let v = json!({ "e": "poch" });
+        let d = encrypt(a, &CTX, &v).unwrap();
+        let s = seal_for(a.boxk.public(), &CTX, &v).unwrap();
+        for cell in [&d, &s] {
+            assert!(cell[3..].starts_with(".k.1.") || cell[3..].starts_with(".s.1."));
+            for epoch in [".2.", ".01."] {
+                let moved = format!("{}{epoch}{}", &cell[..5], &cell[8..]);
+                assert!(open(a, &CTX, &moved).is_err(), "{epoch}");
+            }
+        }
+        // A Device cell written at epoch 2 opens, under the epoch-2 key and context.
+        let key = a.locked_key(CTX.project, CTX.table, CTX.column, 2);
+        let pt = crypto::pad(&serde_json::to_vec(&v).unwrap());
+        let (iv, ct) = crypto::seal(&key, &pt, &CTX.bytes(2, "k"));
+        let cell = format!("hs1.k.2.{}", b64(&[&iv[..], &ct].concat()));
+        assert_eq!(open(a, &CTX, &cell).unwrap(), (v, Origin::Device));
     }
 
     // ---- known-answer vectors: docs/db/vectors.json ----
