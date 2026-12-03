@@ -26,6 +26,7 @@ mod imports;
 mod manifest;
 pub mod pwlimit;
 pub mod ratelimit;
+mod tickets;
 use custody::DeviceRecord;
 use haystash_core::{crypto, hlc::now_ms};
 pub use imports::{AccountState, ImportReport, ImportUser};
@@ -37,6 +38,8 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
+use tickets::TICKET_REDEMPTIONS_PER_MINUTE;
+pub use tickets::{MintError, Ticket};
 
 #[derive(Clone)]
 pub struct GateConfig {
@@ -86,12 +89,17 @@ pub struct GateOptions {
     /// server's `HAYSTASH_SIGNUPS_PER_HOUR`). Many people behind one shared address may need
     /// more than the default of 100.
     pub signups_per_hour: f64,
+    /// Sign-up and sign-in with a password (`/signup`, `/login`). Off when the app has its own
+    /// sign-in and uses tickets only (SPEC §7 item 17; the server's `HAYSTASH_PASSWORD_SIGNIN`).
+    /// Default on.
+    pub password_signin: bool,
 }
 
 impl Default for GateOptions {
     fn default() -> Self {
         GateOptions {
             signups_per_hour: SIGNUPS_PER_HOUR,
+            password_signin: true,
         }
     }
 }
@@ -132,6 +140,10 @@ pub struct Gate {
     check_delay_ms: AtomicU64,
     /// A request was counted under the unknown-address fallback (warned once).
     unknown_address_warned: AtomicBool,
+    /// `/signup` and `/login` are on ([`GateOptions::password_signin`]).
+    password_signin: bool,
+    /// Ticket redemptions and enrolments per client address (SPEC §7 item 17). Always on.
+    redemptions: ratelimit::RateLimiter,
 }
 
 /// Marks the start-up dummy as built when dropped, whether the build finished or panicked.
@@ -155,7 +167,8 @@ const SESSION_EXPIRED: &str = "session expired";
 const EMAIL_TAKEN: &str = "an account with this email already exists";
 const UNLOCK_REVOKED: &str = "unlock refused: device revoked";
 const UNLOCK_INCOMPLETE: &str = "unlock refused: device setup incomplete";
-const CODES: [(StatusCode, &str, &str); 4] = [
+const PASSWORD_SIGNIN_OFF: &str = "sign-in with a password is turned off on this platform";
+const CODES: [(StatusCode, &str, &str); 5] = [
     (StatusCode::UNAUTHORIZED, SESSION_EXPIRED, "session_expired"),
     (StatusCode::CONFLICT, EMAIL_TAKEN, "email_taken"),
     (StatusCode::FORBIDDEN, UNLOCK_REVOKED, "device_revoked"),
@@ -163,6 +176,11 @@ const CODES: [(StatusCode, &str, &str); 4] = [
         StatusCode::FORBIDDEN,
         UNLOCK_INCOMPLETE,
         "device_incomplete",
+    ),
+    (
+        StatusCode::FORBIDDEN,
+        PASSWORD_SIGNIN_OFF,
+        "password_signin_off",
     ),
 ];
 
@@ -386,7 +404,9 @@ impl Gate {
              CREATE TABLE IF NOT EXISTS kt(idx INTEGER PRIMARY KEY, user_id TEXT NOT NULL, entry BLOB NOT NULL, at INTEGER NOT NULL);
              CREATE TABLE IF NOT EXISTS imports(id TEXT PRIMARY KEY, email TEXT UNIQUE NOT NULL, name TEXT, pw TEXT NOT NULL, created INTEGER NOT NULL, deleted INTEGER);
              CREATE TABLE IF NOT EXISTS attempts(email_hash BLOB PRIMARY KEY, fails INTEGER NOT NULL DEFAULT 0, locked_until INTEGER NOT NULL DEFAULT 0, updated INTEGER NOT NULL DEFAULT 0);
-             CREATE TABLE IF NOT EXISTS manifest(version INTEGER PRIMARY KEY, claim TEXT NOT NULL, created INTEGER NOT NULL);",
+             CREATE TABLE IF NOT EXISTS manifest(version INTEGER PRIMARY KEY, claim TEXT NOT NULL, created INTEGER NOT NULL);
+             CREATE TABLE IF NOT EXISTS tickets(hash BLOB PRIMARY KEY, user_id TEXT NOT NULL, kind TEXT NOT NULL, expires INTEGER NOT NULL, created INTEGER NOT NULL);
+             CREATE INDEX IF NOT EXISTS tickets_user ON tickets(user_id, kind);",
         )?;
         // Columns added after these tables first shipped.
         add_column(&conn, "imports", "deleted", "INTEGER")?;
@@ -446,6 +466,12 @@ impl Gate {
             dummy_ready: tokio::sync::watch::Sender::new(false),
             check_delay_ms: AtomicU64::new(0),
             unknown_address_warned: AtomicBool::new(false),
+            password_signin: opts.password_signin,
+            redemptions: ratelimit::RateLimiter::new(
+                TICKET_REDEMPTIONS_PER_MINUTE / 60.0,
+                TICKET_REDEMPTIONS_PER_MINUTE,
+                ratelimit::DEFAULT_CAPACITY,
+            ),
         });
         let _ = gate.me.set(Arc::downgrade(&gate));
         // Password checks wait until the dummy matches the costliest import on record, so the
@@ -720,6 +746,15 @@ impl Gate {
         raised
     }
 
+    /// `/signup` and `/login` answer `403 password_signin_off` before anything else when
+    /// password sign-in is off (SPEC §7 item 17): no budget, no check slot, no attempt counted.
+    fn password_signin_on(&self) -> ApiResult<()> {
+        match self.password_signin {
+            true => Ok(()),
+            false => Err(forbidden(PASSWORD_SIGNIN_OFF)),
+        }
+    }
+
     /// Hold a failed sign-in or signup until the floor in force has passed since `started`.
     async fn hold_failure(&self, started: tokio::time::Instant) {
         let ms = self.failure_floor_in_force_ms();
@@ -975,6 +1010,8 @@ impl Gate {
             .route("/signup", post(signup))
             .route("/signup/complete", post(signup_complete))
             .route("/login", post(login))
+            .route("/ticket", post(tickets::redeem))
+            .route("/enroll", post(tickets::enroll))
             .route("/logout", post(logout))
             .route("/me", get(me))
             .route("/unlock", post(unlock))
@@ -1107,6 +1144,7 @@ async fn signup(
     h: HeaderMap,
     Json(r): Json<SignupReq>,
 ) -> ApiResult<Json<Value>> {
+    g.password_signin_on()?;
     let ip = g.client_of(&h, peer);
     if !g.signups.allow(ip) {
         return Err(ApiError(
@@ -1203,10 +1241,12 @@ fn signup_checked(g: &Gate, r: SignupReq, checked: &mut bool) -> ApiResult<Json<
             .optional()?;
         // An attempt at a taken email is counted before its check (one step with the lockout
         // check), unless it is a restart of an unfinished sign-up old enough to need no
-        // password, which never counted.
+        // password, which never counted. An account without a password (made through tickets,
+        // SPEC §7 item 17) is never restarted here: it is simply taken.
         let expired = holder.as_ref().is_some_and(|h| {
             import.is_none()
                 && h.status == "pending"
+                && !h.pw.is_empty()
                 && (h.created.max(0) as u64) + UNFINISHED_SIGNUP_MS < now_ms()
         });
         let attempt = match import.is_some() || holder.is_some() {
@@ -1222,9 +1262,11 @@ fn signup_checked(g: &Gate, r: SignupReq, checked: &mut bool) -> ApiResult<Json<
     // import) is checked against its own password: still the one verification (§7 item 10).
     let unfinished = holder
         .as_ref()
-        .filter(|h| import.is_none() && h.status == "pending");
+        .filter(|h| import.is_none() && h.status == "pending" && !h.pw.is_empty());
+    // An import without a password (`''`) is never a claim: checked against the dummy, it is
+    // the taken email it looks like.
     let hash = match &import {
-        Some(i) => Some(i.pw.as_str()),
+        Some(i) => Some(i.pw.as_str()).filter(|pw| !pw.is_empty()),
         None => unfinished.map(|h| h.pw.as_str()),
     };
     let verified = g.check_password(hash, unfinished.is_some(), &r.password);
@@ -1240,10 +1282,14 @@ fn signup_checked(g: &Gate, r: SignupReq, checked: &mut bool) -> ApiResult<Json<
         if claim.is_some() || (restart.is_some() && verified) {
             g.attempt_cleared(&db, &email)?;
         } else {
+            // Nothing is recorded against an account without a password (§7 item 17).
             g.attempt_failed(
                 &db,
                 attempt,
-                holder.as_ref().map(|h| h.id.as_str()),
+                holder
+                    .as_ref()
+                    .filter(|h| !h.pw.is_empty())
+                    .map(|h| h.id.as_str()),
                 "signup_refused",
             )?;
         }
@@ -1260,8 +1306,13 @@ fn signup_checked(g: &Gate, r: SignupReq, checked: &mut bool) -> ApiResult<Json<
     if name.is_empty() || name.len() > 80 || r.device.name.len() > 80 {
         return Err(bad("name must be 1-80 characters"));
     }
-    custody::check_signup(&email, &r.sign_pub, &r.box_pub, &r.entry).map_err(bad)?;
-    key_of(&r.device.key, crypto::SIGN_PUB_LEN).ok_or_else(|| bad("bad device key"))?;
+    let keys = NewKeys {
+        sign_pub: &r.sign_pub,
+        box_pub: &r.box_pub,
+        entry: &r.entry,
+        device: &r.device,
+    };
+    check_new_keys(&email, &keys)?;
     let hash = pwlimit::hashing(|| {
         Argon2::default()
             .hash_password(
@@ -1321,20 +1372,56 @@ fn signup_checked(g: &Gate, r: SignupReq, checked: &mut bool) -> ApiResult<Json<
             new_id("u")
         }
     };
-    let device = new_id("d");
-    let dsecret = crypto::random::<32>();
-    let rsecret = crypto::random::<32>();
-    let now = now_ms() as i64;
-    tx.execute(
-        "INSERT INTO users(id, email, name, pw, status, created, sign_pub, box_pub, entry, recovery_secret) VALUES(?1, ?2, ?3, ?4, 'pending', ?5, ?6, ?7, ?8, ?9)",
-        params![user, email, name, hash, now, r.sign_pub, r.box_pub, serde_json::to_string(&r.entry).unwrap(), g.enc_secret(&format!("{user}/recovery"), &rsecret)],
-    )?;
-    tx.execute("INSERT INTO devices(id, user_id, name, sign_pub, secret, status, created) VALUES(?1, ?2, ?3, ?4, ?5, 'active', ?6)", params![device, user, r.device.name, r.device.key, g.enc_secret(&device, &dsecret), now])?;
-    let session = g.new_session(&tx, &user, Some(&device))?;
+    let answer = g.begin_account(&tx, &user, &email, name, &hash, &keys)?;
     tx.commit()?;
-    Ok(Json(
-        json!({ "user_id": user, "device_id": device, "session": session, "device_gate_secret": b64(&dsecret), "recovery_gate_secret": b64(&rsecret) }),
-    ))
+    Ok(Json(answer))
+}
+
+/// The keys an account is set up with (`/signup`, `/enroll`): made on its first device.
+struct NewKeys<'a> {
+    sign_pub: &'a str,
+    box_pub: &'a str,
+    entry: &'a Claim,
+    device: &'a SignupDevice,
+}
+
+/// The directory entry must be signed by the keys it names and name the account as `identity`
+/// (its email, or `id:<user id>` for an account set up through a ticket), and the device key
+/// must be a signing key.
+fn check_new_keys(identity: &str, k: &NewKeys) -> ApiResult<()> {
+    custody::check_signup(identity, k.sign_pub, k.box_pub, k.entry).map_err(bad)?;
+    key_of(&k.device.key, crypto::SIGN_PUB_LEN).ok_or_else(|| bad("bad device key"))?;
+    Ok(())
+}
+
+impl Gate {
+    /// The rows of an account that has begun, in the caller's transaction: the user (pending,
+    /// with `pw`, which is `''` for an account without a password), its first device with its
+    /// gate secret, the recovery gate secret, and a session tied to that device. Returns the
+    /// answer of `/signup`; `/signup/complete` finishes it.
+    fn begin_account(
+        &self,
+        tx: &Connection,
+        user: &str,
+        email: &str,
+        name: &str,
+        pw: &str,
+        k: &NewKeys,
+    ) -> rusqlite::Result<Value> {
+        let device = new_id("d");
+        let dsecret = crypto::random::<32>();
+        let rsecret = crypto::random::<32>();
+        let now = now_ms() as i64;
+        tx.execute(
+            "INSERT INTO users(id, email, name, pw, status, created, sign_pub, box_pub, entry, recovery_secret) VALUES(?1, ?2, ?3, ?4, 'pending', ?5, ?6, ?7, ?8, ?9)",
+            params![user, email, name, pw, now, k.sign_pub, k.box_pub, serde_json::to_string(k.entry).unwrap(), self.enc_secret(&format!("{user}/recovery"), &rsecret)],
+        )?;
+        tx.execute("INSERT INTO devices(id, user_id, name, sign_pub, secret, status, created) VALUES(?1, ?2, ?3, ?4, ?5, 'active', ?6)", params![device, user, k.device.name, k.device.key, self.enc_secret(&device, &dsecret), now])?;
+        let session = self.new_session(tx, user, Some(&device))?;
+        Ok(
+            json!({ "user_id": user, "device_id": device, "session": session, "device_gate_secret": b64(&dsecret), "recovery_gate_secret": b64(&rsecret) }),
+        )
+    }
 }
 
 #[derive(Deserialize)]
@@ -1452,6 +1539,7 @@ async fn login(
     h: HeaderMap,
     Json(r): Json<LoginReq>,
 ) -> ApiResult<Json<Value>> {
+    g.password_signin_on()?;
     let check = g.password_check(g.client_of(&h, peer)).await?;
     // The failure floor counts from the moment this request's check starts (§7 item 15).
     let started = tokio::time::Instant::now();
@@ -1498,6 +1586,13 @@ fn login_checked(g: &Gate, r: &LoginReq) -> ApiResult<SignIn> {
                 .optional()?
                 .unwrap_or((None, None, None, false)),
         };
+        // An account without a password (`''`: made through tickets, or imported without a
+        // hash) is answered exactly as an unknown email: the dummy check, and nothing recorded
+        // against it (SPEC §7 item 17).
+        let target = match target.1.as_deref() {
+            Some("") => (None, None, None, false),
+            _ => target,
+        };
         (attempt, target)
     };
     let own = !imported && hash.is_some();
@@ -1524,12 +1619,15 @@ fn login_checked(g: &Gate, r: &LoginReq) -> ApiResult<SignIn> {
         return Ok(SignIn::Refused); // unreachable: it verified
     };
     if status == "suspended" || status == "deleted" {
-        return Err(forbidden(format!(
-            "this account is {status}; contact the platform"
-        )));
+        return Err(account_closed(&status));
     }
     let session = g.new_session(&g.db.lock().unwrap(), &user, None)?;
     Ok(SignIn::Session(user, session))
+}
+
+/// The refusal of a sign-in (password or ticket) for a suspended or deleted account.
+fn account_closed(status: &str) -> ApiError {
+    forbidden(format!("this account is {status}; contact the platform"))
 }
 
 async fn logout(State(g): G, h: HeaderMap) -> ApiResult<Json<Value>> {
@@ -2616,6 +2714,7 @@ mod tests {
             ApiError(StatusCode::CONFLICT, EMAIL_TAKEN.into()),
             forbidden(unlock_refusal(custody::DEVICE_REVOKED)),
             forbidden(unlock_refusal(custody::DEVICE_INCOMPLETE)),
+            forbidden(PASSWORD_SIGNIN_OFF),
         ];
         assert_eq!(raised.len(), CODES.len());
         for (status, sentence, code) in CODES {

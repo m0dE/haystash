@@ -183,9 +183,10 @@ async fn l7_timing_does_not_depend_on_load() {
     let rows: Vec<ImportUser> = (0..31)
         .map(|i| ImportUser {
             id: format!("imp{i}"),
-            email: format!("imported{i}@x.com"),
+            email: Some(format!("imported{i}@x.com")),
             name: None,
-            password_hash: hash.clone(),
+            password_hash: Some(hash.clone()),
+            external: false,
         })
         .collect();
     assert_eq!(t.gate.import_users(rows).imported, 31);
@@ -335,11 +336,14 @@ impl TestGate {
         self.account(http, "known@x.com").await;
         self.gate.import_users(vec![ImportUser {
             id: "imp1".into(),
-            email: "imported@x.com".into(),
+            email: Some("imported@x.com".into()),
             name: None,
-            password_hash: bcrypt::hash_with_result(PW, 4)
-                .unwrap()
-                .format_for_version(bcrypt::Version::TwoB),
+            password_hash: Some(
+                bcrypt::hash_with_result(PW, 4)
+                    .unwrap()
+                    .format_for_version(bcrypt::Version::TwoB),
+            ),
+            external: false,
         }]);
         let (_, mut p) = call(http, &self.base, "GET", "/admin/policy", None).await;
         p["lock_after_failed_logins"] = json!(1);
@@ -417,11 +421,14 @@ async fn one_address_cannot_keep_others_from_signing_in() {
     t.no_lockout(&http).await;
     t.gate.import_users(vec![ImportUser {
         id: "imp1".into(),
-        email: "imported@x.com".into(),
+        email: Some("imported@x.com".into()),
         name: None,
-        password_hash: bcrypt::hash_with_result(PW, 10)
-            .unwrap()
-            .format_for_version(bcrypt::Version::TwoB),
+        password_hash: Some(
+            bcrypt::hash_with_result(PW, 10)
+                .unwrap()
+                .format_for_version(bcrypt::Version::TwoB),
+        ),
+        external: false,
     }]);
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let refused = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -575,11 +582,14 @@ async fn every_refusal_is_held_to_the_floor() {
     t.account(&http, "known@x.com").await;
     t.gate.import_users(vec![ImportUser {
         id: "imp1".into(),
-        email: "imported@x.com".into(),
+        email: Some("imported@x.com".into()),
         name: None,
-        password_hash: bcrypt::hash_with_result(PW, 4)
-            .unwrap()
-            .format_for_version(bcrypt::Version::TwoB),
+        password_hash: Some(
+            bcrypt::hash_with_result(PW, 4)
+                .unwrap()
+                .format_for_version(bcrypt::Version::TwoB),
+        ),
+        external: false,
     }]);
     let floor = haystash_gate::FAILURE_FLOOR_MS;
     t.gate.set_failure_floor_ms(floor);
@@ -625,11 +635,14 @@ async fn the_first_checks_after_a_start_use_the_costly_dummy() {
     let t = start().await;
     let report = t.gate.import_users(vec![ImportUser {
         id: "imp1".into(),
-        email: "imported@x.com".into(),
+        email: Some("imported@x.com".into()),
         name: None,
-        password_hash: bcrypt::hash_with_result(PW, 12)
-            .unwrap()
-            .format_for_version(bcrypt::Version::TwoB),
+        password_hash: Some(
+            bcrypt::hash_with_result(PW, 12)
+                .unwrap()
+                .format_for_version(bcrypt::Version::TwoB),
+        ),
+        external: false,
     }]);
     assert_eq!(report.imported, 1);
     let reopened = Gate::open(GateConfig {

@@ -19,19 +19,25 @@ use std::str::FromStr;
 use std::sync::{Arc, MutexGuard};
 
 /// One user to import (`Gate::import_users`).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct ImportUser {
     pub id: String,
-    pub email: String,
+    /// Required with a password hash (it is the sign-in name); optional for an `external` row,
+    /// which without one is stored as `id:<id>` (SPEC §7 item 17).
+    pub email: Option<String>,
     pub name: Option<String>,
-    /// bcrypt (`$2a$`, `$2b$`, `$2y$`) or Argon2 PHC string.
-    pub password_hash: String,
+    /// bcrypt (`$2a$`, `$2b$`, `$2y$`) or Argon2 PHC string. A row without one is imported only
+    /// when `external`.
+    pub password_hash: Option<String>,
+    /// The user signs in through the app's own sign-in (tickets, SPEC §7 item 17), so the row
+    /// needs no password hash.
+    pub external: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ImportReport {
     pub imported: usize,
-    /// (email, reason) for every row not imported.
+    /// (email, reason) for every row not imported; the id for a row given without an email.
     pub skipped: Vec<(String, String)>,
 }
 
@@ -78,7 +84,7 @@ pub(crate) struct Import {
     pub deleted: bool,
 }
 
-fn valid_id(id: &str) -> bool {
+pub(crate) fn valid_id(id: &str) -> bool {
     (1..=64).contains(&id.len())
         && id
             .bytes()
@@ -338,6 +344,50 @@ fn costliest<'a>(hashes: impl Iterator<Item = &'a str>) -> Option<&'a str> {
         .map(|(_, h)| h)
 }
 
+/// What `report.skipped` names a row by: its email as given, or its id when it has none.
+fn shown(row: &ImportUser) -> String {
+    match &row.email {
+        Some(e) => e.trim().to_lowercase(),
+        None => row.id.clone(),
+    }
+}
+
+/// The `email` of an account that has none: `id:<id>`, which is not a valid email, so nobody
+/// can sign up with it (SPEC §7 item 17).
+pub(crate) fn no_email(id: &str) -> String {
+    format!("id:{id}")
+}
+
+/// [`Gate::account_state`] under the caller's hold of the database.
+pub(crate) fn account_state_in(db: &Connection, id: &str) -> rusqlite::Result<AccountState> {
+    let status: Option<String> = db
+        .query_row("SELECT status FROM users WHERE id=?1", params![id], |r| {
+            r.get(0)
+        })
+        .optional()?;
+    if status.as_deref() == Some("deleted") {
+        return Ok(AccountState::Deleted);
+    }
+    let import: Option<bool> = db
+        .query_row(
+            "SELECT deleted IS NOT NULL FROM imports WHERE id=?1",
+            params![id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    match import {
+        Some(true) => return Ok(AccountState::Deleted),
+        Some(false) => return Ok(AccountState::Imported),
+        None => {}
+    }
+    Ok(match status.as_deref() {
+        Some("active") => AccountState::Active,
+        Some("suspended") => AccountState::Suspended,
+        Some("pending") => AccountState::Pending,
+        _ => AccountState::Unknown,
+    })
+}
+
 pub(crate) fn too_many_attempts() -> ApiError {
     ApiError(
         StatusCode::TOO_MANY_REQUESTS,
@@ -415,8 +465,8 @@ impl Gate {
             Ok(tx) => tx,
             Err(e) => {
                 report.skipped = rows
-                    .into_iter()
-                    .map(|r| (r.email, format!("database: {e}")))
+                    .iter()
+                    .map(|r| (shown(r), format!("database: {e}")))
                     .collect();
                 return report;
             }
@@ -425,14 +475,14 @@ impl Gate {
         let mut imported = vec![];
         let mut hashes = vec![];
         for row in rows {
-            let email = row.email.trim().to_lowercase();
-            match self.import_one(&tx, &row, &email, now) {
+            let shown = shown(&row);
+            match self.import_one(&tx, &row, now) {
                 Ok(None) => {
-                    imported.push(email);
-                    hashes.push(row.password_hash);
+                    imported.push(shown);
+                    hashes.extend(row.password_hash);
                 }
-                Ok(Some(why)) => report.skipped.push((email, why.to_string())),
-                Err(e) => report.skipped.push((email, format!("database: {e}"))),
+                Ok(Some(why)) => report.skipped.push((shown, why.to_string())),
+                Err(e) => report.skipped.push((shown, format!("database: {e}"))),
             }
         }
         match tx.commit() {
@@ -454,23 +504,36 @@ impl Gate {
         &self,
         db: &Connection,
         row: &ImportUser,
-        email: &str,
         now: i64,
     ) -> rusqlite::Result<Option<&'static str>> {
         if !valid_id(&row.id) {
             return Ok(Some("invalid id"));
         }
-        if !crate::valid_email(email) {
+        let email = match (&row.email, &row.password_hash) {
+            (Some(e), _) => e.trim().to_lowercase(),
+            // No password and no email: the reserved form, which is not a valid email (§7.17).
+            (None, None) if row.external => no_email(&row.id),
+            (None, Some(_)) => return Ok(Some("invalid email")),
+            (None, None) => return Ok(Some("no password hash (and the row is not external)")),
+        };
+        let email = email.as_str();
+        if row.email.is_some() && !crate::valid_email(email) {
             return Ok(Some("invalid email"));
         }
-        if hash_kind(&row.password_hash).is_none() {
-            return Ok(Some("unrecognised password hash"));
-        }
-        if !within_cost(&row.password_hash) {
-            return Ok(Some(
-                "password hash too costly to verify (bcrypt cost above 12, or Argon2 above 64 MiB or 4 passes)",
-            ));
-        }
+        // No password is stored as `''`, which no check ever verifies (§7.17).
+        let pw = match &row.password_hash {
+            Some(hash) if hash_kind(hash).is_none() => {
+                return Ok(Some("unrecognised password hash"))
+            }
+            Some(hash) if !within_cost(hash) => {
+                return Ok(Some(
+                    "password hash too costly to verify (bcrypt cost above 12, or Argon2 above 64 MiB or 4 passes)",
+                ))
+            }
+            Some(hash) => hash.as_str(),
+            None if row.external => "",
+            None => return Ok(Some("no password hash (and the row is not external)")),
+        };
         let exists = |sql: &str, v: &str| -> rusqlite::Result<bool> {
             Ok(db
                 .query_row(sql, params![v], |_| Ok(()))
@@ -495,7 +558,7 @@ impl Gate {
         }
         db.execute(
             "INSERT INTO imports(id, email, name, pw, created) VALUES(?1, ?2, ?3, ?4, ?5)",
-            params![row.id, email, name, row.password_hash, now],
+            params![row.id, email, name, pw, now],
         )?;
         Ok(None)
     }
@@ -519,36 +582,7 @@ impl Gate {
 
     pub fn account_state(&self, id: &str) -> AccountState {
         let db = self.db.lock().unwrap();
-        let status: Option<String> = db
-            .query_row("SELECT status FROM users WHERE id=?1", params![id], |r| {
-                r.get(0)
-            })
-            .optional()
-            .ok()
-            .flatten();
-        if status.as_deref() == Some("deleted") {
-            return AccountState::Deleted;
-        }
-        let import: Option<bool> = db
-            .query_row(
-                "SELECT deleted IS NOT NULL FROM imports WHERE id=?1",
-                params![id],
-                |r| r.get(0),
-            )
-            .optional()
-            .ok()
-            .flatten();
-        match import {
-            Some(true) => return AccountState::Deleted,
-            Some(false) => return AccountState::Imported,
-            None => {}
-        }
-        match status.as_deref() {
-            Some("active") => AccountState::Active,
-            Some("suspended") => AccountState::Suspended,
-            Some("pending") => AccountState::Pending,
-            _ => AccountState::Unknown,
-        }
+        account_state_in(&db, id).unwrap_or(AccountState::Unknown)
     }
 
     // ---- failed attempts, counted per email whether or not it exists (§7.2) ---------------
@@ -765,9 +799,10 @@ mod tests {
         assert_eq!(g.dummy().prefix, "", "no imports: the default");
         let row = |id: &str, hash: &str| ImportUser {
             id: id.into(),
-            email: format!("{id}@x.com"),
+            email: Some(format!("{id}@x.com")),
             name: None,
-            password_hash: hash.into(),
+            password_hash: Some(hash.into()),
+            external: false,
         };
         // Cheaper than the gate's own Argon2 (review M1): the dummy stays the default.
         let cheap = bcrypt::hash_with_result("pw", 4)

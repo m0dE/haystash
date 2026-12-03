@@ -510,9 +510,10 @@ async fn codes_appear_only_where_a_client_must_tell_cases_apart() {
     let hash = "$2b$04$29K3EsX8yZLgC9y8j57vJ.tG8GIC5EwnNiYwwx3Dp4OTnAMcg6LVW";
     let report = t.gate.import_users(vec![ImportUser {
         id: "u_old_1".into(),
-        email: "old@x.com".into(),
+        email: Some("old@x.com".into()),
         name: None,
-        password_hash: hash.into(),
+        password_hash: Some(hash.into()),
+        external: false,
     }]);
     assert_eq!(report.imported, 1);
 

@@ -657,6 +657,7 @@ async fn the_signup_budget_is_set_by_the_host() {
             config(&t.dir, t.master, false),
             haystash_gate::GateOptions {
                 signups_per_hour: n,
+                ..Default::default()
             },
         )
     };

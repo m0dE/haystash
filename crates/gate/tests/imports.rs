@@ -174,9 +174,10 @@ fn bcrypt_hash(pw: &str, version: bcrypt::Version) -> String {
 fn import(id: &str, email: &str, hash: String) -> ImportUser {
     ImportUser {
         id: id.into(),
-        email: email.into(),
+        email: Some(email.into()),
         name: Some("Imported Person".into()),
-        password_hash: hash,
+        password_hash: Some(hash),
+        external: false,
     }
 }
 
