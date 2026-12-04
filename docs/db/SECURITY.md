@@ -230,9 +230,17 @@ A passkey can take the place of the recovery code for a person whose browser can
 It is one more sealed copy of the way into the person's keys, kept by the Key Gate beside the
 recovery copy. An account can hold up to 10.
 
-**Review status: not yet reviewed.** The Key Gate side is built; see `crates/core/src/custody.rs`
-and `crates/gate/tests/wraps.rs`. The client side was still being built when this was written;
-its tests belong in `crates/sdk/tests` and `packages/db/test/passkey.test.mjs`. No outside audit.
+**Review status.** On 4 December 2026 passkeys had two security reviews by AI reviewers (Claude
+models), one of the server side and one of the client, each reading the code once, and a second
+read of the client's fixes. Neither found a way to reach keys. What they found and what was
+done: a server could steer a password sign-in's passkey prompt towards another account of the
+same person (fixed: the browser's passkey chooser now shows the account's email); the client
+made a request to the server between the click and the browser's prompt, which strict browsers
+refuse (fixed); a server can claim a passkey copy was stored when it was not (not fixable from
+the client: an app should keep offering a second way back). The browser checks use Chromium's
+simulated authenticator; **no real phone, fingerprint reader or password manager was tried**,
+and a passkey carried to a second device could not be simulated (the check clears the site's
+storage instead, which is the same situation for the code). No outside audit.
 
 **What protects the copy.** Two halves, held by different parties, and the copy opens only with
 both:
@@ -307,9 +315,15 @@ It is off unless the server runs with `HAYSTASH_KEEPER=on`, and even then it app
 the accounts where the app stored a Keeper copy (`setKeeper`). Everything else on this page
 holds for accounts without one.
 
-**Review status: not yet reviewed.** Built; see `crates/keeper/tests/keeper.rs` and
-`crates/gate/tests/wraps.rs` (the `app` label and `KEEPER_TRUST_PROXY` were still being added
-to the Keeper when this was written). No outside audit.
+**Review status.** On 4 December 2026 the Keeper, the Key Gate's side of it and the client had
+the same AI reviews as passkeys (above). Their main findings are stated in this section rather
+than fixed, because they follow from the design: a dishonest app backend can open accounts that
+have a Keeper copy, and can forge a copy for accounts that do not. One practical defect was
+fixed (a copy set up on the web did not open from a phone app, because the secret depended on
+the client id). The fixes to the Keeper itself were read by the project's coordinator (also an
+AI), not by an independent reviewer. **The Keeper has never been run sealed, against real
+Google or Apple sign-in, or behind real TLS**: its tests use a local stand-in for the sign-in
+provider. No outside audit.
 
 **This is a much weaker promise than passkeys or the recovery code. Turn it on only if your
 app accepts that.** With a passkey or the recovery code, the server's operator and your backend
@@ -490,7 +504,7 @@ Found by the reviews, or left by their fixes:
     read locked values. This path has had AI security reviews only (see that section), and no
     outside audit.
 
-Added with passkeys and the Keeper (not yet reviewed):
+Added with passkeys and the Keeper (AI reviews only; see those sections):
 
 30. **Passkeys move trust to the passkey provider and tie the account to one site address.**
     Whoever can use a person's passkey (their Apple, Google or password-manager account) and
