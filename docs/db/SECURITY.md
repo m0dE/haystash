@@ -343,6 +343,14 @@ person's secret without their sign-in. The Keeper says so in its log at every st
 administrator, and a stolen service key, each on their own; and a token merely copied from
 logs, a database or the network (see the nonce, below).
 
+**It reaches accounts that never chose it.** Once your app's client is configured with a
+Keeper, a new device will accept a Keeper copy for any account. A dishonest backend working
+with the database server can hand a new device a copy it forged around keys of its own choosing
+(a new device has nothing to check the account's real keys against), and everything that device
+then writes is readable by them. A passkey copy or a recovery-code copy cannot be forged this
+way, because the forger would need the passkey's answer or the code. Configuring a Keeper is a
+decision for all of your app's users, not only those who use it.
+
 **Nobody is told.** The only trace of a Keeper recovery is the `keeper_recovery_started`
 event in the account's log. The person is not notified.
 
