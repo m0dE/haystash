@@ -48,6 +48,7 @@ Configuration, by flag or environment variable:
 | `HAYSTASH_RATE_PER_SEC` | unset | Requests per second allowed from one client address, for `/v1` and for the Key Gate alike, with a burst of twice that. Unset: 50 for `/v1` (burst 100) and the Key Gate's own default of 20. Must be above 0: the limit can be raised, not switched off. |
 | `HAYSTASH_SIGNUPS_PER_HOUR` | 100 | Sign-ups one client address may start per hour (1 to 100000). |
 | `HAYSTASH_PASSWORD_SIGNIN` | on | `off` when the app has its own sign-in and uses tickets (§7 item 17): `/gate/v1/signup` and `/gate/v1/login` then answer `403` with code `password_signin_off`. |
+| `HAYSTASH_KEEPER` | off | `on` lets accounts keep a way into their keys with a Keeper (§7 item 19, §13). Off: the Key Gate's `/keeper` routes answer `403 keeper_off`. |
 
 ## 2. Cells
 
@@ -724,6 +725,50 @@ email at `/login` and like an existing account at `/signup` (L7).
       approval that the real user would have to approve by typing a code. It cannot unlock a
       device's keys without that device, cannot open a recovery wrap without the code, and
       so cannot read anything a user's own device has locked. The docs state this.
+18. **Passkeys: more ways to open an account's keys.** The recovery code is one sealed copy
+    of the way into a user's keys (the recovery wrap). An account can hold more such copies,
+    each opened by a different secret that only the user can produce. Table
+    `wraps(id, user_id, kind, ref, name, wrap, secret, created, last_used)`, unique on
+    `(user_id, kind, ref)`; `secret` is the gate's half, stored as the recovery secret is.
+    A **passkey** wrap (`kind = 'passkey'`, `ref` = the WebAuthn credential id, base64url) is
+    opened by the 32 bytes the passkey's PRF extension gives for a fixed salt, together with
+    the gate's half: `Wrap::Passkey { prf, gate_secret, user, credential }` in `crates/core`,
+    built as `Wrap::Recovery` is, under its own label, with the credential id in its context.
+    The Key Gate never checks a WebAuthn signature: the passkey is a source of key material,
+    not a sign-in, and a wrap is useless without the PRF output.
+    - `GET /gate/v1/passkeys` (any live session of the account) →
+      `{passkeys: [{id, name, created, last_used}]}`; `id` is the credential id.
+    - `POST /gate/v1/wraps/new` (a session that belongs to a device) → `{gate_secret, ticket}`:
+      a fresh half and the gate's sealed copy of it bound to this user, as `/recovery/new`.
+    - `POST /gate/v1/passkeys {proof}` (a session that belongs to a device). `proof` is a claim
+      of kind `wrap` signed by the user's key: `{user, kind: "passkey", ref, name, wrap,
+      ticket, ts}`, fresh as a recovery replacement is. → `201 {id}`. `409 passkey_exists`
+      for a credential already recorded; `400 too_many_passkeys` beyond 10 per account;
+      `name` 1 to 80 bytes. Logged `passkey_added`.
+    - `POST /gate/v1/passkeys/open {id}` (any live session of the account) →
+      `{gate_secret, wrap}`; `404 no_such_passkey`. It counts against the account's
+      recoveries per day with `/recover` and `/keeper/open`, sets `last_used`, and is logged
+      `passkey_recovery_started` (risk medium).
+    - `DELETE /gate/v1/passkeys/{id}` (a session that belongs to a device). Logged
+      `passkey_removed`.
+    - Deleting an account removes its wraps. `/me` adds `passkeys` (a count) and `keeper`
+      (true when a Keeper wrap is set).
+19. **A Keeper wrap (off unless `HAYSTASH_KEEPER=on`).** One more copy of the way into an
+    account's keys (`kind = 'keeper'`, `ref = ''`, at most one per account), opened by a
+    secret that a separate service, the Keeper (§13), gives to whoever proves the user's
+    Google or Apple sign-in to it: `Wrap::Keeper { keeper_secret, gate_secret, user }`. With
+    it a new device needs nothing from the user but that sign-in. This is a weaker promise
+    than the rest of this document: whoever controls that sign-in, or the Keeper together
+    with the Key Gate's data, can open the account's keys. It exists per account, only where
+    the app asked for it.
+    - `GET /gate/v1/keeper` (any live session) → `{set}`.
+    - `PUT /gate/v1/keeper {proof}` (a session that belongs to a device): a `wrap` claim with
+      `kind: "keeper"`, `ref: ""`; replaces the one before. Logged `keeper_set`.
+    - `POST /gate/v1/keeper/open` (any live session) → `{gate_secret, wrap}`;
+      `404 keeper_not_set`; counted and logged as a recovery (`keeper_recovery_started`).
+    - `DELETE /gate/v1/keeper` (a session that belongs to a device). Logged `keeper_removed`.
+    - With the setting off every one of these answers `403 keeper_off`, and `/me` reports
+      `keeper: false`.
 
 ## 8. JavaScript client (`@haystash/db`)
 
@@ -806,6 +851,46 @@ await db.from('notes').delete().eq('id', id)
   usual, so a ticket is needed only when there is none; when the app signs a person out it
   calls `signOut()`. On the backend:
   `service.auth.createTicket({ id, email?, name? })` → `{ data: { ticket }, error }`.
+- **Passkeys first, the recovery code second** (§7 item 18). A passkey takes the place of
+  the recovery code for a person whose browser can do it: one fingerprint or face prompt when
+  it is set up, one on a new device, nothing to write down.
+  - `db.auth.passkeys.supported()` → `Promise<boolean>`: WebAuthn is there and the browser
+    does not say the PRF extension is missing.
+  - `db.auth.addPasskey({ name })` (signed in; call it from a click) →
+    `{ data: { id }, error }`. It creates a passkey (discoverable, user verification
+    required, PRF asked for, the account's existing passkeys excluded; WebAuthn user id = the
+    user id, user name and display name = `name`), then asks that passkey once more for the
+    PRF output for the fixed salt and seals the wrap with **that** answer, so what is stored
+    is known to open with what a later sign-in will get. Errors: `passkey_unsupported` (no
+    WebAuthn, or the passkey has no PRF), `passkey_cancelled`, `passkey_exists`,
+    `not_signed_in`.
+  - `db.auth.listPasskeys()` → `{ data: [{ id, name, created, lastUsed }] }`;
+    `db.auth.removePasskey(id)`.
+  - A `new_device` result carries `hasPasskey` and `usePasskey()` beside `recover(code)` and
+    `requestApproval()`; `usePasskey()` resolves like `recover`. Errors: `no_passkey`,
+    `passkey_cancelled`, `passkey_failed` (the passkey answered but the wrap did not open).
+  - The salt and the challenge come from Rust (the challenge is random and checked by nobody).
+    The PRF output goes from the browser straight into Rust and is never stored, logged or
+    sent. Credential ids the server lists only narrow which passkey the browser offers; a
+    wrap opens only for the user and credential it was sealed for.
+  - `createClient(url, { passkeys: { rpId, rpName } })` are optional (the browser's default
+    relying party is the page's host; a passkey works only on that host). `{ credentials }`
+    replaces `navigator.credentials` (for tests). Outside a browser every passkey call is
+    `passkey_unsupported`.
+  - First sign-in still returns `recoveryCode`. An app offers the passkey first and shows
+    the code only when the passkey is unsupported or declined; a code that is never shown is
+    simply never used. `newRecoveryCode` gives a new one later.
+- **The Keeper** (§7 item 19, §13; only for apps that sign people in with Google or Apple and
+  accept the weaker promise). `createClient(url, { keeper: { url } })`: the Keeper's address
+  comes from the app's code, never from the server.
+  - `db.auth.keeperNonce()` → `Promise<string>`: makes a one-time key in Rust and returns the
+    nonce the app must pass to its Google or Apple sign-in, so the id token that comes back
+    is good for this page only.
+  - `db.auth.setKeeper({ idToken })` (signed in) stores the Keeper wrap;
+    `db.auth.removeKeeper()` removes it.
+  - A `new_device` result carries `hasKeeper` and `useKeeper({ idToken })`, which resolves
+    like `recover`. Errors: `keeper_off`, `keeper_not_set`, `keeper_refused` (the Keeper did
+    not accept the token), `keeper_failed`, `keeper_unconfigured`.
 - **The approval code is made on the new device and half of it is a secret.** It is the
   80-bit code computed from the new device's own public keys, followed by 40 random bits the
   server never sees (six groups of four characters in all). The new device never shows a code
@@ -940,3 +1025,38 @@ Destructive actions need a typed confirmation. The console never offers "unlock"
 - No new cryptographic dependencies outside `crates/core`, except `bcrypt` in `crates/gate`
   for verifying imported hashes.
 - Secrets never appear in logs, error messages or test output.
+
+## 13. The Keeper (optional; not sealed in this version)
+
+A small separate service, `haystash-keeper` (`crates/keeper`), for §7 item 19. It holds one
+master key and no other state. It is meant to run inside sealed hardware (an enclave) operated
+apart from the database; **this version runs as an ordinary process, where its operator can
+derive every secret it gives out**, and says so at every start. What sealing still needs is
+listed at the end.
+
+- `POST /v1/secret {id_token, key}` → `{sealed}`. `key` is a one-time box public key
+  (base64). The id token must be signed by a configured issuer (RS256 or ES256 only, chosen
+  by the issuer's published key, never by the token), name a configured audience, be
+  unexpired (60 s leeway), carry a `sub`, and carry
+  `nonce = base64url(SHA-256("haystash-keeper-nonce:v1" || key))`. So a token is good only
+  for the page that made `key`; a copy held by the app's backend opens nothing. The answer
+  is `K = HMAC-SHA256(master, transcript("haystash-keeper:v1", iss, aud, sub))` sealed to
+  `key` (`box_seal`, context `haystash-keeper-secret:v1`). Any token failure is the one
+  answer `401 invalid_token`; `400 invalid_request`; `429` beyond 30 requests a minute per
+  address.
+- `GET /v1/info` → `{sealed: false, issuers}`; `GET /health`.
+- Issuer keys are fetched over HTTPS from the issuer's `jwks_uri`, kept for an hour, and
+  fetched again for an unknown key id at most once a minute.
+- Settings: `KEEPER_PORT` (7500), `KEEPER_BIND` (127.0.0.1), `KEEPER_MASTER_KEY_FILE`
+  (made at first start, mode 600), `KEEPER_ISSUERS` (JSON: `[{"preset": "google" | "apple",
+  "audiences": [...]}]` or `[{"issuer", "jwks_uri", "audiences"}]`; required),
+  `KEEPER_ORIGINS` (browser origins allowed to call it).
+- Signatures are checked with `ring`, which the workspace already builds for TLS; this is the
+  one place outside `crates/core` that checks a signature (core has no RSA).
+- Tokens, `K` and the master key never appear in logs or errors.
+- **Not built, and needed before this may be called sealed:** an enclave image; the master
+  key released only to that image by the cloud's key service on the strength of the
+  enclave's attestation; TLS that ends inside the enclave (so the host cannot feed it false
+  issuer keys); a published, reproducible build; and a check by the client, or by outside
+  auditors, of the attestation.
+
