@@ -1043,12 +1043,13 @@ listed at the end.
   is `K = HMAC-SHA256(master, transcript("haystash-keeper:v1", iss, aud, sub))` sealed to
   `key` (`box_seal`, context `haystash-keeper-secret:v1`). Any token failure is the one
   answer `401 invalid_token`; `400 invalid_request`; `429` beyond 30 requests a minute per
-  address.
+  address; `503 issuer_unavailable` when the issuer's keys cannot be fetched.
 - `GET /v1/info` → `{sealed: false, issuers}`; `GET /health`.
 - Issuer keys are fetched over HTTPS from the issuer's `jwks_uri`, kept for an hour, and
   fetched again for an unknown key id at most once a minute.
 - Settings: `KEEPER_PORT` (7500), `KEEPER_BIND` (127.0.0.1), `KEEPER_MASTER_KEY_FILE`
-  (made at first start, mode 600), `KEEPER_ISSUERS` (JSON: `[{"preset": "google" | "apple",
+  (required, no default, so a start from the wrong folder cannot quietly make a new key; made
+  at first start, mode 600), `KEEPER_ISSUERS` (JSON: `[{"preset": "google" | "apple",
   "audiences": [...]}]` or `[{"issuer", "jwks_uri", "audiences"}]`; required),
   `KEEPER_ORIGINS` (browser origins allowed to call it).
 - Signatures are checked with `ring`, which the workspace already builds for TLS; this is the
