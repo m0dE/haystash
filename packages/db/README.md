@@ -188,7 +188,7 @@ if (r.data.status === 'new_device' && r.data.hasPasskey) {
 | Call | Result |
 |---|---|
 | `db.auth.passkeys.supported()` | `Promise<boolean>`: the browser has WebAuthn and does not say the needed extension (PRF) is missing. `false` outside a browser. A `true` is not a promise: the passkey that gets made may still lack it. |
-| `db.auth.addPasskey({ name })` | Signed in; call it from a click. `{ data: { id } }`. Makes a passkey (the browser shows `name`), asks it once more for its secret answer, and seals the copy with that answer, so what is stored is known to open later. Errors: `passkey_unsupported` (no WebAuthn, or the passkey gives no answer; nothing is stored), `passkey_cancelled`, `passkey_exists`, `not_signed_in`. |
+| `db.auth.addPasskey({ name })` | Signed in; call it from a click. `{ data: { id } }`. Makes a passkey (the browser's passkey chooser shows the email the person signed in with, or `name` for an account without one), asks it once more for its secret answer, and seals the copy with that answer, so what is stored is known to open later. Errors: `passkey_unsupported` (no WebAuthn, or the passkey gives no answer; nothing is stored), `passkey_cancelled`, `passkey_exists`, `not_signed_in`. Success means the server accepted the copy; keep offering a second way back (the recovery code or another device). |
 | `db.auth.listPasskeys()` | `{ data: [{ id, name, created, lastUsed }] }`. |
 | `db.auth.removePasskey(id)` | Removes it from the account (not from the person's password manager). |
 | `r.data.usePasskey()` (new device) | Resolves like `recover(code)`. Errors: `no_passkey`, `passkey_cancelled`, `passkey_failed` (the passkey answered but the copy did not open). |
