@@ -770,6 +770,13 @@ email at `/login` and like an existing account at `/signup` (L7).
     - whoever runs the Keeper, together with any way to get a session for the person (the
       service key, a stolen ticket), unless the Keeper is sealed (§13), and then whoever can
       change the program that runs sealed.
+    One more consequence reaches every account of an app whose client is configured with a
+    Keeper, including accounts that never set a Keeper wrap: a dishonest backend working with
+    the server can answer a new device's `useKeeper` with a wrap it forged around keys of its
+    own choosing (a new device has nothing to check the account's real keys against), and
+    everything that device then writes is readable by them. A passkey or recovery-code wrap
+    cannot be forged this way. An app that configures a Keeper accepts this for all its
+    users.
     What it still protects against: a copy of the database or a backup, a database
     administrator, and a stolen service key on their own. The only trace of a Keeper
     recovery is the `keeper_recovery_started` event in the account's log. It exists per
@@ -871,12 +878,21 @@ await db.from('notes').delete().eq('id', id)
     does not say the PRF extension is missing.
   - `db.auth.addPasskey({ name })` (signed in; call it from a click) →
     `{ data: { id }, error }`. It creates a passkey (discoverable, user verification
-    required, PRF asked for, the account's existing passkeys excluded; WebAuthn user id = the
-    user id, user name and display name = `name`), then asks that passkey once more for the
+    required, PRF asked for, the account's known passkeys excluded; WebAuthn user id = the
+    user id; user name = the email the person signed in with, or `name` for an account without
+    one, so that the browser's passkey chooser tells two accounts of one person apart; display
+    name = `name`), then asks that passkey once more for the
     PRF output for the fixed salt and seals the wrap with **that** answer, so what is stored
     is known to open with what a later sign-in will get. Errors: `passkey_unsupported` (no
     WebAuthn, or the passkey has no PRF), `passkey_cancelled`, `passkey_exists`,
-    `not_signed_in`.
+    `not_signed_in`. Success means the server accepted the wrap; a server that lies about
+    that, or drops it later, leaves the person without this way back (no worse than a server
+    that deletes data), which is why an app keeps offering a second way. If a step after the
+    passkey was made fails, the passkey stays on the device, unused.
+  - No request goes to the server between the click and the browser's prompt (browsers
+    refuse a prompt that does not follow a click closely): the credential ids to exclude or
+    allow are the ones the client already holds from sign-in or its last listing, at most 10,
+    each `[A-Za-z0-9_-]{1,1400}`; anything else the server lists is ignored.
   - `db.auth.listPasskeys()` → `{ data: [{ id, name, created, lastUsed }] }`;
     `db.auth.removePasskey(id)`.
   - A `new_device` result carries `hasPasskey` and `usePasskey()` beside `recover(code)` and
@@ -887,7 +903,10 @@ await db.from('notes').delete().eq('id', id)
     sent. Credential ids the server lists only narrow which passkey the browser offers; a
     wrap opens only for the user and credential it was sealed for.
   - `createClient(url, { passkeys: { rpId, rpName } })` are optional (the browser's default
-    relying party is the page's host; a passkey works only on that host). `{ credentials }`
+    relying party is the page's host; a passkey works only on that host). Every origin that
+    may use the same `rpId` (sibling subdomains of a parent-domain `rpId`, related origins)
+    can get the passkey's answer with one prompt: never share an `rpId` with an origin
+    trusted less than the app. `{ credentials }`
     replaces `navigator.credentials` (for tests). Outside a browser every passkey call is
     `passkey_unsupported`.
   - First sign-in still returns `recoveryCode`. An app offers the passkey first and shows
@@ -902,7 +921,8 @@ await db.from('notes').delete().eq('id', id)
   - `db.auth.setKeeper({ idToken })` (signed in) stores the Keeper wrap;
     `db.auth.removeKeeper()` removes it.
   - A `new_device` result carries `hasKeeper` and `useKeeper({ idToken })`, which resolves
-    like `recover`. Errors: `keeper_off`, `keeper_not_set`, `keeper_refused` (the Keeper did
+    like `recover`. The Keeper is asked first and the Key Gate second, so a refused token
+    spends none of the day's recoveries. The one-time key is dropped after a success. Errors: `keeper_off`, `keeper_not_set`, `keeper_refused` (the Keeper did
     not accept the token), `keeper_failed`, `keeper_unconfigured`.
 - **The approval code is made on the new device and half of it is a secret.** It is the
   80-bit code computed from the new device's own public keys, followed by 40 random bits the
