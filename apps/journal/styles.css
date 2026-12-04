@@ -217,6 +217,18 @@ input[type=checkbox] { accent-color: var(--ink); width: 17px; height: 17px; marg
 }
 .switch { font-size: 14px; color: var(--ink-2); margin-top: 6px; }
 
+/* ---- Passkeys: offered first, and the small "Ways back in" list ---------------------------- */
+.option.wide { grid-column: 1 / -1; }
+.protect-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 14px 22px; margin-top: 8px; }
+.ways { display: grid; gap: 8px; justify-items: start; }
+.ways h2, .ways h3 { font-size: 15px; }
+.ways-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; width: 100%; }
+.ways-list:empty { display: none; }
+.ways-list li { display: flex; align-items: center; gap: 8px; font-size: 14px; }
+.ways-list li .icon { color: var(--cipher); }
+.ways-name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ways-list .muted { margin-left: auto; font-size: 13px; white-space: nowrap; }
+
 /* ---- Sign in, create an account: stone for the form, steel for what the server keeps ------- */
 .auth { min-height: 100vh; display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.1fr); }
 .auth-side { align-self: center; justify-self: center; width: min(400px, calc(100% - 48px)); display: grid; gap: 0; padding: 48px 0; }

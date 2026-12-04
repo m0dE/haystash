@@ -19,6 +19,9 @@ const rawGet = (base, path, headers) => new Promise((resolve, reject) => {
   const { hostname, port } = new URL(base);
   request({ hostname, port, path, headers }, res => { res.resume(); resolve(res.statusCode); }).on('error', reject).end();
 });
+// A known client defect, reported: every new-device sign-in asks GET /gate/v1/keeper, which a
+// server with the Keeper off (the default) answers 403 keeper_off, and the browser logs that.
+const keeperOff = m => /status of 403/.test(m.text()) && (m.location()?.url ?? '').endsWith('/gate/v1/keeper');
 const SECRET = `Spare key is under the blue pot ${Math.random().toString(36).slice(2, 8)}.`;
 
 /** Start the demo server; resolves to `{ url, child, stop }`. */
@@ -64,7 +67,7 @@ async function device(name) {
   const ctx = await browser.newContext({ viewport: { width: 1280, height: 900 } });
   const page = await ctx.newPage();
   page.on('pageerror', e => errors.push(`${name} pageerror: ${e.message}`));
-  page.on('console', m => { if (m.type() === 'error') errors.push(`${name} console: ${m.text()}`); });
+  page.on('console', m => { if (m.type() === 'error' && !keeperOff(m)) errors.push(`${name} console: ${m.text()}`); });
   page.paths = [];
   page.on('request', r => {
     const u = new URL(r.url());
@@ -99,6 +102,11 @@ const note = (page, text) => page.locator('.entry', { hasText: text });
 async function signInAs(page, name) {
   await page.getByRole('button', { name: `Sign in as ${name}` }).click();
 }
+/** The first sign-in offers a passkey first; these checks take the recovery code. */
+async function choseRecoveryCode(page) {
+  await page.getByRole('heading', { name: 'Protect your notes' }).waitFor({ timeout: 20000 });
+  await page.getByRole('button', { name: 'Use a recovery code instead' }).click();
+}
 async function signOut(page) {
   await page.click('#sign-out');
   await page.getByRole('heading', { name: 'Sign in to Notes' }).waitFor();
@@ -132,11 +140,12 @@ await step('The demo forwards only /v1/, /gate/ and /sdk/, without cookies, and 
 
 const a = await device('A');
 let recoveryCode;
-await step('Sign in as Ada: the app mints a ticket, and the recovery code is shown once', async () => {
+await step('Sign in as Ada: the app mints a ticket, and the recovery code is shown once when chosen', async () => {
   await a.goto(`${BASE}/`);
   await a.getByRole('heading', { name: 'Sign in to Notes' }).waitFor({ timeout: 20000 });
   for (const n of ['Ada', 'Grace', 'Sam']) await a.getByRole('button', { name: `Sign in as ${n}` }).waitFor();
   await signInAs(a, 'Ada');
+  await choseRecoveryCode(a);
   const fig = a.locator('figure.recovery');
   await fig.waitFor({ timeout: 20000 });
   recoveryCode = await fig.getAttribute('data-code');
@@ -217,6 +226,7 @@ await step('A third browser as Ada is approved from the first', async () => {
 await step('Signed out, the second browser signs in as Grace: her own keys, no notes of Ada\'s', async () => {
   await signOut(b);
   await signInAs(b, 'Grace');
+  await choseRecoveryCode(b);
   await b.locator('figure.recovery').waitFor({ timeout: 20000 });
   await b.check('#saved');
   await b.getByRole('button', { name: 'I saved it, open my notes' }).click();

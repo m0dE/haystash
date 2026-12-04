@@ -48,6 +48,7 @@ const PATHS = {
   theme: 'M8 2a6 6 0 1 0 0 12A6 6 0 0 0 8 2Zm0 0v12',
   pen: 'M10.5 3 13 5.5 6 12.5H3.5V10L10.5 3Z',
   trash: 'M3 4.5h10M6.5 4.5V3h3v1.5M4.5 4.5l.6 8.4c.03.4.37.6.75.6h4.3c.38 0 .72-.2.75-.6l.6-8.4',
+  touch: 'M3.2 5.5a5.75 5.75 0 0 1 9.6 0M3.4 11.5c.4-.8.6-1.6.6-2.5a4 4 0 0 1 8 0c0 1.5-.2 2.9-.6 4.2M5.6 13.6c.8-1.2 1.15-2.8 1.15-4.6a1.25 1.25 0 0 1 2.5 0c0 2-.4 3.8-1.2 5.2',
 };
 function icon(name, cls) {
   return h('svg', { class: ['icon', cls], viewBox: '0 0 16 16', 'aria-hidden': 'true', fill: 'none', stroke: 'currentColor', 'stroke-width': '1.5', 'stroke-linecap': 'round', 'stroke-linejoin': 'round' },
@@ -96,6 +97,7 @@ async function busy(btn, label, fn) {
 const DAY = new Intl.DateTimeFormat('en-GB', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' });
 const TIME = new Intl.DateTimeFormat('en-GB', { hour: '2-digit', minute: '2-digit' });
 const STAMP = new Intl.DateTimeFormat('en-GB', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+const ADDED = new Intl.DateTimeFormat('en-GB', { day: 'numeric', month: 'long', year: 'numeric' });
 function ago(ms) {
   const s = Math.max(0, (Date.now() - ms) / 1000);
   if (s < 60) return 'just now';
@@ -236,10 +238,11 @@ function authScreen({ mode, email = '', notice = null }) {
     const r = await busy(submit, signup ? 'Making your keys' : 'Signing in', () => (signup ? db.auth.signUp(creds) : db.auth.signIn(creds)));
     if (r.data?.recoveryCode) {
       const kind = r.error ? r.error.code : signup ? 'signup' : 'imported';
+      if (!r.error && db.auth.user) return protectScreen({ kind, code: r.data.recoveryCode, email: creds.email });
       return codeScreen({ kind, code: r.data.recoveryCode, email: creds.email });
     }
     if (r.error) { err.textContent = authMessage(r.error); return; }
-    if (r.data.status === 'new_device') return newDeviceScreen(r.data, creds.email);
+    if (r.data.status === 'new_device') return newDeviceScreen(r.data, creds.email, r.data.hasPasskey && await db.auth.passkeys.supported());
     journal();
   } },
     h('div', { class: 'field-row' }, h('label', { class: 'label', for: 'email' }, 'Email'), emailIn),
@@ -287,8 +290,30 @@ function authMessage(e) {
   }
 }
 
-// ---- The recovery code, shown once ---------------------------------------------------------
-function codeScreen({ kind, code, email }) {
+// ---- First time: a passkey, or the recovery code once ---------------------------------------
+// The code stays in memory here until there is a passkey or the person says they saved it.
+async function protectScreen({ kind, code, email }) {
+  stopPolling();
+  if (!(await db.auth.passkeys.supported())) return codeScreen({ kind, code, email, why: 'This browser cannot use a passkey, so save a recovery code instead.' });
+  const err = h('p', { class: 'form-error', role: 'alert' });
+  const use = h('button', { class: 'btn primary', type: 'button', onclick: async () => {
+    err.textContent = '';
+    const r = await busy(use, 'Waiting for your passkey', () => db.auth.addPasskey({ name: email }));
+    if (!r.error) { toast('Passkey added. It opens your journal on a new device.'); return journal(); }
+    if (r.error.code === 'passkey_unsupported') return codeScreen({ kind, code, email, why: 'This browser or passkey could not be used to protect your journal, so save a recovery code instead.' });
+    err.textContent = r.error.code === 'passkey_cancelled' ? 'Nothing was set up. Try again, or use a recovery code instead.' : `The passkey was not added (${r.error.code}). Try again, or use a recovery code instead.`;
+  } }, 'Use fingerprint, face or screen lock');
+  mount(root, h('main', { class: 'code-screen' },
+    h('div', { class: 'brand' }, mark(), h('span', null, 'Journal')),
+    h('h1', null, 'Protect your journal'),
+    kind === 'imported' && h('p', { class: 'lede' }, 'This is your first sign-in since your account moved here, so your keys were just made in this browser.'),
+    h('p', { class: 'lede' }, 'If you ever lose every device you use the journal on, you need a way back to your entries. A passkey does that: your phone or computer keeps the key, synced by Apple, Google or your password manager. There is nothing to write down.'),
+    h('div', { class: 'protect-actions' }, use,
+      h('button', { class: 'link', type: 'button', onclick: () => codeScreen({ kind, code, email }) }, 'Use a recovery code instead')),
+    err));
+}
+
+function codeScreen({ kind, code, email, why }) {
   stopPolling();
   const signedIn = kind === 'signup' || kind === 'imported';
   const notes = {
@@ -308,6 +333,7 @@ function codeScreen({ kind, code, email }) {
   mount(root, h('main', { class: 'code-screen' },
     h('div', { class: 'brand' }, mark(), h('span', null, 'Journal')),
     h('h1', null, title),
+    why && h('p', { class: 'notice warn' }, icon('alert'), h('span', null, why)),
     kind === 'imported' && h('p', { class: 'lede' }, 'This is your first sign-in since your account moved here, so your keys were just made in this browser.'),
     notes[kind] && h('p', { class: 'notice warn' }, icon('alert'), h('span', null, notes[kind])),
     h('p', { class: 'lede' }, 'If you ever lose every device you use the journal on, this code is the only way back to your entries. Nobody else has a copy: not the server and not the people who run it. It is shown only now.'),
@@ -322,9 +348,19 @@ function codeScreen({ kind, code, email }) {
 }
 
 // ---- A browser the account has not used before ---------------------------------------------
-function newDeviceScreen(nd, email) {
+function newDeviceScreen(nd, email, passkey) {
   stopPolling();
   let waiting = false;
+  const pkErr = h('p', { class: 'form-error passkey-error', role: 'alert' });
+  const pk = h('button', { class: 'btn primary', type: 'button', onclick: async () => {
+    pkErr.textContent = '';
+    const r = await busy(pk, 'Waiting for your passkey', () => nd.usePasskey());
+    if (r.error) { pkErr.textContent = passkeyMessage(r.error); return; }
+    waiting = false;
+    toast('This browser can now open your journal');
+    journal();
+  } }, 'Use your passkey');
+
   const approveSlot = h('div', { class: 'option-body' });
   const approveErr = h('p', { class: 'form-error', role: 'alert' });
   const ask = h('button', { class: 'btn secondary', type: 'button', onclick: async () => {
@@ -371,6 +407,10 @@ function newDeviceScreen(nd, email) {
     h('h1', null, 'This browser is new to your account'),
     h('p', { class: 'lede' }, `Your password is right. Your entries are encrypted with keys that live on your devices, so this browser needs them before it can open anything. Choose one way to give it them.`),
     h('div', { class: 'options' },
+      passkey && h('section', { class: 'option wide', 'aria-labelledby': 'opt-passkey' },
+        h('h2', { id: 'opt-passkey' }, icon('touch'), 'Use your passkey'),
+        h('p', null, 'Your fingerprint, face or screen lock, with the passkey you added before.'),
+        h('div', { class: 'option-body' }, pk), pkErr),
       h('section', { class: 'option', 'aria-labelledby': 'opt-approve' },
         h('h2', { id: 'opt-approve' }, icon('device'), 'Approve from another device'),
         h('p', null, 'On a device where you are signed in, open the journal, choose Devices, and type the code shown here.'),
@@ -381,6 +421,17 @@ function newDeviceScreen(nd, email) {
         recover)),
     h('p', { class: 'switch' }, `Signing in as ${email}. `,
       h('button', { class: 'link', type: 'button', onclick: async () => { waiting = false; await signOut(); } }, 'Use another account'))));
+}
+
+function passkeyMessage(e) {
+  switch (e.code) {
+    case 'passkey_cancelled': return 'The passkey prompt was closed, so nothing changed. Try again, or choose another way below.';
+    case 'passkey_failed': return 'That passkey answered, but it does not open this journal. Choose another way below.';
+    case 'no_passkey': return 'That passkey is not one this account has. Choose another way below.';
+    case 'passkey_unsupported': return 'This browser cannot use the passkey here. Choose another way below.';
+    case 'network': return authMessage(e);
+    default: return `The passkey did not work (${e.code}). Choose another way below.`;
+  }
 }
 
 // ---- The journal ---------------------------------------------------------------------------
@@ -736,8 +787,43 @@ function devicesSheet() {
     return h('div', null, sheetHead('Devices', close),
       h('div', { class: 'sheet-body' },
         h('p', { class: 'help' }, 'A device you approve gets your keys, so it can read every entry. Approve only devices you are holding.'),
-        list));
+        list, waysBackIn(db.auth.user?.email ?? '')));
   }, () => { refreshDevices = null; });
+}
+
+// ---- Ways back in: the passkeys that can open the journal on a new device -------------------
+function waysBackIn(name) {
+  const list = h('ul', { class: 'ways-list' });
+  const err = h('p', { class: 'form-error', role: 'alert' });
+  const add = h('button', { class: 'btn secondary small', type: 'button', onclick: async () => {
+    err.textContent = '';
+    const r = await busy(add, 'Waiting for your passkey', () => db.auth.addPasskey({ name }));
+    if (r.error) {
+      err.textContent = { passkey_cancelled: 'Nothing was added.', passkey_exists: 'That passkey is already on the list.', passkey_unsupported: 'This browser or passkey cannot be used for this.' }[r.error.code] ?? `The passkey was not added (${r.error.code}).`;
+      return;
+    }
+    toast('Passkey added');
+    refresh();
+  } }, 'Add a passkey');
+  async function refresh() {
+    const r = await db.auth.listPasskeys();
+    if (r.error) { if (r.error.code !== 'unauthorized') err.textContent = `The passkeys could not be listed (${r.error.code}).`; return; }
+    mount(list, r.data.map(k => {
+      const remove = h('button', { class: 'btn quiet small', type: 'button', onclick: async () => {
+        err.textContent = '';
+        const x = await busy(remove, 'Removing', () => db.auth.removePasskey(k.id));
+        if (x.error && x.error.code !== 'no_passkey') { err.textContent = `Not removed (${x.error.code}).`; return; }
+        refresh();
+      } }, 'Remove');
+      return h('li', null, icon('touch'), h('span', { class: 'ways-name' }, k.name), h('span', { class: 'muted' }, `Added ${ADDED.format(k.created)}`), remove);
+    }));
+  }
+  refresh();
+  db.auth.passkeys.supported().then(ok => { if (ok) list.after(add); });
+  return h('section', { class: 'ways', 'aria-labelledby': 'ways-title' },
+    h('h3', { id: 'ways-title' }, 'Ways back in'),
+    h('p', { class: 'help' }, 'On a new device, your journal opens with a passkey listed here, an approval from a signed-in device, or your recovery code.'),
+    list, err);
 }
 
 start();

@@ -39,6 +39,7 @@ const PATHS = {
   alert: 'M8 5.5v3.25M8 11v.01M7.13 2.5 1.8 11.75A1 1 0 0 0 2.67 13.25h10.66a1 1 0 0 0 .87-1.5L8.87 2.5a1 1 0 0 0-1.74 0Z',
   device: 'M5 2.5h6c.41 0 .75.34.75.75v9.5c0 .41-.34.75-.75.75H5a.75.75 0 0 1-.75-.75v-9.5c0-.41.34-.75.75-.75ZM7.25 11h1.5',
   key: 'M10.25 2.75a3 3 0 1 1-2.6 4.5L3 11.9v1.6h1.6v-1.1h1.1v-1.1h1.1l1.4-1.4a3 3 0 0 1 2.05-7.15ZM10.75 5.25v.01',
+  touch: 'M3.2 5.5a5.75 5.75 0 0 1 9.6 0M3.4 11.5c.4-.8.6-1.6.6-2.5a4 4 0 0 1 8 0c0 1.5-.2 2.9-.6 4.2M5.6 13.6c.8-1.2 1.15-2.8 1.15-4.6a1.25 1.25 0 0 1 2.5 0c0 2-.4 3.8-1.2 5.2',
 };
 function icon(name) {
   return h('svg', { class: 'icon', viewBox: '0 0 16 16', 'aria-hidden': 'true', fill: 'none', stroke: 'currentColor', 'stroke-width': '1.5', 'stroke-linecap': 'round', 'stroke-linejoin': 'round' },
@@ -137,9 +138,10 @@ async function connect(person) {
   if (t.status === 401) return signInScreen({ kind: 'warn', text: 'The app’s sign-in ended. Sign in again.' });
   if (t.status !== 200) return retry(person, `The app could not get a ticket (${t.body?.code ?? t.status}).`);
   const r = await db.auth.signInWithTicket({ userId: t.body.userId, ticket: t.body.ticket });
-  if (r.data?.recoveryCode) return codeScreen(person, r.data.recoveryCode, r.error);
+  if (r.data?.recoveryCode && (r.error || !db.auth.user)) return codeScreen(person, r.data.recoveryCode, r.error);
+  if (r.data?.recoveryCode) return protect(person, r.data.recoveryCode);
   if (r.error) return retry(person, `Haystash DB did not sign you in (${r.error.code}).`);
-  if (r.data.status === 'new_device') return newDevice(person, r.data);
+  if (r.data.status === 'new_device') return newDevice(person, r.data, r.data.hasPasskey && await db.auth.passkeys.supported());
   notes(person);
 }
 
@@ -149,13 +151,34 @@ function retry(person, text) {
       h('button', { class: 'btn quiet', type: 'button', onclick: () => signOut() }, 'Sign out')));
 }
 
-// ---- First time: the recovery code, once ---------------------------------------------------
-function codeScreen(person, code, error) {
+// ---- First time: a passkey, or the recovery code once ---------------------------------------
+// The code stays in memory here until there is a passkey or the person says they saved it.
+async function protect(person, code) {
+  if (!(await db.auth.passkeys.supported())) return codeScreen(person, code, null, 'This browser cannot use a passkey, so save a recovery code instead.');
+  const err = h('p', { class: 'form-error', role: 'alert' });
+  const use = h('button', { class: 'btn primary', type: 'button', onclick: async () => {
+    err.textContent = '';
+    const r = await busy(use, 'Waiting for your passkey', () => db.auth.addPasskey({ name: person.name }));
+    if (!r.error) { toast('Passkey added. It opens your notes on a new device.'); return notes(person); }
+    if (r.error.code === 'passkey_unsupported') return codeScreen(person, code, null, 'This browser or passkey could not be used to protect your notes, so save a recovery code instead.');
+    err.textContent = r.error.code === 'passkey_cancelled' ? 'Nothing was set up. Try again, or use a recovery code instead.' : `The passkey was not added (${r.error.code}). Try again, or use a recovery code instead.`;
+  } }, 'Use fingerprint, face or screen lock');
+  page(
+    h('h1', null, 'Protect your notes'),
+    h('p', { class: 'lede' }, `This is ${person.name}’s first sign-in on Haystash DB, so this browser just made the keys. If this browser is lost, you need a way to open the locked notes on a new one.`),
+    h('p', { class: 'lede' }, 'A passkey does that: your phone or computer keeps the key, synced by Apple, Google or your password manager. There is nothing to write down.'),
+    h('div', { class: 'protect-actions' }, use,
+      h('button', { class: 'link', type: 'button', onclick: () => codeScreen(person, code) }, 'Use a recovery code instead')),
+    err);
+}
+
+function codeScreen(person, code, error, why) {
   const saved = h('input', { type: 'checkbox', id: 'saved' });
   const next = h('button', { class: 'btn primary', type: 'button', disabled: true, onclick: () => (db.auth.user ? notes(person) : connect(person)) }, 'I saved it, open my notes');
   saved.addEventListener('change', () => { next.disabled = !saved.checked; });
   page(
     h('h1', null, 'Save your recovery code'),
+    why && h('p', { class: 'notice warn' }, icon('alert'), h('span', null, why)),
     h('p', { class: 'lede' }, `This is ${person.name}’s first sign-in on Haystash DB, so this browser just made the keys. If every device is lost, this code is the only way back to the locked notes. Nobody else has a copy: not this app and not Haystash DB. It is shown only now.`),
     error && h('p', { class: 'notice warn' }, icon('alert'), h('span', null, `The last step did not finish (${error.code}). Save the code; the next button signs in again.`)),
     h('figure', { class: 'recovery', 'data-code': code },
@@ -166,8 +189,18 @@ function codeScreen(person, code, error) {
 }
 
 // ---- A browser this person has not used before ---------------------------------------------
-function newDevice(person, nd) {
+function newDevice(person, nd, passkey) {
   let waiting = false;
+  const pkErr = h('p', { class: 'form-error passkey-error', role: 'alert' });
+  const pk = h('button', { class: 'btn primary', type: 'button', onclick: async () => {
+    pkErr.textContent = '';
+    const r = await busy(pk, 'Waiting for your passkey', () => nd.usePasskey());
+    if (r.error) { pkErr.textContent = passkeyMessage(r.error); return; }
+    waiting = false;
+    toast('This browser can now open the notes');
+    notes(person);
+  } }, 'Use your passkey');
+
   const slot = h('div', { class: 'option-body' });
   const approveErr = h('p', { class: 'form-error', role: 'alert' });
   const ask = h('button', { class: 'btn secondary', type: 'button', onclick: async () => {
@@ -204,11 +237,23 @@ function newDevice(person, nd) {
     h('h1', null, 'This browser is new to your account'),
     h('p', { class: 'lede' }, `The app signed you in as ${person.name}, and the ticket was accepted. The locked notes open only with keys from your devices, so this browser needs them first. Choose one way.`),
     h('div', { class: 'options' },
+      passkey && h('section', { class: 'option wide' }, h('h2', null, icon('touch'), 'Use your passkey'),
+        h('p', null, 'Your fingerprint, face or screen lock, with the passkey you added before.'), h('div', { class: 'option-body' }, pk), pkErr),
       h('section', { class: 'option' }, h('h2', null, icon('device'), 'Approve from another device'),
         h('p', null, 'On a browser where you are signed in, type the code shown here.'), slot, approveErr),
       h('section', { class: 'option' }, h('h2', null, icon('key'), 'Use your recovery code'),
         h('p', null, 'The code shown at your first sign-in.'), recover)),
     h('p', { class: 'switch' }, h('button', { class: 'link', type: 'button', onclick: () => { waiting = false; signOut(); } }, 'Sign out')));
+}
+
+function passkeyMessage(e) {
+  switch (e.code) {
+    case 'passkey_cancelled': return 'The passkey prompt was closed, so nothing changed. Try again, or choose another way below.';
+    case 'passkey_failed': return 'That passkey answered, but it does not open these notes. Choose another way below.';
+    case 'no_passkey': return 'That passkey is not one this account has. Choose another way below.';
+    case 'passkey_unsupported': return 'This browser cannot use the passkey here. Choose another way below.';
+    default: return `The passkey did not work (${e.code}). Choose another way below.`;
+  }
 }
 
 // ---- Signed in: the notes ------------------------------------------------------------------
@@ -238,7 +283,7 @@ function notes(person) {
       h('div', { class: 'account' }, h('span', { class: 'who' }, `Signed in as ${person.name} (${person.id})`),
         h('button', { class: 'btn quiet small', type: 'button', id: 'sign-out', onclick: () => signOut() }, 'Sign out'))),
     h('div', { class: 'explain' }, h('p', null, 'This app signed you in by itself. Haystash DB got a one-time ticket for ', h('code', null, person.id), ' from the app’s server, never a password. Under each note is what the Haystash DB server stores for it: it cannot read the note.')),
-    pending, form, list);
+    pending, waysBackIn(person), form, list);
   root.querySelector('main').classList.add('notes-page');
   load(list);
   startPolling(pending);
@@ -262,6 +307,44 @@ async function load(list) {
         h('code', { class: 'cell', 'data-stored': cell, title: `${cell.length} characters` }, cell.length > 40 ? `${cell.slice(0, 40)}…` : cell),
         `(${cell.length} characters), which only your devices can open.`));
   })));
+}
+
+// ---- Ways back in: the passkeys that can open the notes on a new device -----------------------
+const ADDED = new Intl.DateTimeFormat('en-GB', { day: 'numeric', month: 'long', year: 'numeric' });
+
+function waysBackIn(person) {
+  const list = h('ul', { class: 'ways-list' });
+  const err = h('p', { class: 'form-error', role: 'alert' });
+  const add = h('button', { class: 'btn secondary small', type: 'button', onclick: async () => {
+    err.textContent = '';
+    const r = await busy(add, 'Waiting for your passkey', () => db.auth.addPasskey({ name: person.name }));
+    if (r.error) {
+      err.textContent = { passkey_cancelled: 'Nothing was added.', passkey_exists: 'That passkey is already on the list.', passkey_unsupported: 'This browser or passkey cannot be used for this.' }[r.error.code] ?? `The passkey was not added (${r.error.code}).`;
+      return;
+    }
+    toast('Passkey added');
+    refresh();
+  } }, 'Add a passkey');
+  const panel = h('section', { class: 'ways', 'aria-labelledby': 'ways-title' },
+    h('h2', { id: 'ways-title' }, 'Ways back in'),
+    h('p', { class: 'help' }, 'On a new browser, your notes open with a passkey listed here, an approval from a signed-in device, or your recovery code if you saved one.'),
+    list, err);
+  async function refresh() {
+    const r = await db.auth.listPasskeys();
+    if (r.error) { if (r.error.code !== 'unauthorized') err.textContent = `The passkeys could not be listed (${r.error.code}).`; return; }
+    mount(list, r.data.map(k => {
+      const remove = h('button', { class: 'btn quiet small', type: 'button', onclick: async () => {
+        err.textContent = '';
+        const x = await busy(remove, 'Removing', () => db.auth.removePasskey(k.id));
+        if (x.error && x.error.code !== 'no_passkey') { err.textContent = `Not removed (${x.error.code}).`; return; }
+        refresh();
+      } }, 'Remove');
+      return h('li', null, icon('touch'), h('span', { class: 'ways-name' }, k.name), h('span', { class: 'muted' }, `Added ${ADDED.format(k.created)}`), remove);
+    }));
+  }
+  refresh();
+  db.auth.passkeys.supported().then(ok => { if (ok) list.after(add); });
+  return panel;
 }
 
 // ---- Approving another device, while one is waiting ----------------------------------------
