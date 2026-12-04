@@ -1,6 +1,7 @@
 // The Haystash DB admin API client (docs/db/SPEC.md §6.3). Every request the tool makes to
-// Haystash goes through here. The admin token is sent in `x-admin-token` and never appears in
-// an error message or in anything this module returns.
+// Haystash goes through here. The token is sent in `x-admin-token` (a server's admin token) or
+// `x-haystash-cli-token` (a hosted project's CLI token, through `<site>/api/cli/<ref>`), and
+// never appears in an error message or in anything this module returns.
 
 export class ApiError extends Error {
   /** `status` is the HTTP status (0 for a network failure); `code` the server's error code. */
@@ -34,13 +35,15 @@ export class AdminClient {
   /**
    * @param {object} o
    * @param {string} o.url      the server, e.g. https://db.example.com
-   * @param {string} o.token    the admin token
+   * @param {string} o.token    the admin token, or the CLI token when `kind` is 'cli'
+   * @param {'admin'|'cli'} [o.kind]  which token it is (default 'admin')
    * @param {number} [o.attempts]  tries per request for busy/unavailable answers (default 6)
    * @param {(msg: string) => void} [o.onRetry]
    */
-  constructor({ url, token, attempts = 6, timeoutMs = 120_000, onRetry = () => {}, fetch = globalThis.fetch }) {
+  constructor({ url, token, kind = 'admin', attempts = 6, timeoutMs = 120_000, onRetry = () => {}, fetch = globalThis.fetch }) {
     if (!url) throw new Error('no Haystash URL: pass --url or set HAYSTASH_URL');
-    if (!token) throw new Error('no admin token: set HAYSTASH_ADMIN_TOKEN (or pass --admin-token)');
+    if (kind !== 'admin' && kind !== 'cli') throw new Error(`unknown token kind: ${kind}`);
+    if (!token) throw new Error('no token: set HAYSTASH_ADMIN_TOKEN (or pass --admin-token), or HAYSTASH_CLI_TOKEN for a hosted project');
     let u;
     try {
       u = new URL(url);
@@ -48,12 +51,14 @@ export class AdminClient {
       throw new Error('the Haystash URL is not a valid URL');
     }
     if (u.protocol !== 'http:' && u.protocol !== 'https:') throw new Error('the Haystash URL must start with http:// or https://');
-    if (u.username || u.password) throw new Error('the Haystash URL must not contain a user name or password; pass the admin token separately');
+    if (u.username || u.password) throw new Error('the Haystash URL must not contain a user name or password; pass the token separately');
     this.base = u.origin + u.pathname.replace(/\/+$/, '');
     this.host = u.host;
     this.insecure = u.protocol === 'http:' && !['localhost', '127.0.0.1', '[::1]'].includes(u.hostname);
     this.connection = u.protocol === 'https:' ? 'https'
-      : this.insecure ? 'plain http to another host: the admin token crosses the network unencrypted' : 'http to this machine';
+      : this.insecure ? `plain http to another host: the ${kind === 'cli' ? 'CLI' : 'admin'} token crosses the network unencrypted` : 'http to this machine';
+    this.kind = kind;
+    this.header = kind === 'cli' ? 'x-haystash-cli-token' : 'x-admin-token';
     // Kept off the instance's enumerable properties, so printing the client never shows it.
     Object.defineProperty(this, 'token', { value: token, enumerable: false });
     this.attempts = attempts;
@@ -86,16 +91,17 @@ export class AdminClient {
     try {
       res = await this.fetch(this.base + path, {
         method,
-        headers: { 'x-admin-token': this.token, ...(payload !== undefined ? { 'content-type': 'application/json' } : {}) },
+        headers: { [this.header]: this.token, ...(payload !== undefined ? { 'content-type': 'application/json' } : {}) },
         body: payload,
         signal: AbortSignal.timeout(this.timeoutMs),
         // Never follow a redirect: on a cross-origin redirect fetch keeps custom headers such as
-        // x-admin-token, so the token would go to whatever host the answer names.
+        // x-admin-token and x-haystash-cli-token, so the token would go to whatever host the
+        // answer names.
         redirect: 'error',
       });
     } catch (e) {
       if (e?.cause?.message === 'unexpected redirect') {
-        throw new ApiError(0, 'redirect', `Haystash DB at ${this.host} answered with a redirect; the tool does not follow redirects, so the admin token is not sent elsewhere. Use the server's final URL in HAYSTASH_URL or --url (for example https:// instead of http://)`);
+        throw new ApiError(0, 'redirect', `Haystash DB at ${this.host} answered with a redirect; the tool does not follow redirects, so the token is not sent elsewhere. Use the server's final URL in HAYSTASH_URL or --url (for example https:// instead of http://)`);
       }
       const why = e?.name === 'TimeoutError' ? `no answer within ${this.timeoutMs / 1000} s` : (e?.cause?.code ?? e?.cause?.errors?.[0]?.code ?? 'the connection failed');
       throw new ApiError(0, 'network', `could not reach Haystash DB at ${this.host}: ${why}`);
@@ -110,9 +116,16 @@ export class AdminClient {
       }
     }
     if (res.ok) return json;
-    const code = json?.error ?? `http_${res.status}`;
-    let message = json?.message ?? `Haystash DB answered HTTP ${res.status}`;
-    if (res.status === 401) message = 'the admin token was refused; check HAYSTASH_ADMIN_TOKEN';
+    // Haystash DB answers `{error: <code>, message}`; the hosted service's own errors (a refused
+    // CLI token, a rate limit) answer `{error: {code, message}}`.
+    const err = json?.error && typeof json.error === 'object' ? json.error : json;
+    const code = (typeof err?.error === 'string' ? err.error : err?.code) ?? `http_${res.status}`;
+    let message = typeof err?.message === 'string' ? err.message : `Haystash DB answered HTTP ${res.status}`;
+    if (res.status === 401) {
+      message = this.kind === 'cli'
+        ? 'the CLI token was refused (missing, revoked, not for this project, or the project is paused); check HAYSTASH_CLI_TOKEN and that HAYSTASH_URL ends in /api/cli/<project ref>'
+        : 'the admin token was refused; check HAYSTASH_ADMIN_TOKEN';
+    }
     if (res.status === 404 && !json) message = `${path.split('?')[0]} does not exist on this server; is the URL a Haystash DB server?`;
     throw new ApiError(res.status, code, message, json);
   }

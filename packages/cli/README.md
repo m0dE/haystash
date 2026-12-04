@@ -43,6 +43,25 @@ it, never prints a source password, and never prints a password hash. Names and 
 from a source database are printed with control characters written as `\uXXXX`, so a hostile
 table or field name cannot send escape sequences to your terminal.
 
+### Hosted projects
+
+A project on the hosted service has no admin token you can see. Instead, create a CLI token
+for the project in the dashboard and point the tool at the project's CLI route:
+
+```sh
+export HAYSTASH_URL=https://<site>/api/cli/<project ref>
+export HAYSTASH_CLI_TOKEN=…          # shown once in the dashboard when you create it
+```
+
+The tool sends it in the `x-haystash-cli-token` header. Every command works the same as
+against your own server. A CLI token only reaches that one project's admin API; revoke it in
+the dashboard when you no longer need it. There is no `--cli-token` flag (it would land in
+your shell history).
+
+Set either `HAYSTASH_ADMIN_TOKEN` (or `--admin-token`) or `HAYSTASH_CLI_TOKEN`, not both: with
+both set the tool stops before sending anything. The same rules as above apply: the CLI token
+is never printed, and a redirect is an error, so the token is never sent on to another host.
+
 ### The source database
 
 An import reads its source URL from, in this order: the argument (`import postgres <url>`,

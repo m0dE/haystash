@@ -24,6 +24,8 @@ Usage:
 
 Connection (every command):
   HAYSTASH_URL, HAYSTASH_ADMIN_TOKEN    or --url <url>, --admin-token <token> (the flag lands in shell history)
+  HAYSTASH_URL, HAYSTASH_CLI_TOKEN      a hosted project: HAYSTASH_URL=<site>/api/cli/<project ref>
+                                        and the project's CLI token from the dashboard (set one token, not both)
 
 Source database (imports):
   HAYSTASH_SOURCE_URL       or --source-url-file <path> (a file holding the URL), or the URL as an
@@ -179,7 +181,13 @@ async function main(argv) {
     if (!COMMON.includes(k) && !ALLOWED[command].includes(k)) throw new UsageError(`--${k} does not apply to haystash ${command}`);
   }
 
-  const token = o['admin-token'] ?? process.env.HAYSTASH_ADMIN_TOKEN;
+  const adminToken = o['admin-token'] ?? process.env.HAYSTASH_ADMIN_TOKEN;
+  const cliToken = process.env.HAYSTASH_CLI_TOKEN;
+  if (adminToken && cliToken) {
+    throw new UsageError(`both ${o['admin-token'] ? '--admin-token' : 'HAYSTASH_ADMIN_TOKEN'} and HAYSTASH_CLI_TOKEN are set; set only one (HAYSTASH_CLI_TOKEN for a hosted project, the admin token for your own server)`);
+  }
+  const token = cliToken || adminToken;
+  const kind = cliToken ? 'cli' : 'admin';
   const url = o.url ?? process.env.HAYSTASH_URL;
   const source = sourceOf(command, o, pos);
   const sourceUrl = source.url;
@@ -189,8 +197,8 @@ async function main(argv) {
   if (source.inArgv && hasPassword(sourceUrl)) {
     io.warn('the source URL on the command line puts its password in your shell history and the process list; prefer HAYSTASH_SOURCE_URL or --source-url-file');
   }
-  const client = new AdminClient({ url, token, onRetry: msg => io.progress(msg) });
-  if (client.insecure) io.warn(`${client.host} is reached over plain http: the admin token crosses the network unencrypted`);
+  const client = new AdminClient({ url, token, kind, onRetry: msg => io.progress(msg) });
+  if (client.insecure) io.warn(`${client.host} is reached over plain http: the ${kind === 'cli' ? 'CLI' : 'admin'} token crosses the network unencrypted`);
 
   let result;
   let code = 0;
@@ -278,7 +286,7 @@ async function main(argv) {
 }
 
 const errIo = createIo({
-  secrets: [process.env.HAYSTASH_ADMIN_TOKEN, ...urlSecrets(process.env.HAYSTASH_SOURCE_URL), ...process.argv.flatMap(a => urlSecrets(a))].filter(Boolean),
+  secrets: [process.env.HAYSTASH_ADMIN_TOKEN, process.env.HAYSTASH_CLI_TOKEN, ...urlSecrets(process.env.HAYSTASH_SOURCE_URL), ...process.argv.flatMap(a => urlSecrets(a))].filter(Boolean),
 });
 // The value after --admin-token is a secret too.
 const flagAt = process.argv.findIndex(a => a === '--admin-token' || a.startsWith('--admin-token='));
