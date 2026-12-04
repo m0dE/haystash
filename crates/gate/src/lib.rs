@@ -27,6 +27,7 @@ mod manifest;
 pub mod pwlimit;
 pub mod ratelimit;
 mod tickets;
+mod wraps;
 use custody::DeviceRecord;
 use haystash_core::{crypto, hlc::now_ms};
 pub use imports::{AccountState, ImportReport, ImportUser};
@@ -93,6 +94,9 @@ pub struct GateOptions {
     /// sign-in and uses tickets only (SPEC §7 item 17; the server's `HAYSTASH_PASSWORD_SIGNIN`).
     /// Default on.
     pub password_signin: bool,
+    /// The Keeper wrap's routes (`/keeper`, SPEC §7 item 19; the server's `HAYSTASH_KEEPER`).
+    /// Default off: every one of them answers `403 keeper_off`.
+    pub keeper: bool,
 }
 
 impl Default for GateOptions {
@@ -100,6 +104,7 @@ impl Default for GateOptions {
         GateOptions {
             signups_per_hour: SIGNUPS_PER_HOUR,
             password_signin: true,
+            keeper: false,
         }
     }
 }
@@ -144,6 +149,8 @@ pub struct Gate {
     password_signin: bool,
     /// Ticket redemptions and enrolments per client address (SPEC §7 item 17). Always on.
     redemptions: ratelimit::RateLimiter,
+    /// The Keeper wrap's routes are on ([`GateOptions::keeper`]).
+    keeper: bool,
 }
 
 /// Marks the start-up dummy as built when dropped, whether the build finished or panicked.
@@ -169,7 +176,7 @@ const UNLOCK_REVOKED: &str = "unlock refused: device revoked";
 const UNLOCK_INCOMPLETE: &str = "unlock refused: device setup incomplete";
 const PASSWORD_SIGNIN_OFF: &str = "sign-in with a password is turned off on this platform";
 const DEVICE_REQUIRED: &str = "finish signing in on this device first";
-const CODES: [(StatusCode, &str, &str); 6] = [
+const CODES: [(StatusCode, &str, &str); 11] = [
     (StatusCode::UNAUTHORIZED, SESSION_EXPIRED, "session_expired"),
     (StatusCode::CONFLICT, EMAIL_TAKEN, "email_taken"),
     (StatusCode::FORBIDDEN, UNLOCK_REVOKED, "device_revoked"),
@@ -184,6 +191,27 @@ const CODES: [(StatusCode, &str, &str); 6] = [
         "password_signin_off",
     ),
     (StatusCode::FORBIDDEN, DEVICE_REQUIRED, "device_required"),
+    (
+        StatusCode::CONFLICT,
+        wraps::PASSKEY_EXISTS,
+        "passkey_exists",
+    ),
+    (
+        StatusCode::BAD_REQUEST,
+        wraps::TOO_MANY_PASSKEYS,
+        "too_many_passkeys",
+    ),
+    (
+        StatusCode::NOT_FOUND,
+        wraps::NO_SUCH_PASSKEY,
+        "no_such_passkey",
+    ),
+    (StatusCode::FORBIDDEN, wraps::KEEPER_OFF, "keeper_off"),
+    (
+        StatusCode::NOT_FOUND,
+        wraps::KEEPER_NOT_SET,
+        "keeper_not_set",
+    ),
 ];
 
 /// One session, one device (SPEC §7 item 11): a session that belongs to a device cannot unlock
@@ -419,7 +447,9 @@ impl Gate {
              CREATE TABLE IF NOT EXISTS attempts(email_hash BLOB PRIMARY KEY, fails INTEGER NOT NULL DEFAULT 0, locked_until INTEGER NOT NULL DEFAULT 0, updated INTEGER NOT NULL DEFAULT 0);
              CREATE TABLE IF NOT EXISTS manifest(version INTEGER PRIMARY KEY, claim TEXT NOT NULL, created INTEGER NOT NULL);
              CREATE TABLE IF NOT EXISTS tickets(hash BLOB PRIMARY KEY, user_id TEXT NOT NULL, kind TEXT NOT NULL, expires INTEGER NOT NULL, created INTEGER NOT NULL);
-             CREATE INDEX IF NOT EXISTS tickets_user ON tickets(user_id, kind);",
+             CREATE INDEX IF NOT EXISTS tickets_user ON tickets(user_id, kind);
+             CREATE TABLE IF NOT EXISTS wraps(id TEXT PRIMARY KEY, user_id TEXT NOT NULL, kind TEXT NOT NULL, ref TEXT NOT NULL, name TEXT NOT NULL,
+               wrap TEXT NOT NULL, secret BLOB NOT NULL, created INTEGER NOT NULL, last_used INTEGER, UNIQUE(user_id, kind, ref));",
         )?;
         // Columns added after these tables first shipped.
         add_column(&conn, "imports", "deleted", "INTEGER")?;
@@ -480,6 +510,7 @@ impl Gate {
             check_delay_ms: AtomicU64::new(0),
             unknown_address_warned: AtomicBool::new(false),
             password_signin: opts.password_signin,
+            keeper: opts.keeper,
             redemptions: ratelimit::RateLimiter::new(
                 TICKET_REDEMPTIONS_PER_MINUTE / 60.0,
                 TICKET_REDEMPTIONS_PER_MINUTE,
@@ -1031,6 +1062,20 @@ impl Gate {
             .route("/recover", post(recover))
             .route("/recovery/new", post(new_recovery_secret))
             .route("/recovery", put(replace_recovery))
+            .route("/wraps/new", post(wraps::new_half))
+            .route(
+                "/passkeys",
+                get(wraps::list_passkeys).post(wraps::add_passkey),
+            )
+            .route("/passkeys/open", post(wraps::open_passkey))
+            .route("/passkeys/:id", delete(wraps::remove_passkey))
+            .route(
+                "/keeper",
+                get(wraps::keeper_status)
+                    .put(wraps::set_keeper)
+                    .delete(wraps::remove_keeper),
+            )
+            .route("/keeper/open", post(wraps::open_keeper))
             .route("/devices", post(register_device))
             .route("/devices/:id/wrap", put(put_wrap))
             .route("/devices/:id", delete(revoke_own_device))
@@ -1225,6 +1270,7 @@ fn discard_unfinished_signup(db: &Connection, id: &str) -> rusqlite::Result<()> 
             "DELETE FROM devices WHERE user_id=?1",
             "DELETE FROM pending WHERE user_id=?1",
             "DELETE FROM grants WHERE user_id=?1",
+            "DELETE FROM wraps WHERE user_id=?1",
             "DELETE FROM users WHERE id=?1",
         ] {
             db.execute(sql, params![id])?;
@@ -1697,9 +1743,11 @@ async fn me(State(g): G, h: HeaderMap) -> ApiResult<Json<Value>> {
         },
     )?;
     let policy = g.policy_in(&db);
+    let keeper = g.keeper && wraps::keeper_set_in(&db, &s.user)?;
     Ok(Json(
         json!({ "id": s.user, "email": email, "name": name, "status": status, "created": created, "sign_pub": sign_pub, "box_pub": box_pub,
-                    "devices": devices_json(&db, &s.user)?, "policy": { "offline_grace_minutes": policy.offline_grace_minutes } }),
+                    "devices": devices_json(&db, &s.user)?, "policy": { "offline_grace_minutes": policy.offline_grace_minutes },
+                    "passkeys": wraps::passkeys_in(&db, &s.user)?, "keeper": keeper }),
     ))
 }
 
@@ -1793,28 +1841,35 @@ async fn unlock(State(g): G, h: HeaderMap, Json(r): Json<UnlockReq>) -> ApiResul
     ))
 }
 
+/// Recoveries an account may start per day (`max_recoveries_per_day`), counting the recovery
+/// code's, passkeys' and the Keeper wrap's together (SPEC §7 items 18 and 19). Beyond it the
+/// refusal is logged and answered `429`.
+fn recovery_budget_in(g: &Gate, db: &Connection, user: &str) -> ApiResult<()> {
+    let n: i64 = db.query_row(
+        "SELECT COUNT(*) FROM events WHERE user_id=?1 AND kind IN ('recovery_started', 'passkey_recovery_started', 'keeper_recovery_started') AND at>?2",
+        params![user, (now_ms() - 86_400_000) as i64],
+        |r| r.get(0),
+    )?;
+    if n < g.policy_in(db).max_recoveries_per_day {
+        return Ok(());
+    }
+    Gate::log_in(
+        db,
+        user,
+        "recovery_denied",
+        "high",
+        json!({ "reason": "rate limited" }),
+    )?;
+    Err(ApiError(
+        StatusCode::TOO_MANY_REQUESTS,
+        "too many recovery attempts today".into(),
+    ))
+}
+
 async fn recover(State(g): G, h: HeaderMap) -> ApiResult<Json<Value>> {
     let s = g.session(&h)?;
     let db = g.db.lock().unwrap();
-    let policy = g.policy_in(&db);
-    let n: i64 = db.query_row(
-        "SELECT COUNT(*) FROM events WHERE user_id=?1 AND kind='recovery_started' AND at>?2",
-        params![s.user, (now_ms() - 86_400_000) as i64],
-        |r| r.get(0),
-    )?;
-    if n >= policy.max_recoveries_per_day {
-        Gate::log_in(
-            &db,
-            &s.user,
-            "recovery_denied",
-            "high",
-            json!({ "reason": "rate limited" }),
-        )?;
-        return Err(ApiError(
-            StatusCode::TOO_MANY_REQUESTS,
-            "too many recovery attempts today".into(),
-        ));
-    }
+    recovery_budget_in(&g, &db, &s.user)?;
     let (wrap, secret): (Option<String>, Option<Vec<u8>>) = db.query_row(
         "SELECT recovery_wrap, recovery_secret FROM users WHERE id=?1",
         params![s.user],
@@ -2512,6 +2567,8 @@ async fn admin_delete_user(
         params![id],
     )?;
     db.execute("DELETE FROM sessions WHERE user_id=?1", params![id])?;
+    // Passkey and Keeper wraps hold gate halves too.
+    db.execute("DELETE FROM wraps WHERE user_id=?1", params![id])?;
     db.execute(
         "UPDATE grants SET revoked=?2 WHERE user_id=?1 AND revoked IS NULL",
         params![id, now_ms() as i64],
@@ -2749,6 +2806,11 @@ mod tests {
             forbidden(unlock_refusal(custody::DEVICE_INCOMPLETE)),
             forbidden(PASSWORD_SIGNIN_OFF),
             forbidden(DEVICE_REQUIRED),
+            ApiError(StatusCode::CONFLICT, wraps::PASSKEY_EXISTS.into()),
+            bad(wraps::TOO_MANY_PASSKEYS),
+            not_found(wraps::NO_SUCH_PASSKEY),
+            forbidden(wraps::KEEPER_OFF),
+            not_found(wraps::KEEPER_NOT_SET),
         ];
         assert_eq!(raised.len(), CODES.len());
         for (status, sentence, code) in CODES {

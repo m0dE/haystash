@@ -4,8 +4,8 @@
 use haystash_core::claim::Claim;
 use haystash_core::crypto::VerifyKey;
 use haystash_core::custody::{
-    Approval, DeviceProof, DirectoryEntry, RecoveryProof, UnlockProof, KIND_APPROVE, KIND_DEVICE,
-    KIND_DIRECTORY, KIND_RECOVERY, KIND_UNLOCK,
+    Approval, DeviceProof, DirectoryEntry, RecoveryProof, UnlockProof, WrapProof, KIND_APPROVE,
+    KIND_DEVICE, KIND_DIRECTORY, KIND_RECOVERY, KIND_UNLOCK, KIND_WRAP,
 };
 use haystash_core::encoding::unb64;
 
@@ -119,6 +119,25 @@ pub fn check_recovery_replace(
     let fresh = p.ts + UNLOCK_SKEW_MS >= now && p.ts <= now + UNLOCK_SKEW_MS;
     (p.user == user && fresh && unb64(&p.wrap).is_ok() && unb64(&p.ticket).is_ok())
         .then_some((p.wrap, p.ticket))
+}
+
+/// An extra wrap of kind `kind` (SPEC §7 items 18 and 19) may be recorded only by the user's own
+/// key, with a fresh request, exactly as a recovery code is replaced. Returns the claim.
+pub fn check_wrap_add(
+    user_sign_pub: &str,
+    user: &str,
+    kind: &str,
+    proof: &Claim,
+    now: u64,
+) -> Option<WrapProof> {
+    let p: WrapProof = proof.open(KIND_WRAP, &key(user_sign_pub)?).ok()?;
+    let fresh = p.ts + UNLOCK_SKEW_MS >= now && p.ts <= now + UNLOCK_SKEW_MS;
+    (p.user == user
+        && p.kind == kind
+        && fresh
+        && unb64(&p.wrap).is_ok()
+        && unb64(&p.ticket).is_ok())
+    .then_some(p)
 }
 
 #[cfg(test)]
@@ -339,6 +358,74 @@ mod tests {
             check_recovery_replace(&up, "u", &proof(&user, "u", now - UNLOCK_SKEW_MS - 1), now)
                 .is_none(),
             "replaying an old proof can't bring back an old recovery code"
+        );
+    }
+
+    #[test]
+    fn only_the_users_own_key_can_add_a_wrap_and_only_freshly() {
+        let user = SigningKey::generate();
+        let up = b64(user.public());
+        let now = 1_800_000_000_000;
+        let proof = |k: &SigningKey, u: &str, kind: &str, wrap: &str, ts: u64| {
+            Claim::sign(
+                k,
+                KIND_WRAP,
+                &WrapProof {
+                    user: u.into(),
+                    kind: kind.into(),
+                    r#ref: "cred".into(),
+                    name: "phone".into(),
+                    wrap: wrap.into(),
+                    ticket: b64(b"ticket"),
+                    ts,
+                },
+            )
+        };
+        let w = b64(b"wrap");
+        let p = check_wrap_add(
+            &up,
+            "u",
+            "passkey",
+            &proof(&user, "u", "passkey", &w, now),
+            now,
+        )
+        .unwrap();
+        assert_eq!((p.r#ref.as_str(), p.wrap), ("cred", w.clone()));
+        for (bad, why) in [
+            (
+                proof(&SigningKey::generate(), "u", "passkey", &w, now),
+                "other key",
+            ),
+            (proof(&user, "v", "passkey", &w, now), "other user"),
+            (proof(&user, "u", "keeper", &w, now), "other kind"),
+            (proof(&user, "u", "passkey", "not base64!", now), "bad wrap"),
+            (
+                proof(&user, "u", "passkey", &w, now - UNLOCK_SKEW_MS - 1),
+                "stale",
+            ),
+            (
+                proof(&user, "u", "passkey", &w, now + UNLOCK_SKEW_MS + 1),
+                "future",
+            ),
+        ] {
+            assert!(
+                check_wrap_add(&up, "u", "passkey", &bad, now).is_none(),
+                "{why}"
+            );
+        }
+        let recovery = Claim::sign(
+            &user,
+            KIND_RECOVERY,
+            &RecoveryProof {
+                user: "u".into(),
+                wrap: w,
+                ticket: b64(b"ticket"),
+                ts: now,
+            },
+        );
+        assert!(
+            check_wrap_add(&up, "u", "passkey", &recovery, now).is_none(),
+            "a recovery claim is not a wrap claim"
         );
     }
 }

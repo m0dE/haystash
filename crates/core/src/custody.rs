@@ -57,7 +57,8 @@ impl UserKeys {
     }
 }
 
-/// The three factor pairs of M3.
+/// The factor pairs of M3, and the extra wraps of SPEC §7 items 18 and 19. Each kind is sealed
+/// under its own label, so one never opens as another.
 pub enum Wrap<'a> {
     Device {
         device_secret: &'a Secret,
@@ -74,6 +75,20 @@ pub enum Wrap<'a> {
         code: &'a RecoveryCode,
         password_factor: &'a [u8; 32],
         email: &'a str,
+    },
+    /// Opened by the 32 bytes a passkey's PRF extension gives for the fixed salt, with the gate's
+    /// half. The credential id (base64url, case-sensitive) is in the context.
+    Passkey {
+        prf: &'a Secret,
+        gate_secret: &'a Secret,
+        user: &'a str,
+        credential: &'a str,
+    },
+    /// Opened by the secret the Keeper gives for the user's sign-in, with the gate's half.
+    Keeper {
+        keeper_secret: &'a Secret,
+        gate_secret: &'a Secret,
+        user: &'a str,
     },
 }
 
@@ -102,6 +117,29 @@ impl Wrap<'_> {
                 password_factor,
                 email,
             } => ("escape", &code.0, &password_factor[..], email, "escape"),
+            Wrap::Passkey {
+                prf,
+                gate_secret,
+                user,
+                credential,
+            } => (
+                "passkey",
+                prf.bytes(),
+                gate_secret.bytes(),
+                user,
+                credential,
+            ),
+            Wrap::Keeper {
+                keeper_secret,
+                gate_secret,
+                user,
+            } => (
+                "keeper",
+                keeper_secret.bytes(),
+                gate_secret.bytes(),
+                user,
+                "keeper",
+            ),
         };
         let mut ikm = Transcript::new("haystash-kek:v3");
         ikm.str(purpose).field(a).field(b);
@@ -293,6 +331,7 @@ pub const KIND_DEVICE: &str = "device";
 pub const KIND_APPROVE: &str = "approve";
 pub const KIND_LOG_HEAD: &str = "loghead";
 pub const KIND_RECOVERY: &str = "recovery";
+pub const KIND_WRAP: &str = "wrap";
 
 /// Self-signed by the user's identity key: "these are my keys".
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -331,6 +370,21 @@ pub struct Approval {
 #[derive(Serialize, Deserialize)]
 pub struct RecoveryProof {
     pub user: String,
+    pub wrap: String,
+    pub ticket: String,
+    pub ts: u64,
+}
+
+/// Signed by the user key: "record this extra wrap of my keys, now" (SPEC §7 items 18 and 19).
+/// `kind` is `"passkey"` (with `ref` the WebAuthn credential id, base64url) or `"keeper"` (with
+/// `ref` empty); `ticket` is the gate's sealed copy of the wrap's gate half from `/wraps/new`.
+/// Checked as a [`RecoveryProof`] is: only a holder of the root can sign it.
+#[derive(Serialize, Deserialize)]
+pub struct WrapProof {
+    pub user: String,
+    pub kind: String,
+    pub r#ref: String,
+    pub name: String,
     pub wrap: String,
     pub ticket: String,
     pub ts: u64,
@@ -487,6 +541,114 @@ mod tests {
                 .display(),
             code.display()
         );
+    }
+
+    /// SPEC §7 items 18 and 19: a passkey wrap opens only with its own PRF output, gate half,
+    /// user and credential; a Keeper wrap only with its own Keeper secret, gate half and user;
+    /// neither opens as the other or as the recovery wrap.
+    #[test]
+    fn passkey_and_keeper_wraps_open_only_with_their_own_inputs() {
+        let u = UserKeys::generate();
+        let (prf, g, other) = (Secret::random(), Secret::random(), Secret::random());
+        let passkey = |prf, gate_secret, user, credential| Wrap::Passkey {
+            prf,
+            gate_secret,
+            user,
+            credential,
+        };
+        let w = passkey(&prf, &g, "u1", "cred-A_1").seal(&u);
+        assert_eq!(
+            passkey(&prf, &g, "u1", "cred-A_1")
+                .open(&w)
+                .unwrap()
+                .sign_public_b64(),
+            u.sign_public_b64()
+        );
+        assert!(
+            passkey(&other, &g, "u1", "cred-A_1").open(&w).is_err(),
+            "prf"
+        );
+        assert!(
+            passkey(&prf, &other, "u1", "cred-A_1").open(&w).is_err(),
+            "gate"
+        );
+        assert!(
+            passkey(&prf, &g, "u2", "cred-A_1").open(&w).is_err(),
+            "user"
+        );
+        assert!(
+            passkey(&prf, &g, "u1", "cred-B_1").open(&w).is_err(),
+            "credential"
+        );
+        assert!(
+            passkey(&prf, &g, "u1", "cred-a_1").open(&w).is_err(),
+            "credential ids are case-sensitive"
+        );
+
+        let keeper = |keeper_secret, gate_secret, user| Wrap::Keeper {
+            keeper_secret,
+            gate_secret,
+            user,
+        };
+        let k = keeper(&prf, &g, "u1").seal(&u);
+        assert_eq!(
+            keeper(&prf, &g, "u1").open(&k).unwrap().box_public_b64(),
+            u.box_public_b64()
+        );
+        assert!(keeper(&other, &g, "u1").open(&k).is_err(), "keeper secret");
+        assert!(keeper(&prf, &other, "u1").open(&k).is_err(), "gate");
+        assert!(keeper(&prf, &g, "u2").open(&k).is_err(), "user");
+
+        // The same two secrets never open one kind of wrap as another.
+        assert!(
+            keeper(&prf, &g, "u1").open(&w).is_err(),
+            "passkey as keeper"
+        );
+        assert!(
+            passkey(&prf, &g, "u1", "keeper").open(&k).is_err(),
+            "keeper as passkey"
+        );
+        let code = RecoveryCode::generate();
+        let code_as_secret = Secret::from_bytes(crypto::hkdf32(&code.0, "t"));
+        let r = Wrap::Recovery {
+            code: &code,
+            gate_secret: &g,
+            user: "u1",
+        }
+        .seal(&u);
+        assert!(passkey(&code_as_secret, &g, "u1", "recovery")
+            .open(&r)
+            .is_err());
+        assert!(keeper(&code_as_secret, &g, "u1").open(&r).is_err());
+        let as_recovery = |w: &str| {
+            Wrap::Recovery {
+                code: &code,
+                gate_secret: &g,
+                user: "u1",
+            }
+            .open(w)
+        };
+        assert!(as_recovery(&w).is_err() && as_recovery(&k).is_err());
+    }
+
+    /// The claim a device signs to add a passkey or Keeper wrap: field `ref` on the wire.
+    #[test]
+    fn wrap_proof_names_its_reference_ref() {
+        let p = WrapProof {
+            user: "u".into(),
+            kind: "passkey".into(),
+            r#ref: "cred".into(),
+            name: "Phone".into(),
+            wrap: "w".into(),
+            ticket: "t".into(),
+            ts: 1,
+        };
+        assert_eq!(
+            serde_json::to_value(&p).unwrap(),
+            serde_json::json!({ "user": "u", "kind": "passkey", "ref": "cred", "name": "Phone",
+                                "wrap": "w", "ticket": "t", "ts": 1 })
+        );
+        assert_eq!(KIND_WRAP, "wrap");
     }
 
     /// C2 and H1 (SPEC §8): the code is the first part from the keys and a 40-bit secret part.
