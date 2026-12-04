@@ -1897,3 +1897,36 @@ async fn ways_in_are_false_when_the_gate_cannot_say_and_keeper_is_asked_only_whe
     assert!(seen.contains(&"GET /passkeys".to_string()), "{seen:?}");
     assert!(!seen.iter().any(|r| r.contains("/keeper")), "{seen:?}");
 }
+
+/// Review 2, Minor 1: on one client (a shared browser), user A's passkey list never reaches user
+/// B. A listing of A's still on its way when A signs out and B signs in is dropped, B's own
+/// listing is kept, and A's ids never become what B's `addPasskey` excludes.
+#[tokio::test]
+async fn known_passkeys_belong_to_the_signed_in_user() {
+    let t = start().await;
+    let x = t.client();
+    x.sign_up("ada@x.com", PW, "Ada", x.generation())
+        .await
+        .unwrap();
+    x.add_passkey("cred-ada", "phone", &[1; 32]).await.unwrap();
+    x.refresh_passkeys().await.unwrap();
+    assert_eq!(x.known_passkeys(), ["cred-ada"]);
+
+    let stale = x.list_passkeys(); // A's, not yet sent
+    let ending = x.sign_out(true); // A's session is ended only when this is awaited
+    assert!(x.known_passkeys().is_empty());
+    x.sign_up("bob@x.com", PW, "Bob", x.generation())
+        .await
+        .unwrap();
+    assert!(x.known_passkeys().is_empty(), "nothing of A's");
+    let listing = x.refresh_passkeys(); // B's, made before A's arrives
+    assert_eq!(stale.await.unwrap().len(), 1, "A's listing arrives first");
+    listing.await.unwrap();
+    ending.await.unwrap();
+    x.add_passkey("cred-bob", "laptop", &[2; 32]).await.unwrap();
+    assert_eq!(
+        x.known_passkeys(),
+        ["cred-bob"],
+        "B's listing kept; A's never offered"
+    );
+}

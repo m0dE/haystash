@@ -316,10 +316,11 @@ struct NewDevice {
     passkeys: Vec<String>,
 }
 
-/// The signed-in account's passkey credential ids as last listed under `session`: what
-/// `addPasskey` excludes, with no request between the click and the prompt (§8).
+/// The signed-in user's passkey credential ids as last listed: what `addPasskey` excludes, with
+/// no request between the click and the prompt (§8). Cleared at sign-out and whenever another
+/// user is installed.
 struct KnownPasskeys {
-    session: String,
+    user: String,
     ids: Vec<String>,
 }
 
@@ -353,6 +354,12 @@ struct Inner {
 }
 
 impl Inner {
+    /// Forget the known passkey ids, and drop any listing still on its way.
+    fn forget_passkeys(&mut self) {
+        self.known = None;
+        self.known_epoch = self.known_epoch.wrapping_add(1);
+    }
+
     /// Not refused.
     fn check(&self) -> Result<(), DbError> {
         match &self.poisoned {
@@ -843,6 +850,9 @@ impl Client {
         let (p, refused, dropped) = {
             let mut i = self.inner.borrow_mut();
             if i.may_install(generation, from) {
+                if i.known.as_ref().is_some_and(|k| k.user != account.user_id) {
+                    i.forget_passkeys();
+                }
                 i.account = Some(Rc::new(account));
                 // A new-device sign-in this account does not continue is dropped: end it.
                 let dropped = i
@@ -1150,7 +1160,7 @@ impl Client {
     pub fn known_passkeys(&self) -> Vec<String> {
         let i = self.inner.borrow();
         match (&i.account, &i.known) {
-            (Some(a), Some(k)) if k.session == a.session => k.ids.clone(),
+            (Some(a), Some(k)) if k.user == a.user_id => k.ids.clone(),
             _ => vec![],
         }
     }
@@ -1162,11 +1172,11 @@ impl Client {
         async move { list.await.map(|_| ()) }
     }
 
-    /// Replace the known ids for `session` with `ids` (a listing that started at `epoch`, which
-    /// is dropped if anything changed them since), or edit them with `edit`.
+    /// Replace the known ids of `user` with `ids` (a listing that started at `epoch`, which is
+    /// dropped if anything changed them since, a sign-out included), or edit them with `edit`.
     fn know(
         &self,
-        session: &str,
+        user: &str,
         epoch: Option<u32>,
         ids: Option<Vec<String>>,
         edit: impl FnOnce(&mut Vec<String>),
@@ -1177,12 +1187,12 @@ impl Client {
         }
         if let Some(ids) = ids {
             i.known = Some(KnownPasskeys {
-                session: session.into(),
+                user: user.into(),
                 ids,
             });
         }
         match &mut i.known {
-            Some(k) if k.session == session => edit(&mut k.ids),
+            Some(k) if k.user == user => edit(&mut k.ids),
             _ => return,
         }
         i.known_epoch = i.known_epoch.wrapping_add(1);
@@ -1421,14 +1431,14 @@ impl Client {
                 Ok(a) => a
                     .add_passkey(&credential_id, &name, &prf)
                     .await
-                    .map(|id| (id, a.session.clone()))
+                    .map(|id| (id, a.user_id.clone()))
                     .map_err(|e| gate_error(e, "passkey_failed")),
                 Err(e) => Err(e),
             };
             prf.fill(0);
             std::hint::black_box(&prf);
-            let (id, session) = r?;
-            c.know(&session, None, None, |ids| {
+            let (id, user) = r?;
+            c.know(&user, None, None, |ids| {
                 if !ids.contains(&id) {
                     ids.push(id.clone());
                 }
@@ -1448,7 +1458,7 @@ impl Client {
                 .await
                 .map_err(|e| gate_error(e, "gate_error"))?;
             c.know(
-                &account.session,
+                &account.user_id,
                 Some(epoch),
                 Some(wraps::credential_ids(&list)),
                 |_| {},
@@ -1471,7 +1481,7 @@ impl Client {
                 .remove_passkey(&id)
                 .await
                 .map_err(|e| gate_error(e, "gate_error"))?;
-            c.know(&account.session, None, None, |ids| ids.retain(|k| *k != id));
+            c.know(&account.user_id, None, None, |ids| ids.retain(|k| *k != id));
             Ok(())
         }
     }
@@ -1516,6 +1526,7 @@ impl Client {
         let current = i.account.as_ref().is_some_and(|a| a.session == session);
         if current {
             i.account = None;
+            i.forget_passkeys();
         }
         current
     }
@@ -1537,6 +1548,7 @@ impl Client {
                 i.generation = i.generation.wrapping_add(1);
                 i.one_time = None;
             }
+            i.forget_passkeys();
             (i.platform.clone(), i.account.take(), i.new_device.take())
         };
         async move {
