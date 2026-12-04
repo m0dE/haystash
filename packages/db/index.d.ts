@@ -389,7 +389,8 @@ export interface Auth {
   removePasskey(id: string): Promise<Result<null>>;
   /**
    * Makes a one-time key on this device (replacing any before) and resolves to the nonce to
-   * pass to the Google or Apple sign-in, so the id token is good for this page only. The key is
+   * pass to the Google or Apple sign-in, so a merely copied id token opens nothing without this
+   * device's key (a backend that runs the sign-in itself is not stopped by this). The key is
    * kept for the next `setKeeper` or `useKeeper`, until replaced or `signOut`. Rejects with
    * `keeper_unconfigured` without the `keeper` option.
    */

@@ -41,8 +41,9 @@ pub(crate) fn coded(code: &'static str, message: &str) -> Error {
 }
 
 /// A box key pair made for one Keeper sign-in (SPEC §13): the id token must carry its
-/// [`nonce`](OneTimeKey::nonce), and the Keeper seals its answer to it, so a token is good only
-/// for the page holding this key.
+/// [`nonce`](OneTimeKey::nonce), and the Keeper seals its answer to it, so a token that is merely
+/// copied opens nothing without this key. (It does not stop a backend that runs the Google or
+/// Apple sign-in itself: that one can make its own key and nonce, SPEC §7 item 19.)
 pub struct OneTimeKey(BoxKey);
 
 impl OneTimeKey {
