@@ -363,8 +363,11 @@ impl Compartments {
             return too_large();
         };
         let req = Request::from_parts(parts, Body::from(bytes));
-        let resp = l.public.clone().oneshot(req).await.unwrap_or_else(|e| match e {});
+        let mut resp = l.public.clone().oneshot(req).await.unwrap_or_else(|e| match e {});
         drop(permit);
+        if matches!(mode, HostMode::Path) {
+            under_prefix(&mut resp, &format!("/p/{reference}"));
+        }
         resp
     }
 
@@ -728,6 +731,25 @@ fn ref_from_path(uri: &Uri) -> Option<(String, String)> {
     Some((r.to_string(), rest))
 }
 
+/// In path mode the project's routes answer below `/p/<ref>`: a redirect to an absolute path of
+/// the project (`/sdk` → `/sdk/`) is moved under `prefix`.
+fn under_prefix(resp: &mut Response, prefix: &str) {
+    if !resp.status().is_redirection() {
+        return;
+    }
+    let Some(loc) = resp
+        .headers()
+        .get(header::LOCATION)
+        .and_then(|l| l.to_str().ok())
+        .filter(|l| l.starts_with('/') && !l.starts_with("//"))
+    else {
+        return;
+    };
+    if let Ok(v) = HeaderValue::from_str(&format!("{prefix}{loc}")) {
+        resp.headers_mut().insert(header::LOCATION, v);
+    }
+}
+
 /// No `.`/`..` or empty segments, and no escaped dot, slash or backslash.
 fn clean_path(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
@@ -800,6 +822,16 @@ mod tests {
         for none in ["example.com", "x.aaaa.example.com", "aaaaexample.com", "aaaa.other.com", ""] {
             assert_eq!(ref_from_host(&req(none), d), None, "{none}");
         }
+    }
+
+    #[test]
+    fn path_mode_redirects_stay_under_the_project() {
+        let mut r = axum::response::Redirect::permanent("/sdk/").into_response();
+        under_prefix(&mut r, "/p/aaaa");
+        assert_eq!(r.headers()[header::LOCATION], "/p/aaaa/sdk/");
+        let mut r = axum::response::Redirect::permanent("//evil.example/").into_response();
+        under_prefix(&mut r, "/p/aaaa");
+        assert_eq!(r.headers()[header::LOCATION], "//evil.example/");
     }
 
     #[test]

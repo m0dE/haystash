@@ -13,3 +13,4 @@ deploy/digitalocean/.state/
 deploy/.env
 deploy/*.env
 !deploy/*.env.example
+.haystash-cloud/
