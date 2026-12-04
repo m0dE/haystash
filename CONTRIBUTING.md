@@ -31,7 +31,7 @@ Optional, for the browser end-to-end test: Node.js 18+ and Chromium (the test lo
 | `crates/wasm` (`haystash-wasm`) | Browser bindings for `haystash-sdk`. |
 | `crates/stress` (`haystash-stress`) | Load, chaos and adversarial test suite. |
 | `packages/haystash-js` | The browser SDK (`haystash.js`) and its **committed** wasm-bindgen output in `pkg/`. Rebuild `pkg/` with `./scripts/build-wasm.sh` whenever `crates/core`, `crates/sdk` or `crates/wasm` changes; CI checks that it is up to date. |
-| `apps/site` | Homepage, docs and demos page. After editing `docs.html` or `demos.html`, run `node scripts/agent-docs.mjs` to refresh their Markdown copies for AI agents (CI checks this). |
+| `apps/site` | Homepage and docs for Haystash DB. After editing `docs.html`, run `node scripts/agent-docs.mjs` to refresh its Markdown copy (`docs.md`) for AI agents (CI checks this). |
 | `apps/todo` | Local-first todo example (vault mode). |
 | `apps/todo-cli` | The same todo app as a native command-line program (`haystash-todo`), sharing vaults with the browser. |
 | `deploy/digitalocean` | Scripts that create, update, load-test and delete the hosted network (4 nodes + app server). |

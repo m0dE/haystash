@@ -2,243 +2,602 @@
 
 # Docs
 
-> How to build on Haystash, an encrypted, local-first database network: quickstart, concepts, JavaScript, Rust and HTTP APIs, running a node, and the security model.
+> How to build on Haystash DB, a Postgres database with a data API, sign-in and a JavaScript client, where columns holding personal data can be locked: encrypted on the user's device with a key the server never holds.
 
-Haystash is an encrypted, local-first database network. Apps keep working data on the device. The SDK encrypts and signs every change there, then writes it to independent storage nodes that hold only ciphertext. This page covers using it from an app, how it works, and running a node. The formal design, with its assumptions and proofs, is in `docs/DESIGN.md` in the repository.
+Haystash DB is a Postgres database with a data API, sign-in and a JavaScript client, like Supabase or Neon. You can mark the columns that hold personal data as **locked**. A locked value is encrypted on the user's own device with a key the server never holds. The database, its backups, the server and anyone who copies them see only ciphertext for that column.
 
-**Using an AI agent?** Point it at [/llms.txt](/llms.txt). Everything here is also plain Markdown in one file: these docs at [/docs.md](/docs.md), and the demos with their sign-in details at [/demos.md](/demos.md).
+Everything else is ordinary Postgres. You can connect with `psql`. Other columns stay readable and searchable. Postgres row-level security, written by the server, decides who reaches which rows.
+
+**Status: a prototype, not audited.** Nobody outside the project has reviewed the code. Do not put production data in it yet. This page is a short version of the developer docs in `docs/db/` in the repository; those pages have every detail.
+
+**Using an AI agent?** Point it at [/llms.txt](/llms.txt). This whole page is also plain Markdown in one file at [/docs.md](/docs.md).
 
 ## Quickstart
 
-The quickest way to start is a **vault**: local-first data with no backend and no accounts. The [todo example](/todo/) is a complete vault app in about 150 lines (`apps/todo/todo.js`).
+You need the repository, Rust, Node 22, and Postgres 15 or later installed (the helper scripts use its `initdb`, `pg_ctl` and `psql`).
+
+### 1. Start Postgres and the server
+
+```
+scripts/db-dev.sh
+```
+
+This starts a private Postgres on `127.0.0.1:54329`, creates a database role that can create roles but is not a superuser, builds the server and starts it. On its first start the server prints two secrets:
+
+```
+Admin token: <32 characters>
+  (stored in .haystash-db/dev/admin.token; read it there later)
+Service key: hsk_<43 characters>
+  (shown only this once: only its hash is kept; copy it now, or rotate it later in the console)
+
+Haystash DB is running
+  Console:     http://127.0.0.1:7400/console/
+  Example app: http://127.0.0.1:7400/journal/
+  API:         http://127.0.0.1:7400  (data API /v1, Key Gate /gate)
+```
+
+The **admin token** opens the console and the admin API. The **service key** is for your backend. The data directory (`.haystash-db/dev`) holds users, devices and the signed list of locked columns. **Losing it locks every user out of their locked data for good.**
+
+With Docker instead (Postgres 17 and the server):
+
+```
+cp deploy/db.env.example deploy/.env
+# put two different long random passwords in deploy/.env:
+#   POSTGRES_PASSWORD and HAYSTASH_DB_PASSWORD (letters and digits only)
+docker compose -f deploy/docker-compose.db.yml up -d --build
+docker compose -f deploy/docker-compose.db.yml logs server | grep -E 'Admin token|Service key'
+```
+
+The Docker Compose setup was not tested on the machine these docs were written on.
+
+### 2. Create a table and lock a column
+
+Open `http://127.0.0.1:7400/console/` and paste the admin token.
+
+1. **Tables → Create table.** Name it `notes`. Keep access **Owner**, so each signed-in user reaches only their own rows. The dialog suggests two columns, `title` and `body`, with **Lock** ticked on `body`.
+2. To lock a column later, press **Lock** on the table's **Columns** tab. The console first shows a dry run: what will happen to each row, and anything that blocks the lock. Type `notes.body` to confirm.
+
+The same without the console:
+
+```
+TOKEN=$(cat .haystash-db/dev/admin.token)
+curl -s -X POST http://127.0.0.1:7400/admin/tables -H "x-admin-token: $TOKEN" \
+  -H 'content-type: application/json' \
+  -d '{"name":"notes","access":"owner","columns":[{"name":"title","type":"text"},{"name":"body","type":"text"}]}'
+curl -s -X POST http://127.0.0.1:7400/admin/tables/notes/columns/body/lock -H "x-admin-token: $TOKEN" \
+  -H 'content-type: application/json' -d '{}'
+# {"manifest_version":1,"state":"locked"}
+```
+
+### 3. Read and write from the client
+
+The client is not on npm yet. Install it from the repository:
+
+```
+npm init -y && npm install /path/to/haystash/packages/db
+```
+
+```
+import { createClient, fileStorage } from '@haystash/db'
+
+const db = await createClient('http://127.0.0.1:7400', {
+  pinned: ['notes.body'],                  // refuse to run unless notes.body is locked
+  storage: fileStorage('./device.json'),   // stay the same device between runs
+  persistSession: true,
+})
+
+if (!db.auth.user) {
+  const up = await db.auth.signUp({ email: 'ada@example.com', password: 'correct horse battery', name: 'Ada' })
+  if (up.error) throw new Error(up.error.message)
+  console.log('recovery code (show it once):', up.data.recoveryCode)
+}
+
+await db.from('notes').insert({ title: 'Monday', body: 'only I can read this' })
+
+const { data, stored } = await db.from('notes').select('title, body').includeStored()
+console.log(data.at(-1))     // { title: 'Monday', body: 'only I can read this' }
+console.log(stored.at(-1))   // { title: 'Monday', body: 'hs1.k.1._qmrOe7KdCJc5Owt…' }
+```
+
+`device.json` is not encrypted (only its owner can read it). Keep it out of version control. In a browser, import the same client from the server with no build step:
+
+```
+<script type="module">
+  import { createClient } from 'http://127.0.0.1:7400/sdk/db.js'
+  const db = await createClient('http://127.0.0.1:7400', { pinned: ['notes.body'] })
+</script>
+```
+
+A page on another origin must be listed in `HAYSTASH_ORIGINS`. The dev script also serves an example app, a private journal, at `/journal/`. It needs a table `entries` with `title` and a locked `body`.
+
+### 4. Look at what Postgres stores
+
+```
+$ psql postgres://haystash_server@127.0.0.1:54329/haystash_dev -c "SELECT title, left(body, 40) AS body FROM notes"
+ title  |                   body
+--------+------------------------------------------
+ Monday | hs1.k.1._qmrOe7KdCJc5Owt--yPlRzOD_dboZL4
+
+$ psql … -c "INSERT INTO notes(owner, title, body) VALUES ('someone', 'x', 'plain text')"
+ERROR:  new row for relation "notes" violates check constraint "hs_lock_body"
+```
+
+Postgres itself refuses plaintext in a locked column, even from the role that owns the table. To stop, press Ctrl-C in the terminal running `scripts/db-dev.sh`, then run `scripts/pg-dev.sh stop`.
+
+## Concepts
+
+### Locked columns
+
+A table is ordinary Postgres. Any column whose values are personal can be locked. From then on:
+
+- **Writing:** the user's device encrypts the value before the request is built. The client never sends plaintext for a locked column.
+- **Reading:** the server returns the stored text and the device decrypts it. The app gets plain values.
+- **Who can read it:** only the row's **owner**, on any of their devices. Every table with a locked column has an `owner` column holding a user id.
+- **Who cannot:** the server, the Postgres administrator, a backup, your backend, other users, and you as the database owner.
+
+A locked column is stored as `text` and is always nullable. Ten types can be locked: `text integer bigint numeric boolean timestamptz date jsonb uuid double precision`. The device checks the type before writing and returns the right JavaScript type when reading.
+
+### Cells: what the database stores
+
+The text stored in a locked column for one row is a **cell**. It has one of three forms:
+
+| Form | Looks like | Made by |
+| --- | --- | --- |
+| Device | `hs1.k.1.E92QpQnk…` | The owner's device, on every write |
+| Sealed | `hs1.s.1.H5asjWDr…` | The server, while locking a column that already had values. Only the owner's device can open it. |
+| Waiting | `hs0."eggs, flour"` | The server, for a value whose owner has no keys yet. It is still plaintext, marked. It exists only while a column is locking. |
+
+A cell is bound to its project, table, column and owner. Copied into another row, or changed by one character, it does not open. When a device reads a Sealed or Waiting cell, it re-encrypts it as a Device cell in the background. Values are padded, so a cell's length shows only a size range. Locked columns take more space than the values they hold.
+
+### The two-part key
+
+Each user has a **root key**, made on their device at sign-up. Every column key is derived from it on the device; it never leaves the device in the clear. The root key is stored only wrapped under two parts held by different parties:
+
+- the device's own secret, or the user's recovery code (or a passkey), **and**
+- a secret held by the **Key Gate**, the part of the server that handles sign-in and keys.
+
+Neither the Key Gate nor a device alone can unwrap it. Signing in says who the person is; it does not open a key by itself.
+
+### Devices and recovery codes
+
+| Situation | What happens |
+| --- | --- |
+| Sign up | The device makes the keys. The user gets a **recovery code**, shown once. |
+| Sign in on a device used before | The device unlocks with its stored secret and the Key Gate's share. |
+| Sign in on a new device | The answer is `new_device`. The user types a code shown on the new device into a device that is already signed in (**approval**), uses their **passkey**, or enters the **recovery code**. |
+| Lost recovery code | A signed-in device makes a new one. The old one stops working. |
+| A device is revoked | Its sessions end at once. The user's other devices stay signed in. |
+| Lost every device, every passkey and the recovery code | The locked values are gone. Nobody, including you, can get them back. |
+
+A **passkey** can replace the recovery code where the browser supports it: one fingerprint or face check on a new device, nothing to write down. It moves trust to the passkey provider (Apple, Google, a password manager) and works only on your site's own address. An optional, off-by-default **Keeper** service lets a new device open the keys with a Google or Apple sign-in alone. It is a much weaker promise; read `docs/db/SECURITY.md` in the repository before turning it on.
+
+### Access modes
+
+Each table has one of three modes. Postgres enforces them with row-level security policies the server writes.
+
+| Mode | Signed-in users | Visitors | Your backend (service key) |
+| --- | --- | --- | --- |
+| `private` (default) | Nothing | Nothing | Every row |
+| `owner` | Read and change only rows whose `owner` is their id | Nothing | Every row |
+| `public_read` | Read every row; change only their own | Read every row | Every row |
+
+A table with a locked column must be `private` or `owner`. The `owner` column defaults to the signed-in user's id, and a user cannot change it.
+
+### The signed list of locked columns, and `pinned`
+
+The server keeps a **manifest**: the list of every column that is locked, or ever was. The Key Gate signs it. A column only moves forward (`locking` → `locked` → `dropped`), and a dropped column's name can never be used again.
+
+Every device remembers the highest version it has seen and every column on it. It stops working rather than accept a list that is older, drops a column, or moves one backwards. This stops a compromised server from quietly turning a lock off and receiving plaintext. A device that has never seen the list (a new browser, a script with no storage) has nothing to compare with, so apps should **pin** their locked columns in code:
+
+```
+const db = await createClient(url, { pinned: ['notes.body'] })
+```
+
+One side effect: resetting a development server, or restoring an old backup, makes browsers that used it refuse it. That is the protection working. [Self-hosting](#self-hosting) says how to recover after a restore.
+
+### What a locked column cannot do
+
+| You cannot | Do instead |
+| --- | --- |
+| Filter, order, search, join or index on it | Filter on other columns, or on the device after reading |
+| Give it a default, a foreign key or a unique constraint | Keep keys and relations in readable columns |
+| Lock the primary key or the `owner` column | Lock the other columns |
+| Make the table `public_read` | Use `owner` |
+| Change a row's owner | Delete the row and insert it again as the new owner |
+| Read it, or write a value, with the service key | Have the user's device write it; the backend may write `null` |
+| Rename or unlock it | Drop the column (its name is retired) |
+| Share it with another user | Not built yet |
+| Trust it against the server | Treat locked values as confidential, not tamper-proof |
+
+## The JavaScript client
+
+`@haystash/db` works in browsers and Node 22. Install it from the repository (`packages/db`), or import it in a browser from the server's `/sdk/db.js`. Bundling it with your app is safer: then the database server cannot change the code that runs with the user's keys. Every call resolves to `{ data, error }` and does not throw for a server error. The full reference is `packages/db/README.md` in the repository.
+
+### Connect
+
+```
+import { createClient } from '@haystash/db'
+
+const db = await createClient('https://db.example.com', {
+  pinned: ['entries.body'],   // refuse to run unless these columns are locked
+})
+```
+
+### Sign up, sign in, sign out
+
+```
+const up = await db.auth.signUp({ email, password, name })
+if (up.data?.recoveryCode) showOnce(up.data.recoveryCode)   // even if up.error is set
+if (up.error) return showError(up.error)                    // email_taken, …
+
+const r = await db.auth.signIn({ email, password })
+if (r.data?.recoveryCode) showOnce(r.data.recoveryCode)     // an imported user's first sign-in
+if (r.error) return showError(r.error)                      // invalid_credentials, too_many_attempts, …
+
+await db.auth.signOut()
+db.auth.onChange(user => render(user))
+```
+
+### A new device, and the recovery code
+
+```
+const r = await db.auth.signIn({ email, password })
+if (r.data.status === 'new_device') {
+  // Either: approval from a device that is already signed in
+  const asked = await r.data.requestApproval()
+  show(asked.data.code)              // the user types this on the other device
+  await asked.data.done
+  // Or: the recovery code
+  // const rec = await r.data.recover(recoveryCode)
+}
+
+// On the signed-in device:
+const pending = await db.auth.pendingDevices()
+await db.auth.approveDevice(pending.data[0].id, typedCode)
+
+// Replace a lost recovery code (the old one stops working):
+await db.auth.newRecoveryCode(password)
+```
+
+### Select, insert, update, delete
+
+```
+await db.from('entries').insert([{ title: 'Monday', body: 'slept badly' }])
+
+const { data, error } = await db.from('entries')
+  .select('id, title, body')
+  .order('title', { ascending: false })
+  .limit(10)
+
+await db.from('entries').update({ body: 'slept well after all' }).eq('title', 'Monday')
+await db.from('entries').delete().eq('title', 'Draft')
+
+await db.from('entries').select().is('body', null)   // error.code 'locked_column': body is locked
+await db.from('entries').update({ title: 'x' })      // error.code 'filter_required'
+```
+
+Builder methods: `select insert update delete eq neq gt gte lt lte like ilike in is not order limit range single maybeSingle includeStored`. A filter or an order on a locked column is refused before the request is sent.
+
+### What the server stores: `includeStored()`
+
+```
+const { data, stored } = await db.from('notes').select('title, body').includeStored()
+// data[0].body   === 'only I can read this'
+// stored[0].body === 'hs1.k.1.E92QpQnklcSQ…'
+```
+
+Use it to show users what a breach would expose.
+
+### Backends: the service client
+
+```
+import { createServiceClient, isLocked } from '@haystash/db'
+
+const svc = createServiceClient('https://db.example.com', process.env.HAYSTASH_SERVICE_KEY)
+const { data } = await svc.from('entries').select('title, body')
+isLocked(data[0].body)                                    // true: the backend sees only the cell
+await svc.from('entries').update({ body: 'from the backend' }).eq('title', 'Tuesday')
+// error: { code: 'locked_column', status: 403 }
+```
+
+The service key reaches every row of every table, whatever the access mode. For locked columns it sees only ciphertext, and it can write only `null` to them. Keep it on your server, never in a browser.
+
+## Your app's own sign-in
+
+If your app already signs people in (Google, Discord, or passwords it checks itself), it can keep doing so. After your own login check, your backend asks Haystash for a **ticket** for that person, using the service key. The browser hands the ticket to the client. A ticket says only who the person is: it works once, for 60 seconds, and opens no key. Keys still come from the device, an approval, a passkey or the recovery code.
+
+### On your backend
+
+```
+import { createServiceClient } from '@haystash/db'
+
+const haystash = createServiceClient(process.env.HAYSTASH_URL, process.env.HAYSTASH_SERVICE_KEY)
+
+app.post('/api/haystash-ticket', async (req, res) => {
+  const me = req.session.user          // who YOUR session says this is; never an id from the request
+  if (!me) return res.status(401).end()
+  const { data, error } = await haystash.auth.createTicket({ id: me.id, email: me.email, name: me.name })
+  if (error) return res.status(502).json({ code: error.code })
+  res.json({ userId: me.id, ticket: data.ticket })
+})
+```
+
+`id` is your own user id (letters, digits, `_` and `-`, up to 64 characters). It becomes the Haystash user id, the value in `owner` columns. `email` and `name` are optional and only shown in the console.
 
 ### In the browser
 
-The browser SDK is the Rust SDK compiled to WebAssembly. Serve `packages/haystash-js/` and import it:
-
 ```
-import { boot, openVault } from '/sdk/haystash.js';
+const db = await createClient('https://db.example.com', { pinned: ['notes.body'] })
 
-await boot();                                   // load the WebAssembly module once
-const registry = await (await fetch('/api/config')).json().then(c => c.registry);
+if (!db.auth.user) {                   // a stored session resumes without a ticket
+  const { userId, ticket } = await (await fetch('/api/haystash-ticket', { method: 'POST' })).json()
+  const r = await db.auth.signInWithTicket({ userId, ticket })
+  if (r.data?.recoveryCode) showOnce(r.data.recoveryCode)   // first time: this device made the keys
+  if (r.error) return showError(r.error)                    // wrong_user; used or expired: fetch a new ticket
+  if (r.data.status === 'new_device') { /* approval, passkey or recovery code, as above */ }
+}
 
-const vault = await openVault(registry);        // a new vault...
-const code = await vault.code();                // ...show this code to the user once
-// later, or on another device:
-const same = await openVault(registry, code);
-
-await vault.write('todos', [
-  { col: 'items', doc: 'a1', set: { title: 'Buy milk', done: false } },
-]);
-await vault.sync('todos');                      // push the outbox, pull what's new
-console.log(await vault.list('todos', 'items'));
-// [{ id: 'a1', title: 'Buy milk', done: false, _ver: …, _by: … }]
+// When your app signs the person out:
+await db.auth.signOut()
 ```
 
-The **registry** is the list of storage nodes and their public keys: `{ nodes: [{ url, key }], replicas, epoch_seed }`. The SDK checks each node’s receipts against the key pinned there, so a proxy or DNS hijack can’t impersonate a node. Hard-code the registry in your app or serve it from your own origin.
+### Before you use it
 
-### From Rust
+- Your backend, and anyone who holds the service key, can get a ticket for any user. That lets them act as that user for unlocked data, and take over an account that has never signed in. It does not let them read anything a user's device has locked.
+- Mint a ticket only for the person your own session proves.
+- Set `HAYSTASH_PASSWORD_SIGNIN=off` on the server to close its own email-and-password sign-up and sign-in. Tickets are then the only way in.
+- To move existing users, import them with `haystash import users --external` (see [Migrating](#migrating)).
 
-```
-use haystash_sdk::{Network, Vault, transport::native::Native};
-use haystash_core::DocChange;
-use serde_json::json;
-use std::time::Duration;
+`apps/own-signin` in the repository is a small working example. With `scripts/db-dev.sh` running, start it with `scripts/own-signin-demo.sh`.
 
-let net = Network::from_registry(&registry, Native::new(Duration::from_secs(10)))?;
-let mut vault = Vault::create(net);              // or Vault::open(net, &code)?
-vault.write("todos", vec![DocChange::set("items", "a1",
-    [("title".into(), json!("Buy milk")), ("done".into(), json!(false))])])?;
-let (push, pull) = vault.sync("todos").await;
-assert!(push.durable >= 1);
-```
+## Migrating an existing app
 
-Add `haystash-sdk = { path = "crates/sdk", features = ["native"] }` to your `Cargo.toml`. Native apps call the same protocol code as the browser.
+### What fits
 
-### From the terminal
+A column fits if **only the row's owner ever needs to read it**, and your server never needs to filter, sort, search, join or process it. Each row needs an owner who can sign in to Haystash.
 
-`apps/todo-cli` is the todo example as a native app, in about 200 lines. It uses the same vault format as the browser app, so one code opens the same list in both:
+| Fits | Does not fit (in this version) |
+| --- | --- |
+| A user's private notes, journal, health log, saved addresses, settings only they see | Emails used for sign-in or lookups; anything a backend job, webhook, moderator or admin reads; values two users share (messages); values the server computes; anything you search |
+
+### The steps
 
 ```
-cargo build --release -p haystash-todo
-haystash-todo --network https://your-app.example new            # prints a new list's code
-haystash-todo --network https://your-app.example --code CODE add Buy milk
-haystash-todo --network https://your-app.example --code CODE watch   # live updates from other devices
+old database ──read only──▶ haystash import users
+                     └────▶ haystash import postgres|mongodb --owner t=col
+haystash access t owner
+haystash lock t.col --dry-run      (fix blockers, repeat)
+haystash lock t.col                (values wait for their owners)
+users sign in: keys made, values sealed
+purge what is left (optional), then scrub the table
 ```
 
-## Run the network locally
+The importer is `packages/cli` in the repository. It only reads your source database. Use a source role that can only read.
 
 ```
-./scripts/dev.sh        # builds everything, starts 5 nodes, a Key Gate and the demo
-# http://localhost:7300/           this site
-# http://localhost:7300/todo/      the todo example
-# http://localhost:7300/casefile/  a demo SaaS with accounts and teams
+cd packages/cli && npm install
+export HAYSTASH_URL=http://127.0.0.1:7400
+export HAYSTASH_ADMIN_TOKEN=$(cat .haystash-db/dev/admin.token)
+alias haystash="node $PWD/bin/haystash.js"
 ```
 
-The [demos page](/demos) lists Casefile’s demo accounts and what to try in each app.
+### Import users
 
-State lives in `.haystash/`; delete it to start over. `./scripts/test-all.sh` runs the unit, property and browser end-to-end tests; `cargo run --release -p haystash-stress` runs the load and chaos suite.
-
-## Use a hosted network
-
-An app server started with `casefile --network network.json` doesn't run nodes of its own. It serves the registry of a real network, and browsers talk to those nodes directly over HTTPS. `deploy/digitalocean/` creates such a network: 4 nodes in two New York datacenters plus an app server, about $114 a month, with TLS, hardened services and firewalls.
+Import users first, so the rows you import next have owners the Key Gate knows. With their password hashes:
 
 ```
-./deploy/digitalocean/up.sh        # create or update (rolling restart, one node at a time)
-./deploy/digitalocean/loadtest.sh  # stress-test it from a temporary in-metro load generator
-./deploy/digitalocean/down.sh      # delete it
+haystash import users --from postgres://app@db.internal:5432/app --source accounts \
+  --id id --email email --hash password_hash --name display_name --where "deleted_at IS NULL"
 ```
 
-The [network status page](/network) polls every node's public `/v1/health` and `/v1/stats` from your browser, so you can watch writes arrive as you use the apps.
+Accepted hashes: bcrypt up to cost 12, and Argon2 in PHC form up to 64 MiB and 4 passes. An imported user's first sign-in with their old password **claims** the account: the device makes their keys and they get a recovery code. A second factor from the old system is not checked at claim.
 
-## Streams and ops
-
-All data lives in **streams**. A stream is a set of **ops**, and its identity is its own keypair: the stream id is a hash of its public key. Every op is a *claim*, a signed envelope holding the encrypted change:
+If your app keeps its own sign-in, import users without hashes and sign them in with [tickets](#own-sign-in):
 
 ```
-{ "kind": "op", "signer": "<stream key id>", "body": "<base64: ciphertext, padded>", "sig": "<Ed25519 + ML-DSA-65>" }
+haystash import users --from postgres://app@db.internal:5432/app --source accounts \
+  --id id --email email --name display_name --external
 ```
 
-Two rules give the security properties:
-
-- **Nodes** store an op if and only if it carries a valid signature by the stream’s key. A node can’t forge ops, and neither can a peer that gossips to it.
-- **Readers** apply an op only if, in addition, it decrypts and authenticates under the stream’s content key, which nodes never have.
-
-Whoever has a stream’s keys can write to it. Sharing a stream means sealing its keys to a recipient’s public key. Removing someone means rotating to a new stream and re-sharing it with everyone who remains.
-
-## Documents and merges
-
-The SDK includes a document store on top of streams: **collections** of JSON documents addressed by `(collection, doc id)`. A change sets some fields or deletes a document:
+### Import tables
 
 ```
-{ col: 'items', doc: 'a1', set: { done: true } }   // set fields
-{ col: 'items', doc: 'a1', del: true }             // delete
+# from Postgres (--dry-run first: it creates nothing)
+haystash import postgres postgres://app@db.internal:5432/app --tables memos \
+  --owner memos=user_id --access owner --skip-unknown-owners
+
+# from MongoDB
+haystash import mongodb mongodb://db.internal:27017/shop --collections addresses \
+  --owner addresses=userId --access owner --skip-unknown-owners
 ```
 
-Each field is a last-writer-wins register ordered by a hybrid logical clock. Two devices that edit different fields offline both keep their edits. Two devices that edit the same field converge to the same value everywhere. Ops can arrive in any order, any number of times. Long streams compact into a snapshot, so a new device downloads a single op instead of the full history.
+`--owner` copies the given column into a new `owner` column. `--skip-unknown-owners` leaves out rows whose owner was not imported, because such rows would block every lock. Defaults, indexes, foreign keys, constraints, triggers and views are not copied. Tables need a single-column primary key.
 
-Streams don’t require this model. An op body is just bytes, so you can store a log, a different CRDT or files (large ones are erasure-coded across nodes).
+### Lock, with a dry run first
 
-## Vaults or accounts
+```
+$ haystash lock memos.body --dry-run
+Locking memos.body (text)
+  4 rows; 1 is empty (NULL) and will stay empty.
+  0 values will be sealed right away: their owners have keys.
+  3 values will wait for a first sign-in by 2 users (imported, not signed in yet).
+No blockers.
 
-|  | Vault | Accounts |
+$ haystash lock memos.body
+```
+
+The dry run changes nothing. It lists any **blockers** with a fix: no primary key or `owner` column, a `public_read` table, rows without a known owner, an index, default, foreign key or view on the column, an unsupported type, values that cannot be stored exactly, or values over 1 MiB.
+
+### Waiting values
+
+Once the lock starts, every device encrypts new values. Values whose owner has keys are sealed within about a minute. Values of imported users who have not signed in yet stay as **waiting** cells: still readable in the database, marked, and counted in the console. Each is sealed after that user's first sign-in. The column becomes `locked` when none are left. Follow progress in the console or with `haystash status`.
+
+### Purge and scrub
+
+- **Purge** finishes the lock without waiting. It seals what it can, then sets the remaining waiting values to `NULL`. **Those values are deleted.** It has a dry run and needs a typed confirmation. It is in the console and the admin API (not yet in the command-line tool).
+- **Scrub** (recommended) rewrites the table with `VACUUM (FULL, ANALYZE)`, so old plaintext row versions do not linger on disk. It cannot reach backups, replicas or logs made before. Expire those yourself.
+
+There is no unlock. Keep the old database serving the app until the Haystash copy is checked, and try the whole procedure on a copy first.
+
+## The console and keys
+
+The server serves an admin console at `/console/`. It is static files with no build step, in light and dark.
+
+| Screen | Shows and does |
+| --- | --- |
+| Overview | What is locked, waiting values left, users, a getting-started checklist |
+| Tables | Create tables; each column's lock state; **Lock** with a dry run, progress, purge and scrub |
+| Data | "What the database holds": rows exactly as stored, locked cells shown as ciphertext |
+| Access | The three access modes |
+| Users | Users, devices, imported users; suspend, sign out, revoke a device, delete |
+| Connect | The URL, the service key (rotate), client and import snippets |
+
+Destructive actions need a typed confirmation. The console never offers "unlock".
+
+### Admin token
+
+A random token the server makes on its first start, stored readable in `admin.token` in the data directory. It runs the console and the admin API, and has full power: it creates and deletes tables and users, imports, locks, purges and rotates the service key. It **cannot read locked values**, and it grants nothing on the data API. There is one admin token; more admins with separate permissions are not built yet.
+
+### Backend key (service key)
+
+Starts with `hsk_`. It is shown once, at the first start, and the server keeps only its hash. Copy it then, or rotate it later in the console (**Connect**) or with `POST /admin/keys/rotate`; the old key stops working at once. It reaches every row, but sees only ciphertext in locked columns.
+
+## Self-hosting
+
+```
+browsers, apps, backends
+       │ HTTPS
+reverse proxy (TLS)          ← you provide it
+       │ HTTP
+haystash-db (one process)    data directory: Key Gate database and master key,
+  /gate  Key Gate                            admin.token, service key hash
+  /v1    data API
+  /admin admin API
+       │ SQL
+Postgres 15 or later
+```
+
+- **One server per app, beside its Postgres.** A second server started on the same database refuses to start. There is no cluster mode and no failover.
+- **Docker Compose:** `deploy/docker-compose.db.yml` runs Postgres and the server (commands in the [Quickstart](#quickstart)). Postgres is not published on the host. The server listens on `127.0.0.1:7400` only.
+- **Without Docker:** `cargo build --release -p haystash-db`, then run `target/release/haystash-db` with `DATABASE_URL` and `HAYSTASH_DATA_DIR` set.
+- **The Postgres role** must own its database and be able to create roles. It should not be a superuser.
+
+### Key settings
+
+| Variable | Default | Meaning |
 | --- | --- | --- |
-| Backend | None | Your platform runs a Key Gate (`crates/gate`) |
-| Sign-in | One code, typed once per device | Email and password, device approval, recovery code |
-| Sharing | Anyone with the code | Spaces, members, roles, revocation by rotation |
-| Admin | None | Policies, offboarding, time-limited support grants, a user-visible access log |
-| Example | [Todo](/demos#todo) | [Casefile](/demos#casefile), with an admin console |
+| `DATABASE_URL` | required | Postgres connection string. Use `sslmode=require` (or `verify-full`) for a hosted Postgres. |
+| `HAYSTASH_DATA_DIR` | `.haystash-db` | The data directory. Back it up with Postgres. |
+| `PORT`, `HAYSTASH_BIND` | `7400`, `127.0.0.1` | Where it listens |
+| `HAYSTASH_ORIGINS` | none | Browser origins allowed to call `/v1` and `/gate` from another site |
+| `HAYSTASH_TRUST_PROXY` | `0` | `1` only behind a reverse proxy that sets `X-Forwarded-For` |
+| `HAYSTASH_PASSWORD_SIGNIN` | `on` | `off` when your app signs people in with tickets |
+| `HAYSTASH_KEEPER` | `off` | The optional Keeper; a much weaker promise |
+| `HAYSTASH_EXAMPLES` | `0` | `1` serves the example app at `/journal/`; not for production |
 
-With accounts, each user’s root key is stored only in wrapped form, and each wrap needs two factors held by different parties: a device secret plus the gate’s secret, a recovery code plus the gate’s recovery secret, or a recovery code plus the user’s password (the escape hatch, which works even if the platform is gone). The gate decides *whether* to unlock, but it never holds enough to unlock on its own. Public keys are published through a key-transparency log that the nodes cosign, so the platform can’t hand out a fake key for a user.
+Rate limits and the full list are in `docs/db/SELF_HOSTING.md` in the repository.
 
-**Lost or wiped devices.** Data is on the nodes as well as the device, so a lost device loses only edits it never synced. To get back in, the user needs one of: another signed-in device (it approves the new one), or the recovery code and password (enroll a new device, or use the escape hatch if the platform is gone). The password alone isn’t enough, and the platform can’t reset access, because it never holds the keys. A user who loses the recovery code but still has a device should replace it right away (`replaceRecoveryCode`): the old code then stops working, with the gate and on the nodes.
+### TLS in front
 
-## Replication and quorum
-
-Each stream is placed on **3 nodes**, chosen by rendezvous hashing of the stream id over the network’s registry. Every client and node computes the same answer, and there is no directory to consult. A write goes to all 3 in parallel and counts as **durable when 2 return signed receipts**. The third catches up by gossip, and nodes pull missing ops from each other continuously.
-
-- **One node down:** writes still reach 2. A node that comes back pulls what it missed.
-- **Two nodes down:** the write stays in the device’s outbox and is retried. It is never lost, and the app keeps working locally.
-- **A node that lies:** a receipt is a signed promise. If the node later can’t produce the op, or signs a statement saying it doesn’t hold it, the two signatures are evidence that anyone can check (`audit::check_evidence`). Clients audit nodes at random.
-- **Reads** pull from every placement node and take the union. Since each op is signed, a node can withhold data but can’t alter it, and one honest node is enough.
-
-Nodes batch their commits: many concurrent writes share one fsync and one Merkle-root signature. Each client receives an inclusion proof for its own op. Latency under load therefore stays flat while throughput grows.
-
-## Regions and latency
-
-A durable write takes one round trip to the **second-closest** of a stream’s 3 nodes, plus the node’s commit. To keep writes under 200 ms, a network runs a node set per region, and a stream is placed within its home region. On the live network (two New York datacenters), durable-write p99 is 28 ms under sustained load. If a stream’s 3 replicas sit on 3 continents, its latency is set by physics (about 230 ms p99 in the simulation), so cross-region copies are better used as archives (erasure-coded shards) than as part of the write quorum.
-
-Local reads and writes never wait on the network: the device applies the change first, and the UI updates at 0 ms.
-
-## JavaScript API
-
-`packages/haystash-js/haystash.js` wraps the WebAssembly build. It contains no cryptography and makes no protocol decisions: it supplies `fetch`, a timer, WebSocket pings and encrypted local storage.
-
-### `openVault(registry, code?)`
-
-| Method | What it does |
-| --- | --- |
-| `code()` | The vault code (160 bits, grouped for typing). |
-| `write(stream, changes)` | Apply locally and queue. Doesn’t touch the network. |
-| `sync(stream)` | Push the outbox and pull new ops. Returns `{ durable, pending, applied, nodes_ok }`. |
-| `list(stream, col)` | Documents in a collection, each with `id`, `_ver` and `_by`. |
-| `pending(stream)` | Ops not yet durable. |
-| `exportState(stream)` / `importState(stream, s)` | Persist the replica on the device. The state holds ciphertext and the outbox only. |
-| `subscribe(stream, fn)` | Calls `fn` when any node sees a change. Pings carry no content; call `sync` to fetch the change. |
-| `serverView(stream)` | The raw ops a storage node holds, useful for showing users what “encrypted” means. |
-| `state.offline` | Set to `true` to simulate losing the network. |
-
-### `new Haystash(config)`
-
-The account client used by Casefile: `signup`, `signIn`, `recover`, `replaceRecoveryCode`, `requestApproval`, `approveDevice`, `createSpace`, `addMember`, `removeMembers`, `write`, `list`, `sync`, `grant`, `accessLog`, `lookup` and `escape`. `devices` stores this device’s credentials encrypted under a non-extractable WebCrypto key, optionally locked with a passkey (WebAuthn PRF).
-
-## Rust API
-
-| Item | What it is |
-| --- | --- |
-| `haystash_core` | The trusted core: crypto, claims, stream rules, custody, key transparency, receipts and evidence, erasure coding, placement, documents. No I/O. |
-| `haystash_sdk::Network` | Placement, quorum push, pull, audits and key-log witnesses over any `Transport`. |
-| `haystash_sdk::Vault` | `create`, `open`, `code`, `write`, `sync`, `export`, `import`, `stream`. |
-| `haystash_sdk::Session` | Accounts: `signup`, `sign_in`, `recover`, `replace_recovery_code`, devices, spaces, members, sharing, rotation, grants, access log, KT lookups. |
-| `haystash_sdk::Escaped` | Unlock with recovery code and password directly from the nodes, without the platform. |
-
-## Node HTTP API
-
-| Endpoint | What it does |
-| --- | --- |
-| `POST /v1/streams/:sid/ops` | Write ops. Each must be signed by the stream key. Returns receipt proofs. |
-| `GET /v1/streams/:sid/ops?since=` or `?tail=N` | Read ops from a cursor, or just the newest N. Needs a read claim signed by the stream key in `x-haystash-auth`. |
-| `GET /v1/streams/:sid/head` | Op count and digest, for convergence checks. |
-| `GET /v1/streams/:sid/has/:op` | A signed storage statement: the node holds the op, or names the snapshot that compacted it. |
-| `POST/GET /v1/streams/:sid/shards` | Erasure-coded archive shards. |
-| `GET /v1/subscribe` | WebSocket. Send read claims, receive content-free change pings. |
-| `POST /v1/witness` | Cosign a key-transparency tree head if it is consistent with the last one. |
-| `GET /v1/health`, `/v1/stats` | Node id, public key and counters. |
-
-## Running a node
+The server speaks plain HTTP. Anything beyond `127.0.0.1` must reach it through a reverse proxy that terminates TLS, because passwords, session tokens and the admin token travel in requests. A minimal nginx block:
 
 ```
-cargo build --release -p haystash-node
-./target/release/haystash-node --name n1 --data ./n1 --listen 0.0.0.0:7401 \
-  --registry "<id1>,<id2>,<id3>,…" --replicas 3 --epoch-seed "<network seed>" \
-  --peers https://n2.example,https://n3.example --cluster-token "$TOKEN" \
-  --tls-cert cert.pem --tls-key key.pem --rate 200 --max-stream-mb 512
+server {
+  listen 443 ssl;
+  server_name db.example.com;
+  ssl_certificate     /etc/ssl/db.example.com/fullchain.pem;
+  ssl_certificate_key /etc/ssl/db.example.com/privkey.pem;
+  client_max_body_size 8m;
+
+  location / {
+    proxy_pass http://127.0.0.1:7400;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto https;
+  }
+}
 ```
 
-1. Start the node once and read its id and public key from `GET /v1/health`. The signing key is generated in the data directory, so back that directory up as if it were a private key.
-2. Add the id to the network registry. Every node and client uses the same list, because placement is computed from it.
-3. Restart the node with the full `--registry`. It stores only the streams placed on it and gossips with its peers.
+### Backups
 
-Every flag can also be set as an environment variable (`HAYSTASH_REGISTRY`, `HAYSTASH_PEERS`, …). `deploy/docker-compose.yml` runs a 3-node network, and `docs/OPERATORS.md` covers TLS, backups, quotas and what an operator can and can’t see.
+**Back up Postgres and the data directory together, at the same moment.** One without the other is not a backup. **If the data directory is lost, every user is locked out of their locked data for good**, and nobody, including you, can get it back.
 
-Today the registry is static configuration. In the planned open network, nodes join by posting a USDC bond, and the evidence above (a receipt plus a contradicting statement) is enough to slash that bond. See the project plan.
+```
+# stop the server first
+pg_dump -Fc -f backup.dump "$DATABASE_URL"
+cp -a "$HAYSTASH_DATA_DIR" backup-data      # all of it
+# start the server again
+```
 
-## Security model
+Restoring an older backup makes devices that saw a newer list of locked columns refuse the server. The operator fixes this by signing the same list at a higher version (`POST /admin/manifest/skip`) and redoing any locks made after the backup. The steps are in `docs/db/SELF_HOSTING.md`. Backups made before a column was locked still hold its old values in plaintext.
 
-| A node, or someone who breaches one, sees | It never learns |
+## HTTP API overview
+
+One server, several prefixes:
+
+| Prefix | What | Credential |
+| --- | --- | --- |
+| `/v1/…` | Data API: rows, schema, the signed list of locked columns, tickets | Session, service key, or none |
+| `/gate/v1/…` | Key Gate: sign-up, sign-in, devices, recovery, passkeys | Session |
+| `/admin/…`, `/gate/admin/…` | Admin API: tables, columns, locks, purge, scrub, imports, users, keys | Admin token |
+| `/console/` | The console | Admin token, pasted in |
+| `/sdk/` | The JavaScript client, importable with no build step | None |
+| `/health` | `{"ok":true}` | None |
+
+| Credential | Header |
 | --- | --- |
-| Random-looking stream ids | Which user, app or company a stream belongs to |
-| When ops were written and read | Their content, field names or document ids |
-| Sizes, padded to fixed buckets | Any key that decrypts anything |
+| Session | `authorization: Bearer <session>` (the client handles it) |
+| Service key | `apikey: hsk_…` |
+| Admin token | `x-admin-token: <token>` |
 
-The guarantees rest on stated assumptions. AES-256-GCM is secure. SHA-256 is collision-resistant. At least one of Ed25519 and ML-DSA-65 is unforgeable, and at least one of X25519 and ML-KEM-768 is secure. Secrets stay on the device that made them. A majority of nodes is honest, which matters for availability only, never for secrecy. All primitives come from audited libraries (RustCrypto, dalek, libcrux). In the Rust core, secret key types can’t be serialized, so a key can leave a device only sealed or wrapped, and the compiler enforces it.
+Main data routes: `GET /v1/manifest`, `GET /v1/schema`, `GET`/`POST`/`PATCH`/`DELETE /v1/rows/{table}`, `POST /v1/settle/{table}`, and `POST /v1/auth/ticket` (service key only). Errors are JSON, `{"error": "<code>", "message": "…"}`; branch on `error`. The Key Gate routes carry signed and wrapped key material, so use the JavaScript client rather than calling them by hand.
 
-The custody, sharing and key-transparency protocols are modelled in ProVerif (`docs/proofs/haystash.pv`). The checker proves secrecy and authentication for each, and negative controls show it finds the attack whenever a defence is removed. `docs/THREAT_MODEL.md` lists what is out of scope, such as a compromised device or traffic analysis beyond padding.
+The full reference, with filters, limits, every route and every error code, is `docs/db/API.md` in the repository. The exact contract is `docs/db/SPEC.md`.
 
-## Limits and FAQ
+## Security and limits
 
-### Can I query it with SQL?
+A locked column's values are encrypted on the owner's device under a key derived from their root key, which the server never holds. The database, its backups, the server and its operator see ciphertext for those columns. Postgres refuses plaintext in a locked column. Devices check the signed list of locked columns, so a compromised database or server cannot quietly switch a lock off for a device that has seen it, or for an app that pins its columns.
 
-Not on the nodes: they can’t read the data. Queries run on the device over decrypted documents, which is the local-first model. For server-side processing, grant a service time-limited access to specific streams. The grant is shown in the user’s access log.
+### Threat model in brief
 
-### What if a user loses every device?
+| Who | Locked values | Everything else |
+| --- | --- | --- |
+| Someone with a copy of the database or a backup | Ciphertext only | Readable: other columns, row ids, owners, timestamps, each cell's size range |
+| The database administrator | Cannot read them or insert plaintext. Can delete rows, set cells to `NULL` or swap one user's cells. | Readable |
+| The server operator | Cannot read them: the Key Gate holds only one part of each key | Readable, plus every user's email and the passwords sent at sign-in |
+| A malicious server | Cannot read stored cells. Can replace a locked value with one of its own, withhold rows, or serve altered client code. | Readable |
+| Another user | Cannot read or change other users' rows | Rows of `public_read` tables |
+| A network attacker | Nothing with TLS in front; everything without it | As for locked values |
 
-With accounts, they use their recovery code. With a vault, the code is the only key: lose it and the data is unrecoverable by design.
+The user's device is trusted: malware there sees what the user sees.
 
-### How big can a stream be?
+### The honest limits
 
-Nodes enforce a per-stream quota (512 MB by default, set with `--max-stream-mb`) and a 32 MB request limit. Compaction keeps the op count small. Ops are padded to size buckets, so keep them small; put large blobs in erasure-coded archives.
+- **Not audited.** Two internal reviews, done by AI reviewers, are not an audit.
+- **Locked columns cannot be searched,** filtered, sorted, indexed or joined.
+- **A malicious app update** can read whatever the user unlocks. So can altered client code: if apps load the client from the server's `/sdk/`, a compromised server can serve tampered code. Bundling the client keeps the two apart.
+- **The server can replace a value.** It cannot read a locked value, but it can swap in one of its own. Locked values are confidential, not tamper-proof.
+- **Lost device and recovery code means lost data.** A user who loses every device, every passkey and the recovery code loses their locked values. Nobody can recover them.
+- **Values readable before a lock** may survive in backups, logs, replicas and old database pages. The claim is "unreadable to the server since this date".
+- **Waiting values are readable** until their owner first signs in, or until you purge them.
+- **Metadata is not hidden:** row ids, owners, timestamps, unlocked columns, whether a locked value is empty, and its size range.
+- **One process, no failover,** and the Key Gate and the API run in that one process.
+- **No email verification** at sign-up yet.
 
-### Is there a token?
+The full threat model, each guarantee with its test, and all known limits are in `docs/db/SECURITY.md` in the repository. Report problems privately, as described in the repository's `SECURITY.md`.
 
-No. The roadmap uses USDC bonds for node operators, and the platform pays storage fees, so end users never touch crypto.
+## What's next
+
+Not built yet, roughly in the order a real app needs them:
+
+- sign-in with Google or Discord run by Haystash itself (today your app runs it and hands over a ticket);
+- a sealed Keeper, running in attested hardware;
+- sharing a locked value with another user (so no private messages between two people yet);
+- write-only services: a webhook or backend that adds locked data without reading it;
+- exact-match lookup on a locked column, such as finding an account by email;
+- a second factor when an imported user claims their account;
+- the Key Gate and the API in separate processes;
+- more than one admin, with separate permissions;
+- `purge` and `scrub` in the command-line tool;
+- email verification at sign-up;
+- an external security audit.

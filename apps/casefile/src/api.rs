@@ -66,7 +66,7 @@ pub fn router(state: Arc<AppState>, root: &std::path::Path) -> Router {
         .route("/nodes/:i/*rest", axum::routing::any(node_proxy))
         .with_state(state.clone())
         .nest("/gate/v1", state.gate.clone().router());
-    // The monorepo's web surfaces, served from one origin: the site, docs and demos at /, the todo
+    // The monorepo's web surfaces, served from one origin: the site and docs at /, the todo
     // example at /todo/, the browser SDK at /sdk/, and this demo app at /casefile/.
     use tower_http::services::{ServeDir, ServeFile};
     let casefile = root.join("apps/casefile/web");
@@ -86,11 +86,9 @@ pub fn router(state: Arc<AppState>, root: &std::path::Path) -> Router {
     .nest_service("/todo", ServeDir::new(root.join("apps/todo")))
     .nest_service("/sdk", ServeDir::new(root.join("packages/haystash-js")))
     .route_service("/docs", ServeFile::new(site.join("docs.html")))
-    .route_service("/demos", ServeFile::new(site.join("demos.html")))
     // For AI agents: /llms.txt indexes Markdown copies of the pages (scripts/agent-docs.mjs);
     // /llms-full.txt is the conventional name for the whole docs in one file.
     .route_service("/llms-full.txt", ServeFile::new(site.join("docs.md")))
-    .route_service("/network", ServeFile::new(site.join("network.html")))
     .fallback_service(ServeDir::new(site))
     .layer(axum::middleware::map_response(utf8_text))
 }

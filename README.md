@@ -91,7 +91,7 @@ One monorepo: the network, the SDKs, the website and the example apps.
 | `crates/gate` | Key Gate: the platform's share of every user's key, behind one pure decision function (`custody::decide_unlock`), plus devices, recovery, approvals, grants, the access log and the key-transparency log. |
 | `crates/wasm` | The SDK compiled to WebAssembly for browsers. |
 | `packages/haystash-js` | `@haystash/sdk` for browsers: the WebAssembly build plus a thin shell (fetch, timers, WebSocket pings, encrypted device storage). No cryptography in JavaScript. |
-| `apps/site` | The homepage, docs, demos and live network status page (`/`, `/docs`, `/demos`, `/network`). For AI agents, `/llms.txt` indexes Markdown copies of the docs and demos (`/docs.md`, `/demos.md`), generated from the HTML by `scripts/agent-docs.mjs`. |
+| `apps/site` | The homepage and docs for Haystash DB (`/`, `/docs.html`). For AI agents, `/llms.txt` points to a Markdown copy of the docs (`/docs.md`), generated from the HTML by `scripts/agent-docs.mjs`. |
 | `apps/todo` | **Todo**, a complete local-first app in one ~170-line file: a vault, no backend, offline-first, realtime sync across devices, with a live view of what the nodes hold. |
 | `apps/todo-cli` | **haystash-todo**, the same todo app as a native command-line program on the Rust SDK. One code opens the same list in the terminal and in the browser. |
 | `apps/casefile` | **Casefile**, a demo SaaS (case management for small law firms) with accounts, teams, an end-user app and a platform admin console. Its server serves every web surface above, and either runs a local 5-node network or uses a hosted one (`--network`). |
@@ -104,8 +104,6 @@ One monorepo: the network, the SDKs, the website and the example apps.
 ```bash
 ./scripts/dev.sh
 #   http://localhost:7300/                 homepage      /docs             docs
-#   http://localhost:7300/demos            both demo apps, with Casefile's demo accounts
-#   http://localhost:7300/network          live node status
 #   http://localhost:7300/todo/            todo example
 #   http://localhost:7300/casefile/        Casefile      /casefile/admin   platform console
 cargo run --release -p haystash-todo -- --network <registry.json or hosted app URL> new   # the CLI app
@@ -287,8 +285,7 @@ app server, about **$114 a month**. See its [README](deploy/digitalocean/README.
 ```
 
 What's public:
-- the homepage, docs and live **network status** page (`/network`, where your browser polls each
-  node directly)
+- the homepage and docs
 - the todo example and the SDK
 
 Casefile (shared demo accounts and an admin console) is behind a password. All four nodes

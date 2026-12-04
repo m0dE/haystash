@@ -55,9 +55,9 @@ const openCase = (page, title) => page.locator('.case-item', { hasText: title })
 const unique = 'marmalade-' + Math.random().toString(36).slice(2, 8);
 
 console.log('Site and docs');
-await step('Homepage, docs and demos render, and every internal link resolves', async () => {
+await step('Homepage and docs render, and every internal link resolves', async () => {
   const page = await newDevice('site');
-  for (const path of ['/', '/docs', '/demos']) {
+  for (const path of ['/', '/docs']) {
     await page.goto(base + path);
     await page.locator('h1').first().waitFor();
     const links = await page.$$eval('a[href^="/"]', as => [...new Set(as.map(a => a.getAttribute('href').split('#')[0]))]);
@@ -67,7 +67,6 @@ await step('Homepage, docs and demos render, and every internal link resolves', 
   for (const id of anchors) if (!(await page.locator('#' + id).count())) throw new Error('docs: missing section #' + id);
   await shot(page, 'site-docs');
   await page.goto(base + '/');
-  await page.frameLocator('iframe.demo-frame').getByRole('button', { name: /Start a new list|Go offline/ }).first().waitFor({ timeout: 20000 });
   await shot(page, 'site-home');
   await page.context().close();
 });
@@ -76,22 +75,10 @@ await step('Agents get the docs as Markdown: /llms.txt and every page it links r
   const get = async path => { const r = await fetch(base + path); if (r.status !== 200) throw new Error(`${path} → ${r.status}`); return [r.headers.get('content-type') || '', await r.text()]; };
   const [, index] = await get('/llms.txt');
   const links = [...index.matchAll(/\]\((\/[^)\s]*)\)/g)].map(m => m[1]);
-  if (!links.includes('/docs.md') || !links.includes('/demos.md')) throw new Error('llms.txt must link /docs.md and /demos.md');
+  if (!links.includes('/docs.md')) throw new Error('llms.txt must link /docs.md');
   for (const l of links) await get(l);
   const [type, docs] = await get('/llms-full.txt');
-  if (!/^text\//.test(type) || !docs.includes('## JavaScript API')) throw new Error('/llms-full.txt is not the Markdown docs');
-  const [, demos] = await get('/demos.md');
-  const { accounts } = await (await fetch(base + '/api/dev/demo')).json();
-  for (const a of accounts) if (!demos.includes(a.email) || !demos.includes(a.password)) throw new Error(`demos page doesn't match demo account ${a.email}`);
-});
-
-await step('Network status: every node answers the browser directly and shows live numbers', async () => {
-  const page = await newDevice('network');
-  await page.goto(base + '/network');
-  await page.getByText(`${NODES} of ${NODES}`).waitFor({ timeout: 20000 });
-  await page.locator('.node-card .status.up').nth(NODES - 1).waitFor();
-  await shot(page, 'network');
-  await page.context().close();
+  if (!/^text\//.test(type) || !docs.includes('## The JavaScript client')) throw new Error('/llms-full.txt is not the Markdown docs');
 });
 
 console.log('Local-first todo example');
