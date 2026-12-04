@@ -325,22 +325,97 @@ class DeviceConnection extends Connection {
 }
 
 const cancelled = () => new HaystashError({ code: 'cancelled', message: 'this device signed out while the call was waiting or on its way' });
+const notSignedIn = () => new HaystashError({ code: 'not_signed_in', message: 'sign in first' });
+const unsupported = why => new HaystashError({ code: 'passkey_unsupported', message: `passkeys cannot be used here: ${why}` });
+
+/**
+ * Passkeys (§8): only the browser's WebAuthn calls live here. The salt and challenge come from
+ * Rust, and the PRF output goes straight back to Rust (then this copy is zeroed); nothing here
+ * hashes, derives or seals anything.
+ */
+const CREDENTIAL_ID = /^[A-Za-z0-9_-]{1,1400}$/;
+
+/** A credential id (base64url) as the bytes WebAuthn takes. An encoding, not cryptography. */
+function idBytes(id) {
+  const raw = atob(id.replace(/-/g, '+').replace(/_/g, '/'));
+  return Uint8Array.from(raw, c => c.charCodeAt(0));
+}
+
+/** The id of the credential that answered (base64url, as WebAuthn gives it). */
+function credentialIdOf(credential) {
+  const id = credential?.id;
+  if (typeof id !== 'string' || !CREDENTIAL_ID.test(id)) throw unsupported('the passkey has no usable id');
+  return id;
+}
+
+/** The PRF output a `credentials.get` answer carries, as a view on the browser's own buffer
+ * (so zeroing it zeroes that). Missing: `passkey_unsupported`. */
+function prfOf(credential) {
+  const first = credential?.getClientExtensionResults?.()?.prf?.results?.first;
+  if (first instanceof ArrayBuffer) return new Uint8Array(first);
+  if (ArrayBuffer.isView(first)) return new Uint8Array(first.buffer, first.byteOffset, first.byteLength);
+  throw unsupported('the passkey gave no PRF output (its authenticator or browser lacks the PRF extension)');
+}
+
+/** A browser WebAuthn call; its refusals become the codes of §8. */
+async function webauthn(op) {
+  try {
+    return await op();
+  } catch (e) {
+    if (e?.name === 'NotAllowedError' || e?.name === 'AbortError') {
+      throw new HaystashError({ code: 'passkey_cancelled', message: 'the passkey prompt was cancelled or timed out' });
+    }
+    if (e?.name === 'InvalidStateError') {
+      throw new HaystashError({ code: 'passkey_exists', message: 'this passkey is already recorded for this account' });
+    }
+    throw unsupported(`the browser refused (${e?.name ?? 'error'})`);
+  }
+}
+
+/** The `keeper` option: `{ url }`, https (or http on localhost / 127.0.0.1). A bad one throws. */
+function keeperUrl(keeper) {
+  if (keeper === undefined) return undefined;
+  const bad = () => new TypeError('keeper.url must be an https URL (http only for localhost or 127.0.0.1), with no query or fragment');
+  let u;
+  try {
+    u = new URL(String(keeper?.url));
+  } catch {
+    throw bad();
+  }
+  const local = u.protocol === 'http:' && (u.hostname === 'localhost' || u.hostname === '127.0.0.1');
+  if (!(u.protocol === 'https:' || local) || u.username || u.password || u.search || u.hash) throw bad();
+  return normalizeUrl(u.href);
+}
+
+/** The `passkeys` option: `{ rpId?, rpName? }`, strings when given. */
+function passkeyOptions(passkeys = {}) {
+  for (const k of ['rpId', 'rpName']) {
+    if (passkeys?.[k] !== undefined && typeof passkeys[k] !== 'string') throw new TypeError(`passkeys.${k} must be a string`);
+  }
+  return { rpId: passkeys?.rpId, rpName: passkeys?.rpName };
+}
 
 /** `{ data, error }` where `error` may come with data the app must still see (a recovery code). */
 const result = (data, error) => ({ data, error: error ? errorOf(error) : null });
 
 /**
  * `db.auth`. Order of auth calls (§8): `signUp`, `signIn`, `signInWithTicket`, `recover`,
- * `requestApproval`, `resume` and `newRecoveryCode` run one at a time, in the order called, and everything one
+ * `usePasskey`, `useKeeper`, `requestApproval`, `resume`, `newRecoveryCode`, and the passkey
+ * and Keeper calls run one at a time, in the order called, and everything one
  * does (storage included) happens in its turn. `signOut` is not queued: it takes effect at
  * once and cancels every call made before it. The Rust client checks the same generation
  * again before it installs an account.
  */
 class Auth {
-  constructor(wasm, store, persist) {
+  constructor(wasm, store, persist, { credentials, passkeys } = {}) {
     this.wasm = wasm;
     this.store = store;
     this.persist = persist;
+    /** `credentials` replaces `navigator.credentials` (tests); `rp` is `{ rpId, rpName }`. */
+    this.custom = credentials !== undefined;
+    this.credentials = credentials ?? globalThis.navigator?.credentials;
+    this.rp = passkeys;
+    this.passkeys = { supported: () => this.passkeysSupported() };
     this.listeners = new Set();
     this.queue = Promise.resolve();
     this.told = 'null';
@@ -565,7 +640,11 @@ class Auth {
       return ok({
         status: 'new_device',
         user: r.user,
+        hasPasskey: r.hasPasskey === true,
+        hasKeeper: r.hasKeeper === true,
         recover: recoveryCode => this.recover(recoveryCode),
+        usePasskey: () => this.usePasskey(),
+        useKeeper: args => this.useKeeper(args),
         requestApproval: () => this.requestApproval(),
       });
     }
@@ -580,6 +659,153 @@ class Auth {
     return this.turn(async g => {
       const key = this.newDeviceKey;
       const r = await call(this.wasm, 'recover', recoveryCode, g);
+      const error = await this.enrolled(r, key);
+      return error ? fail(error) : ok({ user: r.user });
+    });
+  }
+
+  /** WebAuthn, if there is any: `navigator.credentials` (or the `credentials` option). */
+  webauthn() {
+    const c = this.credentials;
+    if (typeof c?.create !== 'function' || typeof c?.get !== 'function') throw unsupported('no WebAuthn');
+    if (!this.custom && typeof globalThis.PublicKeyCredential !== 'function') throw unsupported('no WebAuthn');
+    return c;
+  }
+
+  /** WebAuthn is there and the browser does not say the PRF extension is missing. */
+  async passkeysSupported() {
+    try {
+      this.webauthn();
+    } catch {
+      return false;
+    }
+    if (this.custom) return true;
+    try {
+      const caps = await globalThis.PublicKeyCredential.getClientCapabilities?.();
+      if (caps?.['extension:prf'] === false) return false;
+    } catch { /* not said: assume it may work */ }
+    return true;
+  }
+
+  /** `credentials.get` of one of `ids` (credential ids), for the PRF output at `salt`. */
+  getPasskey(credentials, ids, { salt, challenge }) {
+    return webauthn(() => credentials.get({
+      publicKey: {
+        challenge,
+        ...(this.rp.rpId ? { rpId: this.rp.rpId } : {}),
+        allowCredentials: ids.map(id => ({ type: 'public-key', id: idBytes(id) })),
+        userVerification: 'required',
+        extensions: { prf: { eval: { first: salt } } },
+      },
+    }));
+  }
+
+  /**
+   * Create a passkey for the signed-in user (call it from a click), then ask it once more for
+   * the PRF output and record the wrap Rust seals with that answer (§8). Nothing is recorded
+   * when the passkey cannot give a PRF output.
+   */
+  async addPasskey(args) {
+    need(args, 'name');
+    return this.turn(async () => {
+      const user = this.user;
+      if (!user) throw notSignedIn();
+      const credentials = this.webauthn();
+      const existing = await this.withSession('listPasskeys');
+      const { challenge } = this.wasm.passkeyParams();
+      const created = await webauthn(() => credentials.create({
+        publicKey: {
+          rp: { name: this.rp.rpName ?? this.rp.rpId ?? globalThis.location?.hostname ?? 'Haystash', ...(this.rp.rpId ? { id: this.rp.rpId } : {}) },
+          user: { id: new TextEncoder().encode(user.id), name: args.name, displayName: args.name },
+          challenge,
+          pubKeyCredParams: [-8, -7, -257].map(alg => ({ type: 'public-key', alg })),
+          authenticatorSelection: { residentKey: 'required', requireResidentKey: true, userVerification: 'required' },
+          excludeCredentials: existing.map(k => ({ type: 'public-key', id: idBytes(k.id) })),
+          extensions: { prf: {} },
+        },
+      }));
+      const id = credentialIdOf(created);
+      const prf = created.getClientExtensionResults?.()?.prf;
+      if (prf?.enabled !== true && !prf?.results?.first) throw unsupported('the passkey was made without the PRF extension');
+      const got = await this.getPasskey(credentials, [id], this.wasm.passkeyParams());
+      if (credentialIdOf(got) !== id) throw unsupported('the browser answered with another passkey');
+      const out = prfOf(got);
+      try {
+        return ok({ id: await this.withSession('addPasskey', id, args.name, out) });
+      } finally {
+        out.fill(0);
+      }
+    });
+  }
+
+  /** The signed-in user's passkeys: `[{ id, name, created, lastUsed }]`, oldest first. */
+  async listPasskeys() {
+    return this.turn(async () => ok(await this.withSession('listPasskeys')));
+  }
+
+  async removePasskey(id) {
+    if (typeof id !== 'string') throw new TypeError('id is required');
+    return this.turn(async () => {
+      await this.withSession('removePasskey', id);
+      return ok(null);
+    });
+  }
+
+  /** New device: open the keys with one of the account's passkeys, then enroll as `recover`. */
+  async usePasskey() {
+    return this.turn(async g => {
+      const key = this.newDeviceKey;
+      const credentials = this.webauthn();
+      const ids = await call(this.wasm, 'newDevicePasskeys', g);
+      const got = await this.getPasskey(credentials, ids, this.wasm.passkeyParams());
+      const id = credentialIdOf(got);
+      const out = prfOf(got);
+      let r;
+      try {
+        r = await call(this.wasm, 'usePasskey', id, out, g);
+      } finally {
+        out.fill(0);
+      }
+      const error = await this.enrolled(r, key);
+      return error ? fail(error) : ok({ user: r.user });
+    });
+  }
+
+  /**
+   * A fresh one-time key, kept in Rust for the next `setKeeper` or `useKeeper`: resolves to the
+   * nonce to pass to the Google or Apple sign-in. Rejects with `keeper_unconfigured` without the
+   * `keeper` option.
+   */
+  async keeperNonce() {
+    try {
+      return this.wasm.keeperNonce();
+    } catch (e) {
+      throw new HaystashError(errorOf(e));
+    }
+  }
+
+  /** Record the Keeper wrap for the signed-in user, with an id token made with `keeperNonce()`. */
+  async setKeeper(args) {
+    need(args, 'idToken');
+    return this.turn(async () => {
+      await this.withSession('setKeeper', args.idToken);
+      return ok(null);
+    });
+  }
+
+  async removeKeeper() {
+    return this.turn(async () => {
+      await this.withSession('removeKeeper');
+      return ok(null);
+    });
+  }
+
+  /** New device: open the keys with the Keeper, then enroll as `recover`. */
+  async useKeeper(args) {
+    need(args, 'idToken');
+    return this.turn(async g => {
+      const key = this.newDeviceKey;
+      const r = await call(this.wasm, 'useKeeper', args.idToken, g);
       const error = await this.enrolled(r, key);
       return error ? fail(error) : ok({ user: r.user });
     });
@@ -693,6 +919,8 @@ class Auth {
  * rejects with `storage_unreadable` if this device's stored state is there but cannot be read.
  */
 export async function createClient(url, options = {}) {
+  const keeper = keeperUrl(options.keeper);
+  const passkeys = passkeyOptions(options.passkeys);
   await loadWasm();
   const base = normalizeUrl(url);
   const fetch = timed(options.fetch ?? globalThis.fetch.bind(globalThis), options.timeoutMs);
@@ -706,14 +934,14 @@ export async function createClient(url, options = {}) {
     if (session && !persist) await store.updateAccount(a => { a.session = null; });
     wasm = new DbClient(
       base, transport(fetch), sleep, state ?? undefined, options.gateKey ?? undefined,
-      JSON.stringify(options.pinned ?? []), options.deviceName ?? defaultDeviceName(),
+      JSON.stringify(options.pinned ?? []), options.deviceName ?? defaultDeviceName(), keeper,
     );
     conn = new DeviceConnection(base, fetch, wasm, store);
     await conn.refresh();
   } catch (e) {
     throw new HaystashError(errorOf(e));
   }
-  const auth = new Auth(wasm, store, persist);
+  const auth = new Auth(wasm, store, persist, { credentials: options.credentials, passkeys });
   conn.ended = token => auth.ended(token);
   await auth.resume();
   return {

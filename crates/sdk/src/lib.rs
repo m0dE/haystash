@@ -9,6 +9,7 @@ pub mod net;
 pub mod session;
 pub mod transport;
 pub mod vault;
+pub mod wraps;
 
 pub use account::Account;
 pub use net::{wait_converged, Audit, Network, Node, PullOutcome, PushOutcome};
@@ -48,6 +49,10 @@ pub enum Error {
     /// signed in: refused, and any session that came with it ended (SPEC §8, code `wrong_user`).
     #[error("the server answered the ticket for another user than the one signing in: refused")]
     WrongUser,
+    /// A failure found on this device that the app tells apart by its code (SPEC §8):
+    /// `no_passkey`, `passkey_failed`, `keeper_refused`, `keeper_failed`.
+    #[error("{1}")]
+    Coded(&'static str, String),
 }
 
 impl Error {
@@ -63,6 +68,7 @@ impl Error {
         match self {
             Error::Api(_, _, code) => code.as_deref(),
             Error::WrongUser => Some("wrong_user"),
+            Error::Coded(code, _) => Some(code),
             _ => None,
         }
     }

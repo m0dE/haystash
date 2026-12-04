@@ -25,3 +25,7 @@ haystash-sdk = { workspace = true, features = ["native"] }
 haystash-gate.workspace = true
 axum.workspace = true
 tokio.workspace = true
+# The in-process Keeper and ES256 id tokens of the shared test support
+# (crates/sdk/tests/keeper_support).
+haystash-keeper = { path = "../keeper" }
+ring = "0.17"

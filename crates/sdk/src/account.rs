@@ -7,10 +7,13 @@ use crate::session::{
     gate_finish_first_device, gate_recovery_keys, gate_signup, gate_unlock, s, FirstDevice,
     NewAccount,
 };
+use crate::wraps::{self, keeper_keys, keeper_secret, passkey_keys, prf_secret, OneTimeKey};
 use crate::{DeviceCreds, Error, Pending, Platform, Session};
 use haystash_core::claim::Claim;
 use haystash_core::crypto::Secret;
-use haystash_core::custody::{RecoveryCode, RecoveryProof, UserKeys, Wrap, KIND_RECOVERY};
+use haystash_core::custody::{
+    RecoveryCode, RecoveryProof, UserKeys, Wrap, WrapProof, KIND_RECOVERY, KIND_WRAP,
+};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 
@@ -450,10 +453,61 @@ impl Account {
         device_name: &str,
     ) -> Result<Account, Error> {
         let keys = gate_recovery_keys(p, session, user_id, code).await?;
+        Self::enroll_recovered(p, session, user_id, email, keys, device_name).await
+    }
+
+    /// New device: open the keys with a passkey's PRF output for the fixed salt
+    /// ([`passkey_salt`](crate::wraps::passkey_salt)), then enroll this device as
+    /// [`recover`](Account::recover) does. `handle`: what the account is kept under (the email
+    /// typed, or the ticket handle), never anything the server sends. `no_passkey` when the
+    /// account holds no passkey with this id; `passkey_failed` when its wrap does not open (wrong
+    /// bytes, or a wrap that is not this user's and this credential's): nothing is enrolled.
+    pub async fn recover_with_passkey(
+        p: &Platform,
+        session: &str,
+        user_id: &str,
+        handle: &str,
+        credential_id: &str,
+        prf: &[u8; 32],
+        device_name: &str,
+    ) -> Result<Account, Error> {
+        let keys = passkey_keys(p, session, user_id, credential_id, prf).await?;
+        Self::enroll_recovered(p, session, user_id, handle, keys, device_name).await
+    }
+
+    /// New device: open the keys with the Keeper's secret for the sign-in `id_token` proves
+    /// (made for `one_time`'s nonce), then enroll this device as [`recover`](Account::recover)
+    /// does. `keeper_url` comes from the app, never from the server. `keeper_off`,
+    /// `keeper_not_set`, `keeper_refused` (the Keeper's 401), `keeper_failed` (anything else,
+    /// including a secret that does not open this user's wrap): nothing is enrolled.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn recover_with_keeper(
+        p: &Platform,
+        session: &str,
+        user_id: &str,
+        handle: &str,
+        keeper_url: &str,
+        id_token: &str,
+        one_time: &OneTimeKey,
+        device_name: &str,
+    ) -> Result<Account, Error> {
+        let keys = keeper_keys(p, session, user_id, keeper_url, id_token, one_time).await?;
+        Self::enroll_recovered(p, session, user_id, handle, keys, device_name).await
+    }
+
+    /// Enroll this device with keys a recovery opened, the account kept under `handle`.
+    async fn enroll_recovered(
+        p: &Platform,
+        session: &str,
+        user_id: &str,
+        handle: &str,
+        keys: UserKeys,
+        device_name: &str,
+    ) -> Result<Account, Error> {
         let creds = gate_enroll(p, session, user_id, &keys, device_name).await?;
         Ok(Self::from_parts(
             p,
-            account_key(email),
+            account_key(handle),
             session.into(),
             keys,
             creds,
@@ -566,6 +620,133 @@ impl Account {
             )
             .await?;
         Ok(code)
+    }
+
+    /// Seal a wrap of this account's keys and record it: `/wraps/new` gives a fresh gate half and
+    /// its ticket, and the proof is signed by the user's key (SPEC §7 item 18). Returns the
+    /// gate's answer.
+    async fn add_wrap(
+        &self,
+        method: &str,
+        path: &str,
+        kind: &str,
+        reference: &str,
+        name: &str,
+        wrap: impl FnOnce(&Secret) -> String,
+    ) -> Result<Value, Error> {
+        let r = self
+            .platform
+            .gate("POST", "/wraps/new", Some(&self.session), None)
+            .await?;
+        let gate = Secret::from_b64(&s(&r, "gate_secret")?)?;
+        let proof = Claim::sign(
+            &self.keys.signing,
+            KIND_WRAP,
+            &WrapProof {
+                user: self.user_id.clone(),
+                kind: kind.into(),
+                r#ref: reference.into(),
+                name: name.into(),
+                wrap: wrap(&gate),
+                ticket: s(&r, "ticket")?,
+                ts: self.platform.now(),
+            },
+        );
+        self.platform
+            .gate(
+                method,
+                path,
+                Some(&self.session),
+                Some(json!({ "proof": proof })),
+            )
+            .await
+    }
+
+    /// Record a passkey as a way into this account's keys: a wrap opened by `prf`, the 32 bytes
+    /// the passkey's PRF gave for the fixed salt, with the credential id bound in. Returns the
+    /// credential id. `passkey_exists` when this account already records it (nothing changed).
+    pub async fn add_passkey(
+        &self,
+        credential_id: &str,
+        name: &str,
+        prf: &[u8; 32],
+    ) -> Result<String, Error> {
+        let prf = prf_secret(prf);
+        let r = self
+            .add_wrap(
+                "POST",
+                "/passkeys",
+                "passkey",
+                credential_id,
+                name,
+                |gate| {
+                    Wrap::Passkey {
+                        prf: &prf,
+                        gate_secret: gate,
+                        user: &self.user_id,
+                        credential: credential_id,
+                    }
+                    .seal(&self.keys)
+                },
+            )
+            .await?;
+        if r["id"].as_str() != Some(credential_id) {
+            return Err(Error::Protocol(
+                "the server recorded another passkey than the one sent".into(),
+            ));
+        }
+        Ok(credential_id.into())
+    }
+
+    /// This account's passkeys: `{id, name, created, last_used}` each, oldest first.
+    pub async fn list_passkeys(&self) -> Result<Vec<Value>, Error> {
+        wraps::passkeys(&self.platform, &self.session).await
+    }
+
+    /// Stop recording a passkey (`no_such_passkey` if this account does not).
+    pub async fn remove_passkey(&self, credential_id: &str) -> Result<(), Error> {
+        self.platform
+            .gate(
+                "DELETE",
+                &format!("/passkeys/{}", crate::session::urlencode(credential_id)),
+                Some(&self.session),
+                None,
+            )
+            .await
+            .map(|_| ())
+    }
+
+    /// Record (or replace) this account's Keeper wrap, opened by the Keeper's secret for the
+    /// sign-in `id_token` proves; the token must carry `one_time`'s nonce. `keeper_url` comes
+    /// from the app, never from the server. The platform is asked first, so with the Keeper off
+    /// (`keeper_off`) no token is sent anywhere. `keeper_refused`, `keeper_failed` as for
+    /// [`recover_with_keeper`](Account::recover_with_keeper).
+    pub async fn set_keeper(
+        &self,
+        keeper_url: &str,
+        id_token: &str,
+        one_time: &OneTimeKey,
+    ) -> Result<(), Error> {
+        wraps::keeper_set(&self.platform, &self.session).await?;
+        let secret = keeper_secret(&self.platform, keeper_url, id_token, one_time).await?;
+        self.add_wrap("PUT", "/keeper", "keeper", "", "", |gate| {
+            Wrap::Keeper {
+                keeper_secret: &secret,
+                gate_secret: gate,
+                user: &self.user_id,
+            }
+            .seal(&self.keys)
+        })
+        .await
+        .map(|_| ())
+    }
+
+    /// Remove this account's Keeper wrap (`keeper_not_set` if there is none).
+    pub async fn remove_keeper(&self) -> Result<(), Error> {
+        self.platform
+            .gate("DELETE", "/keeper", Some(&self.session), None)
+            .await
+            .map(|_| ())
     }
 
     pub async fn sign_out(&self) -> Result<(), Error> {

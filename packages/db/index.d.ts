@@ -58,6 +58,29 @@ export type ErrorCode =
   | 'sign_up_failed'
   /** Unlocking this device's keys failed on this device. */
   | 'unlock_failed'
+  // Passkeys and the Keeper
+  /** No WebAuthn here (plain Node, an old browser), or the passkey cannot give a PRF output: nothing was recorded. Show the recovery code instead. */
+  | 'passkey_unsupported'
+  /** The person dismissed the passkey prompt, or it timed out. */
+  | 'passkey_cancelled'
+  /** This passkey is already recorded for this account. 409. */
+  | 'passkey_exists'
+  /** The passkey answered, but what it gave does not open this account's keys. */
+  | 'passkey_failed'
+  /** `usePasskey`: the account has no passkey (or none with the id the browser answered with); `removePasskey`: no such passkey. */
+  | 'no_passkey'
+  /** An account holds at most 10 passkeys. 400. */
+  | 'too_many_passkeys'
+  /** The Keeper is turned off on this server (`HAYSTASH_KEEPER`). 403. */
+  | 'keeper_off'
+  /** The account has no Keeper wrap. 404. */
+  | 'keeper_not_set'
+  /** The Keeper did not accept the id token (expired, for another app, or not made with the nonce of the last `keeperNonce()`). */
+  | 'keeper_refused'
+  /** The Keeper could not be reached or answered wrongly; its secret does not open this account's keys (another Google or Apple account); or `keeperNonce()` was not called first. */
+  | 'keeper_failed'
+  /** `createClient` was not given `keeper: { url }`. */
+  | 'keeper_unconfigured'
   // Queries
   /** A filter or ordering on a locked column, in any state (status 0: refused before any request), or a server refusal of a locked value. */
   | 'locked_column'
@@ -212,6 +235,28 @@ export interface ClientOptions {
    * system ("Chrome on Linux", "Safari on iPhone"; "Web browser" if not known), or "Node.js".
    */
   deviceName?: string;
+  /**
+   * The WebAuthn relying party for passkeys. `rpId` defaults to the page's host (a passkey
+   * works only on that host and its subdomains); `rpName` to `rpId` or the host.
+   */
+  passkeys?: { rpId?: string; rpName?: string };
+  /** Replaces `navigator.credentials` (for tests). Outside a browser, without it, every passkey call is `passkey_unsupported`. */
+  credentials?: { create(options: object): Promise<unknown>; get(options: object): Promise<unknown> };
+  /**
+   * The Keeper (only for apps that sign people in with Google or Apple and accept its weaker
+   * promise): its address, from the app's code. https, or http for localhost and 127.0.0.1;
+   * anything else throws. Without it every Keeper call is `keeper_unconfigured`.
+   */
+  keeper?: { url: string };
+}
+
+export interface Passkey {
+  /** The WebAuthn credential id (base64url). */
+  id: string;
+  name: string;
+  created: number;
+  /** When it last opened the keys on a new device, or null. */
+  lastUsed: number | null;
 }
 
 export interface User {
@@ -249,6 +294,22 @@ export type SignInResult =
       requestApproval(): Promise<Result<{ code: string; done: Promise<Result<{ user: User }>> }>>;
       /** Enroll this device with the recovery code. */
       recover(recoveryCode: string): Promise<Result<{ user: User }>>;
+      /** The account has a passkey: offer `usePasskey()` before the recovery code. */
+      hasPasskey: boolean;
+      /**
+       * Enroll this device with one of the account's passkeys (one fingerprint or face
+       * prompt; call it from a click). Errors: `no_passkey`, `passkey_cancelled`,
+       * `passkey_failed`, `passkey_unsupported`.
+       */
+      usePasskey(): Promise<Result<{ user: User }>>;
+      /** The account has a Keeper wrap. */
+      hasKeeper: boolean;
+      /**
+       * Enroll this device with the Keeper: `idToken` from a Google or Apple sign-in made with
+       * the nonce of `keeperNonce()`. Errors: `keeper_off`, `keeper_not_set`, `keeper_refused`,
+       * `keeper_failed`, `keeper_unconfigured`.
+       */
+      useKeeper(args: { idToken: string }): Promise<Result<{ user: User }>>;
     };
 
 /**
@@ -260,8 +321,9 @@ export type SignInResult =
  * expired), the call that finds out returns `unauthorized` and the client signs itself out:
  * `user` becomes null, the stored session is deleted and `onChange(null)` fires once.
  *
- * Order of auth calls: `signUp`, `signIn`, `signInWithTicket`, `recover`, `requestApproval`,
- * `resume` and `newRecoveryCode` run one at a time, in the order called. `signOut` takes effect at once: it
+ * Order of auth calls: `signUp`, `signIn`, `signInWithTicket`, `recover`, `usePasskey`,
+ * `useKeeper`, `requestApproval`, `resume`, `newRecoveryCode` and the passkey and Keeper calls
+ * run one at a time, in the order called. `signOut` takes effect at once: it
  * clears the user and the stored session, and every auth call made before it ends with error
  * `cancelled` and signs nobody in. `signIn`, `signInWithTicket` and `signUp` first sign out
  * whoever is signed in.
@@ -310,6 +372,32 @@ export interface Auth {
    * the server has issued it, it is returned even if `signOut` was called meanwhile (the one
    * auth call that is not then `cancelled`). */
   newRecoveryCode(password: string | { ticket: string }): Promise<Result<{ recoveryCode: string }>>;
+  passkeys: {
+    /** WebAuthn is there and the browser does not say the PRF extension is missing. */
+    supported(): Promise<boolean>;
+  };
+  /**
+   * Signed in; call it from a click. Creates a passkey for this account and records it as a way
+   * into the keys on a new device, in place of the recovery code. Errors:
+   * `passkey_unsupported` (nothing recorded), `passkey_cancelled`, `passkey_exists`,
+   * `not_signed_in`.
+   */
+  addPasskey(args: { name: string }): Promise<Result<{ id: string }>>;
+  /** Signed in: the account's passkeys, oldest first. */
+  listPasskeys(): Promise<Result<Passkey[]>>;
+  /** Signed in: stop recording a passkey (`no_passkey` if it is not). */
+  removePasskey(id: string): Promise<Result<null>>;
+  /**
+   * Makes a one-time key on this device (replacing any before) and resolves to the nonce to
+   * pass to the Google or Apple sign-in, so the id token is good for this page only. The key is
+   * kept for the next `setKeeper` or `useKeeper`, until replaced or `signOut`. Rejects with
+   * `keeper_unconfigured` without the `keeper` option.
+   */
+  keeperNonce(): Promise<string>;
+  /** Signed in: store (or replace) the Keeper wrap, with an id token made with `keeperNonce()`. */
+  setKeeper(args: { idToken: string }): Promise<Result<null>>;
+  /** Signed in: remove the Keeper wrap (`keeper_not_set` if there is none). */
+  removeKeeper(): Promise<Result<null>>;
 }
 
 /**

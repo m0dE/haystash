@@ -143,11 +143,11 @@ function takeFromExternrefTable0(idx) {
     return value;
 }
 function __wbg_adapter_28(arg0, arg1, arg2) {
-    wasm.closure101_externref_shim(arg0, arg1, arg2);
+    wasm.closure134_externref_shim(arg0, arg1, arg2);
 }
 
-function __wbg_adapter_92(arg0, arg1, arg2, arg3) {
-    wasm.closure192_externref_shim(arg0, arg1, arg2, arg3);
+function __wbg_adapter_104(arg0, arg1, arg2, arg3) {
+    wasm.closure234_externref_shim(arg0, arg1, arg2, arg3);
 }
 
 const DbClientFinalization = (typeof FinalizationRegistry === 'undefined')
@@ -179,6 +179,28 @@ export class DbClient {
         return ret >>> 0;
     }
     /**
+     * @param {string} id_token
+     * @returns {Promise<any>}
+     */
+    setKeeper(id_token) {
+        const ptr0 = passStringToWasm0(id_token, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.dbclient_setKeeper(this.__wbg_ptr, ptr0, len0);
+        return ret;
+    }
+    /**
+     * New device: enroll with the Keeper, for an id token made with the last `keeperNonce`.
+     * @param {string} id_token
+     * @param {number} generation
+     * @returns {Promise<any>}
+     */
+    useKeeper(id_token, generation) {
+        const ptr0 = passStringToWasm0(id_token, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.dbclient_useKeeper(this.__wbg_ptr, ptr0, len0, generation);
+        return ret;
+    }
+    /**
      * Use a `GET /v1/schema` response body.
      * @param {string} json
      */
@@ -189,6 +211,21 @@ export class DbClient {
         if (ret[1]) {
             throw takeFromExternrefTable0(ret[0]);
         }
+    }
+    /**
+     * This and the next five use the session signed in now, when they are called.
+     * @param {string} credential_id
+     * @param {string} name
+     * @param {Uint8Array} prf
+     * @returns {Promise<any>}
+     */
+    addPasskey(credential_id, name, prf) {
+        const ptr0 = passStringToWasm0(credential_id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ptr1 = passStringToWasm0(name, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len1 = WASM_VECTOR_LEN;
+        const ret = wasm.dbclient_addPasskey(this.__wbg_ptr, ptr0, len0, ptr1, len1, prf);
+        return ret;
     }
     /**
      * End a stored session at the gate that could not be deleted here, best effort.
@@ -221,6 +258,42 @@ export class DbClient {
             return getStringFromWasm0(ret[0], ret[1]);
         } finally {
             wasm.__wbindgen_free(deferred3_0, deferred3_1, 1);
+        }
+    }
+    /**
+     * New device: enroll with a passkey. `prf`: the 32 bytes it gave for the fixed salt.
+     * @param {string} credential_id
+     * @param {Uint8Array} prf
+     * @param {number} generation
+     * @returns {Promise<any>}
+     */
+    usePasskey(credential_id, prf, generation) {
+        const ptr0 = passStringToWasm0(credential_id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.dbclient_usePasskey(this.__wbg_ptr, ptr0, len0, prf, generation);
+        return ret;
+    }
+    /**
+     * A fresh one-time key, held here for the next `setKeeper` or `useKeeper`: the nonce to
+     * pass to the Google or Apple sign-in.
+     * @returns {string}
+     */
+    keeperNonce() {
+        let deferred2_0;
+        let deferred2_1;
+        try {
+            const ret = wasm.dbclient_keeperNonce(this.__wbg_ptr);
+            var ptr1 = ret[0];
+            var len1 = ret[1];
+            if (ret[3]) {
+                ptr1 = 0; len1 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred2_0 = ptr1;
+            deferred2_1 = len1;
+            return getStringFromWasm0(ptr1, len1);
+        } finally {
+            wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
         }
     }
     /**
@@ -265,6 +338,13 @@ export class DbClient {
         }
     }
     /**
+     * @returns {Promise<any>}
+     */
+    listPasskeys() {
+        const ret = wasm.dbclient_listPasskeys(this.__wbg_ptr);
+        return ret;
+    }
+    /**
      * null until approved, then `{user, creds}`. `generation`: that of `requestApproval`;
      * `id`: what it returned.
      * @param {number} generation
@@ -273,6 +353,13 @@ export class DbClient {
      */
     pollApproval(generation, id) {
         const ret = wasm.dbclient_pollApproval(this.__wbg_ptr, generation, id);
+        return ret;
+    }
+    /**
+     * @returns {Promise<any>}
+     */
+    removeKeeper() {
+        const ret = wasm.dbclient_removeKeeper(this.__wbg_ptr);
         return ret;
     }
     /**
@@ -344,6 +431,25 @@ export class DbClient {
         }
     }
     /**
+     * `{salt, challenge}`, each a `Uint8Array` of 32 bytes: the fixed PRF salt, and a fresh
+     * random challenge (checked by nobody).
+     * @returns {any}
+     */
+    passkeyParams() {
+        const ret = wasm.dbclient_passkeyParams(this.__wbg_ptr);
+        return ret;
+    }
+    /**
+     * @param {string} id
+     * @returns {Promise<any>}
+     */
+    removePasskey(id) {
+        const ptr0 = passStringToWasm0(id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.dbclient_removePasskey(this.__wbg_ptr, ptr0, len0);
+        return ret;
+    }
+    /**
      * @returns {Promise<any>}
      */
     pendingDevices() {
@@ -374,6 +480,16 @@ export class DbClient {
         const ptr0 = passStringToWasm0(password, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
         const len0 = WASM_VECTOR_LEN;
         const ret = wasm.dbclient_newRecoveryCode(this.__wbg_ptr, ptr0, len0);
+        return ret;
+    }
+    /**
+     * New device: the credential ids of the account's passkeys (JSON array), for
+     * `allowCredentials`; `no_passkey` when it has none.
+     * @param {number} generation
+     * @returns {Promise<any>}
+     */
+    newDevicePasskeys(generation) {
+        const ret = wasm.dbclient_newDevicePasskeys(this.__wbg_ptr, generation);
         return ret;
     }
     /**
@@ -411,7 +527,8 @@ export class DbClient {
     }
     /**
      * `state`: the stored manifest state JSON, or undefined if none was ever stored (present
-     * but empty or invalid is refused). `pins`: JSON array of "table.column".
+     * but empty or invalid is refused). `pins`: JSON array of "table.column". `keeper_url`:
+     * the app's `keeper.url` option (checked by JavaScript), or undefined.
      * @param {string} base
      * @param {Function} fetch
      * @param {Function} sleep
@@ -419,8 +536,9 @@ export class DbClient {
      * @param {string | null | undefined} gate_key
      * @param {string} pins
      * @param {string} device_name
+     * @param {string | null} [keeper_url]
      */
-    constructor(base, fetch, sleep, state, gate_key, pins, device_name) {
+    constructor(base, fetch, sleep, state, gate_key, pins, device_name, keeper_url) {
         const ptr0 = passStringToWasm0(base, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
         const len0 = WASM_VECTOR_LEN;
         var ptr1 = isLikeNone(state) ? 0 : passStringToWasm0(state, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
@@ -431,7 +549,9 @@ export class DbClient {
         const len3 = WASM_VECTOR_LEN;
         const ptr4 = passStringToWasm0(device_name, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
         const len4 = WASM_VECTOR_LEN;
-        const ret = wasm.dbclient_new(ptr0, len0, fetch, sleep, ptr1, len1, ptr2, len2, ptr3, len3, ptr4, len4);
+        var ptr5 = isLikeNone(keeper_url) ? 0 : passStringToWasm0(keeper_url, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        var len5 = WASM_VECTOR_LEN;
+        const ret = wasm.dbclient_new(ptr0, len0, fetch, sleep, ptr1, len1, ptr2, len2, ptr3, len3, ptr4, len4, ptr5, len5);
         if (ret[2]) {
             throw takeFromExternrefTable0(ret[1]);
         }
@@ -710,7 +830,7 @@ function __wbg_get_imports() {
                 const a = state0.a;
                 state0.a = 0;
                 try {
-                    return __wbg_adapter_92(a, state0.b, arg0, arg1);
+                    return __wbg_adapter_104(a, state0.b, arg0, arg1);
                 } finally {
                     state0.a = a;
                 }
@@ -720,6 +840,10 @@ function __wbg_get_imports() {
         } finally {
             state0.a = state0.b = 0;
         }
+    };
+    imports.wbg.__wbg_new_405e22f390576ce2 = function() {
+        const ret = new Object();
+        return ret;
     };
     imports.wbg.__wbg_new_a12002a7f91c75be = function(arg0) {
         const ret = new Uint8Array(arg0);
@@ -823,8 +947,8 @@ function __wbg_get_imports() {
         const ret = false;
         return ret;
     };
-    imports.wbg.__wbindgen_closure_wrapper490 = function(arg0, arg1, arg2) {
-        const ret = makeMutClosure(arg0, arg1, 102, __wbg_adapter_28);
+    imports.wbg.__wbindgen_closure_wrapper574 = function(arg0, arg1, arg2) {
+        const ret = makeMutClosure(arg0, arg1, 135, __wbg_adapter_28);
         return ret;
     };
     imports.wbg.__wbindgen_init_externref_table = function() {

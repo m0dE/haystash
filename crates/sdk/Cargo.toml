@@ -22,3 +22,6 @@ tokio = { workspace = true, optional = true }
 haystash-gate.workspace = true
 axum.workspace = true
 tokio.workspace = true
+# Tests only: an in-process Keeper (SPEC §13), and ES256 id tokens from a fake issuer.
+haystash-keeper = { path = "../keeper" }
+ring = "0.17"

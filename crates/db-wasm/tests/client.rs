@@ -9,7 +9,7 @@ use haystash_core::locked::{
     KIND_MANIFEST,
 };
 use haystash_db_wasm::{Client, DbError, Merged, Options, SignInOutcome};
-use haystash_gate::{Gate, GateConfig, ImportUser};
+use haystash_gate::{Gate, GateConfig, GateOptions, ImportUser};
 use haystash_sdk::transport::native::Native;
 use haystash_sdk::Platform;
 use serde_json::{json, Value};
@@ -36,19 +36,26 @@ impl Drop for TestGate {
 }
 
 async fn start() -> TestGate {
+    start_with(GateOptions::default()).await
+}
+
+async fn start_with(opts: GateOptions) -> TestGate {
     let dir = std::env::temp_dir().join(format!("db-wasm-client-{}", b64(&crypto::random::<9>())));
     std::fs::create_dir_all(&dir).unwrap();
     let master = crypto::random::<32>();
-    let gate = Gate::open(GateConfig {
-        db_path: dir.join("gate.db"),
-        master_key: master,
-        admin_token: "admin".into(),
-        services: vec![],
-        witnesses: vec![],
-        rate_per_sec: 0.0,
-        trust_forwarded: false,
-        max_deletes_ceiling: 20,
-    })
+    let gate = Gate::open_with(
+        GateConfig {
+            db_path: dir.join("gate.db"),
+            master_key: master,
+            admin_token: "admin".into(),
+            services: vec![],
+            witnesses: vec![],
+            rate_per_sec: 0.0,
+            trust_forwarded: false,
+            max_deletes_ceiling: 20,
+        },
+        opts,
+    )
     .unwrap();
     gate.set_failure_floor_ms(0);
     let sign = SigningKey::from_seed(&crypto::hkdf32(&master, "gate-sign"));
@@ -77,6 +84,7 @@ impl TestGate {
                 gate_key: gate_key.map(String::from),
                 pins: pins.iter().map(|p| p.to_string()).collect(),
                 device_name: "test device".into(),
+                keeper_url: None,
             },
         )
     }
@@ -480,7 +488,7 @@ async fn new_device_by_recovery_code_and_by_approval() {
         .await
         .unwrap()
     {
-        SignInOutcome::NewDevice { user, refused } => {
+        SignInOutcome::NewDevice { user, refused, .. } => {
             assert_eq!(user, up.user);
             assert!(!refused, "no factors were given");
         }
@@ -1053,7 +1061,7 @@ async fn a_revoked_device_signs_in_again_as_a_new_device() {
         .await
         .unwrap()
     {
-        SignInOutcome::NewDevice { user, refused } => {
+        SignInOutcome::NewDevice { user, refused, .. } => {
             assert_eq!(user, up.user);
             assert!(
                 refused,
@@ -1518,7 +1526,7 @@ async fn sign_in_with_a_ticket() {
         .await
         .unwrap()
     {
-        SignInOutcome::NewDevice { user, refused } => {
+        SignInOutcome::NewDevice { user, refused, .. } => {
             assert_eq!(user, first.user);
             assert!(!refused);
         }
@@ -1631,4 +1639,152 @@ async fn a_ticket_enrols_again_over_unconfirmed_factors_and_they_are_replaced() 
     );
     assert!(!again.creds.unconfirmed);
     assert_ne!(again.creds.device_id, first.creds.device_id);
+}
+
+// ---- passkeys and the Keeper (SPEC §7 items 18 and 19, §8) ------------------------------------
+
+#[path = "../../sdk/tests/keeper_support/mod.rs"]
+mod keeper_support;
+
+/// `has_passkey` and `has_keeper` of a new-device outcome.
+fn ways_in(o: SignInOutcome) -> (bool, bool) {
+    match o {
+        SignInOutcome::NewDevice {
+            has_passkey,
+            has_keeper,
+            ..
+        } => (has_passkey, has_keeper),
+        _ => panic!("expected a new device"),
+    }
+}
+
+#[tokio::test]
+async fn a_new_device_recovers_with_a_passkey() {
+    let t = start().await;
+    let a = t.client();
+    let up = a.sign_up("ada@x.com", PW, "Ada", 0).await.unwrap();
+    let v1 = t.advance(&[("notes", "body", "text", "locked")]);
+    a.apply_manifest(&t.response(Some(&v1))).unwrap();
+    let row = a
+        .lock_rows("notes", &json!([{ "body": "from A" }]))
+        .unwrap();
+
+    let b = t.client();
+    assert_eq!(
+        code(b.add_passkey("cred-1", "phone", &[1; 32]).await),
+        "not_signed_in"
+    );
+    assert_eq!(
+        ways_in(b.sign_in("ada@x.com", PW, None, 0).await.unwrap()),
+        (false, false),
+        "no passkey yet; the Keeper is off on this platform"
+    );
+    assert_eq!(code(b.new_device_passkeys(0).await), "no_passkey");
+
+    let params = a.passkey_params();
+    assert_eq!(params.salt, crypto::sha256(b"haystash-passkey-prf:v1"));
+    assert_ne!(params.challenge, a.passkey_params().challenge, "random");
+    let prf = crypto::random::<32>();
+    assert_eq!(
+        a.add_passkey("cred-1", "phone", &prf).await.unwrap(),
+        "cred-1"
+    );
+    assert_eq!(
+        code(a.add_passkey("cred-1", "again", &prf).await),
+        "passkey_exists"
+    );
+    let listed = a.list_passkeys().await.unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0]["id"], "cred-1");
+    assert_eq!(listed[0]["name"], "phone");
+    assert!(listed[0]["lastUsed"].is_null());
+
+    let c = t.client();
+    assert_eq!(
+        ways_in(c.sign_in("ada@x.com", PW, None, 0).await.unwrap()),
+        (true, false)
+    );
+    assert_eq!(c.new_device_passkeys(0).await.unwrap(), ["cred-1"]);
+    assert_eq!(
+        code(c.use_passkey("cred-1", &crypto::random::<32>(), 0).await),
+        "passkey_failed"
+    );
+    assert!(c.user().is_none());
+    let e = c.use_passkey("cred-1", &prf, 0).await.unwrap();
+    assert_eq!(e.user, up.user);
+    assert!(e.replaces, "a completed recovery replaces stored factors");
+    assert_eq!(c.user().unwrap(), up.user);
+    c.apply_manifest(&t.response(Some(&v1))).unwrap();
+    assert_eq!(
+        c.open_rows("notes", &row).unwrap().rows[0]["body"],
+        "from A"
+    );
+    assert_eq!(
+        code(c.use_passkey("cred-1", &prf, 0).await),
+        "not_signing_in"
+    );
+
+    c.remove_passkey("cred-1").await.unwrap();
+    assert!(c.list_passkeys().await.unwrap().is_empty());
+    assert_eq!(code(c.remove_passkey("cred-1").await), "no_passkey");
+}
+
+#[tokio::test]
+async fn a_new_device_recovers_with_the_keeper() {
+    let t = start_with(GateOptions {
+        keeper: true,
+        ..GateOptions::default()
+    })
+    .await;
+    let k = keeper_support::start_keeper().await;
+    let client = |keeper: Option<&str>| {
+        Client::new(
+            Platform::new(&t.base, Native::new(std::time::Duration::from_secs(10))),
+            ManifestState::default(),
+            Options {
+                device_name: "test device".into(),
+                keeper_url: keeper.map(String::from),
+                ..Options::default()
+            },
+        )
+    };
+    let a = client(Some(&k.url));
+    let up = a.sign_up("ada@x.com", PW, "Ada", 0).await.unwrap();
+    // Without the option, every Keeper call is keeper_unconfigured.
+    let plain = client(None);
+    assert_eq!(code(plain.keeper_nonce()), "keeper_unconfigured");
+    assert_eq!(
+        code(a.set_keeper("a.b.c").await),
+        "keeper_failed",
+        "no nonce made yet"
+    );
+
+    let nonce = a.keeper_nonce().unwrap();
+    a.set_keeper(&k.token("google-ada", &nonce)).await.unwrap();
+
+    let b = client(Some(&k.url));
+    // The app gets its id token before it signs in: the one-time key outlives the sign-in.
+    let nonce = b.keeper_nonce().unwrap();
+    assert_eq!(
+        ways_in(b.sign_in("ada@x.com", PW, None, 0).await.unwrap()),
+        (false, true)
+    );
+    let refused = b
+        .use_keeper(&k.token("google-ada", "another nonce"), 0)
+        .await;
+    assert_eq!(code(refused), "keeper_refused");
+    let e = b
+        .use_keeper(&k.token("google-ada", &nonce), 0)
+        .await
+        .unwrap();
+    assert_eq!(e.user, up.user);
+    assert_eq!(b.user().unwrap(), up.user);
+
+    b.remove_keeper().await.unwrap();
+    assert_eq!(code(b.remove_keeper().await), "keeper_not_set");
+    // A sign-out by the app forgets the one-time key.
+    b.sign_out(true).await.unwrap();
+    let g = b.generation();
+    b.sign_in("ada@x.com", PW, None, g).await.unwrap();
+    assert_eq!(code(b.use_keeper("a.b.c", g).await), "keeper_failed");
 }

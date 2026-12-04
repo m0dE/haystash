@@ -3,7 +3,7 @@
 use haystash_core::crypto;
 use haystash_core::custody::approval_code;
 use haystash_core::encoding::{b64, unb64};
-use haystash_gate::{AccountState, Gate, GateConfig, ImportUser};
+use haystash_gate::{AccountState, Gate, GateConfig, GateOptions, ImportUser};
 use haystash_sdk::account::SignIn;
 use haystash_sdk::transport::native::Native;
 use haystash_sdk::transport::{Fut, Response, Transport};
@@ -29,18 +29,25 @@ impl Drop for TestGate {
 }
 
 async fn start() -> TestGate {
+    start_with(GateOptions::default()).await
+}
+
+async fn start_with(opts: GateOptions) -> TestGate {
     let dir = std::env::temp_dir().join(format!("sdk-account-{}", b64(&crypto::random::<9>())));
     std::fs::create_dir_all(&dir).unwrap();
-    let gate = Gate::open(GateConfig {
-        db_path: dir.join("gate.db"),
-        master_key: crypto::random::<32>(),
-        admin_token: "admin".into(),
-        services: vec![],
-        witnesses: vec![],
-        rate_per_sec: 0.0,
-        trust_forwarded: false,
-        max_deletes_ceiling: 20,
-    })
+    let gate = Gate::open_with(
+        GateConfig {
+            db_path: dir.join("gate.db"),
+            master_key: crypto::random::<32>(),
+            admin_token: "admin".into(),
+            services: vec![],
+            witnesses: vec![],
+            rate_per_sec: 0.0,
+            trust_forwarded: false,
+            max_deletes_ceiling: 20,
+        },
+        opts,
+    )
     .unwrap();
     gate.set_failure_floor_ms(0);
     let app = axum::Router::new().nest("/gate/v1", gate.clone().router());
@@ -1379,4 +1386,440 @@ async fn re_enrolment_stops_at_three_unconfirmed_records() {
     .unwrap();
     assert!(matches!(refused, Error::SignUpRefused), "{refused}");
     assert!(!sent_any(&sent, "POST /enroll"));
+}
+
+// ---- passkeys and the Keeper: more ways into the keys (SPEC §7 items 18 and 19, §8, §13) ----
+
+mod keeper_support;
+
+use haystash_sdk::wraps::OneTimeKey;
+use keeper_support::start_keeper;
+
+/// What a passkey's PRF extension would give: 32 bytes, fixed for one passkey and salt.
+fn prf() -> [u8; 32] {
+    crypto::random::<32>()
+}
+
+fn code_of<T>(r: Result<T, Error>) -> String {
+    match r {
+        Ok(_) => panic!("expected an error"),
+        Err(e) => e.code().unwrap_or("(none)").to_string(),
+    }
+}
+
+/// How many devices the gate lists for the account `a` is signed in to.
+async fn devices(t: &TestGate, a: &Account) -> usize {
+    let me =
+        t.p.gate("GET", "/me", Some(&a.session), None)
+            .await
+            .unwrap();
+    me["devices"].as_array().unwrap().len()
+}
+
+async fn keeper_is_set(t: &TestGate, a: &Account) -> bool {
+    haystash_sdk::wraps::keeper_set(&t.p, &a.session)
+        .await
+        .unwrap()
+}
+
+async fn new_device_of(p: &Platform, email: &str) -> (String, String) {
+    new_device(
+        Account::sign_in(p, email, PW, None, "tablet")
+            .await
+            .unwrap(),
+    )
+}
+
+#[tokio::test]
+async fn a_passkey_recovers_a_new_device() {
+    let t = start().await;
+    let (a, _) = Account::sign_up(&t.p, "alice@x.com", "Alice", PW, "laptop")
+        .await
+        .unwrap();
+    let (m, _) = Account::sign_up(&t.p, "mallory@x.com", "Mallory", PW, "attacker")
+        .await
+        .unwrap();
+    let out = prf();
+    assert_eq!(
+        a.add_passkey("cred-alice_1", "Alice's phone", &out)
+            .await
+            .unwrap(),
+        "cred-alice_1"
+    );
+    m.add_passkey("cred-mallory", "Mallory's key", &prf())
+        .await
+        .unwrap();
+
+    let (user, session) = new_device_of(&t.p, "alice@x.com").await;
+    // Wrong PRF bytes: the wrap does not open, and nothing is enrolled.
+    let wrong = Account::recover_with_passkey(
+        &t.p,
+        &session,
+        &user,
+        "alice@x.com",
+        "cred-alice_1",
+        &prf(),
+        "tablet",
+    )
+    .await;
+    assert_eq!(code_of(wrong), "passkey_failed");
+    assert_eq!(devices(&t, &a).await, 1, "nothing enrolled");
+    // Another account's credential id: the gate has no such passkey for this account.
+    let other = Account::recover_with_passkey(
+        &t.p,
+        &session,
+        &user,
+        "alice@x.com",
+        "cred-mallory",
+        &out,
+        "tablet",
+    )
+    .await;
+    assert_eq!(code_of(other), "no_passkey");
+    assert_eq!(devices(&t, &a).await, 1, "nothing enrolled");
+
+    let back = Account::recover_with_passkey(
+        &t.p,
+        &session,
+        &user,
+        "Alice@X.com",
+        "cred-alice_1",
+        &out,
+        "tablet",
+    )
+    .await
+    .unwrap();
+    assert!(same_keys(&a, &back));
+    assert_eq!(back.email, "alice@x.com");
+    assert_eq!(devices(&t, &a).await, 2);
+    // The new device's factors unlock on their own afterwards.
+    let (again, _) = signed_in(
+        Account::sign_in(&t.p, "alice@x.com", PW, Some(back.creds.clone()), "tablet")
+            .await
+            .unwrap(),
+    );
+    assert!(same_keys(&a, &again));
+}
+
+#[tokio::test]
+async fn passkeys_are_listed_and_removed() {
+    let t = start().await;
+    let (a, _) = Account::sign_up(&t.p, "alice@x.com", "Alice", PW, "laptop")
+        .await
+        .unwrap();
+    assert!(a.list_passkeys().await.unwrap().is_empty());
+    a.add_passkey("cred-one", "phone", &prf()).await.unwrap();
+    a.add_passkey("cred-two", "laptop", &prf()).await.unwrap();
+    let listed = a.list_passkeys().await.unwrap();
+    let ids: Vec<&str> = listed.iter().map(|p| p["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, ["cred-one", "cred-two"]);
+    assert_eq!(listed[0]["name"], "phone");
+    assert!(listed[0]["created"].as_u64().is_some());
+    assert!(listed[0]["last_used"].is_null());
+
+    // A new device sees them with its session, before it holds any key.
+    let (_, session) = new_device_of(&t.p, "alice@x.com").await;
+    assert_eq!(
+        haystash_sdk::wraps::passkeys(&t.p, &session)
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+
+    a.remove_passkey("cred-one").await.unwrap();
+    let ids: Vec<String> = a
+        .list_passkeys()
+        .await
+        .unwrap()
+        .iter()
+        .map(|p| p["id"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(ids, ["cred-two"]);
+    assert_eq!(
+        code_of(a.remove_passkey("cred-one").await),
+        "no_such_passkey"
+    );
+}
+
+#[tokio::test]
+async fn adding_the_same_credential_twice_is_passkey_exists() {
+    let t = start().await;
+    let (a, _) = Account::sign_up(&t.p, "alice@x.com", "Alice", PW, "laptop")
+        .await
+        .unwrap();
+    let out = prf();
+    a.add_passkey("cred-same", "phone", &out).await.unwrap();
+    assert_eq!(
+        code_of(a.add_passkey("cred-same", "phone again", &prf()).await),
+        "passkey_exists"
+    );
+    // The first one still opens: it was not overwritten.
+    let (user, session) = new_device_of(&t.p, "alice@x.com").await;
+    let back = Account::recover_with_passkey(
+        &t.p,
+        &session,
+        &user,
+        "alice@x.com",
+        "cred-same",
+        &out,
+        "tablet",
+    )
+    .await
+    .unwrap();
+    assert!(same_keys(&a, &back));
+}
+
+#[tokio::test]
+async fn one_time_key_nonce_matches_the_keeper() {
+    let k = OneTimeKey::generate();
+    assert_eq!(k.nonce(), haystash_keeper::nonce_for(k.public()));
+    assert_ne!(k.nonce(), OneTimeKey::generate().nonce());
+}
+
+async fn keeper_gate() -> TestGate {
+    start_with(GateOptions {
+        keeper: true,
+        ..GateOptions::default()
+    })
+    .await
+}
+
+#[tokio::test]
+async fn the_keeper_recovers_a_new_device() {
+    let t = keeper_gate().await;
+    let k = start_keeper().await;
+    let (a, _) = Account::sign_up(&t.p, "alice@x.com", "Alice", PW, "laptop")
+        .await
+        .unwrap();
+    let one = OneTimeKey::generate();
+    a.set_keeper(&k.url, &k.token("google-alice", &one.nonce()), &one)
+        .await
+        .unwrap();
+    assert!(keeper_is_set(&t, &a).await);
+
+    let (user, session) = new_device_of(&t.p, "alice@x.com").await;
+    // Someone else's Google sign-in gets a secret from the Keeper, but not one that opens.
+    let two = OneTimeKey::generate();
+    let other = Account::recover_with_keeper(
+        &t.p,
+        &session,
+        &user,
+        "alice@x.com",
+        &k.url,
+        &k.token("google-mallory", &two.nonce()),
+        &two,
+        "tablet",
+    )
+    .await;
+    assert_eq!(code_of(other), "keeper_failed");
+    assert_eq!(devices(&t, &a).await, 1, "nothing enrolled");
+
+    let three = OneTimeKey::generate();
+    let back = Account::recover_with_keeper(
+        &t.p,
+        &session,
+        &user,
+        "alice@x.com",
+        &k.url,
+        &k.token("google-alice", &three.nonce()),
+        &three,
+        "tablet",
+    )
+    .await
+    .unwrap();
+    assert!(same_keys(&a, &back));
+    assert_eq!(devices(&t, &a).await, 2);
+
+    back.remove_keeper().await.unwrap();
+    assert!(!keeper_is_set(&t, &a).await);
+}
+
+#[tokio::test]
+async fn a_token_for_another_one_time_key_is_keeper_refused() {
+    let t = keeper_gate().await;
+    let k = start_keeper().await;
+    let (a, _) = Account::sign_up(&t.p, "alice@x.com", "Alice", PW, "laptop")
+        .await
+        .unwrap();
+    let (one, other) = (OneTimeKey::generate(), OneTimeKey::generate());
+    let token = k.token("google-alice", &other.nonce());
+    let refused = a.set_keeper(&k.url, &token, &one).await;
+    let e = refused.err().unwrap();
+    assert_eq!(e.code(), Some("keeper_refused"));
+    assert!(!e.to_string().contains(&token), "no token in error text");
+    assert!(!keeper_is_set(&t, &a).await, "nothing stored");
+
+    a.set_keeper(&k.url, &k.token("google-alice", &one.nonce()), &one)
+        .await
+        .unwrap();
+    let (user, session) = new_device_of(&t.p, "alice@x.com").await;
+    let fresh = OneTimeKey::generate();
+    let r = Account::recover_with_keeper(
+        &t.p,
+        &session,
+        &user,
+        "alice@x.com",
+        &k.url,
+        &k.token("google-alice", &other.nonce()),
+        &fresh,
+        "tablet",
+    )
+    .await;
+    assert_eq!(code_of(r), "keeper_refused");
+    // A Keeper that cannot be reached is keeper_failed.
+    let r = Account::recover_with_keeper(
+        &t.p,
+        &session,
+        &user,
+        "alice@x.com",
+        "http://127.0.0.1:9",
+        &k.token("google-alice", &fresh.nonce()),
+        &fresh,
+        "tablet",
+    )
+    .await;
+    assert_eq!(code_of(r), "keeper_failed");
+    assert_eq!(devices(&t, &a).await, 1, "nothing enrolled");
+}
+
+#[tokio::test]
+async fn keeper_off_and_keeper_not_set() {
+    // Off on this platform (the default): every Keeper call is keeper_off, and no id token is
+    // sent anywhere (the Keeper address here answers nothing).
+    let t = start().await;
+    let (a, _) = Account::sign_up(&t.p, "alice@x.com", "Alice", PW, "laptop")
+        .await
+        .unwrap();
+    let one = OneTimeKey::generate();
+    let nowhere = "http://127.0.0.1:9";
+    assert_eq!(
+        code_of(a.set_keeper(nowhere, "a.b.c", &one).await),
+        "keeper_off"
+    );
+    assert_eq!(code_of(a.remove_keeper().await), "keeper_off");
+    let (user, session) = new_device_of(&t.p, "alice@x.com").await;
+    let r = Account::recover_with_keeper(
+        &t.p,
+        &session,
+        &user,
+        "alice@x.com",
+        nowhere,
+        "a.b.c",
+        &one,
+        "tablet",
+    )
+    .await;
+    assert_eq!(code_of(r), "keeper_off");
+
+    // On, but this account has no Keeper wrap.
+    let t = keeper_gate().await;
+    let (a, _) = Account::sign_up(&t.p, "alice@x.com", "Alice", PW, "laptop")
+        .await
+        .unwrap();
+    assert_eq!(code_of(a.remove_keeper().await), "keeper_not_set");
+    let (user, session) = new_device_of(&t.p, "alice@x.com").await;
+    let r = Account::recover_with_keeper(
+        &t.p,
+        &session,
+        &user,
+        "alice@x.com",
+        nowhere,
+        "a.b.c",
+        &one,
+        "tablet",
+    )
+    .await;
+    assert_eq!(code_of(r), "keeper_not_set");
+}
+
+/// A lying server answers Alice's new device with Mallory's passkey wrap, made with the very
+/// same credential id and PRF bytes (one authenticator, two accounts), and fakes the enrolment
+/// that would follow. Only the user id bound into the wrap stands in the way: it fails closed.
+#[tokio::test]
+async fn a_passkey_wrap_of_another_account_does_not_open() {
+    let t = start().await;
+    let (a, _) = Account::sign_up(&t.p, "alice@x.com", "Alice", PW, "laptop")
+        .await
+        .unwrap();
+    let (m, _) = Account::sign_up(&t.p, "mallory@x.com", "Mallory", PW, "attacker")
+        .await
+        .unwrap();
+    let out = prf();
+    a.add_passkey("cred-shared", "phone", &out).await.unwrap();
+    m.add_passkey("cred-shared", "phone", &out).await.unwrap();
+    let relay = format!("Bearer {}", m.session);
+    let p = t.malicious(move |method, url, _| {
+        if let Some(act) = fake_enrolment(method, url) {
+            return act;
+        }
+        match url.ends_with("/gate/v1/passkeys/open") {
+            true => Act::As(relay.clone()),
+            false => Act::Pass,
+        }
+    });
+    let (user, session) = new_device_of(&p, "alice@x.com").await;
+    let r = Account::recover_with_passkey(
+        &p,
+        &session,
+        &user,
+        "alice@x.com",
+        "cred-shared",
+        &out,
+        "tablet",
+    )
+    .await;
+    assert_eq!(code_of(r), "passkey_failed");
+    assert_eq!(devices(&t, &a).await, 1, "nothing enrolled");
+    assert_eq!(
+        a.list_passkeys().await.unwrap().len(),
+        1,
+        "factors untouched"
+    );
+}
+
+/// The same with the Keeper: Mallory's Keeper wrap for the same Google sign-in (so the same
+/// Keeper secret) does not open for Alice.
+#[tokio::test]
+async fn a_keeper_wrap_of_another_account_does_not_open() {
+    let t = keeper_gate().await;
+    let k = start_keeper().await;
+    let (a, _) = Account::sign_up(&t.p, "alice@x.com", "Alice", PW, "laptop")
+        .await
+        .unwrap();
+    let (m, _) = Account::sign_up(&t.p, "mallory@x.com", "Mallory", PW, "attacker")
+        .await
+        .unwrap();
+    for acc in [&a, &m] {
+        let one = OneTimeKey::generate();
+        acc.set_keeper(&k.url, &k.token("google-same", &one.nonce()), &one)
+            .await
+            .unwrap();
+    }
+    let relay = format!("Bearer {}", m.session);
+    let p = t.malicious(move |method, url, _| {
+        if let Some(act) = fake_enrolment(method, url) {
+            return act;
+        }
+        match url.ends_with("/gate/v1/keeper/open") {
+            true => Act::As(relay.clone()),
+            false => Act::Pass,
+        }
+    });
+    let (user, session) = new_device_of(&p, "alice@x.com").await;
+    let one = OneTimeKey::generate();
+    let r = Account::recover_with_keeper(
+        &p,
+        &session,
+        &user,
+        "alice@x.com",
+        &k.url,
+        &k.token("google-same", &one.nonce()),
+        &one,
+        "tablet",
+    )
+    .await;
+    assert_eq!(code_of(r), "keeper_failed");
+    assert_eq!(devices(&t, &a).await, 1, "nothing enrolled");
+    assert!(keeper_is_set(&t, &a).await, "factors untouched");
 }

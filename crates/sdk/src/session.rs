@@ -33,6 +33,10 @@ impl Platform {
             http,
         }
     }
+    /// The same transport for another server (the Keeper, SPEC §13).
+    pub fn with_base(&self, base: &str) -> Self {
+        Platform::new(base, self.http.clone())
+    }
     pub async fn call(
         &self,
         method: &str,

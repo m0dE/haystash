@@ -116,8 +116,13 @@ fn outcome(o: SignInOutcome) -> Value {
             v["status"] = json!("signed_in");
             v
         }
-        SignInOutcome::NewDevice { user, refused } => {
-            json!({ "status": "new_device", "user": user, "refused": refused })
+        SignInOutcome::NewDevice {
+            user,
+            refused,
+            has_passkey,
+            has_keeper,
+        } => {
+            json!({ "status": "new_device", "user": user, "refused": refused, "hasPasskey": has_passkey, "hasKeeper": has_keeper })
         }
         SignInOutcome::Unconfirmed(e) => {
             let mut v = enrolled(e);
@@ -125,6 +130,26 @@ fn outcome(o: SignInOutcome) -> Value {
             v
         }
     }
+}
+
+/// A passkey's PRF output, as it crossed from JavaScript: exactly 32 bytes, copied out of the
+/// array at once (JavaScript wipes its own copy after the call).
+fn prf_bytes(prf: &Uint8Array) -> Result<[u8; 32], JsValue> {
+    if prf.length() != 32 {
+        return Err(err(DbError {
+            code: "passkey_unsupported",
+            message: "a passkey's PRF output must be exactly 32 bytes".into(),
+            status: 0,
+        }));
+    }
+    let mut out = [0u8; 32];
+    prf.copy_to(&mut out);
+    Ok(out)
+}
+
+fn wipe(bytes: &mut [u8; 32]) {
+    bytes.fill(0);
+    std::hint::black_box(bytes);
 }
 
 /// The device client for one server. Every method that talks to the Key Gate returns a
@@ -152,8 +177,10 @@ macro_rules! promise {
 #[wasm_bindgen]
 impl DbClient {
     /// `state`: the stored manifest state JSON, or undefined if none was ever stored (present
-    /// but empty or invalid is refused). `pins`: JSON array of "table.column".
+    /// but empty or invalid is refused). `pins`: JSON array of "table.column". `keeper_url`:
+    /// the app's `keeper.url` option (checked by JavaScript), or undefined.
     #[wasm_bindgen(constructor)]
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         base: &str,
         fetch: Function,
@@ -162,6 +189,7 @@ impl DbClient {
         gate_key: Option<String>,
         pins: &str,
         device_name: String,
+        keeper_url: Option<String>,
     ) -> Result<DbClient, JsValue> {
         let state: ManifestState = match state {
             None => ManifestState::default(),
@@ -194,6 +222,7 @@ impl DbClient {
                     gate_key,
                     pins,
                     device_name,
+                    keeper_url,
                 },
             ),
         })
@@ -423,6 +452,98 @@ impl DbClient {
                 None => Value::Null,
             }
         )
+    }
+
+    /// New device: the credential ids of the account's passkeys (JSON array), for
+    /// `allowCredentials`; `no_passkey` when it has none.
+    #[wasm_bindgen(js_name = newDevicePasskeys)]
+    pub fn new_device_passkeys(&self, generation: u32) -> Promise {
+        promise!(self, |c| json!(c
+            .new_device_passkeys(generation)
+            .await
+            .map_err(err)?))
+    }
+
+    /// New device: enroll with a passkey. `prf`: the 32 bytes it gave for the fixed salt.
+    #[wasm_bindgen(js_name = usePasskey)]
+    pub fn use_passkey(&self, credential_id: String, prf: Uint8Array, generation: u32) -> Promise {
+        let prf = prf_bytes(&prf);
+        promise!(self, |c| {
+            let mut prf = prf?;
+            let r = c.use_passkey(&credential_id, &prf, generation).await;
+            wipe(&mut prf);
+            enrolled(r.map_err(err)?)
+        })
+    }
+
+    /// New device: enroll with the Keeper, for an id token made with the last `keeperNonce`.
+    #[wasm_bindgen(js_name = useKeeper)]
+    pub fn use_keeper(&self, id_token: String, generation: u32) -> Promise {
+        promise!(self, |c| enrolled(
+            c.use_keeper(&id_token, generation).await.map_err(err)?
+        ))
+    }
+
+    /// `{salt, challenge}`, each a `Uint8Array` of 32 bytes: the fixed PRF salt, and a fresh
+    /// random challenge (checked by nobody).
+    #[wasm_bindgen(js_name = passkeyParams)]
+    pub fn passkey_params(&self) -> JsValue {
+        let p = self.c.passkey_params();
+        let o = js_sys::Object::new();
+        let _ = Reflect::set(&o, &"salt".into(), &Uint8Array::from(&p.salt[..]));
+        let _ = Reflect::set(&o, &"challenge".into(), &Uint8Array::from(&p.challenge[..]));
+        o.into()
+    }
+
+    /// A fresh one-time key, held here for the next `setKeeper` or `useKeeper`: the nonce to
+    /// pass to the Google or Apple sign-in.
+    #[wasm_bindgen(js_name = keeperNonce)]
+    pub fn keeper_nonce(&self) -> Result<String, JsValue> {
+        self.c.keeper_nonce().map_err(err)
+    }
+
+    /// This and the next five use the session signed in now, when they are called.
+    #[wasm_bindgen(js_name = addPasskey)]
+    pub fn add_passkey(&self, credential_id: String, name: String, prf: Uint8Array) -> Promise {
+        let call = prf_bytes(&prf).map(|mut prf| {
+            let call = self.c.add_passkey(&credential_id, &name, &prf);
+            wipe(&mut prf);
+            call
+        });
+        later(async move { Ok(json!(call?.await.map_err(err)?)) })
+    }
+
+    #[wasm_bindgen(js_name = listPasskeys)]
+    pub fn list_passkeys(&self) -> Promise {
+        let call = self.c.list_passkeys();
+        later(async move { Ok(json!(call.await.map_err(err)?)) })
+    }
+
+    #[wasm_bindgen(js_name = removePasskey)]
+    pub fn remove_passkey(&self, id: String) -> Promise {
+        let call = self.c.remove_passkey(&id);
+        later(async move {
+            call.await.map_err(err)?;
+            Ok(json!(true))
+        })
+    }
+
+    #[wasm_bindgen(js_name = setKeeper)]
+    pub fn set_keeper(&self, id_token: String) -> Promise {
+        let call = self.c.set_keeper(&id_token);
+        later(async move {
+            call.await.map_err(err)?;
+            Ok(json!(true))
+        })
+    }
+
+    #[wasm_bindgen(js_name = removeKeeper)]
+    pub fn remove_keeper(&self) -> Promise {
+        let call = self.c.remove_keeper();
+        later(async move {
+            call.await.map_err(err)?;
+            Ok(json!(true))
+        })
     }
 
     /// This and the next two use the session signed in now, when they are called.

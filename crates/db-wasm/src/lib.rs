@@ -27,6 +27,7 @@
 use haystash_core::claim::Claim;
 use haystash_core::locked::{self, ManifestBody, ManifestError, ManifestState};
 use haystash_sdk::account::{account_key, ticket_handle, Account, SignIn};
+use haystash_sdk::wraps::{self, OneTimeKey};
 use haystash_sdk::{DeviceCreds, Error, Pending, Platform, Unconfirmed};
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{json, Map, Value};
@@ -67,6 +68,13 @@ fn unconfirmed() -> DbError {
     )
 }
 
+fn keeper_unconfigured() -> DbError {
+    local(
+        "keeper_unconfigured",
+        "this client has no Keeper: pass createClient(url, { keeper: { url } })",
+    )
+}
+
 fn local(code: &'static str, message: impl Into<String>) -> DbError {
     DbError {
         code,
@@ -104,6 +112,11 @@ fn gate_error(e: Error, other: &'static str) -> DbError {
                 (Some("email_taken"), _) => "email_taken",
                 (Some("device_revoked"), _) => "device_revoked",
                 (Some("device_incomplete"), _) => "device_incomplete",
+                (Some("passkey_exists"), _) => "passkey_exists",
+                (Some("too_many_passkeys"), _) => "too_many_passkeys",
+                (Some("no_such_passkey"), _) => "no_passkey",
+                (Some("keeper_off"), _) => "keeper_off",
+                (Some("keeper_not_set"), _) => "keeper_not_set",
                 (_, 400) => "bad_request",
                 (_, 401) => "invalid_credentials",
                 (_, 403) => "forbidden",
@@ -131,6 +144,7 @@ fn gate_error(e: Error, other: &'static str) -> DbError {
             "wrong_user",
             "the server answered the ticket for another user than the one signing in: refused, and nobody was signed in",
         ),
+        Error::Coded(code, message) => local(code, message),
     }
 }
 
@@ -188,9 +202,13 @@ pub enum SignInOutcome {
     /// `refused`: factors were given for this email and the server refused them (said the
     /// device is revoked, or named another user). They are the server's word alone, so the
     /// caller keeps them, marked refused, until recovery or approval completes (§8).
+    /// `has_passkey`, `has_keeper`: the account has a passkey, or a Keeper wrap, to recover
+    /// with (each `false` when the gate could not say).
     NewDevice {
         user: User,
         refused: bool,
+        has_passkey: bool,
+        has_keeper: bool,
     },
     /// A claim whose last step could not be confirmed: nobody is signed in (see [`Enrolled`]).
     Unconfirmed(Enrolled),
@@ -223,6 +241,17 @@ pub struct Options {
     /// The app's `pinned` option: `"table.column"` that must be listed and not dropped.
     pub pins: Vec<String>,
     pub device_name: String,
+    /// The app's `keeper.url` option (SPEC §8, §13): where the Keeper is. From the app's code,
+    /// never from the server; without it every Keeper call is `keeper_unconfigured`.
+    pub keeper_url: Option<String>,
+}
+
+/// What `navigator.credentials` needs from Rust for a passkey (SPEC §8): the fixed PRF salt, and
+/// a random challenge (checked by nobody: the passkey is a source of key material here, not a
+/// sign-in).
+pub struct PasskeyParams {
+    pub salt: [u8; 32],
+    pub challenge: [u8; 32],
 }
 
 /// A stored manifest state must be one a device could have written: once anything was
@@ -303,6 +332,10 @@ struct Inner {
     /// Each table's primary key as `GET /v1/schema` named it (`None`: it has none). Only ever
     /// used to name a row to settle, and refused when it is a manifest column (§2.5).
     pks: BTreeMap<String, Option<String>>,
+    /// The one-time key of the last `keeper_nonce`, for the next `set_keeper` or `use_keeper`;
+    /// kept until replaced or the app signs out (a sign-in in between keeps it: the app gets its
+    /// id token before it signs in).
+    one_time: Option<Rc<OneTimeKey>>,
 }
 
 impl Inner {
@@ -474,6 +507,7 @@ impl Client {
                 generation: 0,
                 sign_ins: 0,
                 pks: BTreeMap::new(),
+                one_time: None,
             })),
         }
     }
@@ -1014,6 +1048,11 @@ impl Client {
                 Ok(SignInOutcome::SignedIn(e))
             }
             SignIn::NewDevice { user_id, session } => {
+                // What else this person could recover with; a failure of either is `false`.
+                let (passkeys, keeper) =
+                    futures::join!(wraps::passkeys(p, &session), wraps::keeper_set(p, &session));
+                let has_passkey = passkeys.is_ok_and(|l| !l.is_empty());
+                let has_keeper = keeper.unwrap_or(false);
                 if !self.inner.borrow().may_install(generation, Source::Created) {
                     end_session(p, &session).await;
                     return Err(cancelled());
@@ -1040,6 +1079,8 @@ impl Client {
                 Ok(SignInOutcome::NewDevice {
                     user,
                     refused: holding,
+                    has_passkey,
+                    has_keeper,
                 })
             }
         }
@@ -1063,6 +1104,103 @@ impl Client {
         Ok(self
             .finish(account, None, generation, Source::NewDevice(n.id))
             .await)
+    }
+
+    /// New device: the credential ids of the account's passkeys, for `allowCredentials` (they
+    /// only narrow which passkey the browser offers). `no_passkey` when it has none.
+    pub async fn new_device_passkeys(&self, generation: u32) -> Result<Vec<String>, DbError> {
+        let (p, _, n) = self.new_device(generation)?;
+        let list = wraps::passkeys(&p, &n.session)
+            .await
+            .map_err(|e| self.failed(generation, gate_error(e, "passkey_failed")))?;
+        let ids: Vec<String> = list
+            .iter()
+            .filter_map(|k| k["id"].as_str().map(String::from))
+            .collect();
+        if ids.is_empty() {
+            return Err(self.failed(
+                generation,
+                local("no_passkey", "this account has no passkey"),
+            ));
+        }
+        Ok(ids)
+    }
+
+    /// New device: enroll with a passkey, as [`recover`](Client::recover) does with the code.
+    /// `prf`: what the passkey `credential_id` gave for the fixed salt, used at once and never
+    /// kept. `passkey_failed` when it does not open the account's keys.
+    pub async fn use_passkey(
+        &self,
+        credential_id: &str,
+        prf: &[u8; 32],
+        generation: u32,
+    ) -> Result<Enrolled, DbError> {
+        let (p, device, n) = self.new_device(generation)?;
+        let account = Account::recover_with_passkey(
+            &p,
+            &n.session,
+            &n.user_id,
+            &n.email,
+            credential_id,
+            prf,
+            &device,
+        )
+        .await
+        .map_err(|e| self.failed(generation, gate_error(e, "passkey_failed")))?;
+        Ok(self
+            .finish(account, None, generation, Source::NewDevice(n.id))
+            .await)
+    }
+
+    /// New device: enroll with the Keeper, as [`recover`](Client::recover) does with the code.
+    /// `id_token` must carry the nonce of the last [`keeper_nonce`](Client::keeper_nonce).
+    pub async fn use_keeper(&self, id_token: &str, generation: u32) -> Result<Enrolled, DbError> {
+        let (url, one_time) = self.keeper()?;
+        let (p, device, n) = self.new_device(generation)?;
+        let account = Account::recover_with_keeper(
+            &p, &n.session, &n.user_id, &n.email, &url, id_token, &one_time, &device,
+        )
+        .await
+        .map_err(|e| self.failed(generation, gate_error(e, "keeper_failed")))?;
+        Ok(self
+            .finish(account, None, generation, Source::NewDevice(n.id))
+            .await)
+    }
+
+    /// The fixed PRF salt and a fresh random challenge, for one `navigator.credentials` call.
+    pub fn passkey_params(&self) -> PasskeyParams {
+        PasskeyParams {
+            salt: wraps::passkey_salt(),
+            challenge: haystash_core::crypto::random::<32>(),
+        }
+    }
+
+    /// Make a fresh one-time key (replacing any before) and return the nonce the app passes to
+    /// its Google or Apple sign-in. `keeper_unconfigured` without the `keeper` option.
+    pub fn keeper_nonce(&self) -> Result<String, DbError> {
+        let mut i = self.inner.borrow_mut();
+        i.check()?;
+        if i.opts.keeper_url.is_none() {
+            return Err(keeper_unconfigured());
+        }
+        let key = OneTimeKey::generate();
+        let nonce = key.nonce();
+        i.one_time = Some(Rc::new(key));
+        Ok(nonce)
+    }
+
+    /// The Keeper's address and the one-time key of the last `keeper_nonce`.
+    fn keeper(&self) -> Result<(String, Rc<OneTimeKey>), DbError> {
+        let i = self.inner.borrow();
+        i.check()?;
+        let url = i.opts.keeper_url.clone().ok_or_else(keeper_unconfigured)?;
+        let one_time = i.one_time.clone().ok_or_else(|| {
+            local(
+                "keeper_failed",
+                "call keeperNonce() first, and sign in with Google or Apple with the nonce it gives",
+            )
+        })?;
+        Ok((url, one_time))
     }
 
     /// New device: ask a signed-in device to approve this one. Returns the code to show (made
@@ -1195,6 +1333,86 @@ impl Client {
         }
     }
 
+    /// Record a passkey for the signed-in user. `prf`: what the passkey `credential_id` gave for
+    /// the fixed salt (asked once more after it was created, §8), used at once, never kept.
+    pub fn add_passkey(
+        &self,
+        credential_id: &str,
+        name: &str,
+        prf: &[u8; 32],
+    ) -> impl std::future::Future<Output = Result<String, DbError>> {
+        let account = self.signed_in();
+        let (credential_id, name, prf) = (credential_id.to_string(), name.to_string(), *prf);
+        async move {
+            let mut prf = prf;
+            let r = match account {
+                Ok(a) => a
+                    .add_passkey(&credential_id, &name, &prf)
+                    .await
+                    .map_err(|e| gate_error(e, "passkey_failed")),
+                Err(e) => Err(e),
+            };
+            prf.fill(0);
+            std::hint::black_box(&prf);
+            r
+        }
+    }
+
+    /// The signed-in user's passkeys: `{id, name, created, lastUsed}` each, oldest first.
+    pub fn list_passkeys(&self) -> impl std::future::Future<Output = Result<Vec<Value>, DbError>> {
+        let account = self.signed_in();
+        async move {
+            let list = account?
+                .list_passkeys()
+                .await
+                .map_err(|e| gate_error(e, "gate_error"))?;
+            Ok(list
+                .iter()
+                .map(|k| json!({ "id": k["id"], "name": k["name"], "created": k["created"], "lastUsed": k["last_used"] }))
+                .collect())
+        }
+    }
+
+    pub fn remove_passkey(
+        &self,
+        id: &str,
+    ) -> impl std::future::Future<Output = Result<(), DbError>> {
+        let (account, id) = (self.signed_in(), id.to_string());
+        async move {
+            account?
+                .remove_passkey(&id)
+                .await
+                .map_err(|e| gate_error(e, "gate_error"))
+        }
+    }
+
+    /// Record the Keeper wrap for the signed-in user; `id_token` must carry the nonce of the
+    /// last [`keeper_nonce`](Client::keeper_nonce).
+    pub fn set_keeper(
+        &self,
+        id_token: &str,
+    ) -> impl std::future::Future<Output = Result<(), DbError>> {
+        let (account, keeper, id_token) = (self.signed_in(), self.keeper(), id_token.to_string());
+        async move {
+            let account = account?;
+            let (url, one_time) = keeper?;
+            account
+                .set_keeper(&url, &id_token, &one_time)
+                .await
+                .map_err(|e| gate_error(e, "keeper_failed"))
+        }
+    }
+
+    pub fn remove_keeper(&self) -> impl std::future::Future<Output = Result<(), DbError>> {
+        let account = self.signed_in();
+        async move {
+            account?
+                .remove_keeper()
+                .await
+                .map_err(|e| gate_error(e, "gate_error"))
+        }
+    }
+
     /// The server answered `unauthorized` to a call made with `session` (§8, "When the session
     /// ends on the server"). If it is still this device's session, sign out here at once: the
     /// keys are forgotten and nothing is sent, since the server has already ended it. Returns
@@ -1224,6 +1442,7 @@ impl Client {
             let mut i = self.inner.borrow_mut();
             if cancel {
                 i.generation = i.generation.wrapping_add(1);
+                i.one_time = None;
             }
             (i.platform.clone(), i.account.take(), i.new_device.take())
         };
