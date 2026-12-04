@@ -251,6 +251,7 @@ async fn start_locked(
         GateOptions {
             signups_per_hour: cfg.signups_per_hour,
             password_signin: cfg.password_signin,
+            keeper: cfg.keeper,
         },
     )
     .with_context(|| format!("cannot open the Key Gate database {gate_db_name}"))?;

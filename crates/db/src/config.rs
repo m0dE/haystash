@@ -33,6 +33,9 @@ pub struct Config {
     /// Sign-up and sign-in with a password at the Key Gate (`HAYSTASH_PASSWORD_SIGNIN`, `on` or
     /// `off`): on. Off when the app has its own sign-in and uses tickets (§7 item 17).
     pub password_signin: bool,
+    /// The Key Gate's Keeper wrap routes (`HAYSTASH_KEEPER`, `on` or `off`): off. Off, every
+    /// `/gate/v1/keeper` route answers `403 keeper_off` (§7 item 19, §13).
+    pub keeper: bool,
     /// How often the sealer runs while a column is `locking` (§5): 60 s. Tests shorten it.
     pub sealer_interval: std::time::Duration,
     /// How long startup waits for Postgres to accept connections (§1): 60 s.
@@ -60,6 +63,7 @@ impl std::fmt::Debug for Config {
             .field("rate_per_sec", &self.rate_per_sec)
             .field("signups_per_hour", &self.signups_per_hour)
             .field("password_signin", &self.password_signin)
+            .field("keeper", &self.keeper)
             .field("sealer_interval", &self.sealer_interval)
             .field("startup_wait", &self.startup_wait)
             .field("admin_count_budget", &self.admin_count_budget)
@@ -129,7 +133,7 @@ const RATE_PER_SEC: std::ops::RangeInclusive<f64> = 1.0..=10_000.0;
 const SIGNUPS_PER_HOUR: std::ops::RangeInclusive<f64> = 1.0..=100_000.0;
 
 /// Flags and environment variables, flag first: `--database-url`/`DATABASE_URL` and so on.
-const SETTINGS: [(&str, &str); 11] = [
+const SETTINGS: [(&str, &str); 12] = [
     ("--database-url", "DATABASE_URL"),
     ("--data-dir", "HAYSTASH_DATA_DIR"),
     ("--port", "PORT"),
@@ -141,6 +145,7 @@ const SETTINGS: [(&str, &str); 11] = [
     ("--rate-per-sec", "HAYSTASH_RATE_PER_SEC"),
     ("--signups-per-hour", "HAYSTASH_SIGNUPS_PER_HOUR"),
     ("--password-signin", "HAYSTASH_PASSWORD_SIGNIN"),
+    ("--keeper", "HAYSTASH_KEEPER"),
 ];
 
 impl Config {
@@ -158,6 +163,7 @@ impl Config {
             rate_per_sec: None,
             signups_per_hour: haystash_gate::SIGNUPS_PER_HOUR,
             password_signin: true,
+            keeper: false,
             sealer_interval: std::time::Duration::from_secs(60),
             startup_wait: std::time::Duration::from_secs(60),
             admin_count_budget: std::time::Duration::from_secs(10),
@@ -256,6 +262,16 @@ impl Config {
                 _ => bail!(
                     "HAYSTASH_PASSWORD_SIGNIN {p:?} must be on or off (off when the app signs its \
                      users in itself and uses tickets)"
+                ),
+            };
+        }
+        if let Some(k) = get("--keeper", "HAYSTASH_KEEPER") {
+            cfg.keeper = match k.to_ascii_lowercase().as_str() {
+                "on" => true,
+                "off" => false,
+                _ => bail!(
+                    "HAYSTASH_KEEPER {k:?} must be on or off (on lets accounts keep a way into \
+                     their keys with a Keeper)"
                 ),
             };
         }
@@ -611,6 +627,28 @@ mod tests {
             let err = Config::from_args_and_env(args(&[]), e(bad)).unwrap_err();
             assert!(
                 format!("{err}").contains("must be on or off"),
+                "{bad}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn keeper_is_off_unless_set_to_on() {
+        let e =
+            |v: &'static str| env(&[("DATABASE_URL", "postgres://x/y"), ("HAYSTASH_KEEPER", v)]);
+        let keeper = |a: &[&str], v| Config::from_args_and_env(args(a), e(v)).unwrap().keeper;
+        assert!(!Config::new("x").keeper);
+        assert!(!keeper(&[], ""));
+        assert!(!keeper(&[], "off"));
+        assert!(keeper(&[], "on"));
+        assert!(keeper(&[], "ON"));
+        assert!(keeper(&["--keeper", "on"], "off"));
+        assert!(!keeper(&["--keeper=off"], "on"));
+        for bad in ["1", "0", "true", "yes", "of", "maybe"] {
+            let err = Config::from_args_and_env(args(&[]), e(bad)).unwrap_err();
+            assert!(
+                format!("{err}").contains("HAYSTASH_KEEPER")
+                    && format!("{err}").contains("must be on or off"),
                 "{bad}: {err}"
             );
         }

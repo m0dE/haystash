@@ -1,6 +1,7 @@
 //! Sign-in by the app (`docs/db/SPEC.md` §7 item 17): the service key mints tickets at
 //! `POST /v1/auth/ticket`, `HAYSTASH_PASSWORD_SIGNIN=off` closes the password routes, and
-//! `POST /admin/import/users` takes external rows.
+//! `POST /admin/import/users` takes external rows. Also `HAYSTASH_KEEPER` (§7 item 19), the
+//! other on/off switch on the Key Gate's routes.
 
 mod common;
 
@@ -162,6 +163,23 @@ async fn password_signin_off_closes_signup_and_login_but_not_tickets() {
     let r = gate(&s, "/ticket", json!({ "ticket": r.body["ticket"] })).await;
     assert_eq!(r.status, 200, "{}", r.body);
     assert_eq!(r.body["user_id"], "app_1");
+}
+
+#[tokio::test]
+async fn the_keeper_setting_opens_or_closes_the_keeper_routes() {
+    // Off (the default): `403 keeper_off`, even with a live session.
+    let s = start().await;
+    let (alice, _) = s.sign_up("alice@example.com").await;
+    let r = send(s.req("GET", "/gate/v1/keeper", As::User(&alice))).await;
+    assert_eq!(r.status, 403, "{}", r.body);
+    assert_eq!(r.body["code"], "keeper_off", "{}", r.body);
+
+    // On: the route answers; nothing is set yet.
+    let s = start_configured(TestDb::create(), |c| c.keeper = true).await;
+    let (bob, _) = s.sign_up("bob@example.com").await;
+    let r = send(s.req("GET", "/gate/v1/keeper", As::User(&bob))).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(r.body, json!({ "set": false }));
 }
 
 #[tokio::test]
