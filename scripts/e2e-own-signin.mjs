@@ -19,9 +19,6 @@ const rawGet = (base, path, headers) => new Promise((resolve, reject) => {
   const { hostname, port } = new URL(base);
   request({ hostname, port, path, headers }, res => { res.resume(); resolve(res.statusCode); }).on('error', reject).end();
 });
-// A known client defect, reported: every new-device sign-in asks GET /gate/v1/keeper, which a
-// server with the Keeper off (the default) answers 403 keeper_off, and the browser logs that.
-const keeperOff = m => /status of 403/.test(m.text()) && (m.location()?.url ?? '').endsWith('/gate/v1/keeper');
 const SECRET = `Spare key is under the blue pot ${Math.random().toString(36).slice(2, 8)}.`;
 
 /** Start the demo server; resolves to `{ url, child, stop }`. */
@@ -67,7 +64,7 @@ async function device(name) {
   const ctx = await browser.newContext({ viewport: { width: 1280, height: 900 } });
   const page = await ctx.newPage();
   page.on('pageerror', e => errors.push(`${name} pageerror: ${e.message}`));
-  page.on('console', m => { if (m.type() === 'error' && !keeperOff(m)) errors.push(`${name} console: ${m.text()}`); });
+  page.on('console', m => { if (m.type() === 'error') errors.push(`${name} console: ${m.text()}`); });
   page.paths = [];
   page.on('request', r => {
     const u = new URL(r.url());
@@ -208,7 +205,7 @@ await step('A second browser as Ada: new device, recovered with the code, the no
   await note(b, SECRET).waitFor({ timeout: 15000 });
 });
 
-await step('A third browser as Ada is approved from the first', async () => {
+await step('A third browser as Ada is approved from the first, and makes a new recovery code before the notes', async () => {
   const c = await device('C');
   await c.goto(`${BASE}/`);
   await signInAs(c, 'Ada');
@@ -218,6 +215,12 @@ await step('A third browser as Ada is approved from the first', async () => {
   await panel.waitFor({ timeout: 15000 });
   await panel.locator('input').fill(code);
   await panel.getByRole('button', { name: 'Approve' }).click();
+  // C has no passkey and no saved code of its own: a new code (with a fresh ticket) first.
+  await choseRecoveryCode(c);
+  await c.getByText('This new code replaces any recovery code you had before.').waitFor({ timeout: 15000 });
+  assert(/^[0-9A-Z]{4}(-[0-9A-Z]{4}){7}$/.test(await c.locator('figure.recovery').getAttribute('data-code')), 'a new recovery code is shown');
+  await c.check('#saved');
+  await c.getByRole('button', { name: 'I saved it, open my notes' }).click();
   await notesReady(c);
   await note(c, SECRET).waitFor({ timeout: 15000 });
   await c.ctx.close();

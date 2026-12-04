@@ -132,7 +132,7 @@ function signInScreen(notice) {
 async function connect(person) {
   page(h('p', { class: 'loading' }, `Signing in as ${person.name}`, h('span', { class: 'dots', 'aria-hidden': 'true' })));
   // A stored session resumed for this person: no ticket needed. For someone else: sign out first.
-  if (db.auth.user?.id === person.id) return notes(person);
+  if (db.auth.user?.id === person.id) return openNotes(person);
   if (db.auth.user) await db.auth.signOut();
   const t = await app('POST', '/app/ticket', {});
   if (t.status === 401) return signInScreen({ kind: 'warn', text: 'The app’s sign-in ended. Sign in again.' });
@@ -142,6 +142,22 @@ async function connect(person) {
   if (r.data?.recoveryCode) return protect(person, r.data.recoveryCode);
   if (r.error) return retry(person, `Haystash DB did not sign you in (${r.error.code}).`);
   if (r.data.status === 'new_device') return newDevice(person, r.data, r.data.hasPasskey && await db.auth.passkeys.supported());
+  openNotes(person);
+}
+
+// ---- A way back in before the notes: a passkey, or a recovery code saved on this browser -----
+// The flag says only that the person confirmed saving a code here; it never holds the code.
+const savedKey = id => `haystash.own-signin.code-saved.${id}`;
+const codeSaved = id => localStorage.getItem(savedKey(id)) === '1';
+const markCodeSaved = id => localStorage.setItem(savedKey(id), '1');
+
+/** The notes, for a person with a way back in; otherwise "Protect your notes". An error listing
+ * the passkeys opens the notes: nobody is locked out by a failed request. */
+async function openNotes(person) {
+  if (!codeSaved(person.id)) {
+    const r = await db.auth.listPasskeys();
+    if (!r.error && !r.data.length) return protect(person, null);
+  }
   notes(person);
 }
 
@@ -154,27 +170,44 @@ function retry(person, text) {
 // ---- First time: a passkey, or the recovery code once ---------------------------------------
 // The code stays in memory here until there is a passkey or the person says they saved it.
 async function protect(person, code) {
-  if (!(await db.auth.passkeys.supported())) return codeScreen(person, code, null, 'This browser cannot use a passkey, so save a recovery code instead.');
+  const supported = await db.auth.passkeys.supported();
+  if (!supported && code) return codeScreen(person, code, null, 'This browser cannot use a passkey, so save a recovery code instead.');
   const err = h('p', { class: 'form-error', role: 'alert' });
+  // No code in memory (a reload lost it): the link gets a new one with a fresh ticket.
+  const other = h('button', { class: 'link', type: 'button', onclick: async () => {
+    if (code) return codeScreen(person, code);
+    err.textContent = '';
+    const r = await busy(other, 'Getting a new code', async () => {
+      const t = await app('POST', '/app/ticket', {});
+      if (t.status !== 200) return { error: { code: t.body?.code ?? String(t.status) } };
+      return db.auth.newRecoveryCode({ ticket: t.body.ticket });
+    });
+    if (r.error) { err.textContent = `No new code was made (${r.error.code}). Try again.`; return; }
+    codeScreen(person, r.data.recoveryCode, null, 'This new code replaces any recovery code you had before.');
+  } }, 'Use a recovery code instead');
   const use = h('button', { class: 'btn primary', type: 'button', onclick: async () => {
     err.textContent = '';
     const r = await busy(use, 'Waiting for your passkey', () => db.auth.addPasskey({ name: person.name }));
     if (!r.error) { toast('Passkey added. It opens your notes on a new device.'); return notes(person); }
-    if (r.error.code === 'passkey_unsupported') return codeScreen(person, code, null, 'This browser or passkey could not be used to protect your notes, so save a recovery code instead.');
+    if (r.error.code === 'passkey_unsupported' && code) return codeScreen(person, code, null, 'This browser or passkey could not be used to protect your notes, so save a recovery code instead.');
+    if (r.error.code === 'passkey_unsupported') { err.textContent = 'This browser or passkey could not be used to protect your notes. Use a recovery code instead.'; return; }
     err.textContent = r.error.code === 'passkey_cancelled' ? 'Nothing was set up. Try again, or use a recovery code instead.' : `The passkey was not added (${r.error.code}). Try again, or use a recovery code instead.`;
   } }, 'Use fingerprint, face or screen lock');
   page(
     h('h1', null, 'Protect your notes'),
-    h('p', { class: 'lede' }, `This is ${person.name}’s first sign-in on Haystash DB, so this browser just made the keys. If this browser is lost, you need a way to open the locked notes on a new one.`),
-    h('p', { class: 'lede' }, 'A passkey does that: your phone or computer keeps the key, synced by Apple, Google or your password manager. There is nothing to write down.'),
-    h('div', { class: 'protect-actions' }, use,
-      h('button', { class: 'link', type: 'button', onclick: () => codeScreen(person, code) }, 'Use a recovery code instead')),
+    h('p', { class: 'lede' }, code
+      ? `This is ${person.name}’s first sign-in on Haystash DB, so this browser just made the keys. If this browser is lost, you need a way to open the locked notes on a new one.`
+      : `${person.name} has no passkey yet, and this browser has no record of a saved recovery code. If this browser is lost, you need a way to open the locked notes on a new one.`),
+    supported
+      ? h('p', { class: 'lede' }, 'A passkey does that: your phone or computer keeps the key, synced by Apple, Google or your password manager. There is nothing to write down.')
+      : h('p', { class: 'notice warn' }, icon('alert'), h('span', null, 'This browser cannot use a passkey, so use a recovery code.')),
+    h('div', { class: 'protect-actions' }, supported && use, other),
     err);
 }
 
 function codeScreen(person, code, error, why) {
   const saved = h('input', { type: 'checkbox', id: 'saved' });
-  const next = h('button', { class: 'btn primary', type: 'button', disabled: true, onclick: () => (db.auth.user ? notes(person) : connect(person)) }, 'I saved it, open my notes');
+  const next = h('button', { class: 'btn primary', type: 'button', disabled: true, onclick: () => { markCodeSaved(person.id); return db.auth.user ? notes(person) : connect(person); } }, 'I saved it, open my notes');
   saved.addEventListener('change', () => { next.disabled = !saved.checked; });
   page(
     h('h1', null, 'Save your recovery code'),
@@ -214,7 +247,7 @@ function newDevice(person, nd, passkey) {
     if (!waiting || done.error?.code === 'cancelled') return;
     if (done.error) { mount(slot, ask); approveErr.textContent = `The approval stopped (${done.error.code}). Try again.`; return; }
     toast('This browser is approved');
-    notes(person);
+    openNotes(person);
   } }, 'Show the approval code');
   slot.append(ask);
 
@@ -229,6 +262,7 @@ function newDevice(person, nd, passkey) {
     const r = await busy(use, 'Checking', () => nd.recover(typed));
     if (r.error) { recErr.textContent = r.error.code === 'cancelled' ? '' : 'That recovery code was not accepted. Check it and try again.'; return; }
     waiting = false;
+    markCodeSaved(person.id); // they just typed it, so they have it
     toast('This browser can now open the notes');
     notes(person);
   } }, h('label', { class: 'label', for: 'recovery-code' }, 'Recovery code'), codeIn, recErr, use);

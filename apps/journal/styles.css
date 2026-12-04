@@ -220,6 +220,7 @@ input[type=checkbox] { accent-color: var(--ink); width: 17px; height: 17px; marg
 /* ---- Passkeys: offered first, and the small "Ways back in" list ---------------------------- */
 .option.wide { grid-column: 1 / -1; }
 .protect-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 14px 22px; margin-top: 8px; }
+.renew-form { display: grid; gap: 8px; width: min(460px, 100%); }
 .ways { display: grid; gap: 8px; justify-items: start; }
 .ways h2, .ways h3 { font-size: 15px; }
 .ways-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; width: 100%; }

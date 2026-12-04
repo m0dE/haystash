@@ -19,9 +19,6 @@ const DEMO = fileURLToPath(new URL('../apps/own-signin/server.mjs', import.meta.
 const SECRET = `The boat key is in the red tin ${Math.random().toString(36).slice(2, 8)}.`;
 const PW = 'a long enough password';
 const AUTHENTICATOR = { protocol: 'ctap2', transport: 'internal', hasResidentKey: true, hasUserVerification: true, isUserVerified: true, hasPrf: true, automaticPresenceSimulation: true };
-// A known client defect, reported: every new-device sign-in asks GET /gate/v1/keeper, which a
-// server with the Keeper off (the default) answers 403 keeper_off, and the browser logs that.
-const KEEPER_OFF = /status of 403/;
 const local = url => url.replace('//127.0.0.1:', '//localhost:').replace(/\/$/, '');
 
 /** Start the demo server (as scripts/e2e-own-signin.mjs does); resolves to `{ url, stop, output }`. */
@@ -76,11 +73,7 @@ async function device(name, { base = BASE, authenticator = AUTHENTICATOR, webaut
   }, { webauthn });
   const page = await ctx.newPage();
   page.on('pageerror', e => errors.push(`${name} pageerror: ${e.message}`));
-  page.on('console', m => {
-    if (m.type() !== 'error') return;
-    const at = m.location()?.url ? ` (${new URL(m.location().url).pathname})` : '';
-    if (!(KEEPER_OFF.test(m.text()) && at.endsWith('/gate/v1/keeper)'))) errors.push(`${name} console: ${m.text()}${at}`);
-  });
+  page.on('console', m => { if (m.type() === 'error') errors.push(`${name} console: ${m.text()} (${m.location()?.url ?? ''})`); });
   page.on('request', r => {
     const u = new URL(r.url());
     if (u.protocol === 'data:' || u.protocol === 'blob:') return;
@@ -195,15 +188,24 @@ await step('A new device with the same passkey: "Use your passkey" opens the not
   await b.ctx.close();
 });
 
-await step('An authenticator without PRF: the recovery code screen, with the reason', async () => {
+await step('A reload on "Protect your notes" shows it again; without PRF, a new recovery code; then the notes', async () => {
   const c = await device('C', { authenticator: { ...AUTHENTICATOR, hasPrf: false } });
   await signInAs(c, 'Grace');
   await heading(c, 'Protect your notes').waitFor({ timeout: 20000 });
+  await c.reload();
+  await heading(c, 'Protect your notes').waitFor({ timeout: 20000 });
+  await c.getByText('Grace has no passkey yet').waitFor();
+  assert(await c.locator('.notes-page').count() === 0, 'the notes opened');
   await button(c, 'Use fingerprint, face or screen lock').click();
+  await c.getByText('could not be used to protect your notes. Use a recovery code instead.').waitFor({ timeout: 20000 });
+  await button(c, 'Use a recovery code instead').click();
   await heading(c, 'Save your recovery code').waitFor({ timeout: 20000 });
-  await c.getByText('could not be used to protect your notes').waitFor();
+  await c.getByText('This new code replaces any recovery code you had before.').waitFor();
   await c.check('#saved');
   await button(c, 'I saved it, open my notes').click();
+  await notesReady(c);
+  assert(!(await c.evaluate(() => JSON.stringify(localStorage)).then(t => /[0-9A-Z]{4}-[0-9A-Z]{4}-[0-9A-Z]{4}/.test(t))), 'a recovery code is in localStorage');
+  await c.reload();
   await notesReady(c);
   await c.ctx.close();
 });
@@ -268,6 +270,25 @@ await step('The journal: "Protect your journal", the passkey, "Ways back in" in 
   await button(j, 'Use your passkey').click();
   await j.waitForSelector('.composer', { timeout: 20000 });
   await j.ctx.close();
+});
+
+await step('The journal without PRF: the passkey falls back to the recovery code screen, with the reason', async () => {
+  const k = await device('K', { base: JOURNAL, authenticator: { ...AUTHENTICATOR, hasPrf: false } });
+  await k.goto(`${JOURNAL}/journal/`);
+  await k.getByRole('button', { name: 'Create an account' }).click({ timeout: 20000 });
+  await k.fill('#email', `noprf-${Date.now()}@journal.test`);
+  await k.fill('#password', PW);
+  await button(k, 'Create account').click();
+  await heading(k, 'Protect your journal').waitFor({ timeout: 20000 });
+  await button(k, 'Use fingerprint, face or screen lock').click();
+  await heading(k, 'Save your recovery code').waitFor({ timeout: 20000 });
+  await k.getByText('could not be used to protect your journal').waitFor();
+  await k.check('#saved');
+  await button(k, 'Open my journal').click();
+  await k.waitForSelector('.composer', { timeout: 20000 });
+  await k.reload();
+  await k.waitForSelector('.composer', { timeout: 20000 });
+  await k.ctx.close();
 });
 
 await step('No console errors and no request to another origin', async () => {

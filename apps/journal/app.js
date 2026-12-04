@@ -148,7 +148,7 @@ async function start() {
   db.auth.onChange(user => {
     if (!user && !signingOut && root.querySelector('.spread')) sessionEnded();
   });
-  if (db.auth.user) journal();
+  if (db.auth.user) openJournal();
   else authScreen({ mode: 'signin' });
 }
 
@@ -243,7 +243,7 @@ function authScreen({ mode, email = '', notice = null }) {
     }
     if (r.error) { err.textContent = authMessage(r.error); return; }
     if (r.data.status === 'new_device') return newDeviceScreen(r.data, creds.email, r.data.hasPasskey && await db.auth.passkeys.supported());
-    journal();
+    openJournal();
   } },
     h('div', { class: 'field-row' }, h('label', { class: 'label', for: 'email' }, 'Email'), emailIn),
     h('div', { class: 'field-row' }, h('label', { class: 'label', for: 'password' }, 'Password'), pwIn,
@@ -290,32 +290,70 @@ function authMessage(e) {
   }
 }
 
+// ---- A way back in before the journal: a passkey, or a recovery code saved on this browser ---
+// The flag says only that the person confirmed saving a code here; it never holds the code.
+const savedKey = id => `haystash.journal.code-saved.${id}`;
+const codeSaved = id => localStorage.getItem(savedKey(id)) === '1';
+const markCodeSaved = () => { if (db.auth.user) localStorage.setItem(savedKey(db.auth.user.id), '1'); };
+
+/** The journal, for a person with a way back in; otherwise "Protect your journal". An error
+ * listing the passkeys opens the journal: nobody is locked out by a failed request. */
+async function openJournal() {
+  const user = db.auth.user;
+  if (user && !codeSaved(user.id)) {
+    loading('Opening your journal');
+    const r = await db.auth.listPasskeys();
+    if (!r.error && !r.data.length) return protectScreen({ code: null, email: user.email });
+  }
+  journal();
+}
+
 // ---- First time: a passkey, or the recovery code once ---------------------------------------
 // The code stays in memory here until there is a passkey or the person says they saved it.
 async function protectScreen({ kind, code, email }) {
   stopPolling();
-  if (!(await db.auth.passkeys.supported())) return codeScreen({ kind, code, email, why: 'This browser cannot use a passkey, so save a recovery code instead.' });
+  const supported = await db.auth.passkeys.supported();
+  if (!supported && code) return codeScreen({ kind, code, email, why: 'This browser cannot use a passkey, so save a recovery code instead.' });
   const err = h('p', { class: 'form-error', role: 'alert' });
+  const actions = h('div', { class: 'protect-actions' });
+  // No code in memory (a reload lost it): the link asks for the password and makes a new one.
+  const renew = () => {
+    const pw = h('input', { class: 'field', id: 'renew-password', type: 'password', autocomplete: 'current-password', autofocus: true });
+    const get = h('button', { class: 'btn primary', type: 'submit' }, 'Get a new recovery code');
+    mount(actions, h('form', { class: 'renew-form', novalidate: true, onsubmit: async e => {
+      e.preventDefault();
+      err.textContent = '';
+      if (!pw.value) { err.textContent = 'Enter your password.'; return; }
+      const r = await busy(get, 'Making a new code', () => db.auth.newRecoveryCode(pw.value));
+      if (r.error) { err.textContent = r.error.code === 'invalid_credentials' ? 'That password is not right.' : authMessage(r.error); return; }
+      codeScreen({ kind: 'new', code: r.data.recoveryCode, email, why: 'This new code replaces any recovery code you had before.' });
+    } }, h('label', { class: 'label', for: 'renew-password' }, 'Your password'), h('div', { class: 'pending-row' }, pw, get)));
+    pw.focus();
+  };
   const use = h('button', { class: 'btn primary', type: 'button', onclick: async () => {
     err.textContent = '';
     const r = await busy(use, 'Waiting for your passkey', () => db.auth.addPasskey({ name: email }));
     if (!r.error) { toast('Passkey added. It opens your journal on a new device.'); return journal(); }
-    if (r.error.code === 'passkey_unsupported') return codeScreen({ kind, code, email, why: 'This browser or passkey could not be used to protect your journal, so save a recovery code instead.' });
+    if (r.error.code === 'passkey_unsupported' && code) return codeScreen({ kind, code, email, why: 'This browser or passkey could not be used to protect your journal, so save a recovery code instead.' });
+    if (r.error.code === 'passkey_unsupported') { err.textContent = 'This browser or passkey could not be used to protect your journal. Use a recovery code instead.'; return; }
     err.textContent = r.error.code === 'passkey_cancelled' ? 'Nothing was set up. Try again, or use a recovery code instead.' : `The passkey was not added (${r.error.code}). Try again, or use a recovery code instead.`;
   } }, 'Use fingerprint, face or screen lock');
   mount(root, h('main', { class: 'code-screen' },
     h('div', { class: 'brand' }, mark(), h('span', null, 'Journal')),
     h('h1', null, 'Protect your journal'),
     kind === 'imported' && h('p', { class: 'lede' }, 'This is your first sign-in since your account moved here, so your keys were just made in this browser.'),
-    h('p', { class: 'lede' }, 'If you ever lose every device you use the journal on, you need a way back to your entries. A passkey does that: your phone or computer keeps the key, synced by Apple, Google or your password manager. There is nothing to write down.'),
-    h('div', { class: 'protect-actions' }, use,
-      h('button', { class: 'link', type: 'button', onclick: () => codeScreen({ kind, code, email }) }, 'Use a recovery code instead')),
+    !code && h('p', { class: 'lede' }, 'Your account has no passkey yet, and this browser has no record of a saved recovery code.'),
+    h('p', { class: 'lede' }, 'If you ever lose every device you use the journal on, you need a way back to your entries.',
+      supported ? ' A passkey does that: your phone or computer keeps the key, synced by Apple, Google or your password manager. There is nothing to write down.' : ''),
+    !supported && h('p', { class: 'notice warn' }, icon('alert'), h('span', null, 'This browser cannot use a passkey, so use a recovery code.')),
+    mount(actions, supported && use,
+      h('button', { class: 'link', type: 'button', onclick: () => (code ? codeScreen({ kind, code, email }) : renew()) }, 'Use a recovery code instead')),
     err));
 }
 
 function codeScreen({ kind, code, email, why }) {
   stopPolling();
-  const signedIn = kind === 'signup' || kind === 'imported';
+  const signedIn = kind === 'signup' || kind === 'imported' || kind === 'new';
   const notes = {
     unconfirmed: 'The server did not confirm the last step of creating your account, even after retrying. Save the code, then sign in with the same email and password to finish. If that sign-in is refused, create the account again with the same password.',
     storage_failed: 'Your account exists, but this browser could not save its keys (its storage is full or blocked). Save the code, then sign in again.',
@@ -325,6 +363,7 @@ function codeScreen({ kind, code, email, why }) {
   const groups = code.split('-');
   const saved = h('input', { type: 'checkbox', id: 'saved' });
   const next = h('button', { class: 'btn primary', type: 'button', disabled: true, onclick: () => {
+    markCodeSaved();
     if (signedIn && db.auth.user) journal();
     else authScreen({ mode: 'signin', email, notice: { kind: 'ok', text: 'Sign in to finish. This browser keeps what it needs.' } });
   } }, signedIn ? 'Open my journal' : 'Continue to sign in');
@@ -380,7 +419,7 @@ function newDeviceScreen(nd, email, passkey) {
       return;
     }
     toast('This browser is approved');
-    journal();
+    openJournal();
   } }, 'Show the approval code');
   approveSlot.append(ask);
 
@@ -398,6 +437,7 @@ function newDeviceScreen(nd, email, passkey) {
       return;
     }
     waiting = false;
+    markCodeSaved(); // they just typed it, so they have it
     toast('This browser can now open your journal');
     journal();
   } }, h('label', { class: 'label', for: 'recovery-code' }, 'Recovery code'), codeIn, recErr, use);

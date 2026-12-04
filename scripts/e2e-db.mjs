@@ -17,9 +17,6 @@ const PW = 'a long enough password';
 const IMPORTED_HASH = '$2b$04$vZtATkZEmxM6xJEuqJMz0.SFZ9L1rzM4ezPZZONDfWdQNVlTNlcu2'; // bcrypt of IMPORTED_PW
 const IMPORTED_PW = 'the imported password';
 const EMAIL = `e2e-${Date.now()}@journal.test`;
-// A known client defect, reported: every new-device sign-in asks GET /gate/v1/keeper, which a
-// server with the Keeper off (the default) answers 403 keeper_off, and the browser logs that.
-const keeperOff = m => /status of 403/.test(m.text()) && (m.location()?.url ?? '').endsWith('/gate/v1/keeper');
 const SECRET = `Booked the clinic for Tuesday ${Math.random().toString(36).slice(2, 8)}. Nobody else needs to know yet.`;
 
 const srv = await startServer({ examples: true });
@@ -43,7 +40,7 @@ async function device(name, { phone = false } = {}) {
   await ctx.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: BASE });
   const page = await ctx.newPage();
   page.on('pageerror', e => errors.push(`${name} pageerror: ${e.message}`));
-  page.on('console', m => { if (m.type() === 'error' && !keeperOff(m) && !(allowed && allowed.test(m.text()))) errors.push(`${name} console: ${m.text()}`); });
+  page.on('console', m => { if (m.type() === 'error' && !(allowed && allowed.test(m.text()))) errors.push(`${name} console: ${m.text()}`); });
   page.on('request', r => {
     const u = new URL(r.url());
     if (u.protocol === 'data:' || u.protocol === 'blob:') return;
@@ -238,6 +235,15 @@ await step('Device B signs in, is asked for approval, and A approves it with the
   await a.getByText('No device is waiting').waitFor();
   await a.keyboard.press('Escape');
 
+  // B has no passkey and no saved code of its own: it asks for one before the journal.
+  await b.getByRole('heading', { name: 'Protect your journal' }).waitFor({ timeout: 15000 });
+  await b.getByRole('button', { name: 'Use a recovery code instead' }).click();
+  await b.fill('#renew-password', PW);
+  await b.getByRole('button', { name: 'Get a new recovery code' }).click();
+  await b.getByText('This new code replaces any recovery code you had before.').waitFor({ timeout: 15000 });
+  recoveryCode = await b.locator('figure.recovery').getAttribute('data-code'); // the earlier one no longer works
+  await b.check('#saved');
+  await b.getByRole('button', { name: 'Open my journal' }).click();
   await journalReady(b);
   await entry(b, 'Moved to Wednesday.').waitFor();
   const cell = (await b.locator(`.record[data-id="${rowId}"] .cell`).textContent()).trim();
