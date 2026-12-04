@@ -99,7 +99,7 @@ An unknown flag, or a value that does not parse, stops the server with a message
 | `HAYSTASH_RATE_PER_SEC` | `--rate-per-sec` | unset | Requests per second from one client address, for `/v1` and the Key Gate alike, with bursts of twice that. 1 to 10000; the limit can be raised, not switched off. Unset: 50 for `/v1` and 20 for the Key Gate. |
 | `HAYSTASH_SIGNUPS_PER_HOUR` | `--signups-per-hour` | `100` | Sign-ups one client address may start per hour, 1 to 100000. Raise it when many people sign up from behind one shared address. |
 | `HAYSTASH_PASSWORD_SIGNIN` | `--password-signin` | `on` | `off` when your app has its own sign-in and signs people in to Haystash with tickets ([README](README.md#your-app-keeps-its-own-sign-in)): the Key Gate's own `/gate/v1/signup` and `/gate/v1/login` then answer `403` with code `password_signin_off`. Tickets work either way. Any other value stops the server. |
-| `HAYSTASH_KEEPER` | `--keeper` | `off` | `on` lets accounts keep one more way into their keys with a Keeper, a separate service that trusts the person's Google or Apple sign-in ([Running a Keeper](#running-a-keeper)). A weaker promise; read [Security](SECURITY.md#the-keeper-a-weaker-promise-off-by-default) first. Off: every `/gate/v1/keeper` route answers `403` with code `keeper_off`. Any other value stops the server. |
+| `HAYSTASH_KEEPER` | `--keeper` | `off` | `on` lets accounts keep one more way into their keys with a Keeper, a separate service that trusts the person's Google or Apple sign-in ([Running a Keeper](#running-a-keeper)). A much weaker promise; read [Security](SECURITY.md#the-keeper-a-weaker-promise-off-by-default) first. Off: every `/gate/v1/keeper` route answers `403` with code `keeper_off`. Any other value stops the server. |
 | `RUST_LOG` | | `info` | Log level (`warn`, `debug`, …). Logs go to standard output. |
 | `NO_COLOR` | | | Set to turn off coloured logs (they are only coloured on a terminal anyway). |
 
@@ -114,7 +114,8 @@ value; the same page at `http://localhost:27315` was blocked by the browser.
 ## Running a Keeper
 
 Most servers do not need one: it is for apps that sign people in with Google or Apple and
-accept a weaker promise ([Security](SECURITY.md#the-keeper-a-weaker-promise-off-by-default)).
+accept a much weaker promise (for an account that uses it, the app's backend acting
+dishonestly, or whoever runs the Keeper with the service key, can open the person's keys) ([Security](SECURITY.md#the-keeper-a-weaker-promise-off-by-default)).
 The Keeper is a separate program, `haystash-keeper`, run apart from this server, ideally by
 other people. **This version is not sealed: whoever runs it can work out every secret it gives
 out.** How to run it, and what a sealed one would still need:

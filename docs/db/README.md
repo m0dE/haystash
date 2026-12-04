@@ -353,9 +353,11 @@ Its limits ([Security](SECURITY.md#passkeys) has the details):
 
 **The Keeper (optional, off by default).** For apps that sign people in with Google or Apple,
 a separate service, the Keeper, can let a new device open the keys with nothing but that
-sign-in. It is a weaker promise: whoever controls the person's Google or Apple account, or runs
-the Keeper with access to the server's data, can open their keys, and this version is not
-sealed. Read [Security](SECURITY.md#the-keeper-a-weaker-promise-off-by-default) and
+sign-in. It is a much weaker promise than a passkey or the recovery code: for an account that
+uses it, whoever controls the person's Google or Apple account, your own backend if it acts
+dishonestly, and whoever runs the Keeper (with the service key or a stolen ticket) can each
+open the person's keys, and this version is not sealed. Turn it on only if your app accepts
+that. Read [Security](SECURITY.md#the-keeper-a-weaker-promise-off-by-default) and
 [`deploy/keeper.md`](../../deploy/keeper.md) before turning it on.
 
 ## How it compares

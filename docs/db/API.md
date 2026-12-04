@@ -330,7 +330,7 @@ work out every secret it gives out. The client calls it for you.
 | Route | Answer |
 |---|---|
 | `POST /v1/secret {id_token, key}` | `200 {sealed}`. `key` is a one-time public key made by the client (base64url). The id token must be signed by a configured issuer (RS256 or ES256), name a configured audience, be unexpired (60 s leeway), carry a `sub`, and carry `nonce = base64url(SHA-256("haystash-keeper-nonce:v1" ‖ key))`. `sealed` is the person's Keeper secret, sealed to `key`, so only the page holding that key opens it. Any token failure: `401` with `"error": "invalid_token"`, the same body every time. Errors are `{"error": "<code>", "message": "<sentence>"}`. A malformed body: `400 invalid_request`. More than 30 requests a minute from one address: `429 rate_limited`. The issuer's keys could not be fetched: `503 issuer_unavailable`. |
-| `GET /v1/info` | `200 {sealed: false, issuers: [{issuer, audiences}]}` |
+| `GET /v1/info` | `200 {sealed: false, issuers}`: the configured sign-ins |
 | `GET /health` | `200 {ok: true}` |
 
 `/gate/v1/ticket` gives one `401` for an unknown, used or expired ticket, and `403` for a
@@ -508,7 +508,9 @@ await db.auth.removeKeeper()
 
 `keeperNonce()` makes a one-time key in the client's Rust code and returns the nonce for it;
 the next `setKeeper` or `useKeeper` uses that key, so a token made for another nonce is
-refused. Pass the nonce to Google or Apple exactly as returned. (Guides for Apple's native iOS
+refused. That stops a token merely copied from logs or the network; it does not stop a
+backend that runs the sign-in itself from asking for a token for a key of its own
+([Security](SECURITY.md#the-keeper-a-weaker-promise-off-by-default)). Pass the nonce to Google or Apple exactly as returned. (Guides for Apple's native iOS
 sign-in say to hash a nonce before passing it; do not hash this one, since the Keeper compares
 the token's nonce with this value as it is.) Errors: `keeper_off` (the server has it off), `keeper_not_set`, `keeper_refused` (the
 Keeper did not accept the token), `keeper_failed` (anything else), `keeper_unconfigured` (no

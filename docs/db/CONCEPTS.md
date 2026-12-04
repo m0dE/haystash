@@ -192,11 +192,17 @@ the Key Gate alone opens nothing, and neither does the other half alone.
 5. **The Keeper, only if the app turned it on.** A separate service gives a secret to whoever
    proves the person's Google or Apple sign-in, and that secret opens one more copy. A new
    device then needs nothing but that sign-in. *Who has to be trusted:* much more than for the
-   others. Whoever controls the person's Google or Apple account, Google or Apple themselves,
-   and whoever runs the Keeper together with the database server's Key Gate data can all open
-   the keys. This version of the Keeper is not sealed: its operator can work out every secret
-   it gives out. It is off by default (`HAYSTASH_KEEPER`), and on only for accounts where the
-   app stored a Keeper copy. See
+   others; this is a much weaker promise than a passkey or the recovery code. Each of these
+   can open the keys on their own: whoever controls the person's Google or Apple account; the
+   app's backend, if it acts dishonestly (it runs the Google or Apple sign-in, so it can get a
+   token for a key of its own, then fetch the copy with a ticket); and whoever runs the
+   Keeper, with any way to get a session for the person (the service key, a stolen ticket).
+   This version of the Keeper is not sealed: its operator can work out every secret it gives
+   out. It still protects against a copy of the database or a backup, a database
+   administrator, a stolen service key on its own, and a token merely copied from logs or the
+   network. The only trace of its use is a `keeper_recovery_started` event in the account's
+   log. It is off by default (`HAYSTASH_KEEPER`), and on only for accounts where the app
+   stored a Keeper copy; an app should turn it on only if it accepts all this. See
    [Security](SECURITY.md#the-keeper-a-weaker-promise-off-by-default).
 
 Opening a copy with a passkey, the recovery code or the Keeper counts against one shared

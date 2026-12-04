@@ -208,9 +208,11 @@ one later.
 ## The Keeper (optional)
 
 Only for apps that sign people in with Google or Apple, on a server with `HAYSTASH_KEEPER=on`
-and a Keeper running. **A weaker promise, and this version of the Keeper is not sealed:**
-whoever controls the person's Google or Apple account, or runs the Keeper with access to the
-server's data, can open their keys. Read
+and a Keeper running. **A much weaker promise than a passkey or the recovery code, and this
+version of the Keeper is not sealed.** For an account with a Keeper copy, each of these can
+open the person's keys on their own: whoever controls their Google or Apple account; your
+backend, if it acts dishonestly (it runs the sign-in, so it can get a token for a key of its
+own); whoever runs the Keeper, with the service key or a stolen ticket. Read
 [`docs/db/SECURITY.md`](../../docs/db/SECURITY.md#the-keeper-a-weaker-promise-off-by-default)
 first.
 
@@ -231,7 +233,10 @@ await db.auth.removeKeeper()
   `localhost` and `127.0.0.1`.
 - `db.auth.keeperNonce()` → `Promise<string>`: makes a one-time key and returns the nonce for
   it. Pass it to Google or Apple as it is. The id token that comes back is then good only with
-  this page's key; a copy elsewhere (your backend's) opens nothing.
+  this page's key, so a copy of it taken from logs or the network opens nothing. (It does not
+  stop a backend that runs the sign-in itself from getting a token for a key of its own.)
+- A person's Keeper secret never changes: if it may have leaked, `removeKeeper()` shuts it
+  out; setting the Keeper copy again does not.
 - Errors: `keeper_off`, `keeper_not_set`, `keeper_refused` (the Keeper did not accept the
   token), `keeper_failed`, `keeper_unconfigured` (no `keeper.url`).
 
