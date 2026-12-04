@@ -455,13 +455,29 @@ impl DbClient {
     }
 
     /// New device: the credential ids of the account's passkeys (JSON array), for
-    /// `allowCredentials`; `no_passkey` when it has none.
+    /// `allowCredentials`, as listed when the sign-in was answered (no request); `no_passkey`
+    /// when it has none.
     #[wasm_bindgen(js_name = newDevicePasskeys)]
-    pub fn new_device_passkeys(&self, generation: u32) -> Promise {
-        promise!(self, |c| json!(c
-            .new_device_passkeys(generation)
-            .await
-            .map_err(err)?))
+    pub fn new_device_passkeys(&self, generation: u32) -> Result<String, JsValue> {
+        let ids = self.c.new_device_passkeys(generation).map_err(err)?;
+        Ok(json!(ids).to_string())
+    }
+
+    /// The signed-in account's passkey credential ids this client knows (JSON array; empty
+    /// until filled): what `addPasskey` excludes, with no request.
+    #[wasm_bindgen(js_name = knownPasskeys)]
+    pub fn known_passkeys(&self) -> String {
+        json!(self.c.known_passkeys()).to_string()
+    }
+
+    /// Fill `knownPasskeys` for the signed-in account (in the background after a sign-in).
+    #[wasm_bindgen(js_name = refreshPasskeys)]
+    pub fn refresh_passkeys(&self) -> Promise {
+        let call = self.c.refresh_passkeys();
+        later(async move {
+            call.await.map_err(err)?;
+            Ok(json!(true))
+        })
     }
 
     /// New device: enroll with a passkey. `prf`: the 32 bytes it gave for the fixed salt.

@@ -378,7 +378,9 @@ export interface Auth {
   };
   /**
    * Signed in; call it from a click. Creates a passkey for this account and records it as a way
-   * into the keys on a new device, in place of the recovery code. Errors:
+   * into the keys on a new device, in place of the recovery code. Success means the server
+   * accepted the wrap (a server that drops it leaves the person without this way back, so keep
+   * offering a second way). Errors:
    * `passkey_unsupported` (nothing recorded), `passkey_cancelled`, `passkey_exists`,
    * `not_signed_in`.
    */

@@ -35,17 +35,22 @@ const b64url = bytes => Buffer.from(bytes).toString('base64url');
 
 /**
  * A fake authenticator with (or without) PRF. `cancel` makes every prompt fail as a person
- * dismissing it would. `outputs` collects every PRF output it gave, as hex.
+ * dismissing it would. `outputs` collects every PRF output it gave, as hex. `rotate()` makes it
+ * answer differently from then on; `answer` is `'ok'`, `'missing'` (no PRF result) or
+ * `'short'` (16 bytes). `watch()`, if set, is called at each prompt and its value recorded.
  */
 function authenticator({ prf = true } = {}) {
-  const secret = randomBytes(32);
+  let secret = randomBytes(32);
   const held = new Set();
   const a = {
     cancel: false,
     calls: [],
     outputs: [],
+    answer: 'ok',
+    watch: undefined,
+    rotate() { secret = randomBytes(32); },
     async create({ publicKey }) {
-      a.calls.push({ op: 'create', publicKey });
+      a.calls.push({ op: 'create', publicKey, seen: a.watch?.() });
       if (a.cancel) throw new DOMException('the person cancelled', 'NotAllowedError');
       if ((publicKey.excludeCredentials ?? []).some(c => held.has(b64url(c.id)))) {
         throw new DOMException('already registered', 'InvalidStateError');
@@ -55,13 +60,14 @@ function authenticator({ prf = true } = {}) {
       return { id, type: 'public-key', getClientExtensionResults: () => (prf ? { prf: { enabled: true } } : {}) };
     },
     async get({ publicKey }) {
-      a.calls.push({ op: 'get', publicKey });
+      a.calls.push({ op: 'get', publicKey, seen: a.watch?.() });
       if (a.cancel) throw new DOMException('the person cancelled', 'NotAllowedError');
       const id = (publicKey.allowCredentials ?? []).map(c => b64url(c.id)).find(i => held.has(i));
       if (!id) throw new DOMException('no such passkey here', 'NotAllowedError');
       const salt = publicKey.extensions?.prf?.eval?.first;
-      if (!prf || !salt) return { id, type: 'public-key', getClientExtensionResults: () => ({}) };
-      const out = createHmac('sha256', secret).update(id).update(Buffer.from(salt)).digest();
+      if (!prf || !salt || a.answer === 'missing') return { id, type: 'public-key', getClientExtensionResults: () => ({}) };
+      const full = createHmac('sha256', secret).update(id).update(Buffer.from(salt)).digest();
+      const out = a.answer === 'short' ? full.subarray(0, 16) : full;
       a.outputs.push(out.toString('hex'));
       const first = out.buffer.slice(out.byteOffset, out.byteOffset + out.byteLength);
       return { id, type: 'public-key', getClientExtensionResults: () => ({ prf: { results: { first } } }) };
@@ -90,6 +96,7 @@ function recordingFetch() {
     return fetch(url, init);
   };
   f.text = () => sent.join('\n');
+  f.count = () => sent.length;
   return f;
 }
 
@@ -108,12 +115,16 @@ test('first device adds a passkey; a second client recovers with usePasskey and 
   const { user } = data(await a.auth.signUp({ email: who, password: PW }));
   const [row] = data(await a.from('pk_notes').insert({ title: 'Monday', body: 'only I can read this' }));
 
+  // No request between the click and either prompt (§8).
+  const before = fetchA.count();
+  auth.watch = () => fetchA.count();
   const { id } = data(await a.auth.addPasskey({ name: 'Ada’s phone' }));
   const [create, check] = auth.calls;
+  assert.deepEqual([create.seen, check.seen], [before, before]);
   assert.equal(create.op, 'create');
   assert.deepEqual(create.publicKey.rp, { id: 'app.example', name: 'Example' });
   assert.equal(new TextDecoder().decode(create.publicKey.user.id), user.id, 'WebAuthn user id = the user id');
-  assert.equal(create.publicKey.user.name, 'Ada’s phone');
+  assert.equal(create.publicKey.user.name, who, 'the chooser tells accounts apart by email');
   assert.equal(create.publicKey.user.displayName, 'Ada’s phone');
   assert.equal(create.publicKey.authenticatorSelection.residentKey, 'required');
   assert.equal(create.publicKey.authenticatorSelection.userVerification, 'required');
@@ -134,9 +145,12 @@ test('first device adds a passkey; a second client recovers with usePasskey and 
   const r = data(await b.auth.signIn({ email: who, password: PW }));
   assert.equal(r.status, 'new_device');
   assert.equal(r.hasPasskey, true);
-  assert.equal(r.hasKeeper, false, 'the Keeper is off on this server');
+  assert.equal(r.hasKeeper, false, 'no keeper option');
+  const beforeUse = fetchB.count();
+  auth.watch = () => fetchB.count();
   assert.deepEqual(data(await r.usePasskey()), { user });
   const use = auth.calls.at(-1);
+  assert.equal(use.seen, beforeUse, 'no request before the prompt');
   assert.deepEqual(use.publicKey.allowCredentials.map(c => b64url(c.id)), [id]);
   assert.deepEqual(Buffer.from(use.publicKey.extensions.prf.eval.first), salt, 'the same fixed salt');
   assert.deepEqual(b.auth.user, user);
@@ -237,4 +251,35 @@ test('listPasskeys / removePasskey', async () => {
   assert.deepEqual(data(await a.auth.listPasskeys()), []);
   assert.equal((await a.auth.removePasskey(id)).error.code, 'no_passkey');
   await assert.rejects(a.auth.removePasskey(), TypeError);
+});
+
+test('a passkey that answers differently → passkey_failed; the recovery code still works', async () => {
+  const auth = authenticator();
+  const a = await createClient(srv.url, { storage: memoryStorage(), credentials: auth });
+  const who = email('rotated');
+  const { recoveryCode } = data(await a.auth.signUp({ email: who, password: PW }));
+  data(await a.auth.addPasskey({ name: 'phone' }));
+  auth.rotate();
+  const b = await createClient(srv.url, { storage: memoryStorage(), credentials: auth });
+  const r = data(await b.auth.signIn({ email: who, password: PW }));
+  assert.equal((await r.usePasskey()).error.code, 'passkey_failed');
+  assert.equal(b.auth.user, null, 'nothing enrolled');
+  assert.equal(data(await r.recover(recoveryCode)).user.id, a.auth.user.id);
+});
+
+test('usePasskey with a missing or short PRF output → passkey_unsupported', async () => {
+  const auth = authenticator();
+  const a = await createClient(srv.url, { storage: memoryStorage(), credentials: auth });
+  const who = email('short');
+  data(await a.auth.signUp({ email: who, password: PW }));
+  data(await a.auth.addPasskey({ name: 'phone' }));
+  const b = await createClient(srv.url, { storage: memoryStorage(), credentials: auth });
+  const r = data(await b.auth.signIn({ email: who, password: PW }));
+  for (const answer of ['missing', 'short']) {
+    auth.answer = answer;
+    assert.equal((await r.usePasskey()).error.code, 'passkey_unsupported', answer);
+    assert.equal(b.auth.user, null);
+  }
+  auth.answer = 'ok';
+  data(await r.usePasskey());
 });

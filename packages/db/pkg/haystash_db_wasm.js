@@ -146,8 +146,8 @@ function __wbg_adapter_28(arg0, arg1, arg2) {
     wasm.closure134_externref_shim(arg0, arg1, arg2);
 }
 
-function __wbg_adapter_104(arg0, arg1, arg2, arg3) {
-    wasm.closure234_externref_shim(arg0, arg1, arg2, arg3);
+function __wbg_adapter_106(arg0, arg1, arg2, arg3) {
+    wasm.closure225_externref_shim(arg0, arg1, arg2, arg3);
 }
 
 const DbClientFinalization = (typeof FinalizationRegistry === 'undefined')
@@ -414,6 +414,23 @@ export class DbClient {
         return ret;
     }
     /**
+     * The signed-in account's passkey credential ids this client knows (JSON array; empty
+     * until filled): what `addPasskey` excludes, with no request.
+     * @returns {string}
+     */
+    knownPasskeys() {
+        let deferred1_0;
+        let deferred1_1;
+        try {
+            const ret = wasm.dbclient_knownPasskeys(this.__wbg_ptr);
+            deferred1_0 = ret[0];
+            deferred1_1 = ret[1];
+            return getStringFromWasm0(ret[0], ret[1]);
+        } finally {
+            wasm.__wbindgen_free(deferred1_0, deferred1_1, 1);
+        }
+    }
+    /**
      * JSON to store, so the device rules hold after a reload. Store it only as the result of
      * `mergeStored` with what is stored, under the same lock.
      * @returns {string}
@@ -464,6 +481,14 @@ export class DbClient {
         return ret;
     }
     /**
+     * Fill `knownPasskeys` for the signed-in account (in the background after a sign-in).
+     * @returns {Promise<any>}
+     */
+    refreshPasskeys() {
+        const ret = wasm.dbclient_refreshPasskeys(this.__wbg_ptr);
+        return ret;
+    }
+    /**
      * `{code, id}`: the code to show on this device, and the id to poll with.
      * @param {number} generation
      * @returns {Promise<any>}
@@ -484,13 +509,28 @@ export class DbClient {
     }
     /**
      * New device: the credential ids of the account's passkeys (JSON array), for
-     * `allowCredentials`; `no_passkey` when it has none.
+     * `allowCredentials`, as listed when the sign-in was answered (no request); `no_passkey`
+     * when it has none.
      * @param {number} generation
-     * @returns {Promise<any>}
+     * @returns {string}
      */
     newDevicePasskeys(generation) {
-        const ret = wasm.dbclient_newDevicePasskeys(this.__wbg_ptr, generation);
-        return ret;
+        let deferred2_0;
+        let deferred2_1;
+        try {
+            const ret = wasm.dbclient_newDevicePasskeys(this.__wbg_ptr, generation);
+            var ptr1 = ret[0];
+            var len1 = ret[1];
+            if (ret[3]) {
+                ptr1 = 0; len1 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred2_0 = ptr1;
+            deferred2_1 = len1;
+            return getStringFromWasm0(ptr1, len1);
+        } finally {
+            wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
+        }
     }
     /**
      * Sign in with a ticket from the app's backend, for `user_id` (§8). `kept`: the factors
@@ -830,7 +870,7 @@ function __wbg_get_imports() {
                 const a = state0.a;
                 state0.a = 0;
                 try {
-                    return __wbg_adapter_104(a, state0.b, arg0, arg1);
+                    return __wbg_adapter_106(a, state0.b, arg0, arg1);
                 } finally {
                     state0.a = a;
                 }
@@ -947,7 +987,7 @@ function __wbg_get_imports() {
         const ret = false;
         return ret;
     };
-    imports.wbg.__wbindgen_closure_wrapper574 = function(arg0, arg1, arg2) {
+    imports.wbg.__wbindgen_closure_wrapper587 = function(arg0, arg1, arg2) {
         const ret = makeMutClosure(arg0, arg1, 135, __wbg_adapter_28);
         return ret;
     };

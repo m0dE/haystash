@@ -1679,15 +1679,22 @@ async fn a_new_device_recovers_with_a_passkey() {
         (false, false),
         "no passkey yet; the Keeper is off on this platform"
     );
-    assert_eq!(code(b.new_device_passkeys(0).await), "no_passkey");
+    assert_eq!(code(b.new_device_passkeys(0)), "no_passkey");
 
     let params = a.passkey_params();
     assert_eq!(params.salt, crypto::sha256(b"haystash-passkey-prf:v1"));
     assert_ne!(params.challenge, a.passkey_params().challenge, "random");
     let prf = crypto::random::<32>();
+    assert!(a.known_passkeys().is_empty(), "not filled yet");
+    a.refresh_passkeys().await.unwrap();
     assert_eq!(
         a.add_passkey("cred-1", "phone", &prf).await.unwrap(),
         "cred-1"
+    );
+    assert_eq!(
+        a.known_passkeys(),
+        ["cred-1"],
+        "what addPasskey excludes next"
     );
     assert_eq!(
         code(a.add_passkey("cred-1", "again", &prf).await),
@@ -1704,7 +1711,7 @@ async fn a_new_device_recovers_with_a_passkey() {
         ways_in(c.sign_in("ada@x.com", PW, None, 0).await.unwrap()),
         (true, false)
     );
-    assert_eq!(c.new_device_passkeys(0).await.unwrap(), ["cred-1"]);
+    assert_eq!(c.new_device_passkeys(0).unwrap(), ["cred-1"]);
     assert_eq!(
         code(c.use_passkey("cred-1", &crypto::random::<32>(), 0).await),
         "passkey_failed"
@@ -1724,7 +1731,14 @@ async fn a_new_device_recovers_with_a_passkey() {
         "not_signing_in"
     );
 
+    assert!(
+        c.known_passkeys().is_empty(),
+        "another session's list is not this one's"
+    );
+    assert_eq!(c.list_passkeys().await.unwrap().len(), 1);
+    assert_eq!(c.known_passkeys(), ["cred-1"]);
     c.remove_passkey("cred-1").await.unwrap();
+    assert!(c.known_passkeys().is_empty());
     assert!(c.list_passkeys().await.unwrap().is_empty());
     assert_eq!(code(c.remove_passkey("cred-1").await), "no_passkey");
 }
@@ -1761,6 +1775,11 @@ async fn a_new_device_recovers_with_the_keeper() {
 
     let nonce = a.keeper_nonce().unwrap();
     a.set_keeper(&k.token("google-ada", &nonce)).await.unwrap();
+    // The one-time key is dropped after a success.
+    assert_eq!(
+        code(a.set_keeper(&k.token("google-ada", &nonce)).await),
+        "keeper_failed"
+    );
 
     let b = client(Some(&k.url));
     // The app gets its id token before it signs in: the one-time key outlives the sign-in.
@@ -1779,6 +1798,11 @@ async fn a_new_device_recovers_with_the_keeper() {
         .unwrap();
     assert_eq!(e.user, up.user);
     assert_eq!(b.user().unwrap(), up.user);
+    assert_eq!(
+        code(b.set_keeper(&k.token("google-ada", &nonce)).await),
+        "keeper_failed",
+        "dropped after the success; the refusal before had kept it"
+    );
 
     b.remove_keeper().await.unwrap();
     assert_eq!(code(b.remove_keeper().await), "keeper_not_set");
@@ -1787,4 +1811,89 @@ async fn a_new_device_recovers_with_the_keeper() {
     let g = b.generation();
     b.sign_in("ada@x.com", PW, None, g).await.unwrap();
     assert_eq!(code(b.use_keeper("a.b.c", g).await), "keeper_failed");
+}
+
+/// A transport that records each gate request as `"METHOD /path"` and, with `refuse`, answers
+/// `GET /passkeys` and `GET /keeper` with a 500.
+struct Watch {
+    inner: haystash_sdk::Http,
+    refuse: bool,
+    seen: Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+impl haystash_sdk::Transport for Watch {
+    fn request(
+        &self,
+        method: &str,
+        url: &str,
+        headers: Vec<(String, String)>,
+        body: Option<Vec<u8>>,
+    ) -> haystash_sdk::transport::Fut<Result<haystash_sdk::Response, String>> {
+        let path = url.split("/gate/v1").nth(1).unwrap_or(url).to_string();
+        self.seen.lock().unwrap().push(format!("{method} {path}"));
+        if self.refuse && method == "GET" && (path == "/passkeys" || path == "/keeper") {
+            return Box::pin(async {
+                Ok(haystash_sdk::Response {
+                    status: 500,
+                    body: br#"{"error":"down"}"#.to_vec(),
+                })
+            });
+        }
+        self.inner.request(method, url, headers, body)
+    }
+    fn sleep(&self, ms: u64) -> haystash_sdk::transport::Fut<()> {
+        self.inner.sleep(ms)
+    }
+    fn now(&self) -> u64 {
+        self.inner.now()
+    }
+}
+
+#[tokio::test]
+async fn ways_in_are_false_when_the_gate_cannot_say_and_keeper_is_asked_only_when_configured() {
+    let t = start_with(GateOptions {
+        keeper: true,
+        ..GateOptions::default()
+    })
+    .await;
+    let a = t.client();
+    a.sign_up("ada@x.com", PW, "Ada", 0).await.unwrap();
+    a.add_passkey("cred-1", "phone", &[7; 32]).await.unwrap();
+    let watched = |refuse: bool, keeper: Option<&str>| {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let c = Client::new(
+            Platform::new(
+                &t.base,
+                Arc::new(Watch {
+                    inner: Native::new(std::time::Duration::from_secs(10)),
+                    refuse,
+                    seen: seen.clone(),
+                }),
+            ),
+            ManifestState::default(),
+            Options {
+                device_name: "tablet".into(),
+                keeper_url: keeper.map(String::from),
+                ..Options::default()
+            },
+        );
+        (c, seen)
+    };
+    // Both answers fail: a new device all the same, with nothing to offer but the code.
+    let (b, _) = watched(true, Some("http://127.0.0.1:9"));
+    assert_eq!(
+        ways_in(b.sign_in("ada@x.com", PW, None, 0).await.unwrap()),
+        (false, false)
+    );
+    assert_eq!(code(b.new_device_passkeys(0)), "no_passkey");
+    // Without the keeper option no /keeper request is made (the gate would answer 403 where the
+    // Keeper is off, which browsers log as an error).
+    let (c, seen) = watched(false, None);
+    assert_eq!(
+        ways_in(c.sign_in("ada@x.com", PW, None, 0).await.unwrap()),
+        (true, false)
+    );
+    let seen = seen.lock().unwrap().clone();
+    assert!(seen.contains(&"GET /passkeys".to_string()), "{seen:?}");
+    assert!(!seen.iter().any(|r| r.contains("/keeper")), "{seen:?}");
 }

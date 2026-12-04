@@ -366,7 +366,7 @@ async function webauthn(op) {
       throw new HaystashError({ code: 'passkey_cancelled', message: 'the passkey prompt was cancelled or timed out' });
     }
     if (e?.name === 'InvalidStateError') {
-      throw new HaystashError({ code: 'passkey_exists', message: 'this passkey is already recorded for this account' });
+      throw new HaystashError({ code: 'passkey_exists', message: 'this authenticator already holds a passkey this account lists' });
     }
     throw unsupported(`the browser refused (${e?.name ?? 'error'})`);
   }
@@ -438,6 +438,9 @@ class Auth {
     if (now === this.told) return;
     this.told = now;
     const user = JSON.parse(now);
+    // Someone signed in: learn the account's passkeys in the background, so `addPasskey` can
+    // exclude them with no request between the click and the prompt (§8).
+    if (user) this.wasm.refreshPasskeys().catch(() => {});
     for (const fn of this.listeners) {
       try { fn(user); } catch { /* a listener's error is its own */ }
     }
@@ -703,7 +706,9 @@ class Auth {
   /**
    * Create a passkey for the signed-in user (call it from a click), then ask it once more for
    * the PRF output and record the wrap Rust seals with that answer (§8). Nothing is recorded
-   * when the passkey cannot give a PRF output.
+   * when the passkey cannot give a PRF output. No request goes out before the prompts: the
+   * passkeys excluded are those this client already knows (none if it has not learnt them yet;
+   * the server then refuses a duplicate as `passkey_exists`).
    */
   async addPasskey(args) {
     need(args, 'name');
@@ -711,16 +716,17 @@ class Auth {
       const user = this.user;
       if (!user) throw notSignedIn();
       const credentials = this.webauthn();
-      const existing = await this.withSession('listPasskeys');
+      const exclude = JSON.parse(this.wasm.knownPasskeys());
       const { challenge } = this.wasm.passkeyParams();
       const created = await webauthn(() => credentials.create({
         publicKey: {
           rp: { name: this.rp.rpName ?? this.rp.rpId ?? globalThis.location?.hostname ?? 'Haystash', ...(this.rp.rpId ? { id: this.rp.rpId } : {}) },
-          user: { id: new TextEncoder().encode(user.id), name: args.name, displayName: args.name },
+          // The chooser shows `name`: the email tells two accounts of one person apart.
+          user: { id: new TextEncoder().encode(user.id), name: user.email ?? args.name, displayName: args.name },
           challenge,
           pubKeyCredParams: [-8, -7, -257].map(alg => ({ type: 'public-key', alg })),
           authenticatorSelection: { residentKey: 'required', requireResidentKey: true, userVerification: 'required' },
-          excludeCredentials: existing.map(k => ({ type: 'public-key', id: idBytes(k.id) })),
+          excludeCredentials: exclude.map(id => ({ type: 'public-key', id: idBytes(id) })),
           extensions: { prf: {} },
         },
       }));
@@ -751,7 +757,9 @@ class Auth {
     });
   }
 
-  /** New device: open the keys with one of the account's passkeys, then enroll as `recover`. */
+  /** New device: open the keys with one of the account's passkeys, then enroll as `recover`.
+   * The ids allowed are those listed when the sign-in was answered: no request before the
+   * prompt. */
   async usePasskey() {
     return this.turn(async g => {
       const key = this.newDeviceKey;

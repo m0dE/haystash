@@ -1681,6 +1681,35 @@ async fn a_token_for_another_one_time_key_is_keeper_refused() {
     .await;
     assert_eq!(code_of(r), "keeper_failed");
     assert_eq!(devices(&t, &a).await, 1, "nothing enrolled");
+    // The Keeper is asked before the gate opens anything: refusals spend none of the day's five
+    // recoveries, so the right token still opens after five more of them.
+    for _ in 0..5 {
+        let r = Account::recover_with_keeper(
+            &t.p,
+            &session,
+            &user,
+            "alice@x.com",
+            &k.url,
+            &k.token("google-alice", &other.nonce()),
+            &fresh,
+            "tablet",
+        )
+        .await;
+        assert_eq!(code_of(r), "keeper_refused");
+    }
+    let back = Account::recover_with_keeper(
+        &t.p,
+        &session,
+        &user,
+        "alice@x.com",
+        &k.url,
+        &k.token("google-alice", &fresh.nonce()),
+        &fresh,
+        "tablet",
+    )
+    .await
+    .unwrap();
+    assert!(same_keys(&a, &back));
 }
 
 #[tokio::test]

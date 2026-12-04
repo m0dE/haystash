@@ -43,7 +43,8 @@ impl Secret {
     pub(crate) fn bytes(&self) -> &[u8; 32] {
         &self.0
     }
-    pub(crate) fn from_bytes(b: [u8; 32]) -> Self {
+    /// From 32 raw bytes (a passkey's PRF output, say); importing is always safe (rule M4).
+    pub fn from_bytes(b: [u8; 32]) -> Self {
         Secret(b)
     }
     /// Named exception: a *factor* (a device secret, never a stream secret or root) persisted

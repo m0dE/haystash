@@ -60,3 +60,19 @@ test('keeperNonce gives a fresh nonce; a platform with the Keeper off answers ke
   assert.equal((await db.auth.removeKeeper()).error.code, 'keeper_off');
   assert.ok(!sent.some(u => u.startsWith('http://127.0.0.1:9/')), 'nothing went to the Keeper');
 });
+
+test('a new-device sign-in asks about the Keeper wrap only with the keeper option', async () => {
+  const who = email();
+  const first = await createClient(gate.url, { storage: memoryStorage() });
+  data(await first.auth.signUp({ email: who, password: PW }));
+  for (const keeper of [undefined, { url: 'http://127.0.0.1:9' }]) {
+    const paths = [];
+    const fetch = (url, init) => { paths.push(new URL(url).pathname); return globalThis.fetch(url, init); };
+    const db = await createClient(gate.url, { storage: memoryStorage(), fetch, keeper });
+    const r = data(await db.auth.signIn({ email: who, password: PW }));
+    assert.equal(r.status, 'new_device');
+    assert.equal(r.hasKeeper, false);
+    assert.ok(paths.includes('/gate/v1/passkeys'));
+    assert.equal(paths.includes('/gate/v1/keeper'), keeper !== undefined, String(keeper?.url));
+  }
+});

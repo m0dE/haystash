@@ -25,14 +25,29 @@ pub fn passkey_salt() -> [u8; 32] {
     crypto::sha256(PRF_SALT_LABEL)
 }
 
-/// A PRF output as a [`Secret`]; the bytes copied on the way are wiped.
+/// A PRF output as a [`Secret`] (which wipes itself when dropped).
 pub(crate) fn prf_secret(prf: &[u8; 32]) -> Secret {
-    let mut text = b64(prf).into_bytes();
-    let secret = Secret::from_b64(std::str::from_utf8(&text).expect("base64 is ASCII"))
-        .expect("32 bytes in base64 decode");
-    text.fill(0);
-    std::hint::black_box(&text);
-    secret
+    Secret::from_bytes(*prf)
+}
+
+/// The most passkeys an account holds (the gate's limit, SPEC §7 item 18).
+const MAX_PASSKEYS: usize = 10;
+
+/// The credential ids of a `GET /passkeys` list that are fit to hand to the browser: each
+/// `[A-Za-z0-9_-]{1,1400}`, the first ten at most. Anything else the server lists is ignored
+/// (SPEC §8).
+pub fn credential_ids(list: &[Value]) -> Vec<String> {
+    list.iter()
+        .filter_map(|k| k["id"].as_str())
+        .filter(|id| {
+            (1..=1400).contains(&id.len())
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        })
+        .take(MAX_PASSKEYS)
+        .map(String::from)
+        .collect()
 }
 
 /// A failure found on this device, with its code (SPEC §8).
@@ -155,10 +170,11 @@ pub(crate) async fn passkey_keys(
     })
 }
 
-/// Open the user's keys with the Keeper (`/keeper/open`, then the Keeper itself, so no id token
-/// is sent when the platform has the Keeper off or the account has no Keeper wrap). A wrap that
-/// does not open with the Keeper's secret for this user (another sign-in, another account's
-/// wrap) is `keeper_failed`.
+/// Open the user's keys with the Keeper. `GET /keeper` first (it spends nothing), so no id token
+/// is sent when the platform has the Keeper off or the account has no Keeper wrap; then the
+/// Keeper; and only then `/keeper/open`, so a refused token spends none of the day's recoveries
+/// (SPEC §8). A wrap that does not open with the Keeper's secret for this user (another sign-in,
+/// another account's wrap) is `keeper_failed`.
 pub(crate) async fn keeper_keys(
     p: &Platform,
     session: &str,
@@ -167,9 +183,15 @@ pub(crate) async fn keeper_keys(
     id_token: &str,
     one_time: &OneTimeKey,
 ) -> Result<UserKeys, Error> {
+    if !keeper_set(p, session).await? {
+        return Err(coded(
+            "keeper_not_set",
+            "no Keeper wrap is set for this account",
+        ));
+    }
+    let secret = keeper_secret(p, keeper_url, id_token, one_time).await?;
     let r = p.gate("POST", "/keeper/open", Some(session), None).await?;
     let (gate, wrap) = opened(&r)?;
-    let secret = keeper_secret(p, keeper_url, id_token, one_time).await?;
     Wrap::Keeper {
         keeper_secret: &secret,
         gate_secret: &gate,
@@ -182,4 +204,30 @@ pub(crate) async fn keeper_keys(
             "the Keeper's secret for this sign-in does not open this account's keys",
         )
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_well_formed_credential_ids_are_kept_and_at_most_ten() {
+        let long = "a".repeat(1401);
+        let list: Vec<Value> = [
+            json!({ "id": "ok-1_A" }),
+            json!({ "id": "" }),
+            json!({ "id": "not base64url!" }),
+            json!({ "id": long }),
+            json!({ "id": 7 }),
+            json!({ "name": "no id" }),
+        ]
+        .into_iter()
+        .chain((0..20).map(|i| json!({ "id": format!("c{i}") })))
+        .collect();
+        let ids = credential_ids(&list);
+        assert_eq!(ids.len(), 10);
+        assert_eq!(ids[0], "ok-1_A");
+        assert_eq!(ids[9], "c8");
+        assert!(credential_ids(&[json!({ "id": "x".repeat(1400) })]).len() == 1);
+    }
 }

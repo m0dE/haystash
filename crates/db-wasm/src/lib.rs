@@ -311,6 +311,16 @@ struct NewDevice {
     email: String,
     session: String,
     pending: Option<Rc<Pending>>,
+    /// The account's passkey credential ids as listed when this sign-in was answered (checked
+    /// and capped: [`wraps::credential_ids`]), so `usePasskey` prompts with no request first.
+    passkeys: Vec<String>,
+}
+
+/// The signed-in account's passkey credential ids as last listed under `session`: what
+/// `addPasskey` excludes, with no request between the click and the prompt (§8).
+struct KnownPasskeys {
+    session: String,
+    ids: Vec<String>,
 }
 
 struct Inner {
@@ -333,9 +343,13 @@ struct Inner {
     /// used to name a row to settle, and refused when it is a manifest column (§2.5).
     pks: BTreeMap<String, Option<String>>,
     /// The one-time key of the last `keeper_nonce`, for the next `set_keeper` or `use_keeper`;
-    /// kept until replaced or the app signs out (a sign-in in between keeps it: the app gets its
-    /// id token before it signs in).
+    /// dropped by its success, and kept otherwise until replaced or the app signs out (a sign-in
+    /// in between keeps it: the app gets its id token before it signs in).
     one_time: Option<Rc<OneTimeKey>>,
+    known: Option<KnownPasskeys>,
+    /// Bumped by every change to `known`, so a listing that was already on its way when
+    /// another change came does not overwrite it.
+    known_epoch: u32,
 }
 
 impl Inner {
@@ -508,6 +522,8 @@ impl Client {
                 sign_ins: 0,
                 pks: BTreeMap::new(),
                 one_time: None,
+                known: None,
+                known_epoch: 0,
             })),
         }
     }
@@ -1048,11 +1064,21 @@ impl Client {
                 Ok(SignInOutcome::SignedIn(e))
             }
             SignIn::NewDevice { user_id, session } => {
-                // What else this person could recover with; a failure of either is `false`.
-                let (passkeys, keeper) =
-                    futures::join!(wraps::passkeys(p, &session), wraps::keeper_set(p, &session));
-                let has_passkey = passkeys.is_ok_and(|l| !l.is_empty());
-                let has_keeper = keeper.unwrap_or(false);
+                // What else this person could recover with; a failure of either is `false`. The
+                // Keeper wrap is asked about only by a client configured with a Keeper (with the
+                // Keeper off the gate answers 403, which browsers log as an error).
+                let configured = self.inner.borrow().opts.keeper_url.is_some();
+                let keeper = async {
+                    match configured {
+                        true => wraps::keeper_set(p, &session).await.unwrap_or(false),
+                        false => false,
+                    }
+                };
+                let (passkeys, has_keeper) = futures::join!(wraps::passkeys(p, &session), keeper);
+                let passkeys = passkeys
+                    .map(|l| wraps::credential_ids(&l))
+                    .unwrap_or_default();
+                let has_passkey = !passkeys.is_empty();
                 if !self.inner.borrow().may_install(generation, Source::Created) {
                     end_session(p, &session).await;
                     return Err(cancelled());
@@ -1071,6 +1097,7 @@ impl Client {
                         email: user.email.clone(),
                         session,
                         pending: None,
+                        passkeys,
                     })
                 };
                 if let Some(n) = replaced {
@@ -1107,23 +1134,58 @@ impl Client {
     }
 
     /// New device: the credential ids of the account's passkeys, for `allowCredentials` (they
-    /// only narrow which passkey the browser offers). `no_passkey` when it has none.
-    pub async fn new_device_passkeys(&self, generation: u32) -> Result<Vec<String>, DbError> {
-        let (p, _, n) = self.new_device(generation)?;
-        let list = wraps::passkeys(&p, &n.session)
-            .await
-            .map_err(|e| self.failed(generation, gate_error(e, "passkey_failed")))?;
-        let ids: Vec<String> = list
-            .iter()
-            .filter_map(|k| k["id"].as_str().map(String::from))
-            .collect();
-        if ids.is_empty() {
-            return Err(self.failed(
-                generation,
-                local("no_passkey", "this account has no passkey"),
-            ));
+    /// only narrow which passkey the browser offers), as listed when the sign-in was answered:
+    /// no request is made. `no_passkey` when it has none.
+    pub fn new_device_passkeys(&self, generation: u32) -> Result<Vec<String>, DbError> {
+        let (_, _, n) = self.new_device(generation)?;
+        if n.passkeys.is_empty() {
+            return Err(local("no_passkey", "this account has no passkey"));
         }
-        Ok(ids)
+        Ok(n.passkeys)
+    }
+
+    /// The signed-in account's passkey credential ids as this client last listed them (after a
+    /// sign-in, [`refresh_passkeys`](Client::refresh_passkeys); every list, add and remove):
+    /// what `addPasskey` excludes. Empty until filled.
+    pub fn known_passkeys(&self) -> Vec<String> {
+        let i = self.inner.borrow();
+        match (&i.account, &i.known) {
+            (Some(a), Some(k)) if k.session == a.session => k.ids.clone(),
+            _ => vec![],
+        }
+    }
+
+    /// Fill [`known_passkeys`](Client::known_passkeys) for the signed-in account (JavaScript
+    /// calls it in the background after each sign-in or resume).
+    pub fn refresh_passkeys(&self) -> impl std::future::Future<Output = Result<(), DbError>> {
+        let list = self.list_passkeys();
+        async move { list.await.map(|_| ()) }
+    }
+
+    /// Replace the known ids for `session` with `ids` (a listing that started at `epoch`, which
+    /// is dropped if anything changed them since), or edit them with `edit`.
+    fn know(
+        &self,
+        session: &str,
+        epoch: Option<u32>,
+        ids: Option<Vec<String>>,
+        edit: impl FnOnce(&mut Vec<String>),
+    ) {
+        let mut i = self.inner.borrow_mut();
+        if epoch.is_some_and(|e| e != i.known_epoch) {
+            return;
+        }
+        if let Some(ids) = ids {
+            i.known = Some(KnownPasskeys {
+                session: session.into(),
+                ids,
+            });
+        }
+        match &mut i.known {
+            Some(k) if k.session == session => edit(&mut k.ids),
+            _ => return,
+        }
+        i.known_epoch = i.known_epoch.wrapping_add(1);
     }
 
     /// New device: enroll with a passkey, as [`recover`](Client::recover) does with the code.
@@ -1162,6 +1224,7 @@ impl Client {
         )
         .await
         .map_err(|e| self.failed(generation, gate_error(e, "keeper_failed")))?;
+        self.used(&one_time);
         Ok(self
             .finish(account, None, generation, Source::NewDevice(n.id))
             .await)
@@ -1187,6 +1250,15 @@ impl Client {
         let nonce = key.nonce();
         i.one_time = Some(Rc::new(key));
         Ok(nonce)
+    }
+
+    /// A one-time key served a successful Keeper call: drop it, unless a newer one replaced it
+    /// meanwhile (§8: kept after a refusal or a failure, so a retry works).
+    fn used(&self, one_time: &Rc<OneTimeKey>) {
+        let mut i = self.inner.borrow_mut();
+        if i.one_time.as_ref().is_some_and(|k| Rc::ptr_eq(k, one_time)) {
+            i.one_time = None;
+        }
     }
 
     /// The Keeper's address and the one-time key of the last `keeper_nonce`.
@@ -1341,7 +1413,7 @@ impl Client {
         name: &str,
         prf: &[u8; 32],
     ) -> impl std::future::Future<Output = Result<String, DbError>> {
-        let account = self.signed_in();
+        let (c, account) = (self.clone(), self.signed_in());
         let (credential_id, name, prf) = (credential_id.to_string(), name.to_string(), *prf);
         async move {
             let mut prf = prf;
@@ -1349,23 +1421,38 @@ impl Client {
                 Ok(a) => a
                     .add_passkey(&credential_id, &name, &prf)
                     .await
+                    .map(|id| (id, a.session.clone()))
                     .map_err(|e| gate_error(e, "passkey_failed")),
                 Err(e) => Err(e),
             };
             prf.fill(0);
             std::hint::black_box(&prf);
-            r
+            let (id, session) = r?;
+            c.know(&session, None, None, |ids| {
+                if !ids.contains(&id) {
+                    ids.push(id.clone());
+                }
+            });
+            Ok(id)
         }
     }
 
     /// The signed-in user's passkeys: `{id, name, created, lastUsed}` each, oldest first.
     pub fn list_passkeys(&self) -> impl std::future::Future<Output = Result<Vec<Value>, DbError>> {
-        let account = self.signed_in();
+        let (c, account) = (self.clone(), self.signed_in());
+        let epoch = self.inner.borrow().known_epoch;
         async move {
-            let list = account?
+            let account = account?;
+            let list = account
                 .list_passkeys()
                 .await
                 .map_err(|e| gate_error(e, "gate_error"))?;
+            c.know(
+                &account.session,
+                Some(epoch),
+                Some(wraps::credential_ids(&list)),
+                |_| {},
+            );
             Ok(list
                 .iter()
                 .map(|k| json!({ "id": k["id"], "name": k["name"], "created": k["created"], "lastUsed": k["last_used"] }))
@@ -1377,12 +1464,15 @@ impl Client {
         &self,
         id: &str,
     ) -> impl std::future::Future<Output = Result<(), DbError>> {
-        let (account, id) = (self.signed_in(), id.to_string());
+        let (c, account, id) = (self.clone(), self.signed_in(), id.to_string());
         async move {
-            account?
+            let account = account?;
+            account
                 .remove_passkey(&id)
                 .await
-                .map_err(|e| gate_error(e, "gate_error"))
+                .map_err(|e| gate_error(e, "gate_error"))?;
+            c.know(&account.session, None, None, |ids| ids.retain(|k| *k != id));
+            Ok(())
         }
     }
 
@@ -1392,14 +1482,17 @@ impl Client {
         &self,
         id_token: &str,
     ) -> impl std::future::Future<Output = Result<(), DbError>> {
-        let (account, keeper, id_token) = (self.signed_in(), self.keeper(), id_token.to_string());
+        let (c, account, keeper) = (self.clone(), self.signed_in(), self.keeper());
+        let id_token = id_token.to_string();
         async move {
             let account = account?;
             let (url, one_time) = keeper?;
             account
                 .set_keeper(&url, &id_token, &one_time)
                 .await
-                .map_err(|e| gate_error(e, "keeper_failed"))
+                .map_err(|e| gate_error(e, "keeper_failed"))?;
+            c.used(&one_time);
+            Ok(())
         }
     }
 
