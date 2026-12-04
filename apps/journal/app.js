@@ -396,6 +396,7 @@ function newDeviceScreen(nd, email, passkey) {
     const r = await busy(pk, 'Waiting for your passkey', () => nd.usePasskey());
     if (r.error) { pkErr.textContent = passkeyMessage(r.error); return; }
     waiting = false;
+    markCodeSaved(); // a device that got in this way has a way back
     toast('This browser can now open your journal');
     journal();
   } }, 'Use your passkey');
@@ -418,8 +419,9 @@ function newDeviceScreen(nd, email, passkey) {
       approveErr.textContent = authMessage(done.error);
       return;
     }
+    markCodeSaved(); // approved from another device: the person has a way back
     toast('This browser is approved');
-    openJournal();
+    journal();
   } }, 'Show the approval code');
   approveSlot.append(ask);
 
@@ -437,7 +439,7 @@ function newDeviceScreen(nd, email, passkey) {
       return;
     }
     waiting = false;
-    markCodeSaved(); // they just typed it, so they have it
+    markCodeSaved(); // a device that got in this way has a way back
     toast('This browser can now open your journal');
     journal();
   } }, h('label', { class: 'label', for: 'recovery-code' }, 'Recovery code'), codeIn, recErr, use);

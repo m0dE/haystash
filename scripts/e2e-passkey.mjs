@@ -272,7 +272,7 @@ await step('The journal: "Protect your journal", the passkey, "Ways back in" in 
   await j.ctx.close();
 });
 
-await step('The journal without PRF: the passkey falls back to the recovery code screen, with the reason', async () => {
+await step('The journal without PRF: the code screen with the reason; after a reload, the password makes a new code', async () => {
   const k = await device('K', { base: JOURNAL, authenticator: { ...AUTHENTICATOR, hasPrf: false } });
   await k.goto(`${JOURNAL}/journal/`);
   await k.getByRole('button', { name: 'Create an account' }).click({ timeout: 20000 });
@@ -283,6 +283,13 @@ await step('The journal without PRF: the passkey falls back to the recovery code
   await button(k, 'Use fingerprint, face or screen lock').click();
   await heading(k, 'Save your recovery code').waitFor({ timeout: 20000 });
   await k.getByText('could not be used to protect your journal').waitFor();
+  // A reload before confirming loses the code: "Protect" again, and the password makes a new one.
+  await k.reload();
+  await heading(k, 'Protect your journal').waitFor({ timeout: 20000 });
+  await button(k, 'Use a recovery code instead').click();
+  await k.fill('#renew-password', PW);
+  await button(k, 'Get a new recovery code').click();
+  await k.getByText('This new code replaces any recovery code you had before.').waitFor({ timeout: 15000 });
   await k.check('#saved');
   await button(k, 'Open my journal').click();
   await k.waitForSelector('.composer', { timeout: 20000 });

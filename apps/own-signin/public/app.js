@@ -230,6 +230,7 @@ function newDevice(person, nd, passkey) {
     const r = await busy(pk, 'Waiting for your passkey', () => nd.usePasskey());
     if (r.error) { pkErr.textContent = passkeyMessage(r.error); return; }
     waiting = false;
+    markCodeSaved(person.id); // a device that got in this way has a way back
     toast('This browser can now open the notes');
     notes(person);
   } }, 'Use your passkey');
@@ -246,8 +247,9 @@ function newDevice(person, nd, passkey) {
     const done = await r.data.done;
     if (!waiting || done.error?.code === 'cancelled') return;
     if (done.error) { mount(slot, ask); approveErr.textContent = `The approval stopped (${done.error.code}). Try again.`; return; }
+    markCodeSaved(person.id); // approved from another device: the person has a way back
     toast('This browser is approved');
-    openNotes(person);
+    notes(person);
   } }, 'Show the approval code');
   slot.append(ask);
 
@@ -262,7 +264,7 @@ function newDevice(person, nd, passkey) {
     const r = await busy(use, 'Checking', () => nd.recover(typed));
     if (r.error) { recErr.textContent = r.error.code === 'cancelled' ? '' : 'That recovery code was not accepted. Check it and try again.'; return; }
     waiting = false;
-    markCodeSaved(person.id); // they just typed it, so they have it
+    markCodeSaved(person.id); // a device that got in this way has a way back
     toast('This browser can now open the notes');
     notes(person);
   } }, h('label', { class: 'label', for: 'recovery-code' }, 'Recovery code'), codeIn, recErr, use);

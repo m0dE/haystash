@@ -235,15 +235,6 @@ await step('Device B signs in, is asked for approval, and A approves it with the
   await a.getByText('No device is waiting').waitFor();
   await a.keyboard.press('Escape');
 
-  // B has no passkey and no saved code of its own: it asks for one before the journal.
-  await b.getByRole('heading', { name: 'Protect your journal' }).waitFor({ timeout: 15000 });
-  await b.getByRole('button', { name: 'Use a recovery code instead' }).click();
-  await b.fill('#renew-password', PW);
-  await b.getByRole('button', { name: 'Get a new recovery code' }).click();
-  await b.getByText('This new code replaces any recovery code you had before.').waitFor({ timeout: 15000 });
-  recoveryCode = await b.locator('figure.recovery').getAttribute('data-code'); // the earlier one no longer works
-  await b.check('#saved');
-  await b.getByRole('button', { name: 'Open my journal' }).click();
   await journalReady(b);
   await entry(b, 'Moved to Wednesday.').waitFor();
   const cell = (await b.locator(`.record[data-id="${rowId}"] .cell`).textContent()).trim();

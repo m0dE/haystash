@@ -205,7 +205,7 @@ await step('A second browser as Ada: new device, recovered with the code, the no
   await note(b, SECRET).waitFor({ timeout: 15000 });
 });
 
-await step('A third browser as Ada is approved from the first, and makes a new recovery code before the notes', async () => {
+await step('A third browser as Ada is approved from the first and lands on the notes, not on "Protect"', async () => {
   const c = await device('C');
   await c.goto(`${BASE}/`);
   await signInAs(c, 'Ada');
@@ -215,13 +215,10 @@ await step('A third browser as Ada is approved from the first, and makes a new r
   await panel.waitFor({ timeout: 15000 });
   await panel.locator('input').fill(code);
   await panel.getByRole('button', { name: 'Approve' }).click();
-  // C has no passkey and no saved code of its own: a new code (with a fresh ticket) first.
-  await choseRecoveryCode(c);
-  await c.getByText('This new code replaces any recovery code you had before.').waitFor({ timeout: 15000 });
-  assert(/^[0-9A-Z]{4}(-[0-9A-Z]{4}){7}$/.test(await c.locator('figure.recovery').getAttribute('data-code')), 'a new recovery code is shown');
-  await c.check('#saved');
-  await c.getByRole('button', { name: 'I saved it, open my notes' }).click();
   await notesReady(c);
+  assert(await c.getByRole('heading', { name: 'Protect your notes' }).count() === 0, 'an approved device was shown "Protect your notes"');
+  await c.reload();
+  await notesReady(c); // the approval set this browser's flag: no "Protect" after a reload either
   await note(c, SECRET).waitFor({ timeout: 15000 });
   await c.ctx.close();
 });
