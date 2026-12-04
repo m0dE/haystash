@@ -15,7 +15,7 @@ use haystash_core::hlc::now_ms;
 use haystash_gate::{AccountState, MintError};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// The caller of one request.
@@ -78,6 +78,88 @@ impl ServiceKey {
     /// Write the record (mode 0600), replacing any previous one.
     pub fn save(&self, path: &Path) -> anyhow::Result<()> {
         crate::config::write_secret(path, serde_json::to_string(self)?.as_bytes())
+    }
+}
+
+/// Where the service key's record is kept.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum KeyStore {
+    /// `service.key.hash` in the data directory (self-hosted).
+    File(PathBuf),
+    /// Table `hs_gate.service_key` in the project's database, next to the Key Gate's tables
+    /// (hosted: a compartment has no data directory). One row; the API roles have no access to
+    /// schema `hs_gate`.
+    Postgres,
+}
+
+/// The table holding the hosted service key record; made on first use.
+const KEY_TABLE: &str = "CREATE TABLE IF NOT EXISTS hs_gate.service_key (
+    id smallint PRIMARY KEY CHECK (id = 1),
+    record jsonb NOT NULL)";
+
+impl KeyStore {
+    /// The stored record, or a new key and its record (stored) when there is none. The key is
+    /// returned only when it was made here.
+    pub async fn load_or_create(
+        &self,
+        pool: &deadpool_postgres::Pool,
+    ) -> anyhow::Result<(ServiceKey, Option<String>)> {
+        match self {
+            KeyStore::File(path) => match ServiceKey::load(path)? {
+                Some(record) => Ok((record, None)),
+                None => {
+                    let (key, record) = ServiceKey::generate();
+                    record.save(path)?;
+                    Ok((record, Some(key)))
+                }
+            },
+            KeyStore::Postgres => {
+                let c = pool.get().await?;
+                c.batch_execute(KEY_TABLE).await?;
+                let (key, record) = ServiceKey::generate();
+                let made = c
+                    .execute(
+                        "INSERT INTO hs_gate.service_key (id, record) VALUES (1, $1)
+                         ON CONFLICT (id) DO NOTHING",
+                        &[&serde_json::to_value(&record)?],
+                    )
+                    .await?
+                    == 1;
+                if made {
+                    return Ok((record, Some(key)));
+                }
+                let stored: Value = c
+                    .query_one("SELECT record FROM hs_gate.service_key WHERE id = 1", &[])
+                    .await?
+                    .get(0);
+                let record = serde_json::from_value(stored).map_err(|_| {
+                    anyhow::anyhow!("hs_gate.service_key holds a damaged service key record")
+                })?;
+                Ok((record, None))
+            }
+        }
+    }
+
+    /// Replace the stored record.
+    pub async fn save(
+        &self,
+        pool: &deadpool_postgres::Pool,
+        record: &ServiceKey,
+    ) -> anyhow::Result<()> {
+        match self {
+            KeyStore::File(path) => record.save(path),
+            KeyStore::Postgres => {
+                let c = pool.get().await?;
+                c.batch_execute(KEY_TABLE).await?;
+                c.execute(
+                    "INSERT INTO hs_gate.service_key (id, record) VALUES (1, $1)
+                     ON CONFLICT (id) DO UPDATE SET record = EXCLUDED.record",
+                    &[&serde_json::to_value(record)?],
+                )
+                .await?;
+                Ok(())
+            }
+        }
     }
 }
 

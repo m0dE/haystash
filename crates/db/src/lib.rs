@@ -1,16 +1,19 @@
 //! Haystash DB: a Postgres database with locked columns. See `docs/db/SPEC.md`.
 //!
-//! One process is one project: stock Postgres plus this server, which embeds the Key Gate
-//! (`/gate`) and serves the data API (`/v1`), the admin API (`/admin`), the sealer and the
-//! console's static files.
+//! Self-hosted, one process is one project: stock Postgres plus this server, which embeds the
+//! Key Gate (`/gate`) and serves the data API (`/v1`), the admin API (`/admin`), the sealer and
+//! the console's static files. Hosted ([`hosted`]), one program serves many projects, each in a
+//! compartment ([`compartment`]) loaded on demand.
 
 pub mod access;
 pub mod admin;
 pub mod auth;
 pub mod catalog;
+pub mod compartment;
 pub mod config;
 pub mod data;
 pub mod error;
+pub mod hosted;
 pub mod keys;
 pub mod lock;
 pub mod manifest;
@@ -42,13 +45,10 @@ use axum::{Json, Router};
 use haystash_core::crypto;
 use haystash_core::encoding::{b64, unb64_fixed};
 use haystash_gate::ratelimit::{self, RateLimiter};
-use haystash_gate::{Gate, GateConfig, GateOptions};
+use haystash_gate::Gate;
 use serde_json::json;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, RwLock};
-
-/// Per-IP request rate for the Key Gate's routes.
-const GATE_RATE_PER_SEC: f64 = 20.0;
 
 /// Shared by every request. The admin API and the sealer add their own fields here.
 pub struct AppState {
@@ -65,6 +65,10 @@ pub struct AppState {
     pub admin_token: String,
     /// The stored record of the current service key; replaced on rotation.
     pub service_key: RwLock<ServiceKey>,
+    /// Where that record is stored.
+    pub key_store: auth::KeyStore,
+    /// Held by a rotation of the service key, so rotations take turns.
+    pub(crate) key_rotation: tokio::sync::Mutex<()>,
     /// The verified current manifest. Changed only by `advance_manifest`.
     pub(crate) manifest: RwLock<Manifest>,
     /// The per-address limit on `/v1` (§6).
@@ -93,23 +97,12 @@ pub struct Running {
     /// Whether the admin token was created by this start.
     pub new_admin_token: bool,
     pub state: Arc<AppState>,
-    /// Set to stop serving: by [`Running::stop`], or when the server lock is lost.
-    stop: tokio::sync::watch::Sender<bool>,
-    /// Set by [`Running::stop`] once everything has drained: only then is the server lock
-    /// released (§4.1).
-    release: tokio::sync::watch::Sender<bool>,
+    /// The sealer, the owner-index builder and the server lock.
+    tasks: compartment::Tasks,
     /// Turns true once the listener has stopped serving.
     served: tokio::sync::watch::Receiver<bool>,
-    /// Another server took the database's server lock (§4.1).
-    lock_lost: Arc<std::sync::atomic::AtomicBool>,
     server: Option<tokio::task::JoinHandle<()>>,
-    sealer: Option<tokio::task::JoinHandle<()>>,
-    indexes: Option<tokio::task::JoinHandle<()>>,
-    lock: Option<tokio::task::JoinHandle<()>>,
 }
-
-/// How long [`Running::stop`] waits for `/v1` work whose client went away to end in Postgres.
-const DRAIN_WAIT: std::time::Duration = std::time::Duration::from_secs(70);
 
 impl Running {
     /// Stop accepting connections, let requests in flight finish (also `/v1` work whose client
@@ -117,28 +110,11 @@ impl Running {
     /// only then release the server lock (§4.1), so the next server never overlaps with this
     /// one; then close the pools.
     pub async fn stop(mut self) {
-        self.stop.send_replace(true);
-        self.state.sealer.shutdown();
+        self.tasks.stop_serving(&self.state);
         if let Some(server) = self.server.take() {
             let _ = server.await;
         }
-        let drained = tokio::time::timeout(DRAIN_WAIT, self.state.v1_in_flight.drained()).await;
-        if drained.is_err() {
-            tracing::warn!("stopping with /v1 work still running in Postgres");
-        }
-        for task in [self.sealer.take(), self.indexes.take()]
-            .into_iter()
-            .flatten()
-        {
-            let _ = task.await;
-        }
-        self.release.send_replace(true);
-        if let Some(lock) = self.lock.take() {
-            let _ = lock.await;
-        }
-        self.state.pool.close();
-        self.state.admin_pool.close();
-        self.state.gate.close();
+        self.tasks.finish(&self.state).await;
     }
 
     /// Resolves once the server has stopped serving: after [`Running::stop`], or on its own
@@ -151,30 +127,21 @@ impl Running {
     /// Whether the server stopped because another server took the database's lock (§4.1). The
     /// binary then exits.
     pub fn lock_lost(&self) -> bool {
-        self.lock_lost.load(std::sync::atomic::Ordering::SeqCst)
+        self.tasks.lost()
     }
 }
 
 impl Drop for Running {
     fn drop(&mut self) {
         self.state.sealer.shutdown();
-        for task in [
-            self.server.take(),
-            self.sealer.take(),
-            self.indexes.take(),
-            self.lock.take(),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            task.abort();
+        if let Some(server) = self.server.take() {
+            server.abort();
         }
     }
 }
 
 /// Start the server: the server lock (one server per database, §4.1), data directory and
-/// secrets, Key Gate, Postgres bootstrap (§4.1, §4.2), manifest reconciliation (§3), policies
-/// on every table (§4.3), then listen.
+/// secrets, the project's state ([`compartment::build`]), then listen.
 pub async fn start(cfg: Config) -> anyhow::Result<Running> {
     let pool = pg::pool(&cfg.database_url)?;
     let admin_pool = pg::admin_pool(&cfg.database_url)?;
@@ -182,145 +149,28 @@ pub async fn start(cfg: Config) -> anyhow::Result<Running> {
     drop(pg::first_connection(&pool, &pg::target(&cfg.database_url), cfg.startup_wait).await?);
     pg::warn_if_plain_and_remote(&cfg.database_url).await;
     let lock = pg::ServerLock::acquire(&cfg.database_url).await?;
-    let mut running = match start_locked(cfg, pool, admin_pool).await {
-        Ok(running) => running,
+    let started = async {
+        let (state, service_key, new_admin_token) =
+            start_locked(cfg.clone(), pool, admin_pool).await?;
+        let listener = tokio::net::TcpListener::bind((cfg.bind.as_str(), cfg.port))
+            .await
+            .with_context(|| format!("cannot listen on {}:{}", cfg.bind, cfg.port))?;
+        anyhow::Ok((state, service_key, new_admin_token, listener))
+    }
+    .await;
+    let (state, service_key, new_admin_token, listener) = match started {
+        Ok(started) => started,
         Err(e) => {
             // Released now, so a start right after this failed one finds it free.
             lock.release().await;
             return Err(e);
         }
     };
-    let (st, stop, lost) = (
-        running.state.clone(),
-        running.stop.clone(),
-        running.lock_lost.clone(),
-    );
-    let release = running.release.subscribe();
-    running.lock = Some(tokio::spawn(async move {
-        if lock.hold(release).await == pg::LockEnd::Lost {
-            lost.store(true, std::sync::atomic::Ordering::SeqCst);
-            st.sealer.shutdown();
-            stop.send_replace(true);
-        }
-    }));
-    Ok(running)
-}
-
-/// [`start`] once the server lock is held.
-async fn start_locked(
-    cfg: Config,
-    pool: deadpool_postgres::Pool,
-    admin_pool: deadpool_postgres::Pool,
-) -> anyhow::Result<Running> {
-    let dir = cfg.data_dir.clone();
-    config::create_data_dir(&dir)?;
-    let (master, _) =
-        config::load_or_create(
-            &dir.join("gate.master.key"),
-            || b64(&crypto::random::<32>()),
-        )?;
-    let master = unb64_fixed::<32>(&master)
-        .ok()
-        .context("gate.master.key is damaged; restore it from a backup")?;
-    let (admin_token, new_admin_token) =
-        config::load_or_create(&dir.join("admin.token"), || b64(&crypto::random::<24>()))?;
-    let key_path = dir.join("service.key.hash");
-    let (service_key, new_service_key) = match ServiceKey::load(&key_path)? {
-        Some(record) => (record, None),
-        None => {
-            let (key, record) = ServiceKey::generate();
-            record.save(&key_path)?;
-            (record, Some(key))
-        }
-    };
-
-    // The Key Gate keeps its tables in this database, schema `hs_gate`, sealed under the master
-    // key from the data directory (§6). Its own small pool: it uses one connection at a time.
-    let gate = Gate::open_with(
-        GateConfig {
-            pool: pg::gate_pool(&cfg.database_url)?,
-            schema: haystash_gate::store::DEFAULT_SCHEMA.into(),
-            master_key: master,
-            admin_token: admin_token.clone(),
-            services: vec![],
-            witnesses: vec![],
-            rate_per_sec: cfg.rate_per_sec.unwrap_or(GATE_RATE_PER_SEC),
-            trust_forwarded: cfg.trust_proxy,
-            max_deletes_ceiling: 20,
-        },
-        GateOptions {
-            signups_per_hour: cfg.signups_per_hour,
-            password_signin: cfg.password_signin,
-            keeper: cfg.keeper,
-        },
-    )
-    .await
-    .context("cannot open the Key Gate's tables in Postgres (schema hs_gate)")?;
-    // Upgrading from a release that kept the Key Gate in SQLite: its gate.db moves into
-    // Postgres once, whole or not at all, and is renamed gate.db.migrated (SPEC §7). A gate.db that
-    // cannot be moved stops the start.
-    let gate_db = dir.join("gate.db");
-    if let Some(report) = haystash_gate::migrate::upgrade_from_file(&gate_db, &gate)
-        .await
-        .with_context(|| {
-            format!(
-                "cannot move the Key Gate database {} into Postgres; nothing was changed",
-                gate_db.display()
-            )
-        })?
-    {
-        tracing::info!(
-            "moved the Key Gate from {} into Postgres ({} rows); the file is now gate.db.migrated",
-            gate_db.display(),
-            report.total()
-        );
-        if report.sessions_dropped {
-            tracing::warn!("sessions from before device-bound sessions ended with the move; users sign in again");
-        }
-    }
-
-    let (project, roles) =
-        pg::bootstrap(&pool, &pg::target(&cfg.database_url), cfg.startup_wait).await?;
-    let current = manifest::load(&gate, &project).await?;
-    let state = Arc::new(AppState {
-        cfg: cfg.clone(),
-        pool,
-        admin_pool,
-        gate,
-        project,
-        roles,
-        admin_token: admin_token.clone(),
-        service_key: RwLock::new(service_key),
-        manifest: RwLock::new(current),
-        v1_limiter: match cfg.rate_per_sec {
-            Some(rate) => RateLimiter::new(rate, rate * 2.0, ratelimit::DEFAULT_CAPACITY),
-            None => RateLimiter::new(V1_RATE_PER_SEC, V1_BURST, ratelimit::DEFAULT_CAPACITY),
-        },
-        v1_in_flight: InFlight::default(),
-        schema_lock: tokio::sync::Mutex::new(()),
-        sealer: sealer::Sealer::new(cfg.sealer_interval),
-        admin_guard: admin::AdminGuard::default(),
-        policy_warned: Default::default(),
-        owner_index_wanted: tokio::sync::Notify::new(),
-    });
-    manifest::reconcile(&state)
-        .await
-        .map_err(|e| anyhow::anyhow!("{}", e.message))?;
-    schema::rebuild_all(&state).await?;
-
-    let listener = tokio::net::TcpListener::bind((cfg.bind.as_str(), cfg.port))
-        .await
-        .with_context(|| format!("cannot listen on {}:{}", cfg.bind, cfg.port))?;
     let addr = listener.local_addr()?;
-    // Seals what an earlier run left `locking`, then every interval (§5).
-    let sealer = tokio::spawn(sealer::run(state.clone()));
+    let tasks = compartment::Tasks::spawn(&state, Some(lock));
     let app = router(state.clone());
-    let (stop, mut signal) = tokio::sync::watch::channel(false);
-    let (release, _) = tokio::sync::watch::channel(false);
+    let mut signal = tasks.signal();
     let (served_tx, served) = tokio::sync::watch::channel(false);
-    // Owner indexes missing on tables made before the server indexed `owner`, or whose build
-    // failed: built in the background, never before serving (§6).
-    let indexes = tokio::spawn(schema::owner_indexes(state.clone(), stop.subscribe()));
     let server = tokio::spawn(async move {
         let serve = axum::serve(
             listener,
@@ -336,19 +186,48 @@ async fn start_locked(
     });
     Ok(Running {
         base_url: format!("http://{addr}"),
-        admin_token,
-        service_key: new_service_key,
+        admin_token: state.admin_token.clone(),
+        service_key,
         new_admin_token,
         state,
-        stop,
-        release,
+        tasks,
         served,
-        lock_lost: Default::default(),
         server: Some(server),
-        sealer: Some(sealer),
-        indexes: Some(indexes),
-        lock: None,
     })
+}
+
+/// The project's state once the server lock is held, with its secrets from the data directory:
+/// the state, the service key when made now, and whether the admin token was made now.
+async fn start_locked(
+    cfg: Config,
+    pool: deadpool_postgres::Pool,
+    admin_pool: deadpool_postgres::Pool,
+) -> anyhow::Result<(Arc<AppState>, Option<String>, bool)> {
+    let dir = cfg.data_dir.clone();
+    config::create_data_dir(&dir)?;
+    let (master, _) =
+        config::load_or_create(
+            &dir.join("gate.master.key"),
+            || b64(&crypto::random::<32>()),
+        )?;
+    let master = unb64_fixed::<32>(&master)
+        .ok()
+        .context("gate.master.key is damaged; restore it from a backup")?;
+    let (admin_token, new_admin_token) =
+        config::load_or_create(&dir.join("admin.token"), || b64(&crypto::random::<24>()))?;
+    let pools = compartment::Pools {
+        gate: pg::gate_pool(&cfg.database_url)?,
+        pool,
+        admin: admin_pool,
+    };
+    let secrets = compartment::Secrets {
+        master_key: master,
+        admin_token,
+        key_store: auth::KeyStore::File(dir.join("service.key.hash")),
+    };
+    let (state, service_key) =
+        compartment::build(cfg, pools, secrets, Some(dir.join("gate.db"))).await?;
+    Ok((state, service_key, new_admin_token))
 }
 
 /// Every route the server serves, in one place (§1).
@@ -357,6 +236,12 @@ async fn start_locked(
 /// limits read the peer address from `ConnectInfo`, and without it every client shares one
 /// bucket.
 pub fn router(st: Arc<AppState>) -> Router {
+    routes(st, true)
+}
+
+/// The routes, with `/admin` or without (a hosted project's public address, whose admin routes
+/// are reached only in-process, [`hosted::Compartments::admin`]).
+pub(crate) fn routes(st: Arc<AppState>, with_admin: bool) -> Router {
     let gate = st.gate.clone();
     let v1 = data::router(st.clone())
         .merge(auth::router(st.clone()))
@@ -366,15 +251,17 @@ pub fn router(st: Arc<AppState>) -> Router {
         ))
         .layer(middleware::from_fn_with_state(st.clone(), rate_limit))
         .layer(middleware::from_fn_with_state(st.clone(), manifest_header));
-    Router::new()
+    let mut r = Router::new()
         .route("/health", get(|| async { Json(json!({ "ok": true })) }))
         .nest("/v1", v1)
         .nest("/gate", gate.clone().router())
         // The client SDK calls the gate at `/gate/v1/…`, as every other Haystash app mounts it.
-        .nest("/gate/v1", gate.router())
+        .nest("/gate/v1", gate.router());
+    if with_admin {
         // Behind the admin token, outside the `/v1` limit, never with CORS headers (§1).
-        .nest("/admin", admin::router(st.clone()))
-        .merge(web::router(st.clone()))
+        r = r.nest("/admin", admin::router(st.clone()));
+    }
+    r.merge(web::router(st.clone()))
         .layer(middleware::from_fn_with_state(st, cors))
         .layer(middleware::from_fn(web::security_headers))
         .layer(middleware::from_fn(no_gate_directory))
@@ -401,11 +288,6 @@ async fn seal_on_first_request(
     sealer::on_v1_request(&st, req.headers()).await;
     next.run(req).await
 }
-
-/// Requests per second per client address on `/v1`, and the burst allowed (§6), unless
-/// `HAYSTASH_RATE_PER_SEC` sets the rate (bursts of twice that).
-const V1_RATE_PER_SEC: f64 = 50.0;
-const V1_BURST: f64 = 100.0;
 
 /// `/v1` requests one client address may have in flight at once (§6).
 const V1_IN_FLIGHT: usize = 8;

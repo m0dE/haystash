@@ -367,7 +367,7 @@ async fn rows_in(
     let tx = conn.transaction().await?;
     let t = reachable(st, &tx, who, name, write).await?;
     let sql = build(&t)?;
-    act_as(&tx, &st.roles, who).await?;
+    act_as(&tx, &st.roles, who, st.cfg.statement_timeout).await?;
     let stream = tx.query_raw(&sql.text, sql.refs()).await?;
     futures::pin_mut!(stream);
     let (mut rows, mut size) = (Vec::new(), 0usize);
@@ -764,7 +764,7 @@ async fn settle_in(
         );
         statements.push(sql);
     }
-    act_as(&tx, &st.roles, who).await?;
+    act_as(&tx, &st.roles, who, st.cfg.statement_timeout).await?;
     let mut settled = 0u64;
     for sql in &statements {
         settled += tx.execute(&sql.text, &sql.refs()).await?;

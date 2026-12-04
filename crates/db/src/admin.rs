@@ -1412,7 +1412,7 @@ async fn get_keys(State(st): St) -> Response {
 }
 
 async fn rotate_key(State(st): St) -> Response {
-    done(keys::rotate(&st).map(|v| Json(v).into_response()))
+    done(keys::rotate(&st).await.map(|v| Json(v).into_response()))
 }
 
 #[cfg(test)]

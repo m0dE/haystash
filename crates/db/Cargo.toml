@@ -29,6 +29,7 @@ regex.workspace = true
 futures.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+async-trait = "0.1"
 # TLS to Postgres (§1, `sslmode=require`/`verify-full`): rustls with ring, as elsewhere in the
 # workspace; the system's root certificates, else Mozilla's bundled ones.
 tokio-rustls.workspace = true

@@ -1,5 +1,6 @@
 //! The service key (`docs/db/SPEC.md` §6.1, §6.3): `GET /admin/keys` and
-//! `POST /admin/keys/rotate`. Only the key's SHA-256 is stored, in `service.key.hash`.
+//! `POST /admin/keys/rotate`. Only the key's SHA-256 is stored: in `service.key.hash`, or in
+//! `hs_gate.service_key` for a hosted project.
 
 use crate::auth::ServiceKey;
 use crate::error::ApiError;
@@ -12,18 +13,19 @@ pub fn describe(st: &AppState) -> Value {
     json!({ "suffix": k.suffix, "created": k.created })
 }
 
-/// Make a new key, store its hash (written with `write_secret`, mode 0600), and make it the only
-/// one: the old key stops working at once. Returns `{key, created}`; the key is shown only here.
-/// If the record cannot be written, the old key stays in force.
-pub fn rotate(st: &AppState) -> Result<Value, ApiError> {
+/// Make a new key, store its record (`service.key.hash`, mode 0600, or `hs_gate.service_key` in
+/// hosted mode), and make it the only one: the old key stops working at once. Returns `{key,
+/// created}`; the key is shown only here. If the record cannot be stored, the old key stays in
+/// force. Rotations take turns, so the stored record is always the one in force.
+pub async fn rotate(st: &AppState) -> Result<Value, ApiError> {
+    let _turn = st.key_rotation.lock().await;
     let (key, record) = ServiceKey::generate();
-    let mut current = st.service_key.write().unwrap();
-    record
-        .save(&st.cfg.data_dir.join("service.key.hash"))
+    st.key_store
+        .save(&st.admin_pool, &record)
+        .await
         .map_err(|e| ApiError::internal(format!("cannot store the new service key: {e}")))?;
     let created = record.created;
-    *current = record;
-    drop(current);
+    *st.service_key.write().unwrap() = record;
     tracing::info!("the service key was rotated");
     Ok(json!({ "key": key, "created": created }))
 }

@@ -44,6 +44,12 @@ pub struct Config {
     /// How long the row counts of one admin response may take in all before they are shown as
     /// `null` (§6.3): 10 s. Tests shorten it.
     pub admin_count_budget: std::time::Duration,
+    /// Serve the console at `/console/` (`HAYSTASH_CONSOLE`, `1` or `0`): on. Off, `/console/`
+    /// (and `/`, which leads there) answer 404; the admin API stays.
+    pub console: bool,
+    /// The most any `/v1` statement may run, below the per-caller timeouts (§4.1). Set for a
+    /// hosted project from its settings; `None` (self-hosted): those timeouts only.
+    pub statement_timeout: Option<std::time::Duration>,
 }
 
 /// Never prints the database URL, only what `describe_database` allows.
@@ -68,6 +74,8 @@ impl std::fmt::Debug for Config {
             .field("sealer_interval", &self.sealer_interval)
             .field("startup_wait", &self.startup_wait)
             .field("admin_count_budget", &self.admin_count_budget)
+            .field("console", &self.console)
+            .field("statement_timeout", &self.statement_timeout)
             .finish()
     }
 }
@@ -134,7 +142,7 @@ const RATE_PER_SEC: std::ops::RangeInclusive<f64> = 1.0..=10_000.0;
 const SIGNUPS_PER_HOUR: std::ops::RangeInclusive<f64> = 1.0..=100_000.0;
 
 /// Flags and environment variables, flag first: `--database-url`/`DATABASE_URL` and so on.
-const SETTINGS: [(&str, &str); 12] = [
+const SETTINGS: [(&str, &str); 13] = [
     ("--database-url", "DATABASE_URL"),
     ("--data-dir", "HAYSTASH_DATA_DIR"),
     ("--port", "PORT"),
@@ -147,6 +155,7 @@ const SETTINGS: [(&str, &str); 12] = [
     ("--signups-per-hour", "HAYSTASH_SIGNUPS_PER_HOUR"),
     ("--password-signin", "HAYSTASH_PASSWORD_SIGNIN"),
     ("--keeper", "HAYSTASH_KEEPER"),
+    ("--console", "HAYSTASH_CONSOLE"),
 ];
 
 impl Config {
@@ -168,6 +177,8 @@ impl Config {
             sealer_interval: std::time::Duration::from_secs(60),
             startup_wait: std::time::Duration::from_secs(60),
             admin_count_budget: std::time::Duration::from_secs(10),
+            console: true,
+            statement_timeout: None,
         }
     }
 
@@ -231,6 +242,9 @@ impl Config {
         }
         if let Some(t) = get("--trust-proxy", "HAYSTASH_TRUST_PROXY") {
             cfg.trust_proxy = switch("HAYSTASH_TRUST_PROXY", &t)?;
+        }
+        if let Some(c) = get("--console", "HAYSTASH_CONSOLE") {
+            cfg.console = switch("HAYSTASH_CONSOLE", &c)?;
         }
         if let Some(e) = get("--examples", "HAYSTASH_EXAMPLES") {
             cfg.examples = switch("HAYSTASH_EXAMPLES", &e)?;
@@ -536,6 +550,17 @@ mod tests {
                 .examples
         );
         assert!(Config::from_args_and_env(args(&[]), e("sure")).is_err());
+    }
+
+    #[test]
+    fn the_console_is_on_unless_switched_off() {
+        let e =
+            |v: &'static str| env(&[("DATABASE_URL", "postgres://x/y"), ("HAYSTASH_CONSOLE", v)]);
+        assert!(Config::new("x").console);
+        assert!(Config::from_args_and_env(args(&[]), e("")).unwrap().console);
+        assert!(!Config::from_args_and_env(args(&[]), e("0")).unwrap().console);
+        assert!(Config::from_args_and_env(args(&["--console=1"]), e("0")).unwrap().console);
+        assert!(Config::from_args_and_env(args(&[]), e("maybe")).is_err());
     }
 
     #[test]

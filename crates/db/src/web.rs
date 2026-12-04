@@ -62,19 +62,23 @@ fn content_type(name: &str) -> Option<&'static str> {
     })
 }
 
-/// The static routes; `/journal/` only when the example app is switched on.
+/// The static routes; `/console/` (and `/`, leading there) unless the console is switched off
+/// (`HAYSTASH_CONSOLE=0`), `/journal/` only when the example app is switched on.
 pub fn router(st: Arc<AppState>) -> Router {
     let mut r = Router::new()
-        .route("/", get(|| async { Redirect::temporary("/console/") }))
-        .route(
-            "/console",
-            get(|| async { Redirect::permanent("/console/") }),
-        )
         .route("/sdk", get(|| async { Redirect::permanent("/sdk/") }))
-        .route("/console/", get(file))
-        .route("/console/*rest", get(file))
         .route("/sdk/", get(file))
         .route("/sdk/*rest", get(file));
+    if st.cfg.console {
+        r = r
+            .route("/", get(|| async { Redirect::temporary("/console/") }))
+            .route(
+                "/console",
+                get(|| async { Redirect::permanent("/console/") }),
+            )
+            .route("/console/", get(file))
+            .route("/console/*rest", get(file));
+    }
     if st.cfg.examples {
         r = r
             .route(

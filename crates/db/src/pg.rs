@@ -47,6 +47,13 @@ pub fn gate_pool(database_url: &str) -> anyhow::Result<Pool> {
     build_pool(database_url, 2, false)
 }
 
+/// A pool of `size` connections on `database_url`, over TLS when its `sslmode` asks (§1): for a
+/// hosted compartment (few connections each, so one program can serve many projects) and the
+/// hosted service's control database.
+pub fn sized_pool(database_url: &str, size: usize) -> anyhow::Result<Pool> {
+    build_pool(database_url, size, false)
+}
+
 /// A connection for the admin API, the sealer, locking and schema changes, from their own pool:
 /// `503 busy` when none frees up within `POOL_WAIT`.
 pub async fn admin_conn(st: &crate::AppState) -> Result<Object, ApiError> {
@@ -770,32 +777,30 @@ async fn forget_shared_roles(tx: &Transaction<'_>) -> anyhow::Result<()> {
 /// Set up a request's transaction for its caller (§4.1). The role names are this project's
 /// (plain identifiers, checked when made) and the user id is a bound parameter. Every setting
 /// is transaction-local. Statement timeouts: 10 s for a user, 3 s for anonymous, 60 s for the
-/// service key.
+/// service key; never more than `cap` (a hosted project's limit) when given.
 pub async fn act_as(
     tx: &Transaction<'_>,
     roles: &ApiRoles,
     caller: &Caller,
+    cap: Option<Duration>,
 ) -> Result<(), ApiError> {
+    let timeout = |default_ms: u128| {
+        let ms = cap.map_or(default_ms, |c| c.as_millis().clamp(1, default_ms));
+        format!("SET LOCAL statement_timeout = '{ms}ms'")
+    };
     match caller {
         Caller::User(uid) => {
-            tx.batch_execute(&format!(
-                "SET LOCAL ROLE {}; SET LOCAL statement_timeout = '10s'",
-                roles.user
-            ))
-            .await?;
+            tx.batch_execute(&format!("SET LOCAL ROLE {}; {}", roles.user, timeout(10_000)))
+                .await?;
             tx.execute("SELECT set_config('hs.uid', $1, true)", &[uid])
                 .await?;
         }
         Caller::Anon => {
-            tx.batch_execute(&format!(
-                "SET LOCAL ROLE {}; SET LOCAL statement_timeout = '3s'",
-                roles.anon
-            ))
-            .await?;
+            tx.batch_execute(&format!("SET LOCAL ROLE {}; {}", roles.anon, timeout(3_000)))
+                .await?;
         }
         Caller::Service => {
-            tx.batch_execute("SET LOCAL statement_timeout = '60s'")
-                .await?;
+            tx.batch_execute(&timeout(60_000)).await?;
         }
     }
     Ok(())
