@@ -921,8 +921,9 @@ await db.from('notes').delete().eq('id', id)
   - `db.auth.setKeeper({ idToken })` (signed in) stores the Keeper wrap;
     `db.auth.removeKeeper()` removes it.
   - A `new_device` result carries `hasKeeper` and `useKeeper({ idToken })`, which resolves
-    like `recover`. The Keeper is asked first and the Key Gate second, so a refused token
-    spends none of the day's recoveries. The one-time key is dropped after a success. Errors: `keeper_off`, `keeper_not_set`, `keeper_refused` (the Keeper did
+    like `recover`. After a free check that the account has a Keeper wrap (`GET /keeper`), the
+    Keeper is asked first and the Key Gate's `/keeper/open` second, so a refused token spends
+    none of the day's recoveries, and no token is sent when there is nothing to open. The one-time key is dropped after a success. Errors: `keeper_off`, `keeper_not_set`, `keeper_refused` (the Keeper did
     not accept the token), `keeper_failed`, `keeper_unconfigured`.
 - **The approval code is made on the new device and half of it is a secret.** It is the
   80-bit code computed from the new device's own public keys, followed by 40 random bits the
