@@ -1171,7 +1171,6 @@ async fn startup_reconciles_constraints_with_the_manifest() {
             "gate.master.key",
             "admin.token",
             "service.key.hash",
-            "gate.db",
         ] {
             widen(s.dir.join(f), 0o644);
         }
@@ -1217,7 +1216,6 @@ async fn startup_reconciles_constraints_with_the_manifest() {
             "gate.master.key",
             "admin.token",
             "service.key.hash",
-            "gate.db",
         ] {
             assert_eq!(mode(s.dir.join(f)), 0o600, "{f}");
         }

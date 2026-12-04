@@ -44,5 +44,5 @@ test-hooks = []
 haystash-db = { path = ".", features = ["test-hooks"] }
 haystash-sdk = { workspace = true, features = ["native"] }
 reqwest.workspace = true
-# Tests that make a Key Gate anomaly (an active account without a key) edit gate.db directly.
+# The upgrade test edits an old release's gate.db before the server moves it into Postgres.
 rusqlite.workspace = true

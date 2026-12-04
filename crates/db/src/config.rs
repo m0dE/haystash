@@ -7,7 +7,8 @@ use std::path::{Path, PathBuf};
 pub struct Config {
     /// Postgres connection string. Its role owns the database and can create roles.
     pub database_url: String,
-    /// Holds `gate.db`, `gate.master.key`, `admin.token`, `service.key.hash`.
+    /// Holds `gate.master.key`, `admin.token`, `service.key.hash` (and, after the upgrade from a
+    /// release that kept the Key Gate in SQLite, `gate.db.migrated`).
     pub data_dir: PathBuf,
     /// Listen address.
     pub bind: String,

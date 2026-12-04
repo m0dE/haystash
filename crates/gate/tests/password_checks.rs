@@ -5,37 +5,38 @@ use haystash_core::claim::Claim;
 use haystash_core::crypto::{self, SigningKey};
 use haystash_core::custody::{DirectoryEntry, UserKeys, KIND_DIRECTORY};
 use haystash_core::encoding::b64;
+use haystash_gate::test_util::TestDb;
 use haystash_gate::{Gate, GateConfig, ImportUser};
 use serde_json::{json, Value};
 use std::net::SocketAddr;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const ADMIN: &str = "admin-token";
+/// The master key of every gate here; a reopened gate keeps its key.
+const MASTER: [u8; 32] = [7; 32];
 const PW: &str = "the right password";
 const WRONG: &str = "a wrong password";
 
 struct TestGate {
     gate: Arc<Gate>,
     base: String,
-    dir: PathBuf,
     server: tokio::task::JoinHandle<()>,
+    db: TestDb,
 }
 
 impl Drop for TestGate {
     fn drop(&mut self) {
         self.server.abort();
-        let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
 
 async fn start() -> TestGate {
-    let dir = std::env::temp_dir().join(format!("gate-pw-{}", b64(&crypto::random::<9>())));
-    std::fs::create_dir_all(&dir).unwrap();
+    let db = TestDb::create();
     let gate = Gate::open(GateConfig {
-        db_path: dir.join("gate.db"),
-        master_key: crypto::random::<32>(),
+        pool: db.pool(),
+        schema: "hs_gate".into(),
+        master_key: MASTER,
         admin_token: ADMIN.into(),
         services: vec![],
         witnesses: vec![],
@@ -43,6 +44,7 @@ async fn start() -> TestGate {
         trust_forwarded: false,
         max_deletes_ceiling: 20,
     })
+    .await
     .unwrap();
     gate.set_failure_floor_ms(0);
     let app = axum::Router::new().nest("/gate/v1", gate.clone().router());
@@ -59,8 +61,8 @@ async fn start() -> TestGate {
     TestGate {
         gate,
         base,
-        dir,
         server,
+        db,
     }
 }
 
@@ -189,7 +191,7 @@ async fn l7_timing_does_not_depend_on_load() {
             external: false,
         })
         .collect();
-    assert_eq!(t.gate.import_users(rows).imported, 31);
+    assert_eq!(t.gate.import_users(rows).await.imported, 31);
     let floor = haystash_gate::FAILURE_FLOOR_MS;
     t.gate.set_failure_floor_ms(floor);
 
@@ -344,7 +346,7 @@ impl TestGate {
                     .format_for_version(bcrypt::Version::TwoB),
             ),
             external: false,
-        }]);
+        }]).await;
         let (_, mut p) = call(http, &self.base, "GET", "/admin/policy", None).await;
         p["lock_after_failed_logins"] = json!(1);
         assert_eq!(
@@ -429,7 +431,7 @@ async fn one_address_cannot_keep_others_from_signing_in() {
                 .format_for_version(bcrypt::Version::TwoB),
         ),
         external: false,
-    }]);
+    }]).await;
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let refused = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let flood: Vec<_> = (0..3 * t.gate.password_limiter().capacity())
@@ -476,7 +478,7 @@ async fn a_database_wait_does_not_raise_the_floor() {
     t.gate.set_failure_floor_ms(floor);
     let gate = t.gate.clone();
     let holding =
-        tokio::task::spawn_blocking(move || gate.hold_database_lock(Duration::from_millis(1500)));
+        tokio::spawn(async move { gate.hold_database_lock(Duration::from_millis(1500)).await });
     tokio::time::sleep(Duration::from_millis(100)).await;
     let at = Instant::now();
     let (st, _) = login(&http, &t.base, "nobody@x.com", WRONG).await;
@@ -599,7 +601,7 @@ async fn every_refusal_is_held_to_the_floor() {
                 .format_for_version(bcrypt::Version::TwoB),
         ),
         external: false,
-    }]);
+    }]).await;
     let floor = haystash_gate::FAILURE_FLOOR_MS;
     t.gate.set_failure_floor_ms(floor);
     let held = |what: &str, at: Instant| {
@@ -652,11 +654,12 @@ async fn the_first_checks_after_a_start_use_the_costly_dummy() {
                 .format_for_version(bcrypt::Version::TwoB),
         ),
         external: false,
-    }]);
+    }]).await;
     assert_eq!(report.imported, 1);
     let reopened = Gate::open(GateConfig {
-        db_path: t.dir.join("gate.db"),
-        master_key: crypto::random::<32>(),
+        pool: t.db.pool(),
+        schema: "hs_gate".into(),
+        master_key: MASTER, // the same gate, reopened
         admin_token: ADMIN.into(),
         services: vec![],
         witnesses: vec![],
@@ -664,6 +667,7 @@ async fn the_first_checks_after_a_start_use_the_costly_dummy() {
         trust_forwarded: false,
         max_deletes_ceiling: 20,
     })
+    .await
     .unwrap();
     reopened.set_failure_floor_ms(0);
     let app = axum::Router::new().nest("/gate/v1", reopened.clone().router());

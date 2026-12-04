@@ -42,6 +42,11 @@ pub fn admin_pool(database_url: &str) -> anyhow::Result<Pool> {
     build_pool(database_url, ADMIN_POOL_SIZE, false)
 }
 
+/// The Key Gate's pool (2 connections): it uses one at a time (`haystash_gate::store`).
+pub fn gate_pool(database_url: &str) -> anyhow::Result<Pool> {
+    build_pool(database_url, 2, false)
+}
+
 /// A connection for the admin API, the sealer, locking and schema changes, from their own pool:
 /// `503 busy` when none frees up within `POOL_WAIT`.
 pub async fn admin_conn(st: &crate::AppState) -> Result<Object, ApiError> {

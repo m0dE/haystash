@@ -2,28 +2,27 @@
 //! proxy only the entry the proxy appended to `x-forwarded-for` counts (SPEC §1).
 
 use haystash_core::crypto;
-use haystash_core::encoding::b64;
+use haystash_gate::test_util::TestDb;
 use haystash_gate::{Gate, GateConfig};
 use std::net::SocketAddr;
 
 struct TestGate {
     base: String,
-    dir: std::path::PathBuf,
     server: tokio::task::JoinHandle<()>,
+    _db: TestDb,
 }
 
 impl Drop for TestGate {
     fn drop(&mut self) {
         self.server.abort();
-        let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
 
 async fn start(rate_per_sec: f64, trust_forwarded: bool) -> TestGate {
-    let dir = std::env::temp_dir().join(format!("gate-rate-{}", b64(&crypto::random::<9>())));
-    std::fs::create_dir_all(&dir).unwrap();
+    let db = TestDb::create();
     let gate = Gate::open(GateConfig {
-        db_path: dir.join("gate.db"),
+        pool: db.pool(),
+        schema: "hs_gate".into(),
         master_key: crypto::random::<32>(),
         admin_token: "admin-token".into(),
         services: vec![],
@@ -32,6 +31,7 @@ async fn start(rate_per_sec: f64, trust_forwarded: bool) -> TestGate {
         trust_forwarded,
         max_deletes_ceiling: 20,
     })
+    .await
     .unwrap();
     let app = axum::Router::new().nest("/gate/v1", gate.router());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -44,7 +44,11 @@ async fn start(rate_per_sec: f64, trust_forwarded: bool) -> TestGate {
         .await
         .unwrap();
     });
-    TestGate { base, dir, server }
+    TestGate {
+        base,
+        server,
+        _db: db,
+    }
 }
 
 /// How many of `n` back-to-back `/info` requests are served, each sent with `xff(i)`.

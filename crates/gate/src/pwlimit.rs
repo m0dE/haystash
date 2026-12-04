@@ -194,6 +194,59 @@ impl Check {
         .await
         .ok()
     }
+
+    /// Run the async `work` to its end in a task of its own that holds the slot, even if the
+    /// request that started it is dropped (as [`Check::run`] does). `work` does its hashing
+    /// through the [`Hashing`] it is given, on the blocking pool; the time spent inside
+    /// [`hashing`] there counts toward [`PasswordLimiter::longest_hashing`], and waits for the
+    /// database in between do not. `None` if `work` panicked.
+    pub async fn run_async<T, F>(self, work: impl FnOnce(Hashing) -> F) -> Option<T>
+    where
+        T: Send + 'static,
+        F: std::future::Future<Output = T> + Send + 'static,
+    {
+        let hashed = Hashing(Arc::new(AtomicU64::new(0)));
+        let fut = work(hashed.clone());
+        tokio::spawn(async move {
+            let out = fut.await;
+            let took = hashed.0.load(Ordering::Acquire);
+            self.ticket
+                .inner
+                .longest_us
+                .fetch_max(took, Ordering::AcqRel);
+            drop(self);
+            out
+        })
+        .await
+        .ok()
+    }
+}
+
+/// The hashing of one check run by [`Check::run_async`]: its blocking work, and the time it
+/// spent hashing so far.
+#[derive(Clone)]
+pub struct Hashing(Arc<AtomicU64>);
+
+impl Hashing {
+    /// Run `work` on the blocking pool; its time inside [`hashing`] counts toward this check.
+    /// A panic in `work` is raised again here.
+    pub async fn blocking<T: Send + 'static>(&self, work: impl FnOnce() -> T + Send + 'static) -> T {
+        let total = self.0.clone();
+        let done = tokio::task::spawn_blocking(move || {
+            HASHED.with(|h| h.set(Duration::ZERO));
+            let out = work();
+            let took = HASHED.with(Cell::get);
+            let took: u64 = took.as_micros().try_into().unwrap_or(u64::MAX);
+            total.fetch_add(took, Ordering::AcqRel);
+            out
+        })
+        .await;
+        match done {
+            Ok(out) => out,
+            Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+            Err(_) => panic!("a password check was cancelled"),
+        }
+    }
 }
 
 thread_local! {

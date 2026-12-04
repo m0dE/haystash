@@ -21,7 +21,7 @@ use haystash_core::claim::Claim;
 use haystash_core::custody::WrapProof;
 use haystash_core::encoding::{b64, unb64};
 use haystash_core::{crypto, hlc::now_ms};
-use rusqlite::{params, Connection, OptionalExtension};
+use crate::store::{DbResult, GenericClient};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -65,7 +65,7 @@ fn keeper_on(g: &Gate) -> ApiResult<()> {
 /// `POST /wraps/new`: a fresh gate half and the gate's sealed copy of it bound to this user, as
 /// `/recovery/new` gives. Nothing is recorded until the wrap comes back with its ticket.
 pub(crate) async fn new_half(State(g): G, h: HeaderMap) -> ApiResult<Json<Value>> {
-    let s = device_session_in(&g.db.lock().unwrap(), &h)?;
+    let s = device_session_in(&*g.db().await?, &h).await?;
     let secret = crypto::random::<32>();
     let ticket = g.enc_secret(&context(&s.user), &secret);
     Ok(Json(
@@ -81,18 +81,17 @@ pub(crate) struct AddReq {
 
 /// The checked claim of a request to record a wrap of `kind`, and the gate half its ticket holds
 /// (still sealed, as stored). A refused claim is logged as `wrap_denied`.
-fn checked_add(
+async fn checked_add(
     g: &Gate,
-    db: &Connection,
+    db: &impl GenericClient,
     user: &str,
     kind: &str,
     proof: &Claim,
 ) -> ApiResult<(WrapProof, Vec<u8>)> {
-    let user_pub: String = db.query_row(
-        "SELECT sign_pub FROM users WHERE id=?1",
-        params![user],
-        |r| r.get(0),
-    )?;
+    let user_pub: String = db
+        .query_one("SELECT sign_pub FROM users WHERE id=$1", &[&user])
+        .await?
+        .get(0);
     let p = check_wrap_add(&user_pub, user, kind, proof, now_ms())
         .filter(|p| kind != KEEPER || p.r#ref.is_empty());
     let Some(p) = p else {
@@ -102,7 +101,8 @@ fn checked_add(
             "wrap_denied",
             "high",
             json!({ "kind": kind, "reason": "invalid proof of key possession" }),
-        )?;
+        )
+        .await?;
         return Err(forbidden(
             "only a device holding your keys can add a way to open them",
         ));
@@ -115,13 +115,13 @@ fn checked_add(
 }
 
 /// The account may record wraps: it finished signing up and is not closed.
-fn active(db: &Connection, user: &str) -> ApiResult<()> {
-    db.query_row(
-        "SELECT 1 FROM users WHERE id=?1 AND status='active'",
-        params![user],
-        |_| Ok(()),
+async fn active(db: &impl GenericClient, user: &str) -> ApiResult<()> {
+    db.query_opt(
+        "SELECT 1 FROM users WHERE id=$1 AND status='active'",
+        &[&user],
     )
-    .optional()?
+    .await?
+    .map(|_| ())
     .ok_or_else(|| forbidden("this account can't add a way to open its keys"))
 }
 
@@ -131,9 +131,9 @@ pub(crate) async fn add_passkey(
     h: HeaderMap,
     Json(r): Json<AddReq>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
-    let mut db = g.db.lock().unwrap();
-    let s = device_session_in(&db, &h)?;
-    let (p, ticket) = checked_add(&g, &db, &s.user, PASSKEY, &r.proof)?;
+    let mut db = g.db().await?;
+    let s = device_session_in(&*db, &h).await?;
+    let (p, ticket) = checked_add(&g, &*db, &s.user, PASSKEY, &r.proof).await?;
     if !valid_credential(&p.r#ref) {
         return Err(bad(
             "a passkey id must be 1 to 1400 characters of base64url",
@@ -143,63 +143,67 @@ pub(crate) async fn add_passkey(
     if name.is_empty() || name.len() > MAX_NAME_BYTES {
         return Err(bad("a passkey name must be 1 to 80 bytes"));
     }
-    active(&db, &s.user)?;
-    let tx = db.transaction()?;
+    active(&*db, &s.user).await?;
+    let tx = db.transaction().await?;
     let exists = tx
-        .query_row(
-            "SELECT 1 FROM wraps WHERE user_id=?1 AND kind=?2 AND ref=?3",
-            params![s.user, PASSKEY, p.r#ref],
-            |_| Ok(()),
+        .query_opt(
+            "SELECT 1 FROM wraps WHERE user_id=$1 AND kind=$2 AND ref=$3",
+            &[&s.user, &PASSKEY, &p.r#ref],
         )
-        .optional()?;
+        .await?;
     if exists.is_some() {
         return Err(ApiError(StatusCode::CONFLICT, PASSKEY_EXISTS.into()));
     }
-    let held: i64 = tx.query_row(
-        "SELECT COUNT(*) FROM wraps WHERE user_id=?1 AND kind=?2",
-        params![s.user, PASSKEY],
-        |r| r.get(0),
-    )?;
+    let held: i64 = tx
+        .query_one(
+            "SELECT COUNT(*) FROM wraps WHERE user_id=$1 AND kind=$2",
+            &[&s.user, &PASSKEY],
+        )
+        .await?
+        .get(0);
     if held >= MAX_PASSKEYS {
         return Err(bad(TOO_MANY_PASSKEYS));
     }
     tx.execute(
-        "INSERT INTO wraps(id, user_id, kind, ref, name, wrap, secret, created) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-        params![crate::new_id("w"), s.user, PASSKEY, p.r#ref, name, p.wrap, ticket, now_ms() as i64],
-    )?;
+        "INSERT INTO wraps(id, user_id, kind, ref, name, wrap, secret, created) VALUES($1, $2, $3, $4, $5, $6, $7, $8)",
+        &[&crate::new_id("w"), &s.user, &PASSKEY, &p.r#ref, &name, &p.wrap, &ticket, &(now_ms() as i64)],
+    )
+    .await?;
     Gate::log_in(
         &tx,
         &s.user,
         "passkey_added",
         "medium",
         json!({ "passkey": p.r#ref, "name": name }),
-    )?;
-    tx.commit()?;
+    )
+    .await?;
+    tx.commit().await?;
     Ok((StatusCode::CREATED, Json(json!({ "id": p.r#ref }))))
 }
 
 /// `GET /passkeys`: the account's passkeys, oldest first.
 pub(crate) async fn list_passkeys(State(g): G, h: HeaderMap) -> ApiResult<Json<Value>> {
-    let s = g.session(&h)?;
-    let db = g.db.lock().unwrap();
-    let mut st = db.prepare(
-        "SELECT ref, name, created, last_used FROM wraps WHERE user_id=?1 AND kind=?2 ORDER BY created, ref",
-    )?;
-    let passkeys = st
-        .query_map(params![s.user, PASSKEY], |r| {
-            Ok(
-                json!({ "id": r.get::<_, String>(0)?, "name": r.get::<_, String>(1)?,
-                       "created": r.get::<_, i64>(2)?, "last_used": r.get::<_, Option<i64>>(3)? }),
-            )
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let s = g.session(&h).await?;
+    let db = g.db().await?;
+    let passkeys: Vec<Value> = db
+        .query(
+            "SELECT ref, name, created, last_used FROM wraps WHERE user_id=$1 AND kind=$2 ORDER BY created, ref",
+            &[&s.user, &PASSKEY],
+        )
+        .await?
+        .iter()
+        .map(|r| {
+            json!({ "id": r.get::<_, String>(0), "name": r.get::<_, String>(1),
+                    "created": r.get::<_, i64>(2), "last_used": r.get::<_, Option<i64>>(3) })
+        })
+        .collect();
     Ok(Json(json!({ "passkeys": passkeys })))
 }
 
 /// Release the wrap of `kind`/`reference` of the session's own account, with the gate's half:
 /// under the recovery budget, setting `last_used`, logged as `event`. `None` when there is no
 /// such wrap (nothing is counted).
-fn open_wrap(
+async fn open_wrap(
     g: &Gate,
     h: &HeaderMap,
     kind: &str,
@@ -209,25 +213,28 @@ fn open_wrap(
 ) -> ApiResult<Option<Json<Value>>> {
     let hash = session_hash(h).ok_or_else(|| unauthorized("sign in required"))?;
     // The session, the budget and the release under one hold of the lock (see `unlock`).
-    let db = g.db.lock().unwrap();
-    let (s, _) = session_in(&db, &hash)?;
-    recovery_budget_in(g, &db, &s.user)?;
+    let mut db = g.db().await?;
+    let (s, _) = session_in(&*db, &hash).await?;
+    recovery_budget_in(g, &*db, &s.user).await?;
     let row: Option<(String, String, Vec<u8>)> = db
-        .query_row(
-            "SELECT id, wrap, secret FROM wraps WHERE user_id=?1 AND kind=?2 AND ref=?3",
-            params![s.user, kind, reference],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        .query_opt(
+            "SELECT id, wrap, secret FROM wraps WHERE user_id=$1 AND kind=$2 AND ref=$3",
+            &[&s.user, &kind, &reference],
         )
-        .optional()?;
+        .await?
+        .map(|r| (r.get(0), r.get(1), r.get(2)));
     let Some((id, wrap, secret)) = row else {
         return Ok(None);
     };
     let half = g.dec_secret(&context(&s.user), &secret)?;
-    db.execute(
-        "UPDATE wraps SET last_used=?2 WHERE id=?1",
-        params![id, now_ms() as i64],
-    )?;
-    Gate::log_in(&db, &s.user, event, "medium", detail)?;
+    let tx = db.transaction().await?;
+    tx.execute(
+        "UPDATE wraps SET last_used=$2 WHERE id=$1",
+        &[&id, &(now_ms() as i64)],
+    )
+    .await?;
+    Gate::log_in(&tx, &s.user, event, "medium", detail).await?;
+    tx.commit().await?;
     Ok(Some(Json(
         json!({ "gate_secret": b64(&half), "wrap": wrap }),
     )))
@@ -251,13 +258,14 @@ pub(crate) async fn open_passkey(
         &r.id,
         "passkey_recovery_started",
         json!({ "passkey": r.id }),
-    )?
+    )
+    .await?
     .ok_or_else(|| not_found(NO_SUCH_PASSKEY))
 }
 
 /// Remove the wrap of `kind`/`reference` from the account of a device's session; whether there
 /// was one. Logged as `event` when there was.
-fn remove_wrap(
+async fn remove_wrap(
     g: &Gate,
     h: &HeaderMap,
     kind: &str,
@@ -265,18 +273,20 @@ fn remove_wrap(
     event: &str,
     detail: Value,
 ) -> ApiResult<bool> {
-    let mut db = g.db.lock().unwrap();
-    let s = device_session_in(&db, h)?;
-    let tx = db.transaction()?;
-    let n = tx.execute(
-        "DELETE FROM wraps WHERE user_id=?1 AND kind=?2 AND ref=?3",
-        params![s.user, kind, reference],
-    )?;
+    let mut db = g.db().await?;
+    let s = device_session_in(&*db, h).await?;
+    let tx = db.transaction().await?;
+    let n = tx
+        .execute(
+            "DELETE FROM wraps WHERE user_id=$1 AND kind=$2 AND ref=$3",
+            &[&s.user, &kind, &reference],
+        )
+        .await?;
     if n == 0 {
         return Ok(false);
     }
-    Gate::log_in(&tx, &s.user, event, "medium", detail)?;
-    tx.commit()?;
+    Gate::log_in(&tx, &s.user, event, "medium", detail).await?;
+    tx.commit().await?;
     Ok(true)
 }
 
@@ -293,7 +303,9 @@ pub(crate) async fn remove_passkey(
         &id,
         "passkey_removed",
         json!({ "passkey": id }),
-    )? {
+    )
+    .await?
+    {
         return Err(not_found(NO_SUCH_PASSKEY));
     }
     Ok(Json(json!({ "ok": true })))
@@ -302,65 +314,71 @@ pub(crate) async fn remove_passkey(
 /// `GET /keeper`: `{set}`.
 pub(crate) async fn keeper_status(State(g): G, h: HeaderMap) -> ApiResult<Json<Value>> {
     keeper_on(&g)?;
-    let s = g.session(&h)?;
-    let db = g.db.lock().unwrap();
-    Ok(Json(json!({ "set": keeper_set_in(&db, &s.user)? })))
+    let s = g.session(&h).await?;
+    let db = g.db().await?;
+    Ok(Json(json!({ "set": keeper_set_in(&*db, &s.user).await? })))
 }
 
 /// Does `user` hold a Keeper wrap?
-pub(crate) fn keeper_set_in(db: &Connection, user: &str) -> rusqlite::Result<bool> {
-    db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM wraps WHERE user_id=?1 AND kind=?2)",
-        params![user, KEEPER],
-        |r| r.get(0),
-    )
+pub(crate) async fn keeper_set_in(db: &impl GenericClient, user: &str) -> DbResult<bool> {
+    Ok(db
+        .query_one(
+            "SELECT EXISTS(SELECT 1 FROM wraps WHERE user_id=$1 AND kind=$2)",
+            &[&user, &KEEPER],
+        )
+        .await?
+        .get(0))
 }
 
 /// How many passkeys `user` holds.
-pub(crate) fn passkeys_in(db: &Connection, user: &str) -> rusqlite::Result<i64> {
-    db.query_row(
-        "SELECT COUNT(*) FROM wraps WHERE user_id=?1 AND kind=?2",
-        params![user, PASSKEY],
-        |r| r.get(0),
-    )
+pub(crate) async fn passkeys_in(db: &impl GenericClient, user: &str) -> DbResult<i64> {
+    Ok(db
+        .query_one(
+            "SELECT COUNT(*) FROM wraps WHERE user_id=$1 AND kind=$2",
+            &[&user, &PASSKEY],
+        )
+        .await?
+        .get(0))
 }
 
 /// `PUT /keeper {proof}`: set the Keeper wrap, replacing the one before. The body is read after
 /// the setting is checked, so a gate with the Keeper off answers `keeper_off` to anything.
 pub(crate) async fn set_keeper(State(g): G, h: HeaderMap, body: Bytes) -> ApiResult<Json<Value>> {
     keeper_on(&g)?;
-    let mut db = g.db.lock().unwrap();
-    let s = device_session_in(&db, &h)?;
+    let mut db = g.db().await?;
+    let s = device_session_in(&*db, &h).await?;
     let r: AddReq = parse_body(&body)?;
-    let (p, ticket) = checked_add(&g, &db, &s.user, KEEPER, &r.proof)?;
+    let (p, ticket) = checked_add(&g, &*db, &s.user, KEEPER, &r.proof).await?;
     let name = p.name.trim();
     if name.len() > MAX_NAME_BYTES {
         return Err(bad("a Keeper wrap's name must be at most 80 bytes"));
     }
-    active(&db, &s.user)?;
-    let tx = db.transaction()?;
+    active(&*db, &s.user).await?;
+    let tx = db.transaction().await?;
     tx.execute(
-        "INSERT INTO wraps(id, user_id, kind, ref, name, wrap, secret, created) VALUES(?1, ?2, ?3, '', ?4, ?5, ?6, ?7)
+        "INSERT INTO wraps(id, user_id, kind, ref, name, wrap, secret, created) VALUES($1, $2, $3, '', $4, $5, $6, $7)
          ON CONFLICT(user_id, kind, ref) DO UPDATE SET name=excluded.name, wrap=excluded.wrap, secret=excluded.secret,
            created=excluded.created, last_used=NULL",
-        params![crate::new_id("w"), s.user, KEEPER, name, p.wrap, ticket, now_ms() as i64],
-    )?;
-    Gate::log_in(&tx, &s.user, "keeper_set", "medium", json!({}))?;
-    tx.commit()?;
+        &[&crate::new_id("w"), &s.user, &KEEPER, &name, &p.wrap, &ticket, &(now_ms() as i64)],
+    )
+    .await?;
+    Gate::log_in(&tx, &s.user, "keeper_set", "medium", json!({})).await?;
+    tx.commit().await?;
     Ok(Json(json!({ "ok": true })))
 }
 
 /// `POST /keeper/open`: the Keeper wrap and the gate's half.
 pub(crate) async fn open_keeper(State(g): G, h: HeaderMap) -> ApiResult<Json<Value>> {
     keeper_on(&g)?;
-    open_wrap(&g, &h, KEEPER, "", "keeper_recovery_started", json!({}))?
+    open_wrap(&g, &h, KEEPER, "", "keeper_recovery_started", json!({}))
+        .await?
         .ok_or_else(|| not_found(KEEPER_NOT_SET))
 }
 
 /// `DELETE /keeper`.
 pub(crate) async fn remove_keeper(State(g): G, h: HeaderMap) -> ApiResult<Json<Value>> {
     keeper_on(&g)?;
-    if !remove_wrap(&g, &h, KEEPER, "", "keeper_removed", json!({}))? {
+    if !remove_wrap(&g, &h, KEEPER, "", "keeper_removed", json!({})).await? {
         return Err(not_found(KEEPER_NOT_SET));
     }
     Ok(Json(json!({ "ok": true })))

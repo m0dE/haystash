@@ -38,7 +38,7 @@ Configuration, by flag or environment variable:
 | Variable | Default | Meaning |
 |---|---|---|
 | `DATABASE_URL` | required | Postgres 15+ connection string. `sslmode=require` (or `verify-ca`, `verify-full`) in it makes the server use TLS to Postgres, checking the certificate against the system's trusted roots, or against the PEM file named by `sslrootcert` when that is given; hosted Postgres needs it. Without an `sslmode` (or with `disable`, `allow`, `prefer`) the connection is not encrypted, which is meant for a database on the same machine or private network. At start the server waits up to 60 s for Postgres to accept connections. The role must own the database and be able to create roles. |
-| `HAYSTASH_DATA_DIR` | `.haystash-db` | Holds `gate.db` (with its `-wal` and `-shm` companions while running), `gate.master.key`, `admin.token`, `service.key.hash`. Back up the whole directory, with the server stopped, together with Postgres. Created with mode 0700; secrets 0600. |
+| `HAYSTASH_DATA_DIR` | `.haystash-db` | Holds `gate.master.key`, `admin.token`, `service.key.hash`. The Key Gate's tables are in Postgres (schema `hs_gate`, §7), so a backup is Postgres plus this directory, taken together with the server stopped. A `gate.db` left by a release that kept the Key Gate in SQLite is moved into Postgres once at start and renamed `gate.db.migrated` (§7). Created with mode 0700; secrets 0600. |
 | `PORT` | `7400` | Listen port. |
 | `HAYSTASH_BIND` | `127.0.0.1` | Listen address. |
 | `HAYSTASH_ORIGINS` | none | Comma-separated browser origins allowed to call `/v1` and `/gate` (CORS). `*` allows any. `/admin` never sends CORS headers. |
@@ -574,6 +574,24 @@ The Key Gate's own admin routes stay under `/gate/admin/*`.
 
 ## 7. Key Gate changes
 
+**Storage.** The Key Gate's tables live in the project's own Postgres database, in schema
+`hs_gate`, created at start (with `hs_gate.meta` holding `schema_version`). Access to the
+schema and its tables is revoked from `PUBLIC`, and the API roles (§4.1) are never granted it:
+only the server's own role reaches them. Every secret the gate holds there (device and recovery
+key halves, wrapped shares) is encrypted under the master key, which stays in
+`gate.master.key` in the data directory and never enters Postgres, so a dump of the database
+alone opens nothing. `hs_gate.meta` holds the gate's public signing key (derived from the master
+key); a start with another master key is refused. The gate's reads and writes take turns, one
+at a time per server, as they did in SQLite.
+
+**Moving from `gate.db`.** A release before this one kept these tables in `gate.db` in the data
+directory. At start, if `gate.db` is there, the server copies all of it into `hs_gate` in one
+transaction (refused if `hs_gate` already holds data, or if the file's secrets do not open under
+`gate.master.key`), checks the row counts, and renames the file `gate.db.migrated`. A failed move
+changes nothing and stops the start. Sessions from before device-bound sessions end with the
+move (their users sign in again). `gate.db.migrated` still holds the sealed secrets: keep it
+with the backups or delete it.
+
 1. **Imported users.** Table `imports(id, email unique, name, pw, created)`.
    `Gate::import_users` accepts an id (`[A-Za-z0-9_-]{1,64}`), an email and a password hash in
    bcrypt (`$2a$`, `$2b$`, `$2y$`) or Argon2 PHC form. It skips, with a reason, any row whose
@@ -599,7 +617,7 @@ The Key Gate's own admin routes stay under `/gate/admin/*`.
 5. **A claim whose password does not verify is handled exactly as a signup for an email that
    already has an account**: the same checks in the same order with the same answers (400 for
    a short password, 403 on an invite-only instance, otherwise the existing 409).
-6. **The manifest (§3).** Stored in `gate.db`.
+6. **The manifest (§3).** Stored in `hs_gate.manifest`.
    `Gate::manifest() -> Option<Claim>` and
    `Gate::manifest_advance(project, changes: &[ManifestColumn]) -> Result<Claim, String>`,
    which applies `core::locked::advance`, signs the result and stores it, in one transaction.

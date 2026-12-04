@@ -22,7 +22,7 @@ use axum::Json;
 use haystash_core::claim::Claim;
 use haystash_core::encoding::b64;
 use haystash_core::{crypto, hlc::now_ms};
-use rusqlite::{params, Connection, OptionalExtension, Transaction};
+use crate::store::{DbError, DbResult, GenericClient};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::net::SocketAddr;
@@ -101,83 +101,92 @@ fn hash_of(secret: &str) -> Vec<u8> {
     crypto::sha256(secret.as_bytes()).to_vec()
 }
 
-fn store(
-    db: &Connection,
+async fn store(
+    db: &impl GenericClient,
     hash: &[u8],
     user: &str,
     kind: &str,
     lifetime_ms: u64,
-) -> rusqlite::Result<()> {
+) -> DbResult<()> {
     let now = now_ms();
     db.execute(
-        "INSERT INTO tickets(hash, user_id, kind, expires, created) VALUES(?1, ?2, ?3, ?4, ?5)",
-        params![hash, user, kind, (now + lifetime_ms) as i64, now as i64],
-    )?;
+        "INSERT INTO tickets(hash, user_id, kind, expires, created) VALUES($1, $2, $3, $4, $5)",
+        &[&hash, &user, &kind, &((now + lifetime_ms) as i64), &(now as i64)],
+    )
+    .await?;
     Ok(())
 }
 
 /// Consume a live ticket of `kind`: the one statement that finds it also deletes it.
-fn consume(db: &Connection, secret: &str, kind: &str) -> rusqlite::Result<Option<String>> {
-    db.query_row(
-        "DELETE FROM tickets WHERE hash=?1 AND kind=?2 AND expires>?3 RETURNING user_id",
-        params![hash_of(secret), kind, now_ms() as i64],
-        |r| r.get(0),
-    )
-    .optional()
+async fn consume(db: &impl GenericClient, secret: &str, kind: &str) -> DbResult<Option<String>> {
+    Ok(db
+        .query_opt(
+            "DELETE FROM tickets WHERE hash=$1 AND kind=$2 AND expires>$3 RETURNING user_id",
+            &[&hash_of(secret), &kind, &(now_ms() as i64)],
+        )
+        .await?
+        .map(|r| r.get(0)))
 }
 
 /// Does `id` have a password: a users or imports row whose `pw` is not `''`? A deleted
 /// account's `'!'` counts, so a mint never takes its email.
-fn has_password(db: &Connection, id: &str) -> rusqlite::Result<bool> {
-    db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM users WHERE id=?1 AND pw!='')
-             OR EXISTS(SELECT 1 FROM imports WHERE id=?1 AND pw!='')",
-        params![id],
-        |r| r.get(0),
-    )
+async fn has_password(db: &impl GenericClient, id: &str) -> DbResult<bool> {
+    Ok(db
+        .query_one(
+            "SELECT EXISTS(SELECT 1 FROM users WHERE id=$1 AND pw!='')
+                 OR EXISTS(SELECT 1 FROM imports WHERE id=$1 AND pw!='')",
+            &[&id],
+        )
+        .await?
+        .get(0))
 }
 
 /// SPEC §7 item 17, "Email and name are for display only": an account without a password takes
 /// the email and name a mint gives. The email is taken from other accounts without a password
 /// (they fall back to `id:<id>`), never from one with a password, in which case it stays as it
 /// was. The caller has checked that `id` has no password.
-fn show(
-    db: &Connection,
+async fn show(
+    db: &impl GenericClient,
     id: &str,
     email: Option<&str>,
     name: Option<&str>,
-) -> rusqlite::Result<()> {
+) -> DbResult<()> {
     if let Some(email) = email {
         let holders: Vec<String> = db
-            .prepare(
-                "SELECT id FROM users WHERE email=?1 AND id!=?2
-                 UNION SELECT id FROM imports WHERE email=?1 AND id!=?2",
-            )?
-            .query_map(params![email, id], |r| r.get(0))?
-            .collect::<rusqlite::Result<_>>()?;
+            .query(
+                "SELECT id FROM users WHERE email=$1 AND id!=$2
+                 UNION SELECT id FROM imports WHERE email=$1 AND id!=$2",
+                &[&email, &id],
+            )
+            .await?
+            .iter()
+            .map(|r| r.get(0))
+            .collect();
         let mut free = true;
         for holder in &holders {
-            free &= !has_password(db, holder)?;
+            free &= !has_password(db, holder).await?;
         }
         if free {
             for holder in &holders {
                 for table in ["users", "imports"] {
                     db.execute(
-                        &format!("UPDATE {table} SET email=?3 WHERE id=?1 AND email=?2"),
-                        params![holder, email, no_email(holder)],
-                    )?;
+                        &format!("UPDATE {table} SET email=$3 WHERE id=$1 AND email=$2"),
+                        &[holder, &email, &no_email(holder)],
+                    )
+                    .await?;
                 }
             }
-            db.execute("UPDATE users SET email=?2 WHERE id=?1", params![id, email])?;
-            db.execute(
-                "UPDATE imports SET email=?2 WHERE id=?1",
-                params![id, email],
-            )?;
+            db.execute("UPDATE users SET email=$2 WHERE id=$1", &[&id, &email])
+                .await?;
+            db.execute("UPDATE imports SET email=$2 WHERE id=$1", &[&id, &email])
+                .await?;
         }
     }
     if let Some(name) = name {
-        db.execute("UPDATE users SET name=?2 WHERE id=?1", params![id, name])?;
-        db.execute("UPDATE imports SET name=?2 WHERE id=?1", params![id, name])?;
+        db.execute("UPDATE users SET name=$2 WHERE id=$1", &[&id, &name])
+            .await?;
+        db.execute("UPDATE imports SET name=$2 WHERE id=$1", &[&id, &name])
+            .await?;
     }
     Ok(())
 }
@@ -193,7 +202,7 @@ impl Gate {
     /// keys (an import without a password). `email` is trimmed and lower-cased and must be a
     /// valid email, and `name` 1 to 80 bytes once trimmed; otherwise each is ignored. Neither
     /// ever makes a mint fail.
-    pub fn mint_ticket(
+    pub async fn mint_ticket(
         &self,
         id: &str,
         email: Option<&str>,
@@ -207,10 +216,7 @@ impl Gate {
             .filter(|e| valid_email(e));
         let name = display_name(name);
         let (ticket, hash) = new_secret();
-        let mut db = self.db.lock().unwrap();
-        let minted = db
-            .transaction()
-            .and_then(|tx| mint_in(tx, id, email.as_deref(), name, &hash));
+        let minted = mint_in(self, id, email.as_deref(), name, &hash).await;
         match minted {
             Ok(Ok(())) => Ok(Ticket {
                 ticket,
@@ -226,36 +232,41 @@ impl Gate {
 }
 
 /// [`Gate::mint_ticket`] in one transaction, committed only when a ticket is stored.
-fn mint_in(
-    tx: Transaction,
+async fn mint_in(
+    g: &Gate,
     id: &str,
     email: Option<&str>,
     name: Option<&str>,
     hash: &[u8],
-) -> rusqlite::Result<Result<(), MintError>> {
+) -> DbResult<Result<(), MintError>> {
+    let mut db = g.db().await?;
+    let tx = db.transaction().await?;
     let now = now_ms() as i64;
-    match account_state_in(&tx, id)? {
+    match account_state_in(&tx, id).await? {
         AccountState::Suspended => return Ok(Err(MintError::Suspended)),
         AccountState::Deleted => return Ok(Err(MintError::Deleted)),
         AccountState::Unknown => {
             tx.execute(
-                "INSERT INTO imports(id, email, name, pw, created) VALUES(?1, ?2, NULL, '', ?3)",
-                params![id, no_email(id), now],
-            )?;
+                "INSERT INTO imports(id, email, name, pw, created) VALUES($1, $2, NULL, '', $3)",
+                &[&id, &no_email(id), &now],
+            )
+            .await?;
         }
         AccountState::Active | AccountState::Pending | AccountState::Imported => {}
     }
-    if !has_password(&tx, id)? {
-        show(&tx, id, email, name)?;
+    if !has_password(&tx, id).await? {
+        show(&tx, id, email, name).await?;
     }
-    tx.execute("DELETE FROM tickets WHERE expires<=?1", params![now])?;
-    store(&tx, hash, id, SIGNIN, SIGNIN_SECONDS * 1000)?;
+    tx.execute("DELETE FROM tickets WHERE expires<=$1", &[&now])
+        .await?;
+    store(&tx, hash, id, SIGNIN, SIGNIN_SECONDS * 1000).await?;
     tx.execute(
-        "DELETE FROM tickets WHERE user_id=?1 AND kind=?2 AND hash NOT IN
-           (SELECT hash FROM tickets WHERE user_id=?1 AND kind=?2 ORDER BY created DESC, rowid DESC LIMIT ?3)",
-        params![id, SIGNIN, UNUSED_PER_USER],
-    )?;
-    tx.commit()?;
+        "DELETE FROM tickets WHERE user_id=$1 AND kind=$2 AND hash NOT IN
+           (SELECT hash FROM tickets WHERE user_id=$1 AND kind=$2 ORDER BY created DESC, n DESC LIMIT $3)",
+        &[&id, &SIGNIN, &UNUSED_PER_USER],
+    )
+    .await?;
+    tx.commit().await.map_err(DbError::from)?;
     Ok(Ok(()))
 }
 
@@ -294,26 +305,26 @@ pub(crate) async fn redeem(
     let ticket = serde_json::from_slice::<RedeemReq>(&body)
         .map_err(|_| unauthorized(NOT_VALID))?
         .ticket;
-    let mut db = g.db.lock().unwrap();
-    let tx = db.transaction()?;
-    let Some(user) = consume(&tx, &ticket, SIGNIN)? else {
+    let mut db = g.db().await?;
+    let tx = db.transaction().await?;
+    let Some(user) = consume(&tx, &ticket, SIGNIN).await? else {
         return Err(unauthorized(NOT_VALID));
     };
-    let answer = match account_state_in(&tx, &user)? {
+    let answer = match account_state_in(&tx, &user).await? {
         AccountState::Active => {
-            let session = g.new_session(&tx, &user, None)?;
+            let session = g.new_session(&tx, &user, None).await?;
             Ok(json!({ "user_id": user, "enrolled": true, "session": session }))
         }
         AccountState::Suspended => Err(account_closed("suspended")),
         AccountState::Imported | AccountState::Pending => {
             let (pass, hash) = new_secret();
-            store(&tx, &hash, &user, ENROLL, ENROLL_MS)?;
+            store(&tx, &hash, &user, ENROLL, ENROLL_MS).await?;
             Ok(json!({ "user_id": user, "enrolled": false, "enroll": pass }))
         }
         AccountState::Deleted | AccountState::Unknown => Err(unauthorized(NOT_VALID)),
     };
     // The ticket is spent whatever the answer.
-    tx.commit()?;
+    tx.commit().await?;
     answer.map(Json)
 }
 
@@ -345,10 +356,12 @@ pub(crate) async fn enroll(
     if r.device.name.len() > 80 {
         return Err(bad("name must be 1-80 characters"));
     }
-    let mut db = g.db.lock().unwrap();
+    let mut db = g.db().await?;
     // Every refusal below drops the transaction, so the pass is spent only by a success.
-    let tx = db.transaction()?;
-    let user = consume(&tx, &r.enroll, ENROLL)?.ok_or_else(|| unauthorized(PASS_NOT_VALID))?;
+    let tx = db.transaction().await?;
+    let user = consume(&tx, &r.enroll, ENROLL)
+        .await?
+        .ok_or_else(|| unauthorized(PASS_NOT_VALID))?;
     let keys = NewKeys {
         sign_pub: &r.sign_pub,
         box_pub: &r.box_pub,
@@ -356,12 +369,14 @@ pub(crate) async fn enroll(
         device: &r.device,
     };
     check_new_keys(&no_email(&user), &keys)?;
-    let (email, name) = on_record(&tx, &user)?;
+    let (email, name) = on_record(&tx, &user).await?;
     let name = name
         .or_else(|| display_name(r.name.as_deref()).map(str::to_string))
         .unwrap_or_else(|| user.clone());
-    let answer = g.begin_account(&tx, &user, &email, &name, "", &keys)?;
-    tx.commit()?;
+    let answer = g
+        .begin_account(&tx, &user, &email, &name, "", &keys)
+        .await?;
+    tx.commit().await?;
     Ok(Json(answer))
 }
 
@@ -370,24 +385,26 @@ pub(crate) async fn enroll(
 /// progress, is refused (409). Returns the email and name on
 /// record (the import's, else the discarded sign-up's). The email falls back to `id:<user>` if
 /// another account now holds it.
-fn on_record(db: &Connection, user: &str) -> ApiResult<(String, Option<String>)> {
+async fn on_record(db: &impl GenericClient, user: &str) -> ApiResult<(String, Option<String>)> {
     let row: Option<(String, String, String)> = db
-        .query_row(
-            "SELECT status, email, name FROM users WHERE id=?1",
-            params![user],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        .query_opt(
+            "SELECT status, email, name FROM users WHERE id=$1",
+            &[&user],
         )
-        .optional()?;
+        .await?
+        .map(|r| (r.get(0), r.get(1), r.get(2)));
     // An ordinary password sign-up in progress (no import behind it) is never discarded.
-    let ordinary: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM users WHERE id=?1 AND pw!='')
-           AND NOT EXISTS(SELECT 1 FROM imports WHERE id=?1)",
-        params![user],
-        |r| r.get(0),
-    )?;
+    let ordinary: bool = db
+        .query_one(
+            "SELECT EXISTS(SELECT 1 FROM users WHERE id=$1 AND pw!='')
+               AND NOT EXISTS(SELECT 1 FROM imports WHERE id=$1)",
+            &[&user],
+        )
+        .await?
+        .get(0);
     let mut record = match row {
         Some((status, email, name)) if status == "pending" && !ordinary => {
-            discard_unfinished_signup(db, user)?;
+            discard_unfinished_signup(db, user).await?;
             Some((email, Some(name)))
         }
         Some(_) => {
@@ -399,12 +416,12 @@ fn on_record(db: &Connection, user: &str) -> ApiResult<(String, Option<String>)>
         None => None,
     };
     let import: Option<(String, Option<String>, bool)> = db
-        .query_row(
-            "SELECT email, name, deleted IS NOT NULL FROM imports WHERE id=?1",
-            params![user],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        .query_opt(
+            "SELECT email, name, deleted IS NOT NULL FROM imports WHERE id=$1",
+            &[&user],
         )
-        .optional()?;
+        .await?
+        .map(|r| (r.get(0), r.get(1), r.get(2)));
     match import {
         Some((_, _, true)) => return Err(unauthorized(PASS_NOT_VALID)),
         Some((email, name, false)) => {
@@ -415,14 +432,13 @@ fn on_record(db: &Connection, user: &str) -> ApiResult<(String, Option<String>)>
     }
     let (email, name) = record.ok_or_else(|| unauthorized(PASS_NOT_VALID))?;
     let taken = db
-        .query_row(
-            "SELECT 1 FROM users WHERE email=?1 AND id!=?2",
-            params![email, user],
-            |_| Ok(()),
+        .query_opt(
+            "SELECT 1 FROM users WHERE email=$1 AND id!=$2",
+            &[&email, &user],
         )
-        .optional()?;
+        .await?;
     let email = match taken {
-        Some(()) => no_email(user),
+        Some(_) => no_email(user),
         None => email,
     };
     Ok((email, name))

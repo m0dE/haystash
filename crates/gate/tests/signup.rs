@@ -4,13 +4,13 @@
 //! random port.
 
 use haystash_core::claim::Claim;
-use haystash_core::crypto::{self, SigningKey};
+use haystash_core::crypto::SigningKey;
 use haystash_core::custody::{DirectoryEntry, UserKeys, KIND_DIRECTORY};
 use haystash_core::encoding::b64;
+use haystash_gate::test_util::TestDb;
 use haystash_gate::{AccountState, Gate, GateConfig, FAILURE_FLOOR_MS};
 use serde_json::{json, Value};
 use std::net::SocketAddr;
-use std::path::PathBuf;
 use std::sync::Arc;
 
 const ADMIN: &str = "admin-token";
@@ -21,28 +21,23 @@ struct TestGate {
     gate: Arc<Gate>,
     base: String,
     http: reqwest::Client,
-    dir: PathBuf,
-    master: [u8; 32],
+    /// The gate's configuration, to open it again on the same database.
+    cfg: GateConfig,
     server: tokio::task::JoinHandle<()>,
+    db: TestDb,
 }
 
 impl Drop for TestGate {
     fn drop(&mut self) {
         self.server.abort();
-        let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
 
-fn config(dir: &std::path::Path, master: [u8; 32], trust_forwarded: bool) -> GateConfig {
+fn config(db: &TestDb, trust_forwarded: bool) -> GateConfig {
     GateConfig {
-        db_path: dir.join("gate.db"),
-        master_key: master,
         admin_token: ADMIN.into(),
-        services: vec![],
-        witnesses: vec![],
-        rate_per_sec: 0.0,
         trust_forwarded,
-        max_deletes_ceiling: 20,
+        ..db.config()
     }
 }
 
@@ -51,10 +46,9 @@ async fn start() -> TestGate {
 }
 
 async fn start_with(trust_forwarded: bool) -> TestGate {
-    let dir = std::env::temp_dir().join(format!("gate-signup-{}", b64(&crypto::random::<9>())));
-    std::fs::create_dir_all(&dir).unwrap();
-    let master = crypto::random::<32>();
-    let gate = Gate::open(config(&dir, master, trust_forwarded)).unwrap();
+    let db = TestDb::create();
+    let cfg = config(&db, trust_forwarded);
+    let gate = Gate::open(cfg.clone()).await.unwrap();
     gate.set_failure_floor_ms(0);
     let app = axum::Router::new().nest("/gate/v1", gate.clone().router());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -71,9 +65,9 @@ async fn start_with(trust_forwarded: bool) -> TestGate {
         gate,
         base,
         http: reqwest::Client::new(),
-        dir,
-        master,
+        cfg,
         server,
+        db,
     }
 }
 
@@ -165,40 +159,48 @@ impl TestGate {
         assert_eq!(st, 200, "{r}");
     }
 
-    fn db(&self) -> rusqlite::Connection {
-        rusqlite::Connection::open(self.dir.join("gate.db")).unwrap()
+    /// A plain connection to the gate's database (`search_path` is `hs_gate`).
+    async fn sql(&self) -> tokio_postgres::Client {
+        self.db.client().await
     }
 
     /// Make user `id`'s row look `minutes` older than it is.
-    fn age(&self, id: &str, minutes: i64) {
-        self.db()
+    async fn age(&self, id: &str, minutes: i64) {
+        self.sql()
+            .await
             .execute(
-                "UPDATE users SET created = created - ?2 * 60000 WHERE id=?1",
-                rusqlite::params![id, minutes],
+                "UPDATE users SET created = created - $2::bigint * 60000 WHERE id=$1",
+                &[&id, &minutes],
             )
+            .await
             .unwrap();
     }
 
-    /// Rows anywhere in gate.db that still name user `id` (devices, sessions).
-    fn leftovers(&self, id: &str) -> i64 {
-        self.db()
-            .query_row(
-                "SELECT (SELECT COUNT(*) FROM devices WHERE user_id=?1) + (SELECT COUNT(*) FROM sessions WHERE user_id=?1)",
-                rusqlite::params![id],
-                |r| r.get(0),
+    /// Rows anywhere in the gate's tables that still name user `id` (devices, sessions).
+    async fn leftovers(&self, id: &str) -> i64 {
+        self.sql()
+            .await
+            .query_one(
+                "SELECT (SELECT COUNT(*) FROM devices WHERE user_id=$1) + (SELECT COUNT(*) FROM sessions WHERE user_id=$1)",
+                &[&id],
             )
+            .await
             .unwrap()
+            .get(0)
     }
 
     /// The stored device and recovery wraps of user `id`.
-    fn stored_wraps(&self, id: &str) -> (Option<String>, Option<String>) {
-        self.db()
-            .query_row(
-                "SELECT d.wrap, u.recovery_wrap FROM users u JOIN devices d ON d.user_id=u.id WHERE u.id=?1",
-                rusqlite::params![id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+    async fn stored_wraps(&self, id: &str) -> (Option<String>, Option<String>) {
+        let r = self
+            .sql()
+            .await
+            .query_one(
+                "SELECT d.wrap, u.recovery_wrap FROM users u JOIN devices d ON d.user_id=u.id WHERE u.id=$1",
+                &[&id],
             )
-            .unwrap()
+            .await
+            .unwrap();
+        (r.get(0), r.get(1))
     }
 }
 
@@ -215,7 +217,7 @@ async fn signup_complete_accepts_an_identical_repeat() {
     // The answer was lost: the device sends the same request again and gets the same answer.
     assert_eq!(t.complete(&r).await, (200, json!({ "ok": true })));
     assert_eq!(t.complete(&r).await, (200, json!({ "ok": true })));
-    assert_eq!(t.gate.account_state(&id(&r)), AccountState::Active);
+    assert_eq!(t.gate.account_state(&id(&r)).await, AccountState::Active);
     let (st, me) = t.call("GET", "/me", r["session"].as_str(), None).await;
     assert_eq!(st, 200);
     let devices = me["devices"].as_array().unwrap();
@@ -228,7 +230,7 @@ async fn signup_complete_refuses_a_different_repeat() {
     let t = start().await;
     let (_, r) = t.signup("alice@x.com", PW).await;
     assert_eq!(t.complete(&r).await.0, 200);
-    let stored = t.stored_wraps(&id(&r));
+    let stored = t.stored_wraps(&id(&r)).await;
 
     for (device_wrap, recovery_wrap) in [
         (&b"another device wrap"[..], &b"recovery wrap"[..]),
@@ -250,9 +252,9 @@ async fn signup_complete_refuses_a_different_repeat() {
     as_bob["device_id"] = r["device_id"].clone();
     assert_eq!(t.complete_with(&bob, as_bob).await.0, 400);
 
-    assert_eq!(t.stored_wraps(&id(&r)), stored, "nothing was replaced");
-    assert_eq!(t.gate.account_state(&id(&r)), AccountState::Active);
-    assert_eq!(t.gate.account_state(&id(&bob)), AccountState::Pending);
+    assert_eq!(t.stored_wraps(&id(&r)).await, stored, "nothing was replaced");
+    assert_eq!(t.gate.account_state(&id(&r)).await, AccountState::Active);
+    assert_eq!(t.gate.account_state(&id(&bob)).await, AccountState::Pending);
 }
 
 #[tokio::test]
@@ -263,7 +265,7 @@ async fn unfinished_signup_can_be_restarted_with_its_password() {
     let (st, first) = t.signup("alice@x.com", PW).await;
     assert_eq!(st, 200, "{first}");
     // The answer to /signup was lost; the device never completed it.
-    assert_eq!(t.gate.account_state(&id(&first)), AccountState::Pending);
+    assert_eq!(t.gate.account_state(&id(&first)).await, AccountState::Pending);
 
     // Without the password (and while the row is fresh) the email is taken, as before, and the
     // attempt counts.
@@ -280,8 +282,8 @@ async fn unfinished_signup_can_be_restarted_with_its_password() {
     assert_eq!(st, 200, "{second}");
     assert_ne!(second["user_id"], first["user_id"]);
     // The unfinished account is gone, with its device and session.
-    assert_eq!(t.gate.account_state(&id(&first)), AccountState::Unknown);
-    assert_eq!(t.leftovers(&id(&first)), 0);
+    assert_eq!(t.gate.account_state(&id(&first)).await, AccountState::Unknown);
+    assert_eq!(t.leftovers(&id(&first)).await, 0);
     assert_eq!(
         t.call("GET", "/me", first["session"].as_str(), None)
             .await
@@ -290,14 +292,14 @@ async fn unfinished_signup_can_be_restarted_with_its_password() {
     );
     assert_eq!(t.complete(&first).await.0, 401);
     assert_eq!(t.complete(&second).await.0, 200);
-    assert_eq!(t.gate.account_state(&id(&second)), AccountState::Active);
+    assert_eq!(t.gate.account_state(&id(&second)).await, AccountState::Active);
     let (st, me) = t.call("GET", "/me", second["session"].as_str(), None).await;
     assert_eq!(st, 200);
     assert_eq!(me["devices"].as_array().unwrap().len(), 1);
 
     // Once finished it is never started over, password or not.
     assert_eq!(t.signup("alice@x.com", PW).await.0, 409);
-    assert_eq!(t.gate.account_state(&id(&second)), AccountState::Active);
+    assert_eq!(t.gate.account_state(&id(&second)).await, AccountState::Active);
 
     // Wrong passwords at an unfinished sign-up still count toward the lockout, and a locked
     // email refuses the right password too.
@@ -306,26 +308,26 @@ async fn unfinished_signup_can_be_restarted_with_its_password() {
         assert_eq!(t.signup("carol@x.com", OTHER).await.0, 409);
     }
     assert_eq!(t.signup("carol@x.com", PW).await.0, 429);
-    assert_eq!(t.gate.account_state(&id(&pending)), AccountState::Pending);
+    assert_eq!(t.gate.account_state(&id(&pending)).await, AccountState::Pending);
 }
 
 #[tokio::test]
 async fn unfinished_signup_expires_after_15_minutes() {
     let t = start().await;
     let (_, first) = t.signup("alice@x.com", PW).await;
-    t.age(&id(&first), 14);
+    t.age(&id(&first), 14).await;
     assert_eq!(
         t.signup("alice@x.com", OTHER).await.0,
         409,
         "14 minutes old: still held"
     );
-    assert_eq!(t.gate.account_state(&id(&first)), AccountState::Pending);
+    assert_eq!(t.gate.account_state(&id(&first)).await, AccountState::Pending);
 
-    t.age(&id(&first), 2);
+    t.age(&id(&first), 2).await;
     let (st, second) = t.signup("alice@x.com", OTHER).await;
     assert_eq!(st, 200, "16 minutes old: anyone may sign up: {second}");
-    assert_eq!(t.gate.account_state(&id(&first)), AccountState::Unknown);
-    assert_eq!(t.leftovers(&id(&first)), 0);
+    assert_eq!(t.gate.account_state(&id(&first)).await, AccountState::Unknown);
+    assert_eq!(t.leftovers(&id(&first)).await, 0);
     assert_eq!(t.complete(&second).await.0, 200);
     let (st, login) = t
         .call(
@@ -347,7 +349,7 @@ async fn finished_account_is_never_replaced_by_signup() {
         let (_, r) = t.signup(email, PW).await;
         assert_eq!(t.complete(&r).await.0, 200);
         // Old enough that an unfinished sign-up would have expired.
-        t.age(&id(&r), 24 * 60);
+        t.age(&id(&r), 24 * 60).await;
         ids.push(id(&r));
     }
     assert_eq!(
@@ -387,7 +389,7 @@ async fn finished_account_is_never_replaced_by_signup() {
                 "{email}"
             );
         }
-        assert_eq!(t.gate.account_state(&ids[n]), states[n], "{email}");
+        assert_eq!(t.gate.account_state(&ids[n]).await, states[n], "{email}");
     }
 }
 
@@ -414,11 +416,11 @@ async fn invite_only_restart_reuses_its_invite() {
     assert_eq!(signup(OTHER, Some(code)).await.0, 403);
     let (st, second) = signup(PW, Some(code)).await;
     assert_eq!(st, 200, "{second}");
-    assert_eq!(t.gate.account_state(&id(&first)), AccountState::Unknown);
+    assert_eq!(t.gate.account_state(&id(&first)).await, AccountState::Unknown);
     assert_eq!(t.complete(&second).await.0, 200);
     // The used invite does not open the email again once the account is finished.
     assert_eq!(signup(PW, Some(code)).await.0, 403);
-    assert_eq!(t.gate.account_state(&id(&second)), AccountState::Active);
+    assert_eq!(t.gate.account_state(&id(&second)).await, AccountState::Active);
 }
 
 /// A wrong password at an unfinished sign-up is answered as at any taken email: held to the
@@ -453,10 +455,13 @@ impl TestGate {
     }
 
     /// Entries in the key-transparency log.
-    fn kt_size(&self) -> i64 {
-        self.db()
-            .query_row("SELECT COUNT(*) FROM kt", [], |r| r.get(0))
+    async fn kt_size(&self) -> i64 {
+        self.sql()
+            .await
+            .query_one("SELECT COUNT(*) FROM kt", &[])
+            .await
             .unwrap()
+            .get(0)
     }
 
     /// `/signup` as sent through a trusted proxy that saw the client at `client`.
@@ -482,29 +487,29 @@ async fn unfinished_signups_are_removed_after_24_hours() {
     let (_, old) = t.signup("old@x.com", PW).await;
     let (_, done) = t.signup("done@x.com", PW).await;
     assert_eq!(t.complete(&done).await.0, 200);
-    t.age(&id(&old), 24 * 60 + 1);
-    t.age(&id(&done), 24 * 60 + 1);
-    t.age(&id(&young), 24 * 60 - 1);
+    t.age(&id(&old), 24 * 60 + 1).await;
+    t.age(&id(&done), 24 * 60 + 1).await;
+    t.age(&id(&young), 24 * 60 - 1).await;
 
-    t.gate.remove_unfinished_signups().unwrap();
-    assert_eq!(t.gate.account_state(&id(&old)), AccountState::Unknown);
+    t.gate.remove_unfinished_signups().await.unwrap();
+    assert_eq!(t.gate.account_state(&id(&old)).await, AccountState::Unknown);
     assert_eq!(
-        t.leftovers(&id(&old)),
+        t.leftovers(&id(&old)).await,
         0,
         "its device and session went with it"
     );
     assert_eq!(t.complete(&old).await.0, 401);
-    assert_eq!(t.gate.account_state(&id(&young)), AccountState::Pending);
-    assert_eq!(t.gate.account_state(&id(&done)), AccountState::Active);
+    assert_eq!(t.gate.account_state(&id(&young)).await, AccountState::Pending);
+    assert_eq!(t.gate.account_state(&id(&done)).await, AccountState::Active);
     // The email is free again.
     assert_eq!(t.signup("old@x.com", OTHER).await.0, 200);
 
     // At start too.
-    t.age(&id(&young), 2);
-    drop(Gate::open(config(&t.dir, t.master, false)).unwrap());
-    assert_eq!(t.gate.account_state(&id(&young)), AccountState::Unknown);
-    assert_eq!(t.leftovers(&id(&young)), 0);
-    assert_eq!(t.gate.account_state(&id(&done)), AccountState::Active);
+    t.age(&id(&young), 2).await;
+    drop(Gate::open(t.cfg.clone()).await.unwrap());
+    assert_eq!(t.gate.account_state(&id(&young)).await, AccountState::Unknown);
+    assert_eq!(t.leftovers(&id(&young)).await, 0);
+    assert_eq!(t.gate.account_state(&id(&done)).await, AccountState::Active);
 }
 
 /// Nothing is added to the key-transparency log before `/signup/complete` (SPEC §7 item 16).
@@ -516,14 +521,14 @@ async fn unfinished_signups_add_nothing_to_the_transparency_log() {
     // A restart of an unfinished sign-up adds nothing either.
     let (_, b2) = t.signup("bob@x.com", PW).await;
     assert_ne!(b["user_id"], b2["user_id"]);
-    assert_eq!(t.kt_size(), 0);
+    assert_eq!(t.kt_size().await, 0);
     assert_eq!(t.complete(&a).await.0, 200);
-    assert_eq!(t.kt_size(), 1);
+    assert_eq!(t.kt_size().await, 1);
     // An identical repeat of the completion adds nothing.
     assert_eq!(t.complete(&a).await.0, 200);
-    assert_eq!(t.kt_size(), 1);
+    assert_eq!(t.kt_size().await, 1);
     assert_eq!(t.complete(&b2).await.0, 200);
-    assert_eq!(t.kt_size(), 2);
+    assert_eq!(t.kt_size().await, 2);
     // Both finished accounts are in the directory, with a proof from the log.
     let (st, dir) = t
         .call(
@@ -599,7 +604,7 @@ async fn login_refuses_an_unfinished_signup_like_a_wrong_password() {
     // Signing up again with the same password starts it over, and that account works.
     let (st, second) = t.signup("alice@x.com", PW).await;
     assert_eq!(st, 200, "{second}");
-    assert_eq!(t.gate.account_state(&id(&first)), AccountState::Unknown);
+    assert_eq!(t.gate.account_state(&id(&first)).await, AccountState::Unknown);
     assert_eq!(t.complete(&second).await.0, 200);
     let (st, r) = t.login("alice@x.com", PW).await;
     assert_eq!(st, 200, "{r}");
@@ -613,26 +618,32 @@ async fn login_refuses_an_unfinished_signup_like_a_wrong_password() {
 async fn a_completed_account_always_has_its_transparency_entry() {
     let t = start().await;
     let (_, r) = t.signup("alice@x.com", PW).await;
-    t.db()
-        .execute_batch(
-            "CREATE TRIGGER refuse_kt BEFORE INSERT ON kt BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+    t.sql()
+        .await
+        .batch_execute(
+            "CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'refused'; END $$;
+             CREATE TRIGGER refuse_kt BEFORE INSERT ON kt FOR EACH ROW EXECUTE FUNCTION refuse();",
         )
+        .await
         .unwrap();
     assert_eq!(t.complete(&r).await.0, 500);
-    assert_eq!(t.gate.account_state(&id(&r)), AccountState::Pending);
-    assert_eq!(t.kt_size(), 0);
-    t.db().execute_batch("DROP TRIGGER refuse_kt").unwrap();
+    assert_eq!(t.gate.account_state(&id(&r)).await, AccountState::Pending);
+    assert_eq!(t.kt_size().await, 0);
+    t.sql()
+        .await
+        .batch_execute("DROP TRIGGER refuse_kt ON kt")
+        .await
+        .unwrap();
     assert_eq!(t.complete(&r).await, (200, json!({ "ok": true })));
-    assert_eq!(t.gate.account_state(&id(&r)), AccountState::Active);
+    assert_eq!(t.gate.account_state(&id(&r)).await, AccountState::Active);
     assert_eq!(t.complete(&r).await.0, 200, "an identical repeat");
     let leaves: i64 = t
-        .db()
-        .query_row(
-            "SELECT COUNT(*) FROM kt WHERE user_id=?1",
-            rusqlite::params![id(&r)],
-            |r| r.get(0),
-        )
-        .unwrap();
+        .sql()
+        .await
+        .query_one("SELECT COUNT(*) FROM kt WHERE user_id=$1", &[&id(&r)])
+        .await
+        .unwrap()
+        .get(0);
     assert_eq!(leaves, 1);
     // The in-memory log agrees with the table: the directory proves the entry.
     let (st, dir) = t
@@ -654,7 +665,7 @@ async fn the_signup_budget_is_set_by_the_host() {
     let t = start().await;
     let open = |n: f64| {
         Gate::open_with(
-            config(&t.dir, t.master, false),
+            t.cfg.clone(),
             haystash_gate::GateOptions {
                 signups_per_hour: n,
                 ..Default::default()
@@ -662,9 +673,9 @@ async fn the_signup_budget_is_set_by_the_host() {
         )
     };
     for bad in [0.0, -1.0, 100_001.0, f64::NAN] {
-        assert!(open(bad).is_err(), "{bad}");
+        assert!(open(bad).await.is_err(), "{bad}");
     }
-    let gate = open(3.0).unwrap();
+    let gate = open(3.0).await.unwrap();
     gate.set_failure_floor_ms(0);
     let app = axum::Router::new().nest("/gate/v1", gate.router());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

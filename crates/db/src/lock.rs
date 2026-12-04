@@ -160,12 +160,11 @@ pub(crate) enum OwnerFate {
     Unknown,
 }
 
-/// Synchronous (SQLite): call it through `spawn_blocking` (`sealer::fates`) from async code.
-pub(crate) fn owner_fate(gate: &haystash_gate::Gate, owner: &str) -> OwnerFate {
-    if let Some(key) = gate.box_public(owner) {
+pub(crate) async fn owner_fate(gate: &haystash_gate::Gate, owner: &str) -> OwnerFate {
+    if let Some(key) = gate.box_public(owner).await {
         return OwnerFate::Seal(key);
     }
-    match gate.account_state(owner) {
+    match gate.account_state(owner).await {
         AccountState::Deleted => OwnerFate::Remove,
         AccountState::Unknown => OwnerFate::Unknown,
         AccountState::Active | AccountState::Suspended => OwnerFate::NoKeys,

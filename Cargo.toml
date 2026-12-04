@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/core", "crates/node", "crates/sdk", "crates/gate", "crates/wasm", "crates/stress", "crates/db", "crates/db-wasm", "crates/keeper", "apps/casefile", "apps/todo-cli"]
+members = ["crates/core", "crates/node", "crates/sdk", "crates/gate", "crates/wasm", "crates/db", "crates/db-wasm", "crates/keeper", "apps/todo-cli"]
 
 [workspace.package]
 version = "0.1.0"

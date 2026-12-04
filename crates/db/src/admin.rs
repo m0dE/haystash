@@ -1128,12 +1128,11 @@ fn skip_option(value: Option<&str>, name: &str) -> Result<bool, ApiError> {
     }
 }
 
-/// Whether the Key Gate knows `owner` as a user or imported user that still exists. Synchronous
-/// (SQLite): run it off the async worker threads.
-fn known_owner(gate: &haystash_gate::Gate, owner: &str) -> bool {
+/// Whether the Key Gate knows `owner` as a user or imported user that still exists.
+async fn known_owner(gate: &haystash_gate::Gate, owner: &str) -> bool {
     use haystash_gate::AccountState as S;
     matches!(
-        gate.account_state(owner),
+        gate.account_state(owner).await,
         S::Active | S::Suspended | S::Pending | S::Imported
     )
 }
@@ -1193,7 +1192,7 @@ async fn insert_rows(
                 ));
             }
             if t.column("owner").is_some() {
-                // Each distinct owner once, in the Key Gate, off the async worker threads.
+                // Each distinct owner once, in the Key Gate.
                 let owners: Vec<String> = rows
                     .iter()
                     .filter_map(|r| r.get("owner").and_then(Value::as_str))
@@ -1201,16 +1200,12 @@ async fn insert_rows(
                     .collect::<std::collections::HashSet<_>>()
                     .into_iter()
                     .collect();
-                let gate = st.gate.clone();
-                let known: std::collections::HashSet<String> =
-                    tokio::task::spawn_blocking(move || {
-                        owners
-                            .into_iter()
-                            .filter(|o| known_owner(&gate, o))
-                            .collect()
-                    })
-                    .await
-                    .map_err(ApiError::internal)?;
+                let mut known = std::collections::HashSet::new();
+                for o in owners {
+                    if known_owner(&st.gate, &o).await {
+                        known.insert(o);
+                    }
+                }
                 // A row without an owner, or with one that is not text, has no known owner.
                 let is_known = |r: &Map<String, Value>| {
                     r.get("owner")
@@ -1325,10 +1320,7 @@ async fn import_users(State(st): St, req: Request) -> Response {
                 .iter()
                 .map(|u| (shown_in_report(u), u.id.clone()))
                 .collect();
-            let gate = st.gate.clone();
-            let report = tokio::task::spawn_blocking(move || gate.import_users(users))
-                .await
-                .map_err(ApiError::internal)?;
+            let report = st.gate.import_users(users).await;
             let ids = skipped_ids(&shown, &report.skipped);
             let skipped: Vec<Value> = report
                 .skipped

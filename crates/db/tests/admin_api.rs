@@ -1179,18 +1179,18 @@ async fn device_accepts(
         .map(|b| b.version)
 }
 
-/// The Key Gate's database files, `gate.db` and its companions.
-fn gate_files(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
-    std::fs::read_dir(dir)
-        .unwrap()
-        .map(|e| e.unwrap().path())
-        .filter(|p| {
-            p.file_name()
-                .unwrap()
-                .to_string_lossy()
-                .starts_with("gate.db")
-        })
-        .collect()
+/// Copy every Key Gate table (schema `hs_gate`) into schema `to`, replacing what `to` held: a
+/// backup of the gate's state, or (from the backup) a restore.
+async fn copy_gate_tables(s: &Server, from: &str, to: &str) {
+    let mut sql = format!("CREATE SCHEMA IF NOT EXISTS {to};");
+    for t in haystash_gate::store::DATA_TABLES {
+        if to == "hs_gate" {
+            sql += &format!("TRUNCATE hs_gate.{t}; INSERT INTO hs_gate.{t} SELECT * FROM {from}.{t};");
+        } else {
+            sql += &format!("DROP TABLE IF EXISTS {to}.{t}; CREATE TABLE {to}.{t} AS TABLE {from}.{t};");
+        }
+    }
+    s.pg().await.batch_execute(&sql).await.unwrap();
 }
 
 /// §3 "After restoring a backup": a restored Key Gate signs an older version than devices have
@@ -1208,12 +1208,9 @@ async fn manifest_skip_recovers_from_a_restored_backup() {
     s.notes().await;
     assert_eq!(s.st().manifest_version(), 1);
 
-    // Back up the data directory at version 1.
+    // Back up the Key Gate's tables at version 1.
     let cfg = s.stop().await;
-    let backup = temp_dir();
-    for f in gate_files(&s.dir) {
-        std::fs::copy(&f, backup.join(f.file_name().unwrap())).unwrap();
-    }
+    copy_gate_tables(&s, "hs_gate", "gate_backup").await;
     s.resume(cfg).await;
     let mut device = haystash_core::locked::ManifestState::default();
     assert_eq!(device_accepts(&s, &mut device).await, Ok(1));
@@ -1244,13 +1241,7 @@ async fn manifest_skip_recovers_from_a_restored_backup() {
 
     // Restore the backup: version 1 again, which the device refuses.
     let cfg = s.stop().await;
-    for f in gate_files(&s.dir) {
-        std::fs::remove_file(f).unwrap();
-    }
-    for f in gate_files(&backup) {
-        std::fs::copy(&f, s.dir.join(f.file_name().unwrap())).unwrap();
-    }
-    let _ = std::fs::remove_dir_all(&backup);
+    copy_gate_tables(&s, "gate_backup", "hs_gate").await;
     s.resume(cfg).await;
     assert_eq!(s.st().manifest_version(), 1);
     assert_eq!(
@@ -1758,5 +1749,68 @@ async fn the_binary_logs_plainly_and_says_where_the_secrets_are() {
     );
     assert!(out.contains("shutting down"), "a clean stop is logged");
     drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Upgrading from a release that kept the Key Gate in SQLite (SPEC §7): on start, `gate.db` moves into
+/// Postgres whole and is renamed `gate.db.migrated`; the next start leaves it alone.
+#[tokio::test]
+async fn start_moves_an_old_gate_db_into_postgres_once() {
+    let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../gate/tests/fixtures");
+    let facts: Value =
+        serde_json::from_slice(&std::fs::read(fixtures.join("gate-v3.json")).unwrap()).unwrap();
+    let db = TestDb::create();
+    let dir = temp_dir();
+    std::fs::write(
+        dir.join("gate.master.key"),
+        facts["master"].as_str().unwrap(),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(
+            dir.join("gate.master.key"),
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+    }
+    std::fs::copy(fixtures.join("gate-v3.db"), dir.join("gate.db")).unwrap();
+    // The fixture's manifest names the project it was made in; this database is another one,
+    // which the server rightly refuses. Its accounts are what this test moves.
+    rusqlite::Connection::open(dir.join("gate.db"))
+        .unwrap()
+        .execute("DELETE FROM manifest", [])
+        .unwrap();
+    let cfg = config(&db, &dir, &[]);
+
+    let run = haystash_db::start(cfg.clone()).await.expect("starts and moves gate.db");
+    assert!(!dir.join("gate.db").exists());
+    assert!(dir.join("gate.db.migrated").exists());
+    let users = |run: &haystash_db::Running| {
+        let gate = run.state.gate.clone();
+        let ids = [
+            facts["ada"]["user_id"].as_str().unwrap().to_string(),
+            facts["bob"]["user_id"].as_str().unwrap().to_string(),
+        ];
+        async move {
+            let mut known = 0;
+            for id in ids {
+                known += gate.user_status(&id).await.is_some() as usize;
+            }
+            known
+        }
+    };
+    assert_eq!(users(&run).await, 2, "both accounts moved");
+    run.stop().await;
+
+    let run = haystash_db::start(cfg).await.expect("starts again");
+    let gate_files = std::fs::read_dir(&dir)
+        .unwrap()
+        .filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().starts_with("gate.db"))
+        .count();
+    assert_eq!(gate_files, 1, "only gate.db.migrated");
+    assert_eq!(users(&run).await, 2);
+    run.stop().await;
     let _ = std::fs::remove_dir_all(&dir);
 }

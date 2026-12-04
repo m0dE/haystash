@@ -19,7 +19,7 @@ reqwest = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
 
 [dev-dependencies]
-haystash-gate.workspace = true
+haystash-gate = { workspace = true, features = ["test-util"] }
 axum.workspace = true
 tokio.workspace = true
 # Tests only: an in-process Keeper (SPEC §13), and ES256 id tokens from a fake issuer.

@@ -399,7 +399,7 @@ async fn schema(State(st): St, headers: HeaderMap) -> Response {
 }
 
 async fn schema_inner(st: &AppState, headers: &HeaderMap) -> Result<Response, ApiError> {
-    let who = caller(st, headers)?;
+    let who = caller(st, headers).await?;
     let mut guard = RequestConn::get(st).await?;
     // Reading a table's definitions waits on a schema change holding it: 5 s at most.
     let conn = guard.conn();
@@ -456,7 +456,7 @@ async fn select_inner(
     headers: &HeaderMap,
     params: &[(String, String)],
 ) -> Result<Response, ApiError> {
-    let who = caller(st, headers)?;
+    let who = caller(st, headers).await?;
     let q = RowQuery::parse(params)?;
     let rows = run(st, &who, name, false, |t| {
         q.check(t)?;
@@ -479,7 +479,7 @@ async fn select_inner(
 /// Caller, then the manifest precondition, then the body: in that order (§3.2).
 async fn write_prelude(st: &AppState, req: Request) -> Result<(Caller, Value), ApiError> {
     let (parts, body) = req.into_parts();
-    let who = caller(st, &parts.headers)?;
+    let who = caller(st, &parts.headers).await?;
     check_manifest_header(st, &parts.headers, &who)?;
     if who == Caller::Anon {
         return Err(ApiError::unauthorized("sign in to change data"));
@@ -638,7 +638,7 @@ async fn delete_inner(
     params: &[(String, String)],
     headers: &HeaderMap,
 ) -> Result<Response, ApiError> {
-    let who = caller(st, headers)?;
+    let who = caller(st, headers).await?;
     check_manifest_header(st, headers, &who)?;
     let q = RowQuery::parse(params)?;
     filters_required(&q)?;

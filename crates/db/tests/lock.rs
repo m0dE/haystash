@@ -358,7 +358,7 @@ async fn sealer_never_overwrites_a_newer_cell() {
     )
     .await
     .unwrap();
-    let box_public = s.st().gate.box_public("imp_bob").unwrap();
+    let box_public = s.st().gate.box_public("imp_bob").await.unwrap();
     let stale = haystash_core::locked::seal_for(&box_public, &ctx, &json!("bob's first")).unwrap();
     let n = sealer::replace_waiting(
         s.st(),
@@ -604,11 +604,12 @@ async fn a_pass_that_leaves_waiting_cells_never_locks_the_table() {
 
 /// Make `user` an active account without a box public key, which the Key Gate should never
 /// hold: an anomaly the sealer and purge must not paper over.
-fn break_box_key(s: &Server, user: &str) {
-    let db = rusqlite::Connection::open(s.dir.join("gate.db")).unwrap();
-    db.busy_timeout(Duration::from_secs(5)).unwrap();
-    let n = db
-        .execute("UPDATE users SET box_pub = '!' WHERE id = ?1", [user])
+async fn break_box_key(s: &Server, user: &str) {
+    let n = s
+        .pg()
+        .await
+        .execute("UPDATE hs_gate.users SET box_pub = '!' WHERE id = $1", &[&user])
+        .await
         .unwrap();
     assert_eq!(n, 1);
 }
@@ -620,7 +621,7 @@ async fn an_active_account_without_keys_is_reported_and_never_purged() {
     s.import_user("imp_bob", "bob@example.com").await;
     diary(&s).await;
     diary_rows(&s, &[(&alice.user_id, Some("a")), ("imp_bob", Some("b"))]).await;
-    break_box_key(&s, &alice.user_id);
+    break_box_key(&s, &alice.user_id).await;
     let r = dry_run(&s, "diary", "entry").await;
     assert_eq!(r.status, 200, "{}", r.body);
     assert_eq!(r.body["rows_owner_without_keys"], 1, "{}", r.body);
@@ -1489,7 +1490,7 @@ async fn interrupted_lock_is_repaired_at_startup() {
             .query("SELECT id::text, note FROM diary", &[])
             .await
             .unwrap();
-        let key = s.st().gate.box_public(&alice.user_id).unwrap();
+        let key = s.st().gate.box_public(&alice.user_id).await.unwrap();
         let ctx = CellCtx {
             project: &s.st().project,
             table: "diary",

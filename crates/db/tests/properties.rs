@@ -675,17 +675,6 @@ async fn l1_dump_contains_no_plaintext() {
         "the statistics were sampled: {stats}"
     );
     haystack.extend(stats.into_bytes());
-    for entry in std::fs::read_dir(&s.dir).unwrap() {
-        let path = entry.unwrap().path();
-        if path
-            .file_name()
-            .unwrap()
-            .to_string_lossy()
-            .starts_with("gate.db")
-        {
-            haystack.extend(std::fs::read(&path).unwrap());
-        }
-    }
     let contains = |needle: &[u8]| haystack.windows(needle.len()).any(|w| w == needle);
     let found = |m: &str| encodings(m).iter().any(|form| contains(form));
     for m in &visible {

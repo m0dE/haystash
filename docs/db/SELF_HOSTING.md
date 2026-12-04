@@ -15,13 +15,15 @@ are about not losing every user's data.*
         │ HTTP
         ▼
  haystash-db  (one process)               data directory (back it up)
-   /gate   Key Gate ───────────────────▶  gate.db, gate.master.key   users, devices, keys, signed list of locked columns
+   /gate   Key Gate ───────────────────▶  gate.master.key            the key that opens the Key Gate's secrets
    /v1     data API                       admin.token, service.key.hash
    /admin  admin API
    /console/  /sdk/                       static files (and /journal/ with HAYSTASH_EXAMPLES=1)
         │ SQL (TLS if sslmode=require)
         ▼
- Postgres 15 or later                     tables, metadata schema "haystash"
+ Postgres 15 or later                     tables, metadata schema "haystash",
+                                          Key Gate schema "hs_gate" (users, devices, keys,
+                                          signed list of locked columns)
 ```
 
 - **One server process per database, enforced.** The lock that serialises schema changes lives in
@@ -89,7 +91,7 @@ An unknown flag, or a value that does not parse, stops the server with a message
 | Variable | Flag | Default | Meaning |
 |---|---|---|---|
 | `DATABASE_URL` | `--database-url` | required | Postgres 15+ connection string. See [The Postgres role](#the-postgres-role) and [TLS to Postgres](#tls-to-postgres). At start the server waits up to 60 s for Postgres to accept connections. |
-| `HAYSTASH_DATA_DIR` | `--data-dir` | `.haystash-db` | The data directory. Created with mode 0700; secret files 0600. Back up all of it together with Postgres. |
+| `HAYSTASH_DATA_DIR` | `--data-dir` | `.haystash-db` | The data directory: the Key Gate's master key, the admin token, the service key's hash. Created with mode 0700; secret files 0600. Back up all of it together with Postgres. |
 | `PORT` | `--port` | `7400` | Listen port. |
 | `HAYSTASH_BIND` | `--bind` | `127.0.0.1` | Listen address. The Docker image sets `0.0.0.0`. |
 | `HAYSTASH_ORIGINS` | `--origins` | none | Comma-separated browser origins allowed to call `/v1` and `/gate` from another site (CORS), e.g. `https://app.example.com`. `*` allows any. `/admin` never sends CORS headers. `/sdk/` is always importable from any origin. |
@@ -172,10 +174,24 @@ CREATE DATABASE myapp OWNER app_owner;
 
 | File | Holds | If lost |
 |---|---|---|
-| `gate.db` (with `gate.db-wal`, `gate.db-shm`) | The Key Gate's database: users, emails, password hashes, devices, wrapped key shares, imported users, the signed list of locked columns | **Every user is locked out of their locked data, for good.** |
-| `gate.master.key` | The key that encrypts the Key Gate's secrets | The same |
+| `gate.master.key` | The key that encrypts the Key Gate's secrets, which are in Postgres (schema `hs_gate`) | **Every user is locked out of their locked data, for good.** |
 | `admin.token` | The admin token, readable | A new one is made at the next start |
 | `service.key.hash` | The SHA-256 of the service key | A new key is made and printed at the next start |
+
+The Key Gate's tables (users, emails, password hashes, devices, wrapped key shares, imported
+users, the signed list of locked columns) are in Postgres, schema `hs_gate`, which only the
+server's own role can read. Their secrets are encrypted under `gate.master.key`, so a database
+dump without the data directory opens nothing, and the data directory without the dump holds no
+users. Losing the `hs_gate` tables locks every user out just as losing the key does.
+
+**Upgrading from a release that kept the Key Gate in `gate.db`.** The first start of this
+release moves `gate.db` into Postgres, all of it in one transaction, and renames the file
+`gate.db.migrated`; the log says how many rows moved. It does this once: it refuses if
+`hs_gate` already holds users, or if the file's secrets do not open under `gate.master.key`
+(the wrong data directory), and then stops without changing anything. Users signed in before
+device-bound sessions sign in again. `gate.db.migrated` still holds the encrypted secrets and
+password hashes: keep it with your backups until you trust the move, then delete it. Back up
+both Postgres and the data directory before upgrading.
 
 Keep the directory on persistent storage, readable by the server's user only. Resetting it on a
 development server makes browsers that used the old one refuse the new one until their site data
@@ -242,15 +258,16 @@ tried on this machine.
 ## Backups
 
 **Back up Postgres and the data directory together, at the same moment.** One without the other
-is not a backup: the Postgres tables say which columns are locked, the data directory holds the
-users and their keys, and the signed list of locked columns must match both.
+is not a backup: Postgres holds your tables and the Key Gate's (users, their encrypted keys,
+the signed list of locked columns), and the data directory holds the master key that opens
+those keys.
 
 The simplest consistent backup stops the server for the moment of the copy:
 
 ```sh
 # stop the server (docker compose -f deploy/docker-compose.db.yml stop server, or SIGTERM)
 pg_dump -Fc -f backup.dump "$DATABASE_URL"
-cp -a "$HAYSTASH_DATA_DIR" backup-data            # all of it, including gate.db-wal
+cp -a "$HAYSTASH_DATA_DIR" backup-data            # all of it
 # start the server again
 ```
 

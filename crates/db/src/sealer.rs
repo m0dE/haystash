@@ -379,26 +379,17 @@ struct Waiting {
     cell: String,
 }
 
-/// The fate of each owner, looked up in the Key Gate off the async worker threads.
+/// The fate of each owner, looked up in the Key Gate.
 pub(crate) async fn fates(
     st: &AppState,
     owners: Vec<String>,
 ) -> Result<HashMap<String, OwnerFate>, ApiError> {
-    if owners.is_empty() {
-        return Ok(HashMap::new());
+    let mut out = HashMap::with_capacity(owners.len());
+    for o in owners {
+        let f = owner_fate(&st.gate, &o).await;
+        out.insert(o, f);
     }
-    let gate = st.gate.clone();
-    tokio::task::spawn_blocking(move || {
-        owners
-            .into_iter()
-            .map(|o| {
-                let f = owner_fate(&gate, &o);
-                (o, f)
-            })
-            .collect()
-    })
-    .await
-    .map_err(ApiError::internal)
+    Ok(out)
 }
 
 /// Walk the column's Waiting cells (of one `owner`, or all) in primary-key order, `BATCH` at a
@@ -615,9 +606,7 @@ pub(crate) async fn on_v1_request(st: &Arc<AppState>, headers: &HeaderMap) {
         return;
     }
     let work = async {
-        let (st2, h) = (st.clone(), headers.clone());
-        let Ok(Ok(Caller::User(uid))) = tokio::task::spawn_blocking(move || caller(&st2, &h)).await
-        else {
+        let Ok(Caller::User(uid)) = caller(st, headers).await else {
             return;
         };
         let columns: Vec<ColumnKey> = st

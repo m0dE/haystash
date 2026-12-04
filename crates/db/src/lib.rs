@@ -138,6 +138,7 @@ impl Running {
         }
         self.state.pool.close();
         self.state.admin_pool.close();
+        self.state.gate.close();
     }
 
     /// Resolves once the server has stopped serving: after [`Running::stop`], or on its own
@@ -233,13 +234,12 @@ async fn start_locked(
         }
     };
 
-    // SQLite gives its -wal and -shm files the database file's mode, so 0600 covers all three.
-    let gate_db = dir.join("gate.db");
-    config::restrict_file(&gate_db)?;
-    let gate_db_name = gate_db.display().to_string();
+    // The Key Gate keeps its tables in this database, schema `hs_gate`, sealed under the master
+    // key from the data directory (§6). Its own small pool: it uses one connection at a time.
     let gate = Gate::open_with(
         GateConfig {
-            db_path: gate_db,
+            pool: pg::gate_pool(&cfg.database_url)?,
+            schema: haystash_gate::store::DEFAULT_SCHEMA.into(),
             master_key: master,
             admin_token: admin_token.clone(),
             services: vec![],
@@ -254,11 +254,34 @@ async fn start_locked(
             keeper: cfg.keeper,
         },
     )
-    .with_context(|| format!("cannot open the Key Gate database {gate_db_name}"))?;
+    .await
+    .context("cannot open the Key Gate's tables in Postgres (schema hs_gate)")?;
+    // Upgrading from a release that kept the Key Gate in SQLite: its gate.db moves into
+    // Postgres once, whole or not at all, and is renamed gate.db.migrated (SPEC §7). A gate.db that
+    // cannot be moved stops the start.
+    let gate_db = dir.join("gate.db");
+    if let Some(report) = haystash_gate::migrate::upgrade_from_file(&gate_db, &gate)
+        .await
+        .with_context(|| {
+            format!(
+                "cannot move the Key Gate database {} into Postgres; nothing was changed",
+                gate_db.display()
+            )
+        })?
+    {
+        tracing::info!(
+            "moved the Key Gate from {} into Postgres ({} rows); the file is now gate.db.migrated",
+            gate_db.display(),
+            report.total()
+        );
+        if report.sessions_dropped {
+            tracing::warn!("sessions from before device-bound sessions ended with the move; users sign in again");
+        }
+    }
 
     let (project, roles) =
         pg::bootstrap(&pool, &pg::target(&cfg.database_url), cfg.startup_wait).await?;
-    let current = manifest::load(&gate, &project)?;
+    let current = manifest::load(&gate, &project).await?;
     let state = Arc::new(AppState {
         cfg: cfg.clone(),
         pool,

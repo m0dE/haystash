@@ -13,10 +13,11 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
 use haystash_core::encoding::{b64, unb64};
 use haystash_core::{crypto, hlc::now_ms};
-use rusqlite::{params, Connection, OptionalExtension};
+use crate::store::{DbError, DbResult, GenericClient};
+use deadpool_postgres::Object;
 use serde_json::{json, Value};
 use std::str::FromStr;
-use std::sync::{Arc, MutexGuard};
+use std::sync::Arc;
 
 /// One user to import (`Gate::import_users`).
 #[derive(Clone, Debug, Default)]
@@ -230,11 +231,12 @@ impl Gate {
         }
     }
 
-    /// Exactly one password check, to be run under a password-check slot (`pwlimit`), never
-    /// under the database lock. `None`, or a stored value that is not a password hash (a deleted
-    /// account's), is checked against the dummy and is false. `own` says `hash` is the gate's
-    /// own Argon2 hash of an ordinary account: a refused check of it is followed by the dummy
-    /// check when the dummy costs more (see [`Gate::match_dummy_cost`]).
+    /// Exactly one password check, to be run under a password-check slot (`pwlimit`), on the
+    /// blocking pool, never under the database hold. `None`, or a stored value that is not a
+    /// password hash (a deleted account's), is checked against the dummy and is false. `own`
+    /// says `hash` is the gate's own Argon2 hash of an ordinary account: a refused check of it
+    /// is followed by the dummy check when the dummy costs more (see
+    /// [`Gate::match_dummy_cost`]).
     pub(crate) fn check_password(&self, hash: Option<&str>, own: bool, password: &str) -> bool {
         pwlimit::hashing(|| self.test_delay());
         let Some((hash, kind)) = hash.and_then(|h| Some((h, hash_kind(h)?))) else {
@@ -261,77 +263,88 @@ impl Gate {
     /// Rebuild the dummy from the imports on record (at start, and when the last import of the
     /// dummy's kind goes): the costlier of the gate's own Argon2 dummy and the costliest import.
     /// Rebuilds are serialised, from reading the imports to storing the result, so a slower
-    /// rebuild that read an older set cannot overwrite a newer one. It may hash: run it on the
-    /// blocking pool (`Gate::in_blocking_pool`).
-    pub(crate) fn refresh_dummy(&self) {
-        let one_at_a_time = self.dummy_refresh.lock().unwrap();
-        self.refresh_dummy_locked(&one_at_a_time);
+    /// rebuild that read an older set cannot overwrite a newer one. Building hashes, on the
+    /// blocking pool.
+    pub(crate) async fn refresh_dummy(&self) {
+        let one_at_a_time = self.dummy_refresh.lock().await;
+        self.refresh_dummy_locked(&one_at_a_time).await;
     }
 
     /// [`Gate::refresh_dummy`] for a caller that already holds `dummy_refresh`.
-    fn refresh_dummy_locked(&self, _one_at_a_time: &MutexGuard<'_, ()>) {
+    async fn refresh_dummy_locked(&self, _one_at_a_time: &tokio::sync::MutexGuard<'_, ()>) {
         let hashes: Vec<String> = {
-            let db = self.db.lock().unwrap();
-            let rows = db
-                .prepare("SELECT pw FROM imports WHERE deleted IS NULL")
-                .and_then(|mut q| {
-                    q.query_map([], |r| r.get::<_, String>(0))?
-                        .collect::<rusqlite::Result<Vec<_>>>()
-                });
+            let rows = match self.db().await {
+                Ok(db) => db
+                    .query("SELECT pw FROM imports WHERE deleted IS NULL", &[])
+                    .await
+                    .map_err(DbError::from),
+                Err(e) => Err(e),
+            };
             match rows {
-                Ok(rows) => rows,
+                Ok(rows) => rows.iter().map(|r| r.get(0)).collect(),
                 Err(e) => {
                     tracing::warn!("password dummy not refreshed: {e}");
                     return;
                 }
             }
         };
-        let costliest = costliest(hashes.iter().map(String::as_str));
-        let prefix = costliest.and_then(params_prefix).unwrap_or_default();
+        let costliest = costliest(hashes.iter().map(String::as_str)).map(str::to_string);
+        let prefix = costliest
+            .as_deref()
+            .and_then(params_prefix)
+            .unwrap_or_default();
         if prefix != self.dummy().prefix {
-            *self.dummy.lock().unwrap() = Arc::new(Dummy::like(costliest));
+            let built = build_dummy(costliest).await;
+            *self.dummy.lock().unwrap() = built;
         }
     }
 
     /// Imports with these hashes were added: make the dummy like the costliest of them if that
     /// costs more than the current dummy. Only the new rows are looked at. Serialised with
-    /// `refresh_dummy`; may hash, so run it on the blocking pool.
-    pub(crate) fn dummy_after_import(&self, added: &[String]) {
-        let _one_at_a_time = self.dummy_refresh.lock().unwrap();
+    /// `refresh_dummy`.
+    pub(crate) async fn dummy_after_import(&self, added: &[String]) {
+        let _one_at_a_time = self.dummy_refresh.lock().await;
         let Some(costliest) = costliest(added.iter().map(String::as_str)) else {
             return;
         };
         if cost_of(costliest).is_some_and(|c| c > self.dummy().cost) {
-            *self.dummy.lock().unwrap() = Arc::new(Dummy::like(Some(costliest)));
+            let built = build_dummy(Some(costliest.to_string())).await;
+            *self.dummy.lock().unwrap() = built;
         }
     }
 
     /// An import with `hash` was claimed or deleted: rebuild the dummy if it copied that kind of
     /// hash and no other import of that kind is left. The whole decision is serialised with the
     /// other rebuilds (review N4), so a removal that comes while an import's own step is still
-    /// building its dummy sees that dummy. May hash: run it on the blocking pool.
-    pub(crate) fn dummy_after_removal(&self, hash: &str) {
+    /// building its dummy sees that dummy.
+    pub(crate) async fn dummy_after_removal(&self, hash: &str) {
         let Some(prefix) = params_prefix(hash) else {
             return;
         };
-        let one_at_a_time = self.dummy_refresh.lock().unwrap();
+        let one_at_a_time = self.dummy_refresh.lock().await;
         if prefix != self.dummy().prefix {
             return;
         }
-        let others = self
-            .db
-            .lock()
-            .unwrap()
-            .query_row(
-                "SELECT 1 FROM imports WHERE deleted IS NULL AND substr(pw, 1, length(?1))=?1 LIMIT 1",
-                params![prefix],
-                |_| Ok(()),
-            )
-            .optional();
-        if !matches!(others, Ok(Some(()))) {
-            self.refresh_dummy_locked(&one_at_a_time);
+        let others = match self.db().await {
+            Ok(db) => db
+                .query_opt(
+                    "SELECT 1 FROM imports WHERE deleted IS NULL AND starts_with(pw, $1) LIMIT 1",
+                    &[&prefix],
+                )
+                .await
+                .map_err(DbError::from),
+            Err(e) => Err(e),
+        };
+        if !matches!(others, Ok(Some(_))) {
+            self.refresh_dummy_locked(&one_at_a_time).await;
         }
     }
+}
+
+/// [`Dummy::like`] on the blocking pool (it hashes).
+async fn build_dummy(like: Option<String>) -> Arc<Dummy> {
+    let built = tokio::task::spawn_blocking(move || Arc::new(Dummy::like(like.as_deref()))).await;
+    built.unwrap_or_else(|_| Arc::new(Dummy::like(None)))
 }
 
 /// The costliest of `hashes`, if it costs more than the gate's own Argon2 hash (review M1: the
@@ -359,22 +372,24 @@ pub(crate) fn no_email(id: &str) -> String {
 }
 
 /// [`Gate::account_state`] under the caller's hold of the database.
-pub(crate) fn account_state_in(db: &Connection, id: &str) -> rusqlite::Result<AccountState> {
+pub(crate) async fn account_state_in(
+    db: &impl GenericClient,
+    id: &str,
+) -> DbResult<AccountState> {
     let status: Option<String> = db
-        .query_row("SELECT status FROM users WHERE id=?1", params![id], |r| {
-            r.get(0)
-        })
-        .optional()?;
+        .query_opt("SELECT status FROM users WHERE id=$1", &[&id])
+        .await?
+        .map(|r| r.get(0));
     if status.as_deref() == Some("deleted") {
         return Ok(AccountState::Deleted);
     }
     let import: Option<bool> = db
-        .query_row(
-            "SELECT deleted IS NOT NULL FROM imports WHERE id=?1",
-            params![id],
-            |r| r.get(0),
+        .query_opt(
+            "SELECT deleted IS NOT NULL FROM imports WHERE id=$1",
+            &[&id],
         )
-        .optional()?;
+        .await?
+        .map(|r| r.get(0));
     match import {
         Some(true) => return Ok(AccountState::Deleted),
         Some(false) => return Ok(AccountState::Imported),
@@ -395,62 +410,68 @@ pub(crate) fn too_many_attempts() -> ApiError {
     )
 }
 
-pub(crate) fn import_for(db: &Connection, email: &str) -> rusqlite::Result<Option<Import>> {
-    db.query_row(
-        "SELECT id, pw, name, deleted IS NOT NULL FROM imports WHERE email=?1",
-        params![email],
-        |r| {
-            Ok(Import {
-                id: r.get(0)?,
-                pw: r.get(1)?,
-                name: r.get(2)?,
-                deleted: r.get(3)?,
-            })
-        },
-    )
-    .optional()
+pub(crate) async fn import_for(db: &impl GenericClient, email: &str) -> DbResult<Option<Import>> {
+    Ok(db
+        .query_opt(
+            "SELECT id, pw, name, deleted IS NOT NULL FROM imports WHERE email=$1",
+            &[&email],
+        )
+        .await?
+        .map(|r| Import {
+            id: r.get(0),
+            pw: r.get(1),
+            name: r.get(2),
+            deleted: r.get(3),
+        }))
 }
 
 /// Make way for a claim of import `id`: the import must still be there, and an unfinished
 /// account left by an earlier attempt at the same claim is discarded. False if the id or email
 /// now belongs to some other account.
-pub(crate) fn begin_claim(db: &Connection, id: &str, email: &str) -> rusqlite::Result<bool> {
-    if import_for(db, email)?.is_none_or(|i| i.id != id || i.deleted) {
+pub(crate) async fn begin_claim(db: &impl GenericClient, id: &str, email: &str) -> DbResult<bool> {
+    if import_for(db, email)
+        .await?
+        .is_none_or(|i| i.id != id || i.deleted)
+    {
         return Ok(false);
     }
     let holders: Vec<(String, String)> = db
-        .prepare("SELECT id, status FROM users WHERE id=?1 OR email=?2")?
-        .query_map(params![id, email], |r| Ok((r.get(0)?, r.get(1)?)))?
-        .collect::<rusqlite::Result<_>>()?;
+        .query(
+            "SELECT id, status FROM users WHERE id=$1 OR email=$2",
+            &[&id, &email],
+        )
+        .await?
+        .iter()
+        .map(|r| (r.get(0), r.get(1)))
+        .collect();
     for (holder, status) in &holders {
         if holder != id || status != "pending" {
             return Ok(false);
         }
     }
     if !holders.is_empty() {
-        discard_unfinished(db, id)?;
+        discard_unfinished(db, id).await?;
     }
     Ok(true)
 }
 
 /// Remove the unfinished (pending) account a claim of import `id` left, if any.
-fn discard_unfinished(db: &Connection, id: &str) -> rusqlite::Result<()> {
+async fn discard_unfinished(db: &impl GenericClient, id: &str) -> DbResult<()> {
     let pending = db
-        .query_row(
-            "SELECT 1 FROM users WHERE id=?1 AND status='pending'",
-            params![id],
-            |_| Ok(()),
+        .query_opt(
+            "SELECT 1 FROM users WHERE id=$1 AND status='pending'",
+            &[&id],
         )
-        .optional()?;
+        .await?;
     if pending.is_some() {
         for sql in [
-            "DELETE FROM sessions WHERE user_id=?1",
-            "DELETE FROM devices WHERE user_id=?1",
-            "DELETE FROM pending WHERE user_id=?1",
-            "DELETE FROM grants WHERE user_id=?1",
-            "DELETE FROM users WHERE id=?1 AND status='pending'",
+            "DELETE FROM sessions WHERE user_id=$1",
+            "DELETE FROM devices WHERE user_id=$1",
+            "DELETE FROM pending WHERE user_id=$1",
+            "DELETE FROM grants WHERE user_id=$1",
+            "DELETE FROM users WHERE id=$1 AND status='pending'",
         ] {
-            db.execute(sql, params![id])?;
+            db.execute(sql, &[&id]).await?;
         }
     }
     Ok(())
@@ -458,16 +479,24 @@ fn discard_unfinished(db: &Connection, id: &str) -> rusqlite::Result<()> {
 
 impl Gate {
     /// Add users from another system (§7.1). Re-running with the same rows imports nothing.
-    pub fn import_users(&self, rows: Vec<ImportUser>) -> ImportReport {
+    pub async fn import_users(&self, rows: Vec<ImportUser>) -> ImportReport {
         let mut report = ImportReport::default();
-        let mut db = self.db.lock().unwrap();
-        let tx = match db.transaction() {
+        let failed = |rows: &[ImportUser], e: &DbError| -> Vec<(String, String)> {
+            rows.iter()
+                .map(|r| (shown(r), format!("database: {e}")))
+                .collect()
+        };
+        let mut db = match self.db().await {
+            Ok(db) => db,
+            Err(e) => {
+                report.skipped = failed(&rows, &e);
+                return report;
+            }
+        };
+        let mut tx = match db.transaction().await {
             Ok(tx) => tx,
             Err(e) => {
-                report.skipped = rows
-                    .iter()
-                    .map(|r| (shown(r), format!("database: {e}")))
-                    .collect();
+                report.skipped = failed(&rows, &e.into());
                 return report;
             }
         };
@@ -476,7 +505,16 @@ impl Gate {
         let mut hashes = vec![];
         for row in rows {
             let shown = shown(&row);
-            match self.import_one(&tx, &row, now) {
+            // Each row in a savepoint, so a row that fails leaves the others as they were (a
+            // failed statement would otherwise end the whole transaction).
+            let one = match tx.transaction().await {
+                Ok(sp) => match self.import_one(&sp, &row, now).await {
+                    Ok(None) => sp.commit().await.map(|()| None).map_err(DbError::from),
+                    other => other,
+                },
+                Err(e) => Err(e.into()),
+            };
+            match one {
                 Ok(None) => {
                     imported.push(shown);
                     hashes.extend(row.password_hash);
@@ -485,27 +523,30 @@ impl Gate {
                 Err(e) => report.skipped.push((shown, format!("database: {e}"))),
             }
         }
-        match tx.commit() {
+        match tx.commit().await {
             Ok(()) => report.imported = imported.len(),
-            Err(e) => report
-                .skipped
-                .extend(imported.into_iter().map(|m| (m, format!("database: {e}")))),
+            Err(e) => {
+                let e = DbError::from(e);
+                report
+                    .skipped
+                    .extend(imported.into_iter().map(|m| (m, format!("database: {e}"))))
+            }
         }
         drop(db);
         if report.imported > 0 {
             // The dummy follows the costliest imported hash (§7 item 15).
-            self.in_blocking_pool(move |g| g.dummy_after_import(&hashes));
+            self.in_background(move |g| async move { g.dummy_after_import(&hashes).await });
         }
         report
     }
 
     /// Insert one row, or say why not.
-    fn import_one(
+    async fn import_one(
         &self,
-        db: &Connection,
+        db: &impl GenericClient,
         row: &ImportUser,
         now: i64,
-    ) -> rusqlite::Result<Option<&'static str>> {
+    ) -> DbResult<Option<&'static str>> {
         if !valid_id(&row.id) {
             return Ok(Some("invalid id"));
         }
@@ -534,22 +575,23 @@ impl Gate {
             None if row.external => "",
             None => return Ok(Some("no password hash (and the row is not external)")),
         };
-        let exists = |sql: &str, v: &str| -> rusqlite::Result<bool> {
-            Ok(db
-                .query_row(sql, params![v], |_| Ok(()))
-                .optional()?
-                .is_some())
-        };
-        if exists("SELECT 1 FROM users WHERE id=?1", &row.id)? {
+        let found = db
+            .query_one(
+                "SELECT EXISTS(SELECT 1 FROM users WHERE id=$1), EXISTS(SELECT 1 FROM users WHERE email=$2),
+                        EXISTS(SELECT 1 FROM imports WHERE id=$1), EXISTS(SELECT 1 FROM imports WHERE email=$2)",
+                &[&row.id, &email],
+            )
+            .await?;
+        if found.get::<_, bool>(0) {
             return Ok(Some("id belongs to an existing user"));
         }
-        if exists("SELECT 1 FROM users WHERE email=?1", email)? {
+        if found.get::<_, bool>(1) {
             return Ok(Some("email belongs to an existing user"));
         }
-        if exists("SELECT 1 FROM imports WHERE id=?1", &row.id)? {
+        if found.get::<_, bool>(2) {
             return Ok(Some("id already imported"));
         }
-        if exists("SELECT 1 FROM imports WHERE email=?1", email)? {
+        if found.get::<_, bool>(3) {
             return Ok(Some("email already imported"));
         }
         let name = row.name.as_deref().map(str::trim).filter(|n| !n.is_empty());
@@ -557,32 +599,37 @@ impl Gate {
             return Ok(Some("name longer than 80 bytes"));
         }
         db.execute(
-            "INSERT INTO imports(id, email, name, pw, created) VALUES(?1, ?2, ?3, ?4, ?5)",
-            params![row.id, email, name, pw, now],
-        )?;
+            "INSERT INTO imports(id, email, name, pw, created) VALUES($1, $2, $3, $4, $5)",
+            &[&row.id, &email, &name, &pw, &now],
+        )
+        .await?;
         Ok(None)
     }
 
     /// The sealing key of an account that has keys: active or suspended, not deleted, and not a
     /// claim still in progress (its keys may yet be replaced).
-    pub fn box_public(&self, user: &str) -> Option<Vec<u8>> {
-        let db = self.db.lock().unwrap();
+    pub async fn box_public(&self, user: &str) -> Option<Vec<u8>> {
+        let db = self.db().await.ok()?;
         let b: String = db
-            .query_row(
-                "SELECT box_pub FROM users WHERE id=?1 AND status IN ('active','suspended')
-                   AND NOT EXISTS (SELECT 1 FROM imports WHERE id=?1)",
-                params![user],
-                |r| r.get(0),
+            .query_opt(
+                "SELECT box_pub FROM users WHERE id=$1 AND status IN ('active','suspended')
+                   AND NOT EXISTS (SELECT 1 FROM imports WHERE id=$1)",
+                &[&user],
             )
-            .optional()
+            .await
             .ok()
-            .flatten()?;
+            .flatten()?
+            .get(0);
         unb64(&b).ok()
     }
 
-    pub fn account_state(&self, id: &str) -> AccountState {
-        let db = self.db.lock().unwrap();
-        account_state_in(&db, id).unwrap_or(AccountState::Unknown)
+    pub async fn account_state(&self, id: &str) -> AccountState {
+        match self.db().await {
+            Ok(db) => account_state_in(&*db, id)
+                .await
+                .unwrap_or(AccountState::Unknown),
+            Err(_) => AccountState::Unknown,
+        }
     }
 
     // ---- failed attempts, counted per email whether or not it exists (§7.2) ---------------
@@ -596,26 +643,26 @@ impl Gate {
     }
 
     /// The lockout check and the count of this attempt, as one transaction under the caller's
-    /// hold of the database lock and before the password is checked, so guesses sent in
-    /// parallel cannot all pass the check before any is counted. `None` when the email is
-    /// locked (answer 429). With `count` false only the check is made. A check that then
-    /// succeeds clears the count (`attempt_cleared`).
-    pub(crate) fn attempt_begin(
+    /// hold of the database and before the password is checked, so guesses sent in parallel
+    /// cannot all pass the check before any is counted. `None` when the email is locked
+    /// (answer 429). With `count` false only the check is made. A check that then succeeds
+    /// clears the count (`attempt_cleared`).
+    pub(crate) async fn attempt_begin(
         &self,
-        db: &Connection,
+        db: &mut Object,
         email: &str,
         count: bool,
-    ) -> rusqlite::Result<Option<Attempt>> {
+    ) -> DbResult<Option<Attempt>> {
         let key = self.email_key(email);
         let now = now_ms() as i64;
-        let tx = db.unchecked_transaction()?;
+        let tx = db.transaction().await?;
         let until: Option<i64> = tx
-            .query_row(
-                "SELECT locked_until FROM attempts WHERE email_hash=?1",
-                params![key],
-                |r| r.get(0),
+            .query_opt(
+                "SELECT locked_until FROM attempts WHERE email_hash=$1",
+                &[&key],
             )
-            .optional()?;
+            .await?
+            .map(|r| r.get(0));
         if until.is_some_and(|u| u > now) {
             return Ok(None);
         }
@@ -624,23 +671,27 @@ impl Gate {
         }
         // Opportunistic prune: forget expired locks and stale counts.
         tx.execute(
-            "DELETE FROM attempts WHERE locked_until<?1 AND updated<?2",
-            params![now, now - ATTEMPT_TTL_MS as i64],
-        )?;
-        let fails: i64 = tx.query_row(
-            "INSERT INTO attempts(email_hash, fails, locked_until, updated) VALUES(?1, 1, 0, ?2)
-             ON CONFLICT(email_hash) DO UPDATE SET fails = fails + 1, updated = ?2 RETURNING fails",
-            params![key, now],
-            |r| r.get(0),
-        )?;
-        let locked = fails >= self.policy_in(&tx).lock_after_failed_logins;
+            "DELETE FROM attempts WHERE locked_until<$1 AND updated<$2",
+            &[&now, &(now - ATTEMPT_TTL_MS as i64)],
+        )
+        .await?;
+        let fails: i64 = tx
+            .query_one(
+                "INSERT INTO attempts(email_hash, fails, locked_until, updated) VALUES($1, 1, 0, $2)
+                 ON CONFLICT(email_hash) DO UPDATE SET fails = attempts.fails + 1, updated = $2 RETURNING fails",
+                &[&key, &now],
+            )
+            .await?
+            .get(0);
+        let locked = fails >= self.policy_in(&tx).await.lock_after_failed_logins;
         if locked {
             tx.execute(
-                "UPDATE attempts SET locked_until=?2, fails=0 WHERE email_hash=?1",
-                params![key, now + LOCK_MS as i64],
-            )?;
+                "UPDATE attempts SET locked_until=$2, fails=0 WHERE email_hash=$1",
+                &[&key, &(now + LOCK_MS as i64)],
+            )
+            .await?;
         }
-        tx.commit()?;
+        tx.commit().await?;
         Ok(Some(Attempt {
             fails,
             counted: true,
@@ -650,31 +701,37 @@ impl Gate {
 
     /// Record a counted attempt that failed in the access log of `user`, the account the email
     /// belongs to, if any: as `kind`, or as `login_locked` if it locked the email.
-    pub(crate) fn attempt_failed(
+    pub(crate) async fn attempt_failed(
         &self,
-        db: &Connection,
+        db: &impl GenericClient,
         attempt: &Attempt,
         user: Option<&str>,
         kind: &str,
-    ) -> rusqlite::Result<()> {
+    ) -> DbResult<()> {
         match user {
-            Some(user) if attempt.locked => Gate::log_in(
-                db,
-                user,
-                "login_locked",
-                "high",
-                json!({ "failed_attempts": attempt.fails }),
-            ),
-            Some(user) if attempt.counted => Gate::log_in(db, user, kind, "low", json!({})),
+            Some(user) if attempt.locked => {
+                Gate::log_in(
+                    db,
+                    user,
+                    "login_locked",
+                    "high",
+                    json!({ "failed_attempts": attempt.fails }),
+                )
+                .await
+            }
+            Some(user) if attempt.counted => {
+                Gate::log_in(db, user, kind, "low", json!({})).await
+            }
             _ => Ok(()),
         }
     }
 
-    pub(crate) fn attempt_cleared(&self, db: &Connection, email: &str) -> rusqlite::Result<()> {
+    pub(crate) async fn attempt_cleared(&self, db: &impl GenericClient, email: &str) -> DbResult<()> {
         db.execute(
-            "DELETE FROM attempts WHERE email_hash=?1",
-            params![self.email_key(email)],
-        )?;
+            "DELETE FROM attempts WHERE email_hash=$1",
+            &[&self.email_key(email)],
+        )
+        .await?;
         Ok(())
     }
 }
@@ -683,21 +740,20 @@ impl Gate {
 /// first 200 of them (never their password hashes).
 pub(crate) async fn admin_imports(State(g): G, h: HeaderMap) -> ApiResult<Json<Value>> {
     g.require_admin(&h)?;
-    let db = g.db.lock().unwrap();
-    let count: i64 = db.query_row(
-        "SELECT COUNT(*) FROM imports WHERE deleted IS NULL",
-        [],
-        |r| r.get(0),
-    )?;
-    let rows = db
-        .prepare("SELECT id, email, name, created FROM imports WHERE deleted IS NULL ORDER BY created, id LIMIT 200")?
-        .query_map([], |r| {
-            Ok(
-                json!({ "id": r.get::<_, String>(0)?, "email": r.get::<_, String>(1)?,
-                       "name": r.get::<_, Option<String>>(2)?, "created": r.get::<_, i64>(3)? }),
-            )
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let db = g.db().await?;
+    let count: i64 = db
+        .query_one("SELECT COUNT(*) FROM imports WHERE deleted IS NULL", &[])
+        .await?
+        .get(0);
+    let rows: Vec<Value> = db
+        .query("SELECT id, email, name, created FROM imports WHERE deleted IS NULL ORDER BY created, id LIMIT 200", &[])
+        .await?
+        .iter()
+        .map(|r| {
+            json!({ "id": r.get::<_, String>(0), "email": r.get::<_, String>(1),
+                    "name": r.get::<_, Option<String>>(2), "created": r.get::<_, i64>(3) })
+        })
+        .collect();
     Ok(Json(json!({ "count": count, "imports": rows })))
 }
 
@@ -711,42 +767,43 @@ pub(crate) async fn admin_delete_import(
     Path(id): Path<String>,
 ) -> ApiResult<Json<Value>> {
     g.require_admin(&h)?;
-    let mut db = g.db.lock().unwrap();
+    let mut db = g.db().await?;
     let Some(hash) = db
-        .query_row(
-            "SELECT pw FROM imports WHERE id=?1 AND deleted IS NULL",
-            params![id],
-            |r| r.get::<_, String>(0),
+        .query_opt(
+            "SELECT pw FROM imports WHERE id=$1 AND deleted IS NULL",
+            &[&id],
         )
-        .optional()?
+        .await?
+        .map(|r| r.get::<_, String>(0))
     else {
         return Err(not_found("no such import"));
     };
-    g.deletion_allowed(&db, &id)?;
-    let tx = db.transaction()?;
+    g.deletion_allowed(&*db, &id).await?;
+    let tx = db.transaction().await?;
     tx.execute(
         // An import without a password frees its display email (SPEC §7 item 17).
-        "UPDATE imports SET pw='!', deleted=?2, email=CASE WHEN pw='' THEN 'id:' || id ELSE email END WHERE id=?1",
-        params![id, now_ms() as i64],
-    )?;
-    discard_unfinished(&tx, &id)?;
+        "UPDATE imports SET pw='!', deleted=$2, email=CASE WHEN pw='' THEN 'id:' || id ELSE email END WHERE id=$1",
+        &[&id, &(now_ms() as i64)],
+    )
+    .await?;
+    discard_unfinished(&tx, &id).await?;
     Gate::log_in(
         &tx,
         &id,
         "account_deleted",
         "high",
         json!({ "by": "platform", "imported": true }),
-    )?;
-    tx.commit()?;
+    )
+    .await?;
+    tx.commit().await?;
     drop(db);
-    g.in_blocking_pool(move |g| g.dummy_after_removal(&hash));
+    g.in_background(move |g| async move { g.dummy_after_removal(&hash).await });
     Ok(Json(json!({ "ok": true })))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::GateConfig;
 
     fn argon2_like(algorithm: argon2::Algorithm, m: u32, t: u32) -> String {
         Argon2::new(
@@ -780,36 +837,37 @@ mod tests {
         assert_eq!(cost_of(&d.hash), Some(own_cost()));
     }
 
+    /// Insert import rows directly and step the dummy as `import_users` does, without its
+    /// background step (which would race the assertions).
+    async fn import(g: &Gate, rows: &[(&str, &str)]) {
+        let db = g.db().await.unwrap();
+        for (id, hash) in rows {
+            db.execute(
+                "INSERT INTO imports(id, email, name, pw, created) VALUES($1, $2, NULL, $3, 0)",
+                &[id, &format!("{id}@x.com"), hash],
+            )
+            .await
+            .unwrap();
+        }
+        drop(db);
+        let hashes: Vec<String> = rows.iter().map(|(_, h)| h.to_string()).collect();
+        g.dummy_after_import(&hashes).await;
+    }
+
     /// The dummy follows the costliest import on record: it changes when a costlier one is
     /// imported and when the last import of its kind is claimed or deleted.
-    #[test]
-    fn the_dummy_follows_the_costliest_import() {
-        let dir = std::env::temp_dir().join(format!("gate-dummy-{}", b64(&crypto::random::<9>())));
-        std::fs::create_dir_all(&dir).unwrap();
-        let g = Gate::open(GateConfig {
-            db_path: dir.join("gate.db"),
-            master_key: crypto::random::<32>(),
-            admin_token: "t".into(),
-            services: vec![],
-            witnesses: vec![],
-            rate_per_sec: 0.0,
-            trust_forwarded: false,
-            max_deletes_ceiling: 20,
-        })
-        .unwrap();
+    #[cfg(feature = "test-util")]
+    #[tokio::test]
+    async fn the_dummy_follows_the_costliest_import() {
+        let (g, _db) = crate::test_util::test_gate(crate::GateOptions::default()).await;
+        // The start-up rebuild has run.
+        let _ = g.dummy_ready.subscribe().wait_for(|r| *r).await;
         assert_eq!(g.dummy().prefix, "", "no imports: the default");
-        let row = |id: &str, hash: &str| ImportUser {
-            id: id.into(),
-            email: Some(format!("{id}@x.com")),
-            name: None,
-            password_hash: Some(hash.into()),
-            external: false,
-        };
         // Cheaper than the gate's own Argon2 (review M1): the dummy stays the default.
         let cheap = bcrypt::hash_with_result("pw", 4)
             .unwrap()
             .format_for_version(bcrypt::Version::TwoB);
-        g.import_users(vec![row("cheap", &cheap)]);
+        import(&g, &[("cheap", &cheap)]).await;
         assert_eq!(
             g.dummy().prefix,
             "",
@@ -820,57 +878,49 @@ mod tests {
             .unwrap()
             .format_for_version(bcrypt::Version::TwoB);
         let costly = argon2_like(argon2::Algorithm::Argon2id, 32 * 1024, 3);
-        g.import_users(vec![row("a", &mid), row("b", &mid)]);
+        import(&g, &[("a", &mid), ("b", &mid)]).await;
         assert_eq!(g.dummy().prefix, "$2b$10$");
-        g.import_users(vec![row("c", &costly)]);
+        import(&g, &[("c", &costly)]).await;
         assert_eq!(g.dummy().prefix, params_prefix(&costly).unwrap());
 
-        let remove = |id: &str, hash: &str| {
-            g.db.lock()
-                .unwrap()
-                .execute("DELETE FROM imports WHERE id=?1", params![id])
-                .unwrap();
-            g.dummy_after_removal(hash);
+        let remove = |id: &'static str, hash: String| {
+            let g = g.clone();
+            async move {
+                g.db()
+                    .await
+                    .unwrap()
+                    .execute("DELETE FROM imports WHERE id=$1", &[&id])
+                    .await
+                    .unwrap();
+                g.dummy_after_removal(&hash).await;
+            }
         };
-        remove("c", &costly);
+        remove("c", costly.clone()).await;
         assert_eq!(g.dummy().prefix, "$2b$10$", "the costliest left");
-        remove("a", &mid);
+        remove("a", mid.clone()).await;
         assert_eq!(g.dummy().prefix, "$2b$10$", "one of its kind is left");
-        remove("b", &mid);
+        remove("b", mid.clone()).await;
         assert_eq!(g.dummy().prefix, "", "only a cheaper one left: the default");
-        drop(g);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Review N4: an import deleted while its own dummy step is still building waits for that
     /// step and then steps the dummy back, instead of leaving the costlier dummy behind.
-    #[test]
-    fn a_removal_during_an_imports_dummy_build_is_not_lost() {
-        let dir = std::env::temp_dir().join(format!("gate-dummy-{}", b64(&crypto::random::<9>())));
-        std::fs::create_dir_all(&dir).unwrap();
-        let g = Gate::open(GateConfig {
-            db_path: dir.join("gate.db"),
-            master_key: crypto::random::<32>(),
-            admin_token: "t".into(),
-            services: vec![],
-            witnesses: vec![],
-            rate_per_sec: 0.0,
-            trust_forwarded: false,
-            max_deletes_ceiling: 20,
-        })
-        .unwrap();
+    #[cfg(feature = "test-util")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_removal_during_an_imports_dummy_build_is_not_lost() {
+        let (g, _db) = crate::test_util::test_gate(crate::GateOptions::default()).await;
+        let _ = g.dummy_ready.subscribe().wait_for(|r| *r).await;
         // bcrypt 12 takes about 270 ms to build; the import row is already gone.
         let costly = bcrypt::hash_with_result("pw", 12)
             .unwrap()
             .format_for_version(bcrypt::Version::TwoB);
-        std::thread::scope(|s| {
-            let building = s.spawn(|| g.dummy_after_import(std::slice::from_ref(&costly)));
-            std::thread::sleep(std::time::Duration::from_millis(50));
-            g.dummy_after_removal(&costly);
-            building.join().unwrap();
-        });
+        let building = {
+            let (g, costly) = (g.clone(), costly.clone());
+            tokio::spawn(async move { g.dummy_after_import(std::slice::from_ref(&costly)).await })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        g.dummy_after_removal(&costly).await;
+        building.await.unwrap();
         assert_eq!(g.dummy().prefix, "", "no import left: the default");
-        drop(g);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -9,7 +9,8 @@ use haystash_core::locked::{
     KIND_MANIFEST,
 };
 use haystash_db_wasm::{Client, DbError, Merged, Options, SignInOutcome};
-use haystash_gate::{Gate, GateConfig, GateOptions, ImportUser};
+use haystash_gate::test_util::TestDb;
+use haystash_gate::{Gate, GateOptions, ImportUser};
 use haystash_sdk::transport::native::Native;
 use haystash_sdk::Platform;
 use serde_json::{json, Value};
@@ -24,14 +25,14 @@ struct TestGate {
     /// could sign. Only used to make manifests the real gate never would.
     sign: SigningKey,
     base: String,
-    dir: std::path::PathBuf,
     server: tokio::task::JoinHandle<()>,
+    _db: TestDb,
 }
 
 impl Drop for TestGate {
     fn drop(&mut self) {
         self.server.abort();
-        let _ = std::fs::remove_dir_all(&self.dir);
+        self.gate.close();
     }
 }
 
@@ -40,23 +41,10 @@ async fn start() -> TestGate {
 }
 
 async fn start_with(opts: GateOptions) -> TestGate {
-    let dir = std::env::temp_dir().join(format!("db-wasm-client-{}", b64(&crypto::random::<9>())));
-    std::fs::create_dir_all(&dir).unwrap();
-    let master = crypto::random::<32>();
-    let gate = Gate::open_with(
-        GateConfig {
-            db_path: dir.join("gate.db"),
-            master_key: master,
-            admin_token: "admin".into(),
-            services: vec![],
-            witnesses: vec![],
-            rate_per_sec: 0.0,
-            trust_forwarded: false,
-            max_deletes_ceiling: 20,
-        },
-        opts,
-    )
-    .unwrap();
+    let db = TestDb::create();
+    let cfg = db.config();
+    let master = cfg.master_key;
+    let gate = Gate::open_with(cfg, opts).await.unwrap();
     gate.set_failure_floor_ms(0);
     let sign = SigningKey::from_seed(&crypto::hkdf32(&master, "gate-sign"));
     assert_eq!(b64(sign.public()), gate.public_key(), "gate key derivation");
@@ -70,8 +58,8 @@ async fn start_with(opts: GateOptions) -> TestGate {
         gate,
         sign,
         base,
-        dir,
         server,
+        _db: db,
     }
 }
 
@@ -95,13 +83,13 @@ impl TestGate {
     fn response(&self, claim: Option<&Claim>) -> String {
         json!({ "project": P, "gate_key": self.gate.public_key(), "claim": claim }).to_string()
     }
-    fn advance(&self, changes: &[(&str, &str, &str, &str)]) -> Claim {
-        self.gate.manifest_advance(P, &cols(changes)).unwrap()
+    async fn advance(&self, changes: &[(&str, &str, &str, &str)]) -> Claim {
+        self.gate.manifest_advance(P, &cols(changes)).await.unwrap()
     }
-    fn current(&self) -> ManifestBody {
+    async fn current(&self) -> ManifestBody {
         let key = crypto::VerifyKey::from_bytes(self.sign.public()).unwrap();
         self.gate
-            .manifest()
+            .manifest().await
             .unwrap()
             .open(KIND_MANIFEST, &key)
             .unwrap()
@@ -144,7 +132,7 @@ async fn lock_rows_then_open_rows_with_a_gate_signed_manifest() {
     let v1 = t.advance(&[
         ("notes", "body", "text", "locked"),
         ("notes", "score", "integer", "locking"),
-    ]);
+    ]).await;
     assert_eq!(c.apply_manifest(&t.response(Some(&v1))).unwrap(), 1);
     assert_eq!(c.manifest_version(), 1);
 
@@ -171,7 +159,7 @@ async fn lock_rows_then_open_rows_with_a_gate_signed_manifest() {
     assert!(opened.settle.is_empty());
 
     // Sealed and Waiting cells open and come back re-encrypted for settling (§2.5).
-    let boxp = t.gate.box_public(&me).unwrap();
+    let boxp = t.gate.box_public(&me).await.unwrap();
     let ctx = CellCtx {
         project: P,
         table: "notes",
@@ -233,7 +221,7 @@ async fn owner_is_the_rows_own_owner() {
         .unwrap()
         .user
         .id;
-    c.apply_manifest(&t.response(Some(&t.advance(&[("notes", "body", "text", "locked")]))))
+    c.apply_manifest(&t.response(Some(&t.advance(&[("notes", "body", "text", "locked")]).await)))
         .unwrap();
 
     // Writing a row for someone else would make a cell its owner can never open.
@@ -273,7 +261,7 @@ async fn nothing_locked_yet_and_not_signed_in() {
         vec![rows[0].clone()]
     );
 
-    let v1 = t.advance(&[("notes", "body", "text", "locked")]);
+    let v1 = t.advance(&[("notes", "body", "text", "locked")]).await;
     c.apply_manifest(&t.response(Some(&v1))).unwrap();
     // No keys: a locked value cannot be written or read, but other tables and nulls can.
     assert_eq!(code(c.lock_rows("notes", &rows)), "not_signed_in");
@@ -306,7 +294,7 @@ async fn locked_columns_cannot_be_filtered_or_ordered() {
     c.apply_manifest(&t.response(Some(&t.advance(&[
         ("notes", "body", "text", "locked"),
         ("notes", "mood", "text", "locking"),
-    ]))))
+    ]).await)))
     .unwrap();
     let cols = |c: &[&str]| c.iter().map(|s| s.to_string()).collect::<Vec<_>>();
     assert!(c
@@ -324,7 +312,7 @@ async fn locked_columns_cannot_be_filtered_or_ordered() {
 async fn freshness_header() {
     let t = start().await;
     let c = t.client();
-    c.apply_manifest(&t.response(Some(&t.advance(&[("notes", "body", "text", "locked")]))))
+    c.apply_manifest(&t.response(Some(&t.advance(&[("notes", "body", "text", "locked")]).await)))
         .unwrap();
     assert!(!c.is_stale("1"));
     assert!(!c.is_stale("0"));
@@ -340,9 +328,9 @@ async fn l5_refusals_are_distinct_and_final() {
     let v1 = t.advance(&[
         ("notes", "body", "text", "locked"),
         ("notes", "title", "text", "locking"),
-    ]);
-    let v2 = t.advance(&[("notes", "title", "text", "locked")]);
-    let body = t.current();
+    ]).await;
+    let v2 = t.advance(&[("notes", "title", "text", "locked")]).await;
+    let body = t.current().await;
     let sign = |b: &ManifestBody| Claim::sign(&t.sign, KIND_MANIFEST, b);
     let next = |f: &dyn Fn(&mut ManifestBody)| {
         let mut b = body.clone();
@@ -434,8 +422,8 @@ async fn l5_refusals_are_distinct_and_final() {
 #[tokio::test]
 async fn manifest_state_survives_a_reload() {
     let t = start().await;
-    let v1 = t.advance(&[("notes", "body", "text", "locked")]);
-    let v2 = t.advance(&[("notes", "title", "text", "locked")]);
+    let v1 = t.advance(&[("notes", "body", "text", "locked")]).await;
+    let v2 = t.advance(&[("notes", "title", "text", "locked")]).await;
     let a = t.client();
     a.apply_manifest(&t.response(Some(&v2))).unwrap();
     let saved = serde_json::to_string(&a.manifest_state()).unwrap();
@@ -460,7 +448,7 @@ async fn new_device_by_recovery_code_and_by_approval() {
     assert_eq!(up.user.email, "ada@x.com");
     let code_a = up.recovery_code.clone().unwrap();
     assert_eq!(a.user().unwrap(), up.user);
-    let v1 = t.advance(&[("notes", "body", "text", "locked")]);
+    let v1 = t.advance(&[("notes", "body", "text", "locked")]).await;
     a.apply_manifest(&t.response(Some(&v1))).unwrap();
     let row = a
         .lock_rows("notes", &json!([{ "body": "from A" }]))
@@ -584,7 +572,7 @@ async fn imported_user_gets_a_recovery_code_on_first_sign_in() {
         name: Some("Old".into()),
         password_hash: Some(hash.into()),
         ..Default::default()
-    }]);
+    }]).await;
     assert_eq!(report.imported, 1);
     let c = t.client();
     let e = signed_in(
@@ -656,7 +644,7 @@ fn pins_must_name_a_table_and_a_column() {
 async fn names_differing_only_in_case_are_refused() {
     let t = start().await;
     let c = t.client();
-    c.apply_manifest(&t.response(Some(&t.advance(&[("notes", "body", "text", "locked")]))))
+    c.apply_manifest(&t.response(Some(&t.advance(&[("notes", "body", "text", "locked")]).await)))
         .unwrap();
     let e = c.check_columns("notes", &["Body".into()]).err().unwrap();
     assert_eq!(e.code, "locked_column");
@@ -701,7 +689,7 @@ async fn empty_manifest_with_another_gate_key_is_refused() {
         "manifest_gate_key_changed"
     );
     // A device that accepted a signed manifest: the key rule is checked first.
-    let v1 = t.advance(&[("notes", "body", "text", "locked")]);
+    let v1 = t.advance(&[("notes", "body", "text", "locked")]).await;
     let mut state = ManifestState::default();
     state.accept(&v1, &t.gate.public_key(), None, &[]).unwrap();
     let seen = t.client_with(state, None, &[]);
@@ -725,7 +713,7 @@ async fn resume_with_a_stored_session() {
         .sign_up("ada@x.com", PW, "Ada", a.generation())
         .await
         .unwrap();
-    let v1 = t.advance(&[("notes", "body", "text", "locked")]);
+    let v1 = t.advance(&[("notes", "body", "text", "locked")]).await;
     a.apply_manifest(&t.response(Some(&v1))).unwrap();
     let row = a.lock_rows("notes", &json!([{ "body": "kept" }])).unwrap();
     let session = a.session().unwrap();
@@ -934,7 +922,7 @@ async fn an_unconfirmed_sign_up_signs_nobody_in() {
         name: None,
         password_hash: Some("$2b$04$29K3EsX8yZLgC9y8j57vJ.tG8GIC5EwnNiYwwx3Dp4OTnAMcg6LVW".into()),
         ..Default::default()
-    }]);
+    }]).await;
     match flaky
         .sign_in("old@x.com", "an imported password", None, 0)
         .await
@@ -1117,8 +1105,8 @@ async fn settle_key_is_the_primary_key_as_received() {
         ("notes", "body", "text", "locked"),
         ("notes", "title", "text", "locking"),
         ("notes", "old", "text", "locked"),
-    ]);
-    let v2 = t.advance(&[("notes", "old", "text", "dropped")]);
+    ]).await;
+    let v2 = t.advance(&[("notes", "old", "text", "dropped")]).await;
     c.apply_manifest(&t.response(Some(&v2))).unwrap();
     let cell = c
         .lock_rows("notes", &json!([{ "owner": me, "body": "TOP-SECRET" }]))
@@ -1184,7 +1172,7 @@ async fn a_read_without_the_key_still_settles() {
         .unwrap()
         .user
         .id;
-    let v1 = t.advance(&[("notes", "body", "text", "locked")]);
+    let v1 = t.advance(&[("notes", "body", "text", "locked")]).await;
     c.apply_manifest(&t.response(Some(&v1))).unwrap();
     // Unknown key: nothing added.
     assert_eq!(c.read_select("notes", "title,body"), "title,body");
@@ -1196,7 +1184,7 @@ async fn a_read_without_the_key_still_settles() {
     }
     assert_eq!(c.read_select("other", "title,body"), "title,body");
 
-    let boxp = t.gate.box_public(&me).unwrap();
+    let boxp = t.gate.box_public(&me).await.unwrap();
     let ctx = CellCtx {
         project: P,
         table: "notes",
@@ -1228,8 +1216,8 @@ async fn a_read_without_the_key_still_settles() {
 async fn filters_on_any_manifest_column_are_refused() {
     let t = start().await;
     let c = t.client();
-    t.advance(&[("notes", "old", "text", "locked")]);
-    let v2 = t.advance(&[("notes", "old", "text", "dropped")]);
+    t.advance(&[("notes", "old", "text", "locked")]).await;
+    let v2 = t.advance(&[("notes", "old", "text", "dropped")]).await;
     c.apply_manifest(&t.response(Some(&v2))).unwrap();
     assert_eq!(
         code(c.check_columns("notes", &["old".into()])),
@@ -1323,15 +1311,15 @@ async fn a_planted_root_abandons_the_approval() {
 #[tokio::test]
 async fn rule_7_two_lists_at_one_version_leave_no_lasting_mark() {
     let t = start().await;
-    t.advance(&[("notes", "a", "text", "locked")]);
-    let mut short = t.current();
+    t.advance(&[("notes", "a", "text", "locked")]).await;
+    let mut short = t.current().await;
     short.version += 1;
     short.columns[0].state = "locking".into();
     let short = Claim::sign(&t.sign, KIND_MANIFEST, &short);
     let b = t.client(); // tab B: shown the short v2 first
     b.apply_manifest(&t.response(Some(&short))).unwrap();
     let stored = serde_json::to_string(&b.manifest_state()).unwrap();
-    let v2 = t.advance(&[("notes", "body", "text", "locked")]);
+    let v2 = t.advance(&[("notes", "body", "text", "locked")]).await;
 
     let a = t.client(); // tab A: merges what B stored, then is shown the real v2
     a.merge_stored(Some(&stored)).unwrap();
@@ -1360,7 +1348,7 @@ async fn rule_7_two_lists_at_one_version_leave_no_lasting_mark() {
     assert!(b.apply_manifest(&t.response(Some(&short))).is_err());
 
     // No lasting mark: a fresh tab on this storage accepts the next, covering version.
-    let v3 = t.advance(&[("notes", "mood", "text", "locking")]);
+    let v3 = t.advance(&[("notes", "mood", "text", "locking")]).await;
     let d = t.client();
     d.merge_stored(Some(&stored)).unwrap();
     assert_eq!(d.apply_manifest(&t.response(Some(&v3))).unwrap(), 3);
@@ -1394,10 +1382,10 @@ async fn rule_7_two_lists_at_one_version_leave_no_lasting_mark() {
 #[tokio::test]
 async fn tabs_merge_their_manifest_state() {
     let t = start().await;
-    let v1 = t.advance(&[("notes", "title", "text", "locked")]);
+    let v1 = t.advance(&[("notes", "title", "text", "locked")]).await;
     let b = t.client(); // tab B, opened at v1
     b.apply_manifest(&t.response(Some(&v1))).unwrap();
-    let v2 = t.advance(&[("notes", "body", "text", "locked")]);
+    let v2 = t.advance(&[("notes", "body", "text", "locked")]).await;
     let a = t.client(); // tab A, at v2
     a.apply_manifest(&t.response(Some(&v2))).unwrap();
     let stored = serde_json::to_string(&a.manifest_state()).unwrap();
@@ -1470,10 +1458,13 @@ async fn tabs_merge_their_manifest_state() {
 #[tokio::test]
 async fn sign_in_with_a_ticket() {
     let t = start().await;
-    let ticket = |id: &str| t.gate.mint_ticket(id, None, None).unwrap().ticket;
+    let ticket = |id: &str| {
+        let (gate, id) = (t.gate.clone(), id.to_string());
+        async move { gate.mint_ticket(&id, None, None).await.unwrap().ticket }
+    };
     let a = t.client();
     let first = signed_in(
-        a.sign_in_ticket("app_U1", &ticket("app_U1"), vec![], &[], a.generation())
+        a.sign_in_ticket("app_U1", &ticket("app_U1").await, vec![], &[], a.generation())
             .await
             .unwrap(),
     );
@@ -1486,7 +1477,7 @@ async fn sign_in_with_a_ticket() {
     assert_eq!(a.user().unwrap(), first.user);
     // JavaScript sees no email for an account that signs in with tickets.
     assert_eq!(json!(first.user), json!({ "id": "app_U1", "email": null }));
-    let v1 = t.advance(&[("notes", "body", "text", "locked")]);
+    let v1 = t.advance(&[("notes", "body", "text", "locked")]).await;
     a.apply_manifest(&t.response(Some(&v1))).unwrap();
     let row = a
         .lock_rows("notes", &json!([{ "body": "from A" }]))
@@ -1498,7 +1489,7 @@ async fn sign_in_with_a_ticket() {
         again
             .sign_in_ticket(
                 "app_U1",
-                &ticket("app_U1"),
+                &ticket("app_U1").await,
                 vec![first.creds.clone()],
                 &[],
                 again.generation(),
@@ -1522,7 +1513,7 @@ async fn sign_in_with_a_ticket() {
     // A new device recovers with the code, through the same ticket's session.
     let b = t.client();
     match b
-        .sign_in_ticket("app_U1", &ticket("app_U1"), vec![], &[], b.generation())
+        .sign_in_ticket("app_U1", &ticket("app_U1").await, vec![], &[], b.generation())
         .await
         .unwrap()
     {
@@ -1544,7 +1535,7 @@ async fn sign_in_with_a_ticket() {
     let c = t.client();
     assert_eq!(
         code(
-            c.sign_in_ticket("app_U1", &ticket("other"), vec![], &[], c.generation())
+            c.sign_in_ticket("app_U1", &ticket("other").await, vec![], &[], c.generation())
                 .await
         ),
         "wrong_user"
@@ -1553,15 +1544,15 @@ async fn sign_in_with_a_ticket() {
 
     // A new recovery code with a ticket; the old one stops working.
     assert_eq!(
-        code(a.new_recovery_code_with_ticket(&ticket("other")).await),
+        code(a.new_recovery_code_with_ticket(&ticket("other").await).await),
         "wrong_user"
     );
     let fresh = a
-        .new_recovery_code_with_ticket(&ticket("app_U1"))
+        .new_recovery_code_with_ticket(&ticket("app_U1").await)
         .await
         .unwrap();
     let d = t.client();
-    d.sign_in_ticket("app_U1", &ticket("app_U1"), vec![], &[], d.generation())
+    d.sign_in_ticket("app_U1", &ticket("app_U1").await, vec![], &[], d.generation())
         .await
         .unwrap();
     assert_eq!(
@@ -1598,7 +1589,10 @@ impl haystash_sdk::Transport for NeverCompletes {
 #[tokio::test]
 async fn a_ticket_enrols_again_over_unconfirmed_factors_and_they_are_replaced() {
     let t = start().await;
-    let ticket = |id: &str| t.gate.mint_ticket(id, None, None).unwrap().ticket;
+    let ticket = |id: &str| {
+        let (gate, id) = (t.gate.clone(), id.to_string());
+        async move { gate.mint_ticket(&id, None, None).await.unwrap().ticket }
+    };
     let lossy = Client::new(
         Platform::new(
             &t.base,
@@ -1610,7 +1604,7 @@ async fn a_ticket_enrols_again_over_unconfirmed_factors_and_they_are_replaced() 
         Options::default(),
     );
     let first = match lossy
-        .sign_in_ticket("u1", &ticket("u1"), vec![], &[], 0)
+        .sign_in_ticket("u1", &ticket("u1").await, vec![], &[], 0)
         .await
         .unwrap()
     {
@@ -1624,7 +1618,7 @@ async fn a_ticket_enrols_again_over_unconfirmed_factors_and_they_are_replaced() 
     let again = signed_in(
         c.sign_in_ticket(
             "u1",
-            &ticket("u1"),
+            &ticket("u1").await,
             vec![first.creds.clone()],
             &["u1".to_string()],
             c.generation(),
@@ -1663,7 +1657,7 @@ async fn a_new_device_recovers_with_a_passkey() {
     let t = start().await;
     let a = t.client();
     let up = a.sign_up("ada@x.com", PW, "Ada", 0).await.unwrap();
-    let v1 = t.advance(&[("notes", "body", "text", "locked")]);
+    let v1 = t.advance(&[("notes", "body", "text", "locked")]).await;
     a.apply_manifest(&t.response(Some(&v1))).unwrap();
     let row = a
         .lock_rows("notes", &json!([{ "body": "from A" }]))

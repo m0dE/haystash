@@ -3,16 +3,16 @@
 
 use axum::http::HeaderMap;
 use haystash_core::claim::Claim;
-use haystash_core::crypto::{self, SigningKey};
+use haystash_core::crypto::SigningKey;
 use haystash_core::custody::{
     Approval, DeviceProof, DirectoryEntry, UnlockProof, UserKeys, KIND_APPROVE, KIND_DEVICE,
     KIND_DIRECTORY, KIND_UNLOCK,
 };
 use haystash_core::encoding::b64;
 use haystash_core::hlc::now_ms;
+use haystash_gate::test_util::TestDb;
 use haystash_gate::{Gate, GateConfig, ImportUser};
 use serde_json::{json, Value};
-use std::path::PathBuf;
 use std::sync::Arc;
 
 const ADMIN: &str = "admin-token";
@@ -22,35 +22,28 @@ struct TestGate {
     gate: Arc<Gate>,
     base: String,
     http: reqwest::Client,
-    dir: PathBuf,
     server: tokio::task::JoinHandle<()>,
+    db: TestDb,
 }
 
 impl Drop for TestGate {
     fn drop(&mut self) {
         self.server.abort();
-        let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
 
-/// The configuration of the test gate in `dir` (the same each time, so it can be reopened).
-fn config(dir: &std::path::Path) -> GateConfig {
+/// The configuration of the test gate on `db`.
+fn config(db: &TestDb) -> GateConfig {
     GateConfig {
-        db_path: dir.join("gate.db"),
         master_key: [7; 32],
         admin_token: ADMIN.into(),
-        services: vec![],
-        witnesses: vec![],
-        rate_per_sec: 0.0,
-        trust_forwarded: false,
-        max_deletes_ceiling: 20,
+        ..db.config()
     }
 }
 
 async fn start() -> TestGate {
-    let dir = std::env::temp_dir().join(format!("gate-sessions-{}", b64(&crypto::random::<9>())));
-    std::fs::create_dir_all(&dir).unwrap();
-    let gate = Gate::open(config(&dir)).unwrap();
+    let db = TestDb::create();
+    let gate = Gate::open(config(&db)).await.unwrap();
     gate.set_failure_floor_ms(0);
     let app = axum::Router::new().nest("/gate/v1", gate.clone().router());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -62,8 +55,8 @@ async fn start() -> TestGate {
         gate,
         base,
         http: reqwest::Client::new(),
-        dir,
         server,
+        db,
     }
 }
 
@@ -248,7 +241,7 @@ impl TestGate {
             "authorization",
             format!("Bearer {session}").parse().unwrap(),
         );
-        let direct = self.gate.session(&h).is_ok();
+        let direct = self.gate.session(&h).await.is_ok();
         assert_eq!(direct, st == 200, "/me and Gate::session agree");
         direct
     }
@@ -514,7 +507,7 @@ async fn codes_appear_only_where_a_client_must_tell_cases_apart() {
         name: None,
         password_hash: Some(hash.into()),
         external: false,
-    }]);
+    }]).await;
     assert_eq!(report.imported, 1);
 
     // Sign-up at a taken email, and at an imported one without its password: the same answer.
@@ -589,67 +582,6 @@ impl TestGate {
     }
 }
 
-/// A Key Gate upgraded to device-bound sessions ends every session from before (SPEC §7 item
-/// 11): they belong to no device, so revoking a device could not end them. Only once: sessions
-/// made after the upgrade survive the next start.
-#[tokio::test]
-async fn a_gate_db_from_before_device_sessions_is_migrated() {
-    let t = start().await;
-    let (a, _, signup_session) = t.account("ada@x.com").await;
-    let plain = t.login(&a).await;
-    assert!(t.alive(&signup_session).await && t.alive(&plain).await);
-
-    // Make the file look like a gate.db written before sessions had a device.
-    let db = rusqlite::Connection::open(t.dir.join("gate.db")).unwrap();
-    db.execute_batch("DROP INDEX sessions_device; ALTER TABLE sessions DROP COLUMN device_id;")
-        .unwrap();
-    let count = |db: &rusqlite::Connection| -> i64 {
-        db.query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))
-            .unwrap()
-    };
-    assert_eq!(count(&db), 2, "both sessions are there before the upgrade");
-
-    // The upgrade: the gate starts on that file.
-    drop(Gate::open(config(&t.dir)).unwrap());
-    assert_eq!(count(&db), 0);
-    let (st, r) = t.call("GET", "/me", Some(&plain), None).await;
-    assert_eq!((st, r["code"].as_str()), (401, Some("session_expired")));
-    assert!(!t.alive(&signup_session).await);
-
-    // Signing in again works, and that session (tied to no device yet) survives the next start.
-    let after = t.login(&a).await;
-    drop(Gate::open(config(&t.dir)).unwrap());
-    assert!(t.alive(&after).await);
-    assert_eq!(count(&db), 1);
-}
-
-/// N1: adding the sessions' device column and ending the sessions from before happen in one
-/// transaction. A start that fails between the two leaves the file as it was, so the next start
-/// still ends the old sessions.
-#[tokio::test]
-async fn the_device_session_migration_is_one_transaction() {
-    let t = start().await;
-    let (a, _, _) = t.account("ada@x.com").await;
-    let plain = t.login(&a).await;
-    let db = rusqlite::Connection::open(t.dir.join("gate.db")).unwrap();
-    db.execute_batch("DROP INDEX sessions_device; ALTER TABLE sessions DROP COLUMN device_id;")
-        .unwrap();
-    // The start fails right after the column is added: deleting the old sessions is refused.
-    db.execute_batch(
-        "CREATE TRIGGER refuse_delete BEFORE DELETE ON sessions BEGIN SELECT RAISE(ABORT, 'refused'); END;",
-    )
-    .unwrap();
-    assert!(Gate::open(config(&t.dir)).is_err());
-    db.execute_batch("DROP TRIGGER refuse_delete").unwrap();
-    // The next start does the whole upgrade.
-    drop(Gate::open(config(&t.dir)).unwrap());
-    let left: i64 = db
-        .query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))
-        .unwrap();
-    assert_eq!(left, 0, "the sessions from before the upgrade are ended");
-    assert!(!t.alive(&plain).await);
-}
-
 /// A device row that was enrolled but never received its wrap can unlock nothing; it is
 /// removed after 24 hours, with the sessions tied to it (SPEC §7 item 16; fix task A item 5).
 /// Revoked devices (no wrap either) are kept.
@@ -678,20 +610,21 @@ async fn a_stranded_enrolment_is_removed_after_24_hours() {
         .0,
         200
     );
-    let db = rusqlite::Connection::open(t.dir.join("gate.db")).unwrap();
+    let db = t.db.client().await;
     db.execute(
-        "UPDATE devices SET created = created - 25 * 3600000 WHERE id IN (?1, ?2)",
-        rusqlite::params![stale, revoked.id],
+        "UPDATE devices SET created = created - 25 * 3600000 WHERE id IN ($1, $2)",
+        &[&stale, &revoked.id],
     )
+    .await
     .unwrap();
-    t.gate.remove_unfinished_signups().unwrap();
+    t.gate.remove_unfinished_signups().await.unwrap();
     let devices: Vec<String> = db
-        .prepare("SELECT id FROM devices WHERE user_id=?1")
+        .query("SELECT id FROM devices WHERE user_id=$1", &[&a.user])
+        .await
         .unwrap()
-        .query_map([&a.user], |r| r.get(0))
-        .unwrap()
-        .collect::<Result<_, _>>()
-        .unwrap();
+        .iter()
+        .map(|r| r.get(0))
+        .collect();
     assert!(!devices.contains(&stale), "the stranded device is gone");
     assert!(devices.contains(&fresh), "a recent one stays");
     assert!(devices.contains(&revoked.id), "a revoked one stays");

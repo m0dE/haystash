@@ -3,7 +3,8 @@
 use haystash_core::crypto;
 use haystash_core::custody::approval_code;
 use haystash_core::encoding::{b64, unb64};
-use haystash_gate::{AccountState, Gate, GateConfig, GateOptions, ImportUser};
+use haystash_gate::test_util::{test_gate, TestDb};
+use haystash_gate::{AccountState, Gate, GateOptions, ImportUser};
 use haystash_sdk::account::SignIn;
 use haystash_sdk::transport::native::Native;
 use haystash_sdk::transport::{Fut, Response, Transport};
@@ -17,14 +18,14 @@ const PW: &str = "a long enough password";
 struct TestGate {
     gate: Arc<Gate>,
     p: Platform,
-    dir: std::path::PathBuf,
     server: tokio::task::JoinHandle<()>,
+    _db: TestDb,
 }
 
 impl Drop for TestGate {
     fn drop(&mut self) {
         self.server.abort();
-        let _ = std::fs::remove_dir_all(&self.dir);
+        self.gate.close();
     }
 }
 
@@ -33,22 +34,7 @@ async fn start() -> TestGate {
 }
 
 async fn start_with(opts: GateOptions) -> TestGate {
-    let dir = std::env::temp_dir().join(format!("sdk-account-{}", b64(&crypto::random::<9>())));
-    std::fs::create_dir_all(&dir).unwrap();
-    let gate = Gate::open_with(
-        GateConfig {
-            db_path: dir.join("gate.db"),
-            master_key: crypto::random::<32>(),
-            admin_token: "admin".into(),
-            services: vec![],
-            witnesses: vec![],
-            rate_per_sec: 0.0,
-            trust_forwarded: false,
-            max_deletes_ceiling: 20,
-        },
-        opts,
-    )
-    .unwrap();
+    let (gate, db) = test_gate(opts).await;
     gate.set_failure_floor_ms(0);
     let app = axum::Router::new().nest("/gate/v1", gate.clone().router());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -59,8 +45,8 @@ async fn start_with(opts: GateOptions) -> TestGate {
     TestGate {
         gate,
         p: Platform::new(&base, Native::new(std::time::Duration::from_secs(10))),
-        dir,
         server,
+        _db: db,
     }
 }
 
@@ -94,9 +80,9 @@ async fn sign_up_then_sign_in_same_device() {
         .unwrap();
     assert_eq!(a.email, "alice@x.com");
     assert_eq!(a.creds.user_id, a.user_id);
-    assert_eq!(t.gate.account_state(&a.user_id), AccountState::Active);
+    assert_eq!(t.gate.account_state(&a.user_id).await, AccountState::Active);
     assert_eq!(
-        t.gate.box_public(&a.user_id),
+        t.gate.box_public(&a.user_id).await,
         Some(a.keys().boxk.public().to_vec())
     );
 
@@ -288,7 +274,7 @@ async fn imported_user_first_sign_in_returns_recovery_code() {
         name: Some("Old Timer".into()),
         password_hash: Some(hash.into()),
         ..Default::default()
-    }]);
+    }]).await;
     assert_eq!(report.imported, 1);
     let pw = "an imported password";
     assert!(
@@ -296,7 +282,7 @@ async fn imported_user_first_sign_in_returns_recovery_code() {
             .await
             .is_err()
     );
-    assert_eq!(t.gate.account_state("legacy-7"), AccountState::Imported);
+    assert_eq!(t.gate.account_state("legacy-7").await, AccountState::Imported);
 
     let (acct, code) = signed_in(
         Account::sign_in(&t.p, "old@x.com", pw, None, "laptop")
@@ -306,7 +292,7 @@ async fn imported_user_first_sign_in_returns_recovery_code() {
     let code = code.expect("the first sign-in of an imported user returns a recovery code");
     assert_eq!(acct.user_id, "legacy-7");
     assert_eq!(acct.email, "old@x.com");
-    assert_eq!(t.gate.account_state("legacy-7"), AccountState::Active);
+    assert_eq!(t.gate.account_state("legacy-7").await, AccountState::Active);
     let me =
         t.p.gate("GET", "/me", Some(&acct.session), None)
             .await
@@ -414,7 +400,7 @@ async fn session_sign_in_points_imported_users_to_account() {
         name: None,
         password_hash: Some(hash.into()),
         ..Default::default()
-    }]);
+    }]).await;
     let net = haystash_sdk::Network::from_registry(
         &serde_json::json!({ "nodes": [] }),
         Native::new(std::time::Duration::from_secs(10)),
@@ -434,7 +420,7 @@ async fn session_sign_in_points_imported_users_to_account() {
 async fn admin(t: &TestGate, path: &str) {
     let r = reqwest::Client::new()
         .post(format!("{}/gate/v1{path}", t.p.base))
-        .header("x-admin-token", "admin")
+        .header("x-admin-token", haystash_gate::test_util::ADMIN_TOKEN)
         .send()
         .await
         .unwrap();
@@ -549,7 +535,7 @@ async fn a_lost_signup_complete_answer_is_retried() {
         .await
         .unwrap();
     assert_eq!(completes.load(Ordering::SeqCst), 2, "sent once more");
-    assert_eq!(t.gate.account_state(&a.user_id), AccountState::Active);
+    assert_eq!(t.gate.account_state(&a.user_id).await, AccountState::Active);
     let (again, _) = signed_in(
         Account::sign_in(&t.p, "alice@x.com", PW, Some(a.creds.clone()), "laptop")
             .await
@@ -569,7 +555,7 @@ async fn a_lost_signup_complete_answer_is_retried() {
         .await
         .unwrap();
     assert_eq!(completes.load(Ordering::SeqCst), 2);
-    assert_eq!(t.gate.account_state(&b.user_id), AccountState::Active);
+    assert_eq!(t.gate.account_state(&b.user_id).await, AccountState::Active);
 }
 
 #[tokio::test]
@@ -594,7 +580,7 @@ async fn an_unconfirmed_signup_keeps_the_device_factors_and_the_code() {
     }
     // The gate did finish it: the kept factors unlock, and the kept code recovers.
     assert_eq!(u.creds.user_id, u.user_id);
-    assert_eq!(t.gate.account_state(&u.user_id), AccountState::Active);
+    assert_eq!(t.gate.account_state(&u.user_id).await, AccountState::Active);
     let (a, none) = signed_in(
         Account::sign_in(&t.p, "alice@x.com", PW, Some(u.creds.clone()), "laptop")
             .await
@@ -640,7 +626,7 @@ async fn a_refused_signup_complete_is_not_retried() {
     let Error::Unconfirmed(u) = err else {
         panic!("expected Unconfirmed, got {err}");
     };
-    assert_eq!(t.gate.account_state(&u.user_id), AccountState::Active);
+    assert_eq!(t.gate.account_state(&u.user_id).await, AccountState::Active);
 }
 
 #[tokio::test]
@@ -944,8 +930,8 @@ async fn an_approval_from_another_account_does_not_open() {
 type Sent = Arc<Mutex<Vec<String>>>;
 
 impl TestGate {
-    fn ticket(&self, id: &str) -> String {
-        self.gate.mint_ticket(id, None, None).unwrap().ticket
+    async fn ticket(&self, id: &str) -> String {
+        self.gate.mint_ticket(id, None, None).await.unwrap().ticket
     }
 
     /// A platform on the same gate that records every request it sends.
@@ -979,7 +965,7 @@ async fn ticket_sign_in(
     kept: Vec<haystash_sdk::DeviceCreds>,
     device: &str,
 ) -> Result<SignIn, Error> {
-    Account::sign_in_ticket(&t.p, user, &t.ticket(user), kept, &[], device).await
+    Account::sign_in_ticket(&t.p, user, &t.ticket(user).await, kept, &[], device).await
 }
 
 #[tokio::test]
@@ -994,9 +980,9 @@ async fn ticket_first_sign_in_enrols_and_gives_a_recovery_code() {
     assert_eq!(a.user_id, "app-User_1");
     assert_eq!(a.creds.user_id, "app-User_1");
     assert_eq!(a.email, "id:app-User_1", "the handle keeps the id as it is");
-    assert_eq!(t.gate.account_state("app-User_1"), AccountState::Active);
+    assert_eq!(t.gate.account_state("app-User_1").await, AccountState::Active);
     assert_eq!(
-        t.gate.box_public("app-User_1"),
+        t.gate.box_public("app-User_1").await,
         Some(a.keys().boxk.public().to_vec())
     );
     // The session works, and the account has no password to sign in with.
@@ -1064,7 +1050,7 @@ async fn a_ticket_for_someone_else_is_wrong_user() {
     let t = start().await;
     let (bob, _) = signed_in(ticket_sign_in(&t, "bob", vec![], "laptop").await.unwrap());
     let (p, sent) = t.recording();
-    let wrong = Account::sign_in_ticket(&p, "alice", &t.ticket("bob"), vec![], &[], "laptop")
+    let wrong = Account::sign_in_ticket(&p, "alice", &t.ticket("bob").await, vec![], &[], "laptop")
         .await
         .err()
         .unwrap();
@@ -1076,13 +1062,13 @@ async fn a_ticket_for_someone_else_is_wrong_user() {
 
     // An account without keys yet: nothing is enrolled for anyone.
     let (p, sent) = t.recording();
-    let wrong = Account::sign_in_ticket(&p, "alice", &t.ticket("carol"), vec![], &[], "x")
+    let wrong = Account::sign_in_ticket(&p, "alice", &t.ticket("carol").await, vec![], &[], "x")
         .await
         .err()
         .unwrap();
     assert!(matches!(wrong, Error::WrongUser));
     assert!(!sent_any(&sent, "POST /enroll"));
-    assert_eq!(t.gate.account_state("carol"), AccountState::Imported);
+    assert_eq!(t.gate.account_state("carol").await, AccountState::Imported);
     drop(bob);
 }
 
@@ -1100,14 +1086,14 @@ async fn enrolled_false_is_refused_on_a_device_that_holds_factors_for_the_user()
         (vec![held_creds.clone()], vec![]),
         (vec![], vec!["u1".to_string()]),
     ] {
-        let refused = Account::sign_in_ticket(&p, "u1", &t.ticket("u1"), kept, &held, "laptop")
+        let refused = Account::sign_in_ticket(&p, "u1", &t.ticket("u1").await, kept, &held, "laptop")
             .await
             .err()
             .unwrap();
         assert!(matches!(refused, Error::SignUpRefused), "{refused}");
     }
     assert!(!sent_any(&sent, "POST /enroll"));
-    assert_eq!(t.gate.account_state("u1"), AccountState::Imported);
+    assert_eq!(t.gate.account_state("u1").await, AccountState::Imported);
     // A device without them enrols.
     signed_in(ticket_sign_in(&t, "u1", vec![], "phone").await.unwrap());
 }
@@ -1133,7 +1119,7 @@ async fn a_revoked_device_is_not_tried_and_the_same_ticket_continues_as_a_new_de
     let r = Account::sign_in_ticket(
         &p,
         "u1",
-        &t.ticket("u1"),
+        &t.ticket("u1").await,
         vec![laptop.creds.clone()],
         &[],
         "laptop",
@@ -1166,7 +1152,7 @@ async fn new_recovery_code_with_a_ticket() {
     let t = start().await;
     let (p, sent) = t.recording();
     let (a, old) = signed_in(
-        Account::sign_in_ticket(&p, "u1", &t.ticket("u1"), vec![], &[], "laptop")
+        Account::sign_in_ticket(&p, "u1", &t.ticket("u1").await, vec![], &[], "laptop")
             .await
             .unwrap(),
     );
@@ -1176,7 +1162,7 @@ async fn new_recovery_code_with_a_ticket() {
     let take = || std::mem::take(&mut *sent.lock().unwrap());
     take();
     let wrong = a
-        .new_recovery_code_with_ticket(&t.ticket("bob"))
+        .new_recovery_code_with_ticket(&t.ticket("bob").await)
         .await
         .err()
         .unwrap();
@@ -1193,7 +1179,7 @@ async fn new_recovery_code_with_a_ticket() {
 
     take();
     let fresh = a
-        .new_recovery_code_with_ticket(&t.ticket("u1"))
+        .new_recovery_code_with_ticket(&t.ticket("u1").await)
         .await
         .unwrap();
     // The ticket's session is ended at once, before the code is replaced.
@@ -1228,7 +1214,7 @@ async fn an_enrol_answer_for_someone_else_is_wrong_user_and_finishes_nothing() {
         ("POST", "/enroll") => Act::Answer(fake.clone()),
         _ => Act::Pass,
     });
-    let wrong = Account::sign_in_ticket(&p, "u1", &t.ticket("u1"), vec![], &[], "laptop")
+    let wrong = Account::sign_in_ticket(&p, "u1", &t.ticket("u1").await, vec![], &[], "laptop")
         .await
         .err()
         .unwrap();
@@ -1236,7 +1222,7 @@ async fn an_enrol_answer_for_someone_else_is_wrong_user_and_finishes_nothing() {
     // The session it named was ended, and nothing was sealed or finished.
     assert!(sent_any(&sent, "POST /logout"));
     assert!(!sent_any(&sent, "POST /signup/complete"));
-    assert_eq!(t.gate.account_state("u1"), AccountState::Imported);
+    assert_eq!(t.gate.account_state("u1").await, AccountState::Imported);
 }
 
 #[tokio::test]
@@ -1250,7 +1236,7 @@ async fn a_forged_me_without_this_device_gives_a_new_device_and_keeps_the_factor
     let r = Account::sign_in_ticket(
         &p,
         "u1",
-        &t.ticket("u1"),
+        &t.ticket("u1").await,
         vec![a.creds.clone()],
         &[],
         "laptop",
@@ -1275,7 +1261,7 @@ async fn an_unconfirmed_enrolment_is_enrolled_again_by_the_next_ticket() {
     // Every /signup/complete is lost on its way: the enrolment is never finished.
     let (lossy, _) = t.flaky(|_| Fate::Answer(503));
     let Err(Error::Unconfirmed(u)) =
-        Account::sign_in_ticket(&lossy, "u1", &t.ticket("u1"), vec![], &[], "laptop").await
+        Account::sign_in_ticket(&lossy, "u1", &t.ticket("u1").await, vec![], &[], "laptop").await
     else {
         panic!("expected an unconfirmed enrolment");
     };
@@ -1283,7 +1269,7 @@ async fn an_unconfirmed_enrolment_is_enrolled_again_by_the_next_ticket() {
         u.creds.unconfirmed,
         "this device marks the factors it could not confirm"
     );
-    assert_ne!(t.gate.account_state("u1"), AccountState::Active);
+    assert_ne!(t.gate.account_state("u1").await, AccountState::Active);
 
     // A device with one record it did not mark is still refused.
     let confirmed = haystash_sdk::DeviceCreds {
@@ -1293,7 +1279,7 @@ async fn an_unconfirmed_enrolment_is_enrolled_again_by_the_next_ticket() {
     let refused = Account::sign_in_ticket(
         &t.p,
         "u1",
-        &t.ticket("u1"),
+        &t.ticket("u1").await,
         vec![u.creds.clone(), confirmed],
         &["u1".to_string()],
         "laptop",
@@ -1308,7 +1294,7 @@ async fn an_unconfirmed_enrolment_is_enrolled_again_by_the_next_ticket() {
         Account::sign_in_ticket(
             &t.p,
             "u1",
-            &t.ticket("u1"),
+            &t.ticket("u1").await,
             vec![u.creds.clone()],
             &["u1".to_string()],
             "laptop",
@@ -1318,7 +1304,7 @@ async fn an_unconfirmed_enrolment_is_enrolled_again_by_the_next_ticket() {
     );
     assert!(code.is_some());
     assert!(!a.creds.unconfirmed);
-    assert_eq!(t.gate.account_state("u1"), AccountState::Active);
+    assert_eq!(t.gate.account_state("u1").await, AccountState::Active);
     let (again, _) = signed_in(
         ticket_sign_in(&t, "u1", vec![a.creds.clone(), u.creds.clone()], "laptop")
             .await
@@ -1334,7 +1320,7 @@ async fn a_refused_first_device_ends_its_session() {
         ("POST", "/signup/complete") => Act::Refuse(400),
         _ => Act::Pass,
     });
-    let e = Account::sign_in_ticket(&p, "u1", &t.ticket("u1"), vec![], &[], "laptop")
+    let e = Account::sign_in_ticket(&p, "u1", &t.ticket("u1").await, vec![], &[], "laptop")
         .await
         .err()
         .unwrap();
@@ -1364,7 +1350,7 @@ async fn re_enrolment_stops_at_three_unconfirmed_records() {
     for _ in 0..haystash_sdk::account::MAX_UNCONFIRMED {
         let held: Vec<String> = marked.iter().map(|c| c.user_id.clone()).collect();
         let Err(Error::Unconfirmed(u)) =
-            Account::sign_in_ticket(&lossy, "u1", &t.ticket("u1"), marked.clone(), &held, "x")
+            Account::sign_in_ticket(&lossy, "u1", &t.ticket("u1").await, marked.clone(), &held, "x")
                 .await
         else {
             panic!("expected an unconfirmed enrolment");
@@ -1376,7 +1362,7 @@ async fn re_enrolment_stops_at_three_unconfirmed_records() {
     let refused = Account::sign_in_ticket(
         &p,
         "u1",
-        &t.ticket("u1"),
+        &t.ticket("u1").await,
         marked.clone(),
         &["u1".to_string()],
         "x",

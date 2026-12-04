@@ -1,0 +1,82 @@
+//! Writes a gate.db with the SQLite Key Gate of this release, and what a test needs to check it
+//! after the move to Postgres. Usage: make_fixture <dir>
+use haystash_core::claim::Claim;
+use haystash_core::crypto::SigningKey;
+use haystash_core::custody::{DirectoryEntry, UnlockProof, UserKeys, KIND_DIRECTORY, KIND_UNLOCK};
+use haystash_core::encoding::b64;
+use haystash_core::hlc::now_ms;
+use haystash_core::locked::ManifestColumn;
+use haystash_gate::{Gate, GateConfig, ImportUser};
+use serde_json::{json, Value};
+
+const PW: &str = "a long enough password";
+const ADMIN: &str = "admin-token";
+
+async fn call(base: &str, m: &str, path: &str, auth: Option<&str>, body: Option<Value>) -> (u16, Value) {
+    let http = reqwest::Client::new();
+    let mut req = http.request(reqwest::Method::from_bytes(m.as_bytes()).unwrap(), format!("{base}{path}"));
+    if let Some(s) = auth { req = req.header("authorization", format!("Bearer {s}")); }
+    if path.starts_with("/admin") { req = req.header("x-admin-token", ADMIN); }
+    if let Some(b) = body { req = req.json(&b); }
+    let r = req.send().await.unwrap();
+    let st = r.status().as_u16();
+    (st, r.json().await.unwrap_or(Value::Null))
+}
+
+async fn account(base: &str, email: &str) -> Value {
+    let keys = UserKeys::generate();
+    let entry = Claim::sign(&keys.signing, KIND_DIRECTORY, &DirectoryEntry { email: email.into(), sign_pub: keys.sign_public_b64(), box_pub: keys.box_public_b64() });
+    let device = SigningKey::generate();
+    let (st, r) = call(base, "POST", "/signup", None, Some(json!({ "email": email, "name": email, "password": PW, "entry": entry,
+        "sign_pub": keys.sign_public_b64(), "box_pub": keys.box_public_b64(), "device": { "name": "first", "key": b64(device.public()) } }))).await;
+    assert_eq!(st, 200, "{r}");
+    let (st, c) = call(base, "POST", "/signup/complete", r["session"].as_str(), Some(json!({ "device_id": r["device_id"], "device_wrap": b64(b"device wrap"), "recovery_wrap": b64(b"recovery wrap") }))).await;
+    assert_eq!(st, 200, "{c}");
+    // A sign-in, tied to the device by an unlock.
+    let (st, l) = call(base, "POST", "/login", None, Some(json!({ "email": email, "password": PW }))).await;
+    assert_eq!(st, 200, "{l}");
+    let proof = Claim::sign(&device, KIND_UNLOCK, &UnlockProof { user: r["user_id"].as_str().unwrap().into(), device: r["device_id"].as_str().unwrap().into(), ts: now_ms() });
+    let (st, u) = call(base, "POST", "/unlock", l["session"].as_str(), Some(json!({ "device_id": r["device_id"], "proof": proof }))).await;
+    assert_eq!(st, 200, "{u}");
+    assert_eq!(u["gate_secret"], r["device_gate_secret"]);
+    json!({ "email": email, "password": PW, "user_id": r["user_id"], "device_id": r["device_id"], "device_seed": b64(&device.seed()),
+            "device_gate_secret": r["device_gate_secret"], "recovery_gate_secret": r["recovery_gate_secret"], "session": l["session"] })
+}
+
+#[tokio::main]
+async fn main() {
+    let dir = std::path::PathBuf::from(std::env::args().nth(1).expect("dir"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let master = [42u8; 32];
+    let gate = Gate::open(GateConfig { db_path: dir.join("gate.db"), master_key: master, admin_token: ADMIN.into(), services: vec![],
+        witnesses: vec![], rate_per_sec: 0.0, trust_forwarded: false, max_deletes_ceiling: 20 }).unwrap();
+    gate.set_failure_floor_ms(0);
+    let app = axum::Router::new().nest("/gate/v1", gate.clone().router());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/gate/v1", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let ada = account(&base, "ada@x.com").await;
+    let bob = account(&base, "bob@x.com").await;
+    // Mail from ada to bob, a policy change, an invite, an import, a minted ticket, a manifest.
+    let (st, r) = call(&base, "POST", "/mailbox", ada["session"].as_str(), Some(json!({ "to": bob["user_id"], "kind": "hello", "blob": b64(b"sealed") }))).await;
+    assert_eq!(st, 200, "{r}");
+    let (st, r) = call(&base, "PUT", "/admin/policy", None, Some(json!({ "max_unlocks_per_minute": 25 }))).await;
+    assert_eq!(st, 200, "{r}");
+    let (st, r) = call(&base, "POST", "/admin/invites", None, Some(json!({ "email": "cy@x.com", "name": "Cy" }))).await;
+    assert_eq!(st, 200, "{r}");
+    let report = gate.import_users(vec![ImportUser { id: "imp_1".into(), email: Some("imp@x.com".into()), name: Some("Imp".into()),
+        password_hash: Some("$2b$04$vZtATkZEmxM6xJEuqJMz0.SFZ9L1rzM4ezPZZONDfWdQNVlTNlcu2".into()), external: false }]);
+    assert_eq!(report.imported, 1);
+    gate.mint_ticket("ext_1", Some("ext@x.com"), Some("Ext")).unwrap();
+    gate.mint_ticket("ext_1", None, None).unwrap();
+    let col = ManifestColumn { table: "notes".into(), column: "body".into(), logical_type: "text".into(), state: "locking".into(), since: 0 };
+    gate.manifest_advance("p_fixture", &[col]).unwrap();
+    server.abort();
+    let sth = gate.sth();
+    drop(gate);
+    let facts = json!({ "master": b64(&master), "ada": ada, "bob": bob, "manifest_version": 1, "tickets": 2,
+                        "kt_size": 2, "imported": "imp_1", "external": "ext_1", "sth": sth });
+    std::fs::write(dir.join("gate-v3.json"), serde_json::to_string_pretty(&facts).unwrap()).unwrap();
+    // Let the background work end before exit.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+}

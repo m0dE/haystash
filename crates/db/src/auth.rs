@@ -84,13 +84,13 @@ impl ServiceKey {
 /// Resolve the caller from the request headers. A session wins over a service key, so a
 /// browser can never be given more than its user's rights. A session must belong to an active
 /// account: suspended, deleted and pending (mid-signup or mid-claim) accounts are refused.
-pub fn caller(st: &AppState, headers: &HeaderMap) -> Result<Caller, ApiError> {
+pub async fn caller(st: &AppState, headers: &HeaderMap) -> Result<Caller, ApiError> {
     if headers.contains_key("authorization") {
-        let session = st.gate.session(headers).map_err(|e| match e.0 {
+        let session = st.gate.session(headers).await.map_err(|e| match e.0 {
             StatusCode::FORBIDDEN => ApiError::forbidden("account_not_active", e.1),
             _ => ApiError::unauthorized("sign in again: the session is not valid"),
         })?;
-        return match st.gate.account_state(&session.user) {
+        return match st.gate.account_state(&session.user).await {
             AccountState::Active => Ok(Caller::User(session.user)),
             _ => Err(ApiError::forbidden(
                 "account_not_active",
@@ -129,19 +129,17 @@ async fn mint_ticket(State(st): State<Arc<AppState>>, req: Request) -> Response 
 
 async fn mint(st: &AppState, req: Request) -> Result<Response, ApiError> {
     let (parts, body) = req.into_parts();
-    if caller(st, &parts.headers)? != Caller::Service {
+    if caller(st, &parts.headers).await? != Caller::Service {
         return Err(ApiError::forbidden(
             "service_key_required",
             "only the app's backend, with the service key, mints sign-in tickets",
         ));
     }
     let (id, email, name) = ticket_body(read_json(body).await?)?;
-    let gate = st.gate.clone();
-    let minted = tokio::task::spawn_blocking(move || {
-        gate.mint_ticket(&id, email.as_deref(), name.as_deref())
-    })
-    .await
-    .map_err(ApiError::internal)?;
+    let minted = st
+        .gate
+        .mint_ticket(&id, email.as_deref(), name.as_deref())
+        .await;
     match minted {
         Ok(t) => Ok((
             StatusCode::CREATED,

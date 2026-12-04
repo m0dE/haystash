@@ -22,7 +22,7 @@
 //! example to sign a user out everywhere).
 //!
 //! Prints its base URL on the first line of stdout. Stops on SIGTERM, SIGINT or when stdin
-//! closes, and removes its data directory.
+//! closes, and drops its database (a fresh one on the development Postgres, `scripts/pg-dev.sh`).
 
 use axum::extract::State;
 use axum::http::{header::HeaderName, StatusCode};
@@ -33,9 +33,9 @@ use haystash_core::claim::Claim;
 use haystash_core::crypto::{self, SigningKey, VerifyKey};
 use haystash_core::encoding::b64;
 use haystash_core::locked::{seal_for, CellCtx, ManifestBody, ManifestColumn, KIND_MANIFEST};
-use haystash_gate::{Gate, GateConfig, ImportUser};
+use haystash_gate::test_util::TestDb;
+use haystash_gate::{Gate, ImportUser};
 use serde_json::{json, Value};
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 const PROJECT: &str = "p_TESTGATE0000000";
@@ -159,7 +159,7 @@ async fn advance(State(t): S, Json(v): Json<Value>) -> Response {
             .collect(),
         None => return (StatusCode::BAD_REQUEST, "changes: [...]").into_response(),
     };
-    match t.gate.manifest_advance(PROJECT, &changes) {
+    match t.gate.manifest_advance(PROJECT, &changes).await {
         Ok(claim) => {
             let version = t.body(&claim).version;
             t.history.lock().unwrap().push(claim);
@@ -188,14 +188,14 @@ async fn import(State(t): S, Json(v): Json<Value>) -> Response {
         name: None,
         password_hash: Some(IMPORTED_HASH.into()),
         ..Default::default()
-    }]);
+    }]).await;
     Json(json!({ "imported": report.imported })).into_response()
 }
 
 async fn seal(State(t): S, Json(v): Json<Value>) -> Response {
     let s = |k: &str| v[k].as_str().unwrap_or("").to_string();
     let (user, table, column) = (s("user"), s("table"), s("column"));
-    let Some(boxp) = t.gate.box_public(&user) else {
+    let Some(boxp) = t.gate.box_public(&user).await else {
         return (StatusCode::NOT_FOUND, "no such user").into_response();
     };
     let ctx = CellCtx {
@@ -210,35 +210,14 @@ async fn seal(State(t): S, Json(v): Json<Value>) -> Response {
     }
 }
 
-/// Removes the data directory however the process ends.
-struct Cleanup(PathBuf);
-
-impl Drop for Cleanup {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
-    let dir = std::env::temp_dir().join(format!(
-        "haystash-test-gate-{}",
-        b64(&crypto::random::<9>())
-    ));
-    std::fs::create_dir_all(&dir).expect("temp dir");
-    let cleanup = Cleanup(dir.clone());
-    let master = crypto::random::<32>();
-    let gate = Gate::open(GateConfig {
-        db_path: dir.join("gate.db"),
-        master_key: master,
-        admin_token: ADMIN_TOKEN.into(),
-        services: vec![],
-        witnesses: vec![],
-        rate_per_sec: 0.0,
-        trust_forwarded: false,
-        max_deletes_ceiling: 20,
-    })
-    .expect("gate opens");
+    // A fresh database on the development Postgres (scripts/pg-dev.sh), dropped on the way out.
+    let db = TestDb::create();
+    let cfg = db.config();
+    assert_eq!(cfg.admin_token, ADMIN_TOKEN);
+    let master = cfg.master_key;
+    let gate = Gate::open(cfg).await.expect("gate opens");
     gate.set_failure_floor_ms(0);
     let sign = SigningKey::from_seed(&crypto::hkdf32(&master, "gate-sign"));
     assert_eq!(b64(sign.public()), gate.public_key(), "gate key derivation");
@@ -249,7 +228,7 @@ async fn main() {
         history: Mutex::new(vec![]),
         mode: Mutex::new("good".into()),
     });
-    let app = Router::new().nest("/gate/v1", gate.router()).merge(
+    let app = Router::new().nest("/gate/v1", gate.clone().router()).merge(
         Router::new()
             .route("/v1/manifest", get(manifest))
             .route("/test/advance", post(advance))
@@ -283,6 +262,7 @@ async fn main() {
         r = axum::serve(listener, app) => r.expect("serve"),
         _ = stop => {}
     }
-    drop(cleanup);
+    gate.close();
+    drop(db);
     std::process::exit(0);
 }

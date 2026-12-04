@@ -42,8 +42,8 @@ fn open(gate: &Gate, claim: &Claim) -> Result<ManifestBody, String> {
 }
 
 /// The gate's current manifest, verified. Fails if it belongs to another project.
-pub(crate) fn load(gate: &Gate, project: &str) -> anyhow::Result<Manifest> {
-    let Some(claim) = gate.manifest() else {
+pub(crate) async fn load(gate: &Gate, project: &str) -> anyhow::Result<Manifest> {
+    let Some(claim) = gate.manifest().await else {
         return Ok(Manifest::default());
     };
     let body = open(gate, &claim).map_err(|e| anyhow!(e))?;
@@ -97,6 +97,7 @@ pub async fn advance_manifest(st: &AppState, changes: &[ManifestColumn]) -> Resu
     let claim = st
         .gate
         .manifest_advance(&st.project, &real)
+        .await
         .map_err(|e| ApiError::conflict("manifest_refused", e))?;
     let body = open(&st.gate, &claim).map_err(ApiError::internal)?;
     let version = body.version;
@@ -135,10 +136,10 @@ pub async fn skip_manifest(
             "nothing has been locked yet, so there is no manifest to skip",
         ));
     }
-    let (gate, project) = (st.gate.clone(), st.project.clone());
-    let claim = tokio::task::spawn_blocking(move || gate.manifest_skip(&project, by))
+    let claim = st
+        .gate
+        .manifest_skip(&st.project, by)
         .await
-        .map_err(ApiError::internal)?
         .map_err(|e| ApiError::conflict("manifest_refused", e))?;
     let body = open(&st.gate, &claim).map_err(ApiError::internal)?;
     let version = body.version;

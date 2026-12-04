@@ -2,16 +2,16 @@
 //! 18 and 19). Against a real gate on a random port, with real user keys, proofs and wraps.
 
 use haystash_core::claim::Claim;
-use haystash_core::crypto::{self, Secret, SigningKey};
+use haystash_core::crypto::{Secret, SigningKey};
 use haystash_core::custody::{
     DirectoryEntry, RecoveryProof, UserKeys, Wrap, WrapProof, KIND_DIRECTORY, KIND_RECOVERY,
     KIND_WRAP,
 };
 use haystash_core::encoding::b64;
 use haystash_core::hlc::now_ms;
+use haystash_gate::test_util::TestDb;
 use haystash_gate::{Gate, GateConfig, GateOptions};
 use serde_json::{json, Value};
-use std::path::PathBuf;
 use std::sync::Arc;
 
 const ADMIN: &str = "admin-token";
@@ -20,23 +20,22 @@ const PW: &str = "a long enough password";
 struct TestGate {
     base: String,
     http: reqwest::Client,
-    dir: PathBuf,
     server: tokio::task::JoinHandle<()>,
     _gate: Arc<Gate>,
+    db: TestDb,
 }
 
 impl Drop for TestGate {
     fn drop(&mut self) {
         self.server.abort();
-        let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
 
 async fn start_with(opts: GateOptions) -> TestGate {
-    let dir = std::env::temp_dir().join(format!("gate-wraps-{}", b64(&crypto::random::<9>())));
-    std::fs::create_dir_all(&dir).unwrap();
+    let db = TestDb::create();
     let cfg = GateConfig {
-        db_path: dir.join("gate.db"),
+        pool: db.pool(),
+        schema: "hs_gate".into(),
         master_key: [7; 32],
         admin_token: ADMIN.into(),
         services: vec![],
@@ -45,7 +44,7 @@ async fn start_with(opts: GateOptions) -> TestGate {
         trust_forwarded: false,
         max_deletes_ceiling: 20,
     };
-    let gate = Gate::open_with(cfg, opts).unwrap();
+    let gate = Gate::open_with(cfg, opts).await.unwrap();
     gate.set_failure_floor_ms(0);
     let app = axum::Router::new().nest("/gate/v1", gate.clone().router());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -56,9 +55,9 @@ async fn start_with(opts: GateOptions) -> TestGate {
     TestGate {
         base,
         http: reqwest::Client::new(),
-        dir,
         server,
         _gate: gate,
+        db,
     }
 }
 
@@ -924,15 +923,18 @@ async fn deleting_an_account_removes_its_wraps() {
         .call("DELETE", &format!("/admin/users/{}", a.user), None, None)
         .await;
     assert_eq!(st, 200, "{r}");
-    // The rows are gone: read the gate's file directly (the account can no longer sign in).
-    let db = rusqlite::Connection::open(t.dir.join("gate.db")).unwrap();
-    let count = |user: &str| -> i64 {
-        db.query_row("SELECT COUNT(*) FROM wraps WHERE user_id=?1", [user], |r| {
-            r.get(0)
-        })
-        .unwrap()
+    // The rows are gone: read the gate's tables directly (the account can no longer sign in).
+    let db = t.db.client().await;
+    let count = |user: String| {
+        let db = &db;
+        async move {
+            db.query_one("SELECT COUNT(*) FROM wraps WHERE user_id=$1", &[&user])
+                .await
+                .unwrap()
+                .get::<_, i64>(0)
+        }
     };
-    assert_eq!(count(&a.user), 0);
-    assert_eq!(count(&b.user), 2, "another account's stay");
+    assert_eq!(count(a.user.clone()).await, 0);
+    assert_eq!(count(b.user.clone()).await, 2, "another account's stay");
     assert_eq!(t.me(&b_session).await["passkeys"], 1);
 }

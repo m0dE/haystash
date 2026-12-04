@@ -22,7 +22,7 @@ js-sys = "0.3"
 # JavaScript tests). Nothing here reaches the WebAssembly build.
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 haystash-sdk = { workspace = true, features = ["native"] }
-haystash-gate.workspace = true
+haystash-gate = { workspace = true, features = ["test-util"] }
 axum.workspace = true
 tokio.workspace = true
 # The in-process Keeper and ES256 id tokens of the shared test support

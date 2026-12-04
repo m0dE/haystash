@@ -16,3 +16,14 @@ argon2.workspace = true
 bcrypt.workspace = true
 tracing.workspace = true
 reqwest.workspace = true
+tokio-postgres.workspace = true
+deadpool-postgres.workspace = true
+anyhow.workspace = true
+futures.workspace = true
+
+[features]
+# `test_util`: a gate on a fresh database of the dev Postgres, for tests here and in other crates.
+test-util = []
+
+[dev-dependencies]
+haystash-gate = { path = ".", features = ["test-util"] }
