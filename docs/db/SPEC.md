@@ -758,9 +758,22 @@ email at `/login` and like an existing account at `/signup` (L7).
     secret that a separate service, the Keeper (§13), gives to whoever proves the user's
     Google or Apple sign-in to it: `Wrap::Keeper { keeper_secret, gate_secret, user }`. With
     it a new device needs nothing from the user but that sign-in. This is a weaker promise
-    than the rest of this document: whoever controls that sign-in, or the Keeper together
-    with the Key Gate's data, can open the account's keys. It exists per account, only where
-    the app asked for it.
+    than the rest of this document, and it is stated here in full. For an account that has a
+    Keeper wrap, each of these can open the account's keys on their own:
+    - whoever controls the person's Google or Apple account;
+    - **the app's backend, if it acts dishonestly**: it runs the app's Google or Apple
+      sign-in, so it can ask the issuer for a token with a nonce of its own choosing the next
+      time the person signs in (or silently while they are signed in to the issuer), take
+      `K` from the Keeper with it, and get the wrap and the gate's half with a ticket. What
+      the nonce stops is narrower: a token that an honest app's page obtained is of no use to
+      anyone who merely copies it (from the backend's logs, a database, the network);
+    - whoever runs the Keeper, together with any way to get a session for the person (the
+      service key, a stolen ticket), unless the Keeper is sealed (§13), and then whoever can
+      change the program that runs sealed.
+    What it still protects against: a copy of the database or a backup, a database
+    administrator, and a stolen service key on their own. The only trace of a Keeper
+    recovery is the `keeper_recovery_started` event in the account's log. It exists per
+    account, only where the app asked for it.
     - `GET /gate/v1/keeper` (any live session) → `{set}`.
     - `PUT /gate/v1/keeper {proof}` (a session that belongs to a device): a `wrap` claim with
       `kind: "keeper"`, `ref: ""`; replaces the one before. Logged `keeper_set`.
@@ -1039,8 +1052,10 @@ listed at the end.
   by the issuer's published key, never by the token), name a configured audience, be
   unexpired (60 s leeway), carry a `sub`, and carry
   `nonce = base64url(SHA-256("haystash-keeper-nonce:v1" || key))`. So a token is good only
-  for the page that made `key`; a copy held by the app's backend opens nothing. The answer
-  is `K = HMAC-SHA256(master, transcript("haystash-keeper:v1", iss, aud, sub))` sealed to
+  for whoever made `key`: a copy of a token that an honest page obtained opens nothing (a
+  backend that runs the sign-in itself can still obtain a token for its own key: §7 item
+  19). The answer is
+  `K = HMAC-SHA256(master, transcript("haystash-keeper:v1", issuer, app, sub))` sealed to
   `key` (`box_seal`, context `haystash-keeper-secret:v1`). Any token failure is the one
   answer `401 invalid_token`; `400 invalid_request`; `429` beyond 30 requests a minute per
   address; `503 issuer_unavailable` when the issuer's keys cannot be fetched.
@@ -1049,9 +1064,19 @@ listed at the end.
   fetched again for an unknown key id at most once a minute.
 - Settings: `KEEPER_PORT` (7500), `KEEPER_BIND` (127.0.0.1), `KEEPER_MASTER_KEY_FILE`
   (required, no default, so a start from the wrong folder cannot quietly make a new key; made
-  at first start, mode 600), `KEEPER_ISSUERS` (JSON: `[{"preset": "google" | "apple",
-  "audiences": [...]}]` or `[{"issuer", "jwks_uri", "audiences"}]`; required),
-  `KEEPER_ORIGINS` (browser origins allowed to call it).
+  at first start, mode 600), `KEEPER_ISSUERS` (JSON: `[{"app", "preset": "google" | "apple",
+  "audiences": [...]}]` or `[{"app", "issuer", "jwks_uri", "audiences"}]`; required),
+  `KEEPER_ORIGINS` (browser origins allowed to call it), `KEEPER_TRUST_PROXY` (`1`: take the
+  client address from `x-forwarded-for`, as the database server's setting of that kind does).
+- `app` (`[a-z0-9-]{1,32}`, required) names the app an entry belongs to, and `K` is derived
+  from it, not from the audience the token names: an app's web, iPhone and Android client ids
+  go in one entry's `audiences` and give one `K`, so a wrap set on one platform opens on
+  another. `issuer` in the derivation is the entry's one canonical issuer string
+  (`https://accounts.google.com` for the Google preset). Within one issuer an audience may
+  appear in only one entry (else the Keeper refuses to start), and a token naming audiences
+  of two entries is refused. The order of entries never changes `K`.
+- `K` for an identity never changes. Setting the wrap again does not shut out a `K` that
+  leaked; removing the wrap does.
 - Signatures are checked with `ring`, which the workspace already builds for TLS; this is the
   one place outside `crates/core` that checks a signature (core has no RSA).
 - Tokens, `K` and the master key never appear in logs or errors.
