@@ -169,8 +169,13 @@ async fn fake_issuer(keys: Vec<Value>) -> FakeIssuer {
 }
 
 impl FakeIssuer {
+    /// An entry for the app `notes`.
     fn issuer(&self, iss: &[&str], audiences: &[&str]) -> Issuer {
+        self.entry("notes", iss, audiences)
+    }
+    fn entry(&self, app: &str, iss: &[&str], audiences: &[&str]) -> Issuer {
         Issuer {
+            app: app.into(),
             issuer: iss.iter().map(|s| s.to_string()).collect(),
             jwks_uri: self.jwks_uri.clone(),
             audiences: audiences.iter().map(|s| s.to_string()).collect(),
@@ -189,10 +194,15 @@ struct Keeper {
 }
 
 async fn keeper(issuers: Vec<Issuer>, origins: &[&str]) -> Keeper {
+    keeper_with(issuers, origins, false).await
+}
+
+async fn keeper_with(issuers: Vec<Issuer>, origins: &[&str], trust_proxy: bool) -> Keeper {
     let app = router(KeeperConfig {
         master: MASTER,
         issuers,
         origins: origins.iter().map(|s| s.to_string()).collect(),
+        trust_proxy,
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -235,9 +245,9 @@ impl Keeper {
     }
 }
 
-fn expected_k(iss: &str, aud: &str, sub: &str) -> Vec<u8> {
+fn expected_k(issuer: &str, app: &str, sub: &str) -> Vec<u8> {
     let mut t = Transcript::new("haystash-keeper:v1");
-    t.str(iss).str(aud).str(sub);
+    t.str(issuer).str(app).str(sub);
     hmac(&MASTER, &t.into_bytes()).to_vec()
 }
 
@@ -246,71 +256,110 @@ async fn a_valid_token_gets_the_same_secret_every_time_sealed_to_its_key() {
     let es = Es::new("es-1");
     let fake = fake_issuer(vec![es.jwk()]).await;
     let k = keeper(
-        vec![fake.issuer(&[ISS, ISS_OTHER_SPELLING], &["app-a", "app-b"])],
+        vec![fake.issuer(&[ISS, ISS_OTHER_SPELLING], &["web-id", "ios-id"])],
         &[],
     )
     .await;
+    let secret = |iss: &'static str, aud: Value, sub: &'static str| {
+        let key = BoxKey::generate();
+        let token = es.token(&claims(iss, aud, sub, &key));
+        let k = &k;
+        async move { k.secret(&token, &key).await }
+    };
 
-    let (key1, key2) = (BoxKey::generate(), BoxKey::generate());
-    let first = k
-        .secret(&es.token(&claims(ISS, "app-a", "user-1", &key1)), &key1)
-        .await;
-    let again = k
-        .secret(&es.token(&claims(ISS, "app-a", "user-1", &key2)), &key2)
-        .await;
+    let first = secret(ISS, json!("web-id"), "user-1").await;
+    let again = secret(ISS, json!("web-id"), "user-1").await;
     assert_eq!(first.len(), 32);
-    assert_eq!(first, again, "same iss/aud/sub, same K");
+    assert_eq!(first, again, "same identity, same K");
     assert_eq!(
         first,
-        expected_k(ISS, "app-a", "user-1"),
+        expected_k(ISS, "notes", "user-1"),
         "K as §13 derives it"
     );
 
-    // The second spelling of the issuer derives with the first configured one.
-    let key3 = BoxKey::generate();
-    let other_spelling = k
-        .secret(
-            &es.token(&claims(ISS_OTHER_SPELLING, "app-a", "user-1", &key3)),
-            &key3,
-        )
-        .await;
-    assert_eq!(first, other_spelling);
-
-    let key4 = BoxKey::generate();
-    let other_sub = k
-        .secret(&es.token(&claims(ISS, "app-a", "user-2", &key4)), &key4)
-        .await;
-    assert_ne!(first, other_sub, "another sub, another K");
-
-    let key5 = BoxKey::generate();
-    let other_aud = k
-        .secret(&es.token(&claims(ISS, "app-b", "user-1", &key5)), &key5)
-        .await;
-    assert_ne!(first, other_aud, "another aud, another K");
-    assert_eq!(other_aud, expected_k(ISS, "app-b", "user-1"));
-
-    // `aud` as an array: derived with the configured audience it names.
-    let key6 = BoxKey::generate();
-    let arr = k
-        .secret(
-            &es.token(&claims(
-                ISS,
-                json!(["unknown-app", "app-a"]),
-                "user-1",
-                &key6,
-            )),
-            &key6,
-        )
-        .await;
-    assert_eq!(first, arr);
+    // The app's iPhone client id gives the same K as its web one.
+    assert_eq!(first, secret(ISS, json!("ios-id"), "user-1").await);
+    // The second spelling of the issuer derives with the canonical one.
+    assert_eq!(
+        first,
+        secret(ISS_OTHER_SPELLING, json!("web-id"), "user-1").await
+    );
+    // `aud` as an array naming one of the app's audiences.
+    assert_eq!(
+        first,
+        secret(ISS, json!(["unknown-app", "ios-id", "web-id"]), "user-1").await
+    );
+    assert_ne!(
+        first,
+        secret(ISS, json!("web-id"), "user-2").await,
+        "another sub, another K"
+    );
 
     // Sealed to its key: another key cannot open the answer.
+    let (key1, key2) = (BoxKey::generate(), BoxKey::generate());
     let (status, body) = k
-        .post(&es.token(&claims(ISS, "app-a", "user-1", &key1)), &key1)
+        .post(&es.token(&claims(ISS, "web-id", "user-1", &key1)), &key1)
         .await;
     assert_eq!(status, StatusCode::OK);
     let sealed = unb64(body["sealed"].as_str().unwrap()).unwrap();
     assert!(box_open(&key2, &sealed, "haystash-keeper-secret:v1").is_err());
+}
+
+#[tokio::test]
+async fn another_app_gives_another_k_and_order_never_changes_it() {
+    let es = Es::new("es-1");
+    let fake = fake_issuer(vec![es.jwk()]).await;
+    let notes = |auds: &[&str]| fake.entry("notes", &[ISS], auds);
+    let todo = fake.entry("todo", &[ISS], &["todo-web"]);
+    let a = keeper(vec![notes(&["web-id", "ios-id"]), todo.clone()], &[]).await;
+    let b = keeper(vec![todo, notes(&["ios-id", "web-id"])], &[]).await;
+
+    let mut ks = Vec::new();
+    for k in [&a, &b] {
+        for aud in ["web-id", "ios-id", "todo-web"] {
+            let key = BoxKey::generate();
+            ks.push(
+                k.secret(&es.token(&claims(ISS, aud, "user-1", &key)), &key)
+                    .await,
+            );
+        }
+    }
+    let notes_k = expected_k(ISS, "notes", "user-1");
+    let todo_k = expected_k(ISS, "todo", "user-1");
+    assert_ne!(notes_k, todo_k, "another app, another K");
+    let (n, t) = (notes_k, todo_k);
+    assert_eq!(ks, [&n, &n, &t, &n, &n, &t].map(|k| k.clone()));
+}
+
+#[test]
+fn overlapping_audiences_refuse_to_start() {
+    let entry = |app: &str, auds: &[&str]| Issuer {
+        app: app.into(),
+        issuer: vec![ISS.into()],
+        jwks_uri: "http://127.0.0.1:9/jwks".into(),
+        audiences: auds.iter().map(|s| s.to_string()).collect(),
+    };
+    let start = |issuers: Vec<Issuer>| {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            router(KeeperConfig {
+                master: MASTER,
+                issuers,
+                origins: vec![],
+                trust_proxy: false,
+            })
+        }))
+        .is_ok()
+    };
+    assert!(start(vec![
+        entry("notes", &["web-id"]),
+        entry("todo", &["todo-web"])
+    ]));
+    assert!(!start(vec![
+        entry("notes", &["web-id", "shared"]),
+        entry("todo", &["shared"])
+    ]));
+    assert!(!start(vec![entry("Not An App", &["web-id"])]));
+    assert!(!start(vec![]));
 }
 
 #[tokio::test]
@@ -332,7 +381,14 @@ async fn bad_tokens_all_get_the_same_answer() {
     let es = Es::new("es-1");
     let rs = Rs::new("rs-1");
     let fake = fake_issuer(vec![es.jwk(), rs.jwk()]).await;
-    let k = keeper(vec![fake.issuer(&[ISS], &["app-a"])], &[]).await;
+    let k = keeper(
+        vec![
+            fake.entry("notes", &[ISS], &["app-a"]),
+            fake.entry("other", &[ISS], &["app-o"]),
+        ],
+        &[],
+    )
+    .await;
     let key = BoxKey::generate();
     let good = claims(ISS, "app-a", "user-1", &key);
     let with = |field: &str, v: Value| {
@@ -367,6 +423,11 @@ async fn bad_tokens_all_get_the_same_answer() {
             "wrong aud array",
             es.token(&with("aud", json!(["app-y", "app-z"]))),
         ),
+        (
+            "audiences of two apps",
+            es.token(&with("aud", json!(["app-a", "app-o"]))),
+        ),
+        ("no aud", es.token(&without("aud"))),
         ("no sub", es.token(&without("sub"))),
         ("empty sub", es.token(&with("sub", json!("")))),
         ("no nonce", es.token(&without("nonce"))),
@@ -457,8 +518,8 @@ async fn rsa_and_ecdsa_issuers_both_verify() {
             &k2,
         )
         .await;
-    assert_eq!(from_ec, expected_k("https://ec.test", "app-a", "u"));
-    assert_eq!(from_rsa, expected_k("https://rsa.test", "app-a", "u"));
+    assert_eq!(from_ec, expected_k("https://ec.test", "notes", "u"));
+    assert_eq!(from_rsa, expected_k("https://rsa.test", "notes", "u"));
 
     // A key is looked up only at the issuer the token names.
     let k3 = BoxKey::generate();
@@ -482,8 +543,8 @@ async fn rsa_and_ecdsa_issuers_both_verify() {
     assert_eq!(
         info,
         json!({"sealed": false, "issuers": [
-            {"issuer": "https://ec.test", "audiences": ["app-a"]},
-            {"issuer": "https://rsa.test", "audiences": ["app-a"]},
+            {"app": "notes", "issuer": "https://ec.test", "audiences": ["app-a"]},
+            {"app": "notes", "issuer": "https://rsa.test", "audiences": ["app-a"]},
         ]})
     );
     let health = k
@@ -553,6 +614,45 @@ async fn requests_are_limited_per_address() {
         .await
         .unwrap();
     assert_eq!(health.status(), StatusCode::OK, "health is not limited");
+}
+
+#[tokio::test]
+async fn behind_a_trusted_proxy_the_forwarded_address_is_counted() {
+    let fake = fake_issuer(vec![]).await;
+    let info = |k: &Keeper, xff: &str| {
+        k.http
+            .get(format!("{}/v1/info", k.base))
+            .header("x-forwarded-for", xff)
+            .send()
+    };
+    let trusted = keeper_with(vec![fake.issuer(&[ISS], &["app-a"])], &[], true).await;
+    for i in 0..30 {
+        let res = info(&trusted, &format!("192.0.2.{i}, 203.0.113.5"))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK, "request {i}");
+    }
+    let res = info(&trusted, "198.51.100.1, 203.0.113.5").await.unwrap();
+    assert_eq!(
+        res.status(),
+        StatusCode::TOO_MANY_REQUESTS,
+        "a forged first entry changes nothing"
+    );
+    let res = info(&trusted, "203.0.113.6").await.unwrap();
+    assert_eq!(
+        res.status(),
+        StatusCode::OK,
+        "another client behind the proxy"
+    );
+
+    // Off by default: the header is ignored and the peer is counted.
+    let untrusted = keeper(vec![fake.issuer(&[ISS], &["app-a"])], &[]).await;
+    for i in 0..30 {
+        let res = info(&untrusted, &format!("203.0.113.{i}")).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK, "request {i}");
+    }
+    let res = info(&untrusted, "203.0.113.99").await.unwrap();
+    assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
 }
 
 #[tokio::test]

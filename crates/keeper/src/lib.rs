@@ -3,10 +3,13 @@
 //! master key.
 //!
 //! - `POST /v1/secret {id_token, key}` → `{sealed}`: `K = HMAC-SHA256(master,
-//!   transcript("haystash-keeper:v1", iss, aud, sub))`, sealed to `key` with `box_seal`
+//!   transcript("haystash-keeper:v1", issuer, app, sub))`, sealed to `key` with `box_seal`
 //!   (context `haystash-keeper-secret:v1`). Any token failure is the one answer
 //!   `401 invalid_token`; a malformed request `400 invalid_request`; beyond 30 requests a minute
-//!   per address `429 rate_limited`.
+//!   per address `429 rate_limited`; `503 issuer_unavailable` when the issuer's keys cannot be
+//!   fetched. `issuer` and `app` come from the configuration entry the token matched, never
+//!   from the token's spelling of `iss` or the audience it names, so neither the platform the
+//!   user signed in on nor the order of the configuration changes `K`.
 //! - `GET /v1/info` → `{sealed: false, issuers}`; `GET /health`.
 //!
 //! **Not sealed:** this runs as an ordinary process, and its operator can derive every secret
@@ -20,8 +23,8 @@ mod jwt;
 mod limit;
 
 pub use config::{
-    apple, check_jwks_uri, google, load_or_create_master, parse_issuers, parse_origins, Settings,
-    DEFAULT_BIND, DEFAULT_PORT,
+    apple, check_issuers, check_jwks_uri, google, load_or_create_master, parse_issuers,
+    parse_origins, Settings, DEFAULT_BIND, DEFAULT_PORT,
 };
 
 use axum::body::Bytes;
@@ -36,7 +39,8 @@ use haystash_core::crypto::{box_seal, ct_eq, hmac, sha256, BOX_PUB_LEN};
 use haystash_core::encoding::{b64, unb64, Transcript};
 use serde::Deserialize;
 use serde_json::json;
-use std::net::{IpAddr, SocketAddr};
+use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -57,7 +61,11 @@ pub const NOT_SEALED_WARNING: &str =
 pub struct KeeperConfig {
     pub master: [u8; 32],
     pub issuers: Vec<Issuer>,
+    /// Browser origins allowed to call it (CORS); `*` allows any.
     pub origins: Vec<String>,
+    /// Count requests under the last `x-forwarded-for` entry (the one a trusted reverse proxy
+    /// added) instead of the peer address (`KEEPER_TRUST_PROXY=1`).
+    pub trust_proxy: bool,
 }
 
 impl std::fmt::Debug for KeeperConfig {
@@ -66,6 +74,7 @@ impl std::fmt::Debug for KeeperConfig {
             .field("master", &"<hidden>")
             .field("issuers", &self.issuers)
             .field("origins", &self.origins)
+            .field("trust_proxy", &self.trust_proxy)
             .finish()
     }
 }
@@ -76,10 +85,15 @@ impl Drop for KeeperConfig {
     }
 }
 
-/// An identity provider: the `iss` values it signs with (`K` is derived with the first), where
-/// its keys are published, and the audiences (client ids) accepted.
+/// One configuration entry: an app at an identity provider.
+/// - `app`: `[a-z0-9-]{1,32}`; `K` is derived from it. It must never change.
+/// - `issuer`: the `iss` values accepted. The first is the canonical issuer `K` is derived
+///   with, and must never change; only the Google preset lists a second spelling.
+/// - `jwks_uri`: where the issuer publishes its keys.
+/// - `audiences`: the app's client ids (web, iPhone, Android …); all give the same `K`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Issuer {
+    pub app: String,
     pub issuer: Vec<String>,
     pub jwks_uri: String,
     pub audiences: Vec<String>,
@@ -108,15 +122,13 @@ impl Drop for Master {
     }
 }
 
-struct IssuerState {
-    cfg: Issuer,
-    keys: jwks::Cache,
-}
-
 struct AppState {
     master: Master,
-    issuers: Vec<IssuerState>,
+    issuers: Vec<Issuer>,
+    /// Issuer keys, by `jwks_uri` (entries of one issuer share them).
+    keys: HashMap<String, jwks::Cache>,
     origins: Vec<String>,
+    trust_proxy: bool,
     limiter: limit::Limiter,
     http: reqwest::Client,
 }
@@ -125,8 +137,23 @@ struct AppState {
 ///
 /// Serve it with `into_make_service_with_connect_info::<SocketAddr>()`: the per-address limit
 /// reads the peer address from `ConnectInfo`, and without it every client shares one bucket.
+///
+/// Panics if the issuer entries break the rules of `check_issuers` (the Keeper refuses to
+/// start).
 pub fn router(mut cfg: KeeperConfig) -> Router {
+    if let Err(e) = check_issuers(&cfg.issuers) {
+        panic!("invalid Keeper issuers: {e}");
+    }
     tracing::warn!("{NOT_SEALED_WARNING}");
+    for i in &cfg.issuers {
+        tracing::info!(
+            "app {} at {} ({} audiences): K is derived from this issuer and app, so neither may \
+             ever change",
+            i.app,
+            i.issuer[0],
+            i.audiences.len()
+        );
+    }
     let http = reqwest::Client::builder()
         .timeout(jwks::FETCH_TIMEOUT)
         .redirect(reqwest::redirect::Policy::none())
@@ -134,15 +161,14 @@ pub fn router(mut cfg: KeeperConfig) -> Router {
         .expect("an HTTP client for issuer keys");
     let st = Arc::new(AppState {
         master: Master(cfg.master),
-        issuers: std::mem::take(&mut cfg.issuers)
-            .into_iter()
-            .filter(|i| !i.issuer.is_empty())
-            .map(|cfg| IssuerState {
-                cfg,
-                keys: jwks::Cache::default(),
-            })
+        keys: cfg
+            .issuers
+            .iter()
+            .map(|i| (i.jwks_uri.clone(), jwks::Cache::default()))
             .collect(),
+        issuers: std::mem::take(&mut cfg.issuers),
         origins: std::mem::take(&mut cfg.origins),
+        trust_proxy: cfg.trust_proxy,
         limiter: limit::Limiter::default(),
         http,
     });
@@ -198,9 +224,10 @@ impl From<&'static str> for Refusal {
     }
 }
 
+/// What `K` is derived from: the matched entry's canonical issuer and app, and the token's sub.
 struct Identity {
-    iss: String,
-    aud: String,
+    issuer: String,
+    app: String,
     sub: String,
 }
 
@@ -229,7 +256,7 @@ async fn secret(State(st): State<Arc<AppState>>, body: Result<Bytes, BytesReject
         }
     };
     let mut t = Transcript::new(K_DOMAIN);
-    t.str(&id.iss).str(&id.aud).str(&id.sub);
+    t.str(&id.issuer).str(&id.app).str(&id.sub);
     let mut transcript = t.into_bytes();
     let mut k = hmac(&st.master.0, &transcript);
     let sealed = box_seal(&key, &k, SECRET_CONTEXT);
@@ -247,17 +274,23 @@ async fn check(st: &AppState, token: &str, key: &[u8]) -> Result<Identity, Refus
     let t = jwt::parse(token)?;
     let c = &t.claims;
     let iss = c.iss.as_deref().ok_or("no iss")?;
-    let issuer = st
+    let aud = c.aud.as_ref().ok_or("no aud")?;
+    // The one entry that accepts this `iss` and one of the token's audiences. A token whose
+    // audiences belong to two entries is refused: which app it is for would be a guess.
+    let mut entries = st
         .issuers
         .iter()
-        .find(|i| i.cfg.issuer.iter().any(|v| v == iss))
-        .ok_or("issuer not configured")?;
-    let aud = issuer
-        .cfg
-        .audiences
-        .iter()
-        .find(|a| c.aud.as_ref().is_some_and(|aud| aud.contains(a)))
-        .ok_or("audience not configured")?;
+        .filter(|i| i.issuer.iter().any(|v| v == iss));
+    let mut matched = entries
+        .clone()
+        .filter(|i| i.audiences.iter().any(|a| aud.contains(a)));
+    if entries.next().is_none() {
+        return Err("issuer not configured".into());
+    }
+    let entry = matched.next().ok_or("audience not configured")?;
+    if matched.next().is_some() {
+        return Err("audiences of two entries".into());
+    }
     let sub = c.sub.as_deref().filter(|s| !s.is_empty()).ok_or("no sub")?;
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -276,18 +309,18 @@ async fn check(st: &AppState, token: &str, key: &[u8]) -> Result<Identity, Refus
     if !ct_eq(nonce.as_bytes(), nonce_for(key).as_bytes()) {
         return Err("nonce is not for this key".into());
     }
-    match issuer
+    let keys = st
         .keys
-        .key(&st.http, &issuer.cfg.jwks_uri, &t.kid)
-        .await
-    {
+        .get(&entry.jwks_uri)
+        .ok_or("no keys for the issuer")?;
+    match keys.key(&st.http, &entry.jwks_uri, &t.kid).await {
         jwks::Lookup::Found(k) => t.verify(&k)?,
         jwks::Lookup::Unknown => return Err("unknown kid".into()),
         jwks::Lookup::Unavailable => return Err(Refusal::IssuerUnavailable),
     }
     Ok(Identity {
-        iss: issuer.cfg.issuer[0].clone(),
-        aud: aud.clone(),
+        issuer: entry.issuer[0].clone(),
+        app: entry.app.clone(),
         sub: sub.to_string(),
     })
 }
@@ -296,19 +329,20 @@ async fn info(State(st): State<Arc<AppState>>) -> Json<serde_json::Value> {
     let issuers: Vec<_> = st
         .issuers
         .iter()
-        .map(|i| json!({ "issuer": i.cfg.issuer[0], "audiences": i.cfg.audiences }))
+        .map(|i| json!({ "app": i.app, "issuer": i.issuer[0], "audiences": i.audiences }))
         .collect();
     Json(json!({ "sealed": false, "issuers": issuers }))
 }
 
 /// 30 requests a minute per address on `/v1` (§13); `/health` and CORS preflights are not
-/// counted.
+/// counted. The address is the peer, or with `trust_proxy` the last `x-forwarded-for` entry
+/// (see `limit::client_ip`).
 async fn rate_limit(State(st): State<Arc<AppState>>, req: Request, next: Next) -> Response {
-    let ip = req
+    let peer = req
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
-        .map(|c| c.0.ip())
-        .unwrap_or(IpAddr::from([0, 0, 0, 0]));
+        .map(|c| c.0);
+    let ip = limit::client_ip(req.headers(), peer, st.trust_proxy);
     if !st.limiter.allow(ip) {
         return error(
             StatusCode::TOO_MANY_REQUESTS,

@@ -22,11 +22,12 @@ async fn main() {
 
 async fn run() -> Result<(), String> {
     let s = Settings::from_env()?;
-    let master = load_or_create_master(&s.master_key_file)?;
+    // Moved straight into the config, which wipes it when dropped.
     let app = router(KeeperConfig {
-        master,
+        master: load_or_create_master(&s.master_key_file)?,
         issuers: s.issuers,
         origins: s.origins,
+        trust_proxy: s.trust_proxy,
     });
     let listener = tokio::net::TcpListener::bind((s.bind, s.port))
         .await
