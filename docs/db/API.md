@@ -286,8 +286,52 @@ language, and then you should read [SPEC §7](SPEC.md#7-key-gate-changes) and th
 | `POST`/`GET /gate/v1/pending`, `POST /gate/v1/pending/{id}/approve` | New-device approval |
 | `POST /gate/v1/ticket` | Sign in with a ticket from `POST /v1/auth/ticket`: `{ticket}` → `{user_id, enrolled: true, session}` when the account has keys (then unlock, or the new-device path), or `{user_id, enrolled: false, enroll}` when it has none yet: a one-time enrolment pass, good for 5 minutes, and no session |
 | `POST /gate/v1/enroll` | The first device of an account without keys: `{enroll, sign_pub, box_pub, entry, device: {name, key}}` → the answer of `/signup`, then `/signup/complete` as for a sign-up |
+| `POST /gate/v1/wraps/new` | A fresh Key Gate half for a new passkey or Keeper copy, below |
+| `GET`/`POST /gate/v1/passkeys`, `POST /gate/v1/passkeys/open`, `DELETE /gate/v1/passkeys/{id}` | Passkeys, below |
+| `GET`/`PUT`/`DELETE /gate/v1/keeper`, `POST /gate/v1/keeper/open` | The Keeper copy, below (only with `HAYSTASH_KEEPER=on`) |
 
 The Key Gate's user directory is not served (`404`).
+
+### Passkeys and the Keeper copy
+
+A passkey or Keeper copy is one more sealed copy of the way into a user's keys
+([SPEC §7, items 18 and 19](SPEC.md#7-key-gate-changes)). "Device session" below means a
+session that belongs to a device (one that has unlocked or enrolled); without one the answer
+is `403 device_required`. "Any session" means any live session of the account. Errors are
+`{"error": "<sentence>", "code": "<code>"}`; `code` is there where a client must tell cases
+apart.
+
+| Route | Session | Answer |
+|---|---|---|
+| `POST /gate/v1/wraps/new` | device | `200 {gate_secret, ticket}`: a fresh Key Gate half and the Key Gate's sealed copy of it for this user |
+| `GET /gate/v1/passkeys` | any | `200 {passkeys: [{id, name, created, last_used}]}`, oldest first; `id` is the passkey's credential id (base64url), `last_used` may be `null` |
+| `POST /gate/v1/passkeys {proof}` | device | `201 {id}`. `proof` is a claim of kind `wrap` signed by the user's key: `{user, kind: "passkey", ref, name, wrap, ticket, ts}` (`ref` is the credential id, `ticket` comes from `/wraps/new`). `409 passkey_exists` for a credential already recorded; `400 too_many_passkeys` beyond 10; `name` 1 to 80 bytes; a bad or stale proof `403`; a ticket not made for this user `400`. Logged `passkey_added`. |
+| `POST /gate/v1/passkeys/open {id}` | any | `200 {gate_secret, wrap}`; `404 no_such_passkey`. Counted against the account's recoveries per day, together with `/recover` and `/keeper/open` (`429` when used up). Sets `last_used`; logged `passkey_recovery_started`. |
+| `DELETE /gate/v1/passkeys/{id}` | device | `200 {ok: true}`; `404 no_such_passkey`. Logged `passkey_removed`. |
+| `GET /gate/v1/keeper` | any | `200 {set}` |
+| `PUT /gate/v1/keeper {proof}` | device | `200 {ok: true}`. A `wrap` claim with `kind: "keeper"` and `ref: ""`; replaces the one before (at most one per account). Logged `keeper_set`. |
+| `POST /gate/v1/keeper/open` | any | `200 {gate_secret, wrap}`; `404 keeper_not_set`. Counted and logged as a recovery (`keeper_recovery_started`). |
+| `DELETE /gate/v1/keeper` | device | `200 {ok: true}`; `404 keeper_not_set`. Logged `keeper_removed`. |
+
+With `HAYSTASH_KEEPER=off` (the default) every `/gate/v1/keeper` route answers
+`403 keeper_off`, before anything else is checked. The Key Gate never checks a passkey
+signature: the passkey's secret answer opens the copy, on the device
+([Security](SECURITY.md#passkeys)). `GET /gate/v1/me` also gives `passkeys` (how many the
+account has) and `keeper` (whether a Keeper copy is set; always `false` with the setting off).
+Deleting an account deletes its copies.
+
+### The Keeper service (`haystash-keeper`)
+
+The Keeper is a separate service at its own address, not part of `haystash-db`
+([SPEC §13](SPEC.md#13-the-keeper-optional-not-sealed-in-this-version),
+[`deploy/keeper.md`](../../deploy/keeper.md)). **This version is not sealed**: its operator can
+work out every secret it gives out. The client calls it for you.
+
+| Route | Answer |
+|---|---|
+| `POST /v1/secret {id_token, key}` | `200 {sealed}`. `key` is a one-time public key made by the client (base64url). The id token must be signed by a configured issuer (RS256 or ES256), name a configured audience, be unexpired (60 s leeway), carry a `sub`, and carry `nonce = base64url(SHA-256("haystash-keeper-nonce:v1" ‖ key))`. `sealed` is the person's Keeper secret, sealed to `key`, so only the page holding that key opens it. Any token failure: `401` with `"error": "invalid_token"`, the same body every time. Errors are `{"error": "<code>", "message": "<sentence>"}`. A malformed body: `400 invalid_request`. More than 30 requests a minute from one address: `429 rate_limited`. The issuer's keys could not be fetched: `503 issuer_unavailable`. |
+| `GET /v1/info` | `200 {sealed: false, issuers: [{issuer, audiences}]}` |
+| `GET /health` | `200 {ok: true}` |
 
 `/gate/v1/ticket` gives one `401` for an unknown, used or expired ticket, and `403` for a
 suspended account; it is limited per client address. With `HAYSTASH_PASSWORD_SIGNIN=off`,
@@ -402,6 +446,73 @@ if (rec.error) showError(rec.error)                            // recovery_faile
 
 `db.auth.newRecoveryCode(password)` on a signed-in device replaces a lost code; the old one
 stops working.
+
+### Passkeys
+
+A passkey takes the place of the recovery code where the browser can do it
+([README](README.md#no-code-to-write-down-passkeys), [Security](SECURITY.md#passkeys)).
+
+```js
+// Once, signed in, from a click:
+if (await db.auth.passkeys.supported()) {
+  const p = await db.auth.addPasskey({ name: 'Zoe' })   // { data: { id } } or { error }
+  if (p.error) showOnce(recoveryCode)                   // passkey_unsupported, passkey_cancelled, passkey_exists, not_signed_in
+}
+
+// On a new device:
+const t = await tablet.auth.signIn({ email, password })       // new_device
+if (t.data.hasPasskey) {
+  const u = await t.data.usePasskey()                         // resolves like recover(code)
+  if (u.error) showError(u.error)                             // no_passkey, passkey_cancelled, passkey_failed
+}
+
+const list = await db.auth.listPasskeys()     // { data: [{ id, name, created, lastUsed }] }
+await db.auth.removePasskey(list.data[0].id)
+```
+
+- `db.auth.passkeys.supported()` → `Promise<boolean>`: the browser has WebAuthn and does not
+  say the needed extension (PRF) is missing. `false` outside a browser.
+- `addPasskey({ name })` makes a passkey (the browser shows `name`), then asks it once more for
+  its secret answer and seals the copy with that answer, so what is stored is known to open.
+  `passkey_unsupported`: no WebAuthn, or the passkey gave no answer; nothing is stored.
+- `usePasskey()`: `no_passkey` when the account has none, `passkey_cancelled` when the person
+  closed the prompt, `passkey_failed` when the passkey answered but the copy did not open.
+- Options: `createClient(url, { passkeys: { rpId, rpName } })`, both optional. `rpId` defaults
+  to the page's host name, and a passkey works only there. `credentials` replaces
+  `navigator.credentials` (for tests).
+
+### The Keeper
+
+Only for apps that sign people in with Google or Apple, with `HAYSTASH_KEEPER=on` on the server
+and a Keeper running ([Security](SECURITY.md#the-keeper-a-weaker-promise-off-by-default)). The
+Keeper's address comes from your code, never from the server:
+
+```js
+const db = await createClient(url, { keeper: { url: 'https://keeper.example.com' } })
+
+// Signed in: make a nonce, have Google or Apple sign the person in with it, store the copy.
+const nonce = await db.auth.keeperNonce()
+const idToken = await googleSignIn({ nonce })        // your Google or Apple sign-in, given this nonce
+const k = await db.auth.setKeeper({ idToken })       // { error } on failure
+
+// On a new device:
+const r = await db.auth.signInWithTicket({ userId, ticket })   // new_device
+if (r.data.hasKeeper) {
+  const nonce = await db.auth.keeperNonce()
+  const idToken = await googleSignIn({ nonce })
+  const u = await r.data.useKeeper({ idToken })      // resolves like recover(code)
+}
+
+await db.auth.removeKeeper()
+```
+
+`keeperNonce()` makes a one-time key in the client's Rust code and returns the nonce for it;
+the next `setKeeper` or `useKeeper` uses that key, so a token made for another nonce is
+refused. Pass the nonce to Google or Apple exactly as returned. (Guides for Apple's native iOS
+sign-in say to hash a nonce before passing it; do not hash this one, since the Keeper compares
+the token's nonce with this value as it is.) Errors: `keeper_off` (the server has it off), `keeper_not_set`, `keeper_refused` (the
+Keeper did not accept the token), `keeper_failed` (anything else), `keeper_unconfigured` (no
+`keeper.url` given).
 
 ### Queries
 

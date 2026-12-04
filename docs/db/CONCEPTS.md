@@ -140,8 +140,9 @@ derived from it on the device, per project, table and column; it never leaves th
 
 The root key leaves a device only wrapped, under two factors held by different parties: the
 device's own secret plus the Key Gate's secret for that device, or the user's recovery code plus
-the Key Gate's recovery secret. Neither the Key Gate nor a device alone can unwrap it. The
-mechanism is the one Haystash already uses; it is described in
+the Key Gate's recovery secret (passkeys and the Keeper work the same way; see
+[Ways into an account's keys](#ways-into-an-accounts-keys)). Neither the Key Gate nor a device
+alone can unwrap it. The mechanism is the one Haystash already uses; it is described in
 [`docs/THREAT_MODEL.md`](../THREAT_MODEL.md).
 
 | Situation | What happens |
@@ -150,7 +151,8 @@ mechanism is the one Haystash already uses; it is described in
 | Sign in on a device used before | The device unlocks with its stored secret and the Key Gate's share. |
 | Sign in on a new device | The password (or the app's ticket, below) is right, but the answer is `new_device`. The user either types a code shown on the new device into a device that is already signed in (**approval**), or enters the recovery code (**recovery**). The approval code is made on the new device, and half of it is a secret the server never sees, so the server cannot approve a device of its own or hand the new device a root key it knows. |
 | Lost recovery code | A signed-in device makes a new one with the password, or with a fresh ticket for an account without one (`newRecoveryCode`); the old one stops working. |
-| Lost every device and the recovery code | The locked values are gone. Nobody, including you, can get them back. |
+| Sign in on a new device, with a passkey | The answer is `new_device`, and the person picks their passkey in the browser's prompt (one fingerprint or face check). Nothing to type. |
+| Lost every device, every passkey and the recovery code (and no Keeper) | The locked values are gone. Nobody, including you, can get them back. |
 | A device is revoked (by its user, or by you in the console) | Its sessions end at once: its next request to the Key Gate or `/v1` is refused (`401`). The user's other devices stay signed in. Signing in again on the revoked device answers `new_device`. The device keeps its stored factors until recovery or approval has finished, so a server that lies about a revocation cannot make it lose them. |
 | A user is suspended, signed out by you, or deleted | Their sessions end; `/v1` refuses them. |
 
@@ -158,7 +160,48 @@ mechanism is the one Haystash already uses; it is described in
 records the device it was unlocked or enrolled on, so revoking the device ends it. The Key
 Gate's error body carries a stable `code` where a client must tell cases apart:
 `email_taken`, `device_revoked`, `device_incomplete`, `session_expired` (item 12),
-`password_signin_off` (item 17).
+`password_signin_off` (item 17), `passkey_exists`, `too_many_passkeys`, `no_such_passkey`
+(item 18), `keeper_off`, `keeper_not_set` (item 19).
+
+### Ways into an account's keys
+
+Signing in (with a password, or a ticket from your app) says who the person is; it opens no
+key. The keys then open in one of these ways. Each one needs the Key Gate's half as well, so
+the Key Gate alone opens nothing, and neither does the other half alone.
+
+1. **This device.** A device used before keeps its own secret (in the browser, encrypted under
+   a key the page cannot read out). With the Key Gate's share for that device it opens the
+   keys, with no prompt. *Who has to be trusted:* the device and whoever can use it. Someone
+   who picks up the person's unlocked laptop, with the session still stored, is that person to
+   Haystash until the device is revoked.
+2. **Another device approving.** The new device shows a code; the person types it on a device
+   that is already signed in, which then seals the keys to the new device. *Who has to be
+   trusted:* the person, to type the code only for a device they are holding, and the
+   approving device. The server cannot slip in a device of its own: half of the code is a
+   secret it never sees.
+3. **A passkey.** The person's passkey (kept by Apple, Google, a password manager or a
+   security key) gives a secret answer after a fingerprint or face check, and that answer
+   opens a copy of the keys the Key Gate keeps. Nothing to write down. *Who has to be
+   trusted:* the passkey provider, and whoever controls the person's account with it: with
+   the passkey and a session for the account, they open the keys. A passkey works only on the
+   app's own web address. See [Security](SECURITY.md#passkeys).
+4. **The recovery code.** A code shown once, at the first sign-in, opening another copy. *Who
+   has to be trusted:* wherever the person keeps it. Whoever finds it, and can sign in as the
+   person, opens the keys. An app that offers a passkey first shows the code only when a
+   passkey is not possible or the person declines it.
+5. **The Keeper, only if the app turned it on.** A separate service gives a secret to whoever
+   proves the person's Google or Apple sign-in, and that secret opens one more copy. A new
+   device then needs nothing but that sign-in. *Who has to be trusted:* much more than for the
+   others. Whoever controls the person's Google or Apple account, Google or Apple themselves,
+   and whoever runs the Keeper together with the database server's Key Gate data can all open
+   the keys. This version of the Keeper is not sealed: its operator can work out every secret
+   it gives out. It is off by default (`HAYSTASH_KEEPER`), and on only for accounts where the
+   app stored a Keeper copy. See
+   [Security](SECURITY.md#the-keeper-a-weaker-promise-off-by-default).
+
+Opening a copy with a passkey, the recovery code or the Keeper counts against one shared
+limit of recoveries per account per day (5 by default). A person who loses every way that
+applies to them loses their locked values for good.
 
 Imported users (from another system, with their old password hashes) have no keys until they
 first sign in. That first sign-in **claims** the account: the device makes the keys and the user
@@ -175,15 +218,17 @@ ticket to the client, which hands it to the Key Gate in place of a password.
 good for 60 seconds and for one use; the Key Gate keeps only a hash of it. The user id in it is
 the app's own id for that person, and is the value in `owner` columns.
 
-**What holds the keys does not change.** The same three things as with a password:
+**What holds the keys does not change.** The same things as with a password (see
+[Ways into an account's keys](#ways-into-an-accounts-keys)):
 
 - the **device**: its own stored secret plus the Key Gate's share for that device;
 - the **recovery code**: the code plus the Key Gate's recovery secret;
-- an **approval**: a code shown on the new device and typed on one that is already signed in.
+- an **approval**: a code shown on the new device and typed on one that is already signed in;
+- a **passkey**, and, where the app turned it on, the **Keeper**.
 
 So a ticket on a device used before unlocks with that device's stored secret; on a new device
-it gets the answer `new_device`, and the person approves it or types their recovery code, as
-after a password sign-in.
+it gets the answer `new_device`, and the person uses their passkey, approves it or types their
+recovery code, as after a password sign-in.
 
 **The first sign-in.** When the account has no keys yet (a user the Key Gate has never seen,
 or one imported with `haystash import users --external`), the ticket does not give a session.

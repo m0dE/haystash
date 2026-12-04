@@ -282,6 +282,82 @@ first time it rotates the dev server's service key and keeps the new one in
 `.haystash-db/dev/demo-service.key`. `node scripts/e2e-own-signin.mjs` checks it in a browser.
 To start both with one command: `HAYSTASH_OWN_SIGNIN_DEMO=1 scripts/db-dev.sh`.
 
+## No code to write down: passkeys
+
+The recovery code is a long code a person has to keep somewhere safe, and many people will not.
+Where the browser can do it, a **passkey** takes its place.
+
+What the person sees:
+
+- **Once, at set-up,** after their first sign-in: a button such as "Protect your data with a
+  passkey", then the browser's own prompt (fingerprint, face or device PIN). Nothing to write
+  down.
+- **Once on each new device:** after signing in, the browser's prompt again. The locked data
+  then opens. The new device has to be able to use the passkey: synced to it by Apple, Google
+  or a password manager, or a security key plugged in.
+
+The passkey does not sign anyone in. The person still signs in as before (password or your
+app's ticket); the passkey only opens the keys, as the recovery code would
+([Concepts](CONCEPTS.md#ways-into-an-accounts-keys)).
+
+In the browser, after the first sign-in (`signUp`, `signIn` or `signInWithTicket`), which still
+returns a `recoveryCode`:
+
+```js
+const code = r.data.recoveryCode                       // keep it for now; do not show it yet
+
+if (await db.auth.passkeys.supported()) {
+  // Browsers may refuse a passkey prompt that does not follow a click: offer it as a button.
+  offer('Protect your data with a passkey', {
+    async onAccept() {
+      const p = await db.auth.addPasskey({ name: me.name })   // the name the browser shows for it
+      if (p.error) showOnce(code)                    // passkey_unsupported, passkey_cancelled, …
+    },
+    onDecline() { showOnce(code) },
+  })
+} else {
+  showOnce(code)                                       // no passkeys here: the recovery code it is
+}
+```
+
+On a new device, offer the passkey first, then approval from another device, then the code:
+
+```js
+if (r.data.status === 'new_device') {
+  if (r.data.hasPasskey) {
+    const p = await r.data.usePasskey()                // from a button, as above
+    if (!p.error) return                               // keys open; p.error: passkey_cancelled, passkey_failed, …
+  }
+  const asked = await r.data.requestApproval()         // or: await r.data.recover(typedCode)
+  if (asked.error) return showError(asked.error)
+  showToUser(asked.data.code)
+  await asked.data.done
+}
+```
+
+A code that was never shown is simply never used; `newRecoveryCode` gives a new one later.
+`db.auth.listPasskeys()` and `db.auth.removePasskey(id)` show and remove an account's passkeys
+(up to 10). The calls are in the [client's README](../../packages/db/README.md#passkeys).
+
+Its limits ([Security](SECURITY.md#passkeys) has the details):
+
+- **The passkey provider is now trusted:** Apple, Google or the person's password manager.
+  Someone who can use the person's passkey and sign in as them can open their keys.
+- **A passkey works only on your site's own address.** Moving the app to another domain
+  strands every passkey; people then need their recovery code or another signed-in device.
+- **Not every browser can do it.** It needs a newer passkey feature (PRF) that some browsers,
+  systems and password managers lack. `addPasskey` then fails with `passkey_unsupported` and
+  the app shows the code instead. These docs did not try it on real browsers.
+- **A person with one device, no passkey and no saved code** loses their locked data if they
+  lose that device.
+
+**The Keeper (optional, off by default).** For apps that sign people in with Google or Apple,
+a separate service, the Keeper, can let a new device open the keys with nothing but that
+sign-in. It is a weaker promise: whoever controls the person's Google or Apple account, or runs
+the Keeper with access to the server's data, can open their keys, and this version is not
+sealed. Read [Security](SECURITY.md#the-keeper-a-weaker-promise-off-by-default) and
+[`deploy/keeper.md`](../../deploy/keeper.md) before turning it on.
+
 ## How it compares
 
 | | Postgres with row-level security (for example Supabase) | Encrypting in your app yourself | Haystash DB |
@@ -289,12 +365,12 @@ To start both with one command: `HAYSTASH_OWN_SIGNIN_DEMO=1 scripts/db-dev.sh`.
 | A copy of the database or a backup | Readable | Ciphertext for what you encrypted | Ciphertext in locked columns; other columns readable |
 | An access-rule mistake | Leaks rows to other users | Leaks ciphertext | Leaks ciphertext in locked columns; row isolation as with RLS |
 | The server or its operator | Reads everything | Reads what you did not encrypt | Reads everything but locked columns |
-| Keys per user, devices, recovery | Not applicable | You build them | Built in: device approval, recovery code |
+| Keys per user, devices, recovery | Not applicable | You build them | Built in: device approval, passkeys, recovery code |
 | Existing data | Not applicable | You migrate it | Dry run, then sealed to each owner; waiting values for users without keys yet |
 | A server that claims a column is not encrypted | Not applicable | Depends on your design | Devices refuse a list of locked columns that drops one ([Concepts](CONCEPTS.md#the-list-of-locked-columns)) |
 | Filter, sort, search on the protected value | Yes | No | No |
 | Integrity of the protected value against the server | No | Depends on your design | No |
-| Lost every device and the recovery code | Data still there | Depends on your design | Locked values are gone |
+| Lost every device, passkey and the recovery code | Data still there | Depends on your design | Locked values are gone |
 | Maturity | Production | Yours | Prototype, not audited |
 
 ## The other pages
@@ -316,8 +392,14 @@ importer's is [`packages/cli/README.md`](../../packages/cli/README.md).
 
 Not built yet, in rough order of what a real app needs (from a private pilot assessment):
 
-- sign-in with Google, Discord or a passkey run by Haystash itself (today your app runs it and
-  hands Haystash a ticket: [Your app keeps its own sign-in](#your-app-keeps-its-own-sign-in));
+- sign-in with Google or Discord run by Haystash itself (today your app runs it and hands
+  Haystash a ticket: [Your app keeps its own sign-in](#your-app-keeps-its-own-sign-in)).
+  Passkeys are no longer on this list: they are built, as a way to open the keys
+  ([No code to write down](#no-code-to-write-down-passkeys));
+- a sealed Keeper: the Keeper running in sealed hardware, with its master key released only to
+  an attested image and its attestation checked
+  ([`deploy/keeper.md`](../../deploy/keeper.md#what-a-sealed-deployment-needs)). Until then
+  the Keeper is not sealed;
 - sharing a locked value with another user (so no private messages between two people yet);
 - write-only services (a webhook or backend that adds locked data without reading it);
 - exact-match lookup on a locked column (for example finding an account by email);

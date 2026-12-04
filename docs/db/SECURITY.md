@@ -30,11 +30,13 @@ locked. "Earlier values" means what the column held before the lock.
 |---|---|---|---|---|---|
 | **Database thief** | A copy of Postgres: a dump, a backup, a disk | Ciphertext only (L1, L4) | Readable while they wait for an owner who has not signed in yet (limit 9), and in backups, write-ahead logs and old table pages made before the lock or before a scrub (limit 3) | Readable: other columns, row ids, owners, timestamps, the size range of each cell | No |
 | **Database administrator** | SQL access as any role, including the owner | Cannot read them. Cannot insert plaintext while the constraint is there (L2). Dropping or changing the constraint does not make devices send plaintext: the list of locked columns lives in the Key Gate (L5, L9). The running server keeps refusing plaintext for the column, shows it (`constraint_ok: false`), and refuses schema changes on that table until the constraint is back; a server that restarts refuses to start (limit 22). Settling sends only cells, so statement logs hold no opened value. | As the thief | Readable | Yes: can delete rows, set cells to `NULL`, swap one user's cells within a column, and plant values of their choosing in a user's row: while a column is `locking`, a Waiting cell they write is shown on the owner's device as the owner's own value (limit 1) |
-| **Server operator** | The machine running `haystash-db`: its data directory (Key Gate database and master key), the admin token, the service key, logs | Cannot read them. The Key Gate holds one factor of each user's key; the other is on the user's device or is their recovery code. | As the thief | Readable, plus every user's email (limit 6), the imported password hashes not yet claimed, and the passwords sent at sign-in | Yes, as the administrator; can suspend users and revoke devices |
+| **Server operator** | The machine running `haystash-db`: its data directory (Key Gate database and master key), the admin token, the service key, logs | Cannot read them. The Key Gate holds one factor of each user's key; the other is on the user's device, or is their recovery code or a passkey's secret answer. For an account with a Keeper copy, the other factor comes from the Keeper ([The Keeper](#the-keeper-a-weaker-promise-off-by-default)): an operator who also runs the Keeper, or reads its master key, can read that account's locked values. | As the thief | Readable, plus every user's email (limit 6), the imported password hashes not yet claimed, and the passwords sent at sign-in | Yes, as the administrator; can suspend users and revoke devices |
 | **Malicious server** | The operator's access, plus the running process, changed | **Cannot:** read stored cells; make a device send back an opened value by naming a locked column as a row's key (the device refuses, C1 below); obtain a user's root key through device approval, or give a new device a root key it knows (C2, H1); roll the list of locked columns back on a device that has seen it, in any tab (H2); make a device delete its own factors (M1). **Can:** replace a locked value with one of its own (it holds every user's public key, so it can make Sealed cells), withhold rows, show stale rows and old cells, refuse service, and sign a false list of locked columns for devices that have never seen the real one and whose app pins nothing (limit 8). If apps load the client from the server's `/sdk/`, it can serve altered client code, which defeats all of the above (limit 2). | As above | Readable | Yes; can replace a locked value with one of its own (limit 1) |
 | **App publisher** | The app code that runs on the user's device | A malicious update can read what the user unlocks (limit 2) | — | Whatever the app reads | Through the user's session |
 | **Another user** | Their own account and devices | Cannot read or change other users' rows (L3); another user's cell does not open with their keys (L6) | — | Rows of `public_read` tables; that some row, possibly another user's, holds a value under a unique or foreign-key constraint (limit 18) | Only their own rows |
 | **Another database role on the same Postgres cluster** | Login to another database on the cluster, for example another project's server role | Nothing: each project has its own API roles (`hs_user_<id>`, `hs_anon_<id>`), `CONNECT` on the database is taken from `PUBLIC`, and the server refuses to start while any other role is a member of its API roles (L3). On Postgres 15 a role with `CREATEROLE` can still alter this server's roles (limit 21). | — | — | No |
+| **Passkey provider** (Apple, Google, a password manager), or whoever controls the person's account there | The person's synced passkey | With a session for the account as well (the password, or a ticket), can open that person's keys, as with the recovery code ([Passkeys](#passkeys)) | — | — | — |
+| **Keeper operator** (only where `HAYSTASH_KEEPER=on` and the account has a Keeper copy) | The Keeper's master key; this version is not sealed | With the Key Gate's data as well, can open that account's keys. So can whoever controls the person's Google or Apple account ([The Keeper](#the-keeper-a-weaker-promise-off-by-default)) | — | — | — |
 | **Network attacker** | The path between users and the server | With TLS in front of the server: nothing. Without it: everything, because the attacker can also change the app and client code a browser loads (limit 2). | — | Without TLS: everything else, and passwords, session tokens and the admin token. The server itself serves plain HTTP (see [Self-hosting](SELF_HOSTING.md#tls-in-front)). | Without TLS, yes |
 
 The user's device is trusted: malware there sees what the user sees.
@@ -221,6 +223,138 @@ What else is true of tickets, and what your app must do:
   network after the server applied it, the old code has stopped and the new one was never
   shown: ask for another one from a signed-in device.
 
+## Passkeys
+
+A passkey can take the place of the recovery code for a person whose browser can do it
+([Concepts](CONCEPTS.md#ways-into-an-accounts-keys), [SPEC §7, item 18](SPEC.md#7-key-gate-changes)).
+It is one more sealed copy of the way into the person's keys, kept by the Key Gate beside the
+recovery copy. An account can hold up to 10.
+
+**Review status: not yet reviewed.** The Key Gate side is built; see `crates/core/src/custody.rs`
+and `crates/gate/tests/wraps.rs`. The client side was still being built when this was written;
+its tests belong in `crates/sdk/tests` and `packages/db/test/passkey.test.mjs`. No outside audit.
+
+**What protects the copy.** Two halves, held by different parties, and the copy opens only with
+both:
+
+- the passkey's **secret answer**: 32 bytes the passkey gives for a fixed question (the WebAuthn
+  "PRF" extension). The passkey gives it only after the person's fingerprint, face or device
+  PIN, and only to a page on the site's own address. It goes from the browser straight into
+  the client's Rust code, and is never stored, logged or sent to any server;
+- the **Key Gate's half**, stored under the Key Gate's master key, as the recovery secret is.
+
+The copy is also bound to the user and to that passkey's id, so a server cannot make one
+account's copy open for another.
+
+**The server never checks a passkey signature, and that is fine.** Usually a passkey is a way
+to sign in: the server sends a challenge and checks the signature that comes back. Here the
+passkey signs nobody in. The person signs in as before (password or ticket), and the passkey
+only supplies the secret answer. Any live session of the account can fetch the copy and the
+Key Gate's half (counted against the account's recoveries per day, 5 by default, shared with
+the recovery code and the Keeper). Without the passkey's answer that is useless, and nobody,
+the server included, can work the answer out. A signature check would add nothing: what
+protects the copy is the answer, not a check the server could skip.
+
+**Who is now trusted.** Whoever keeps the passkey: Apple (iCloud Keychain), Google (Google
+Password Manager), a password manager such as 1Password or Bitwarden, or a hardware security
+key. Synced passkeys are copied to every device signed in to that Apple, Google or
+password-manager account. So anyone who can use the person's passkey, and can also get a
+session for the Haystash account, can open their keys. Getting a session takes the password,
+or a ticket, which your backend (and anyone with the service key) can mint for any user. This
+is the same shape as the recovery code (the code plus a session opens the keys); what changes
+is that the person's Apple, Google or password-manager account now guards the secret, in
+place of a piece of paper. Those providers say passkeys are end-to-end encrypted in their
+sync; Haystash relies on that and cannot check it.
+
+**A passkey works only on the site's own address.** A passkey belongs to one site: by default
+the host name of the page that made it (an app can set a parent domain with
+`createClient(url, { passkeys: { rpId: 'example.com' } })`). Move the app to another domain and
+browsers will not offer the passkey there, so it can no longer open anything. Before moving,
+make sure people have a recovery code or a second signed-in device, which can approve a device
+on the new address.
+
+**Which browsers.** The secret answer (PRF) is newer than passkeys themselves, and support
+depends on the browser, the system and the passkey provider together. Recent versions of the
+big browsers with their platforms' own passkeys have it; older systems, some password managers
+and some security keys do not. The client cannot always tell in advance:
+`passkeys.supported()` only says the browser does not report it missing. If the passkey that
+gets made gives no answer, `addPasskey` fails with `passkey_unsupported` and nothing is stored.
+These docs do not list versions because none were tried for them; the repository's tests use a
+stand-in for the browser's passkey interface.
+
+**People who end up with no backup.** An app shows the recovery code only when a passkey is not
+possible or the person declines it. A person with one device, no passkey and no saved recovery
+code loses their locked data if that device is lost. A person whose only backup is a synced
+passkey loses it if they lose the device and also lose their Apple, Google or password-manager
+account.
+
+Smaller things:
+
+- Deleting a passkey in the provider (for example in iCloud Keychain) does not remove it from
+  the account's list; `removePasskey` does. The list then shows a passkey that can no longer be
+  used, which does no harm.
+- Removing a passkey needs a session that belongs to a device, and no signed proof. A stolen
+  device session can remove a way in; it cannot add one or open one.
+- The challenge sent to the passkey is random and checked by nobody; it is there only because
+  WebAuthn requires one.
+
+## The Keeper: a weaker promise, off by default
+
+**Read this before turning it on.** The Keeper is an optional service that lets a person set up
+a new device with nothing but their Google or Apple sign-in
+([SPEC §7, item 19](SPEC.md#7-key-gate-changes), [§13](SPEC.md#13-the-keeper-optional-not-sealed-in-this-version)).
+It is off unless the server runs with `HAYSTASH_KEEPER=on`, and even then it applies only to
+the accounts where the app stored a Keeper copy (`setKeeper`). Everything else on this page
+holds for accounts without one.
+
+**Review status: not yet reviewed.** Built; see `crates/keeper/tests/keeper.rs` and
+`crates/gate/tests/wraps.rs`. No outside audit.
+
+**This version of the Keeper is not sealed: it runs as an ordinary program, so its operator can
+derive every secret.** The Keeper holds one master key, and each person's Keeper secret is
+worked out from that key and their Google or Apple account id. Whoever runs the Keeper, or gets
+onto its machine, or reads its master key file, can work out any person's secret without their
+sign-in. The Keeper says so in its log at every start, and `/v1/info` answers `sealed: false`.
+
+**With the Keeper on for an account, these can open that person's locked data:**
+
+- **whoever controls their Google or Apple account.** With it they can sign in to your app,
+  get a session, and get the Keeper's secret. A stolen or taken-over Google or Apple account
+  is enough.
+- **Google or Apple themselves,** who can issue a valid sign-in for any of their accounts.
+- **whoever runs the Keeper, together with access to the Key Gate's data** (the copy and the
+  Key Gate's half, which the database server's operator holds). If the same people run the
+  Keeper and the database server, they alone can open every such account. Run them apart.
+
+Compare an account without the Keeper: there, the server's operator can open nothing, and
+someone who takes the person's Google account still needs one of their devices, their passkey
+or their recovery code.
+
+**What the nonce binding does.** Before the sign-in, the client makes a one-time key in its Rust
+code and gives the app a nonce computed from it; the app passes that nonce to Google or Apple,
+so the id token that comes back names it. The Keeper accepts a token only together with the
+one-time key it names, and seals its answer to that key. So a copy of the id token held
+somewhere else (your app's backend often receives one) opens nothing: it is good only with a
+key that never left the person's page. The Keeper refuses every bad token with the same answer
+(`401 invalid_token`) and allows 30 requests a minute per address.
+
+**It only fits apps that sign people in with Google or Apple** (another OpenID Connect provider
+can be configured by its issuer and key address; Google and Apple are the presets). If your app
+signs people in some other way, the Keeper has nothing to check.
+
+**What sealing still needs.** None of this is built or tested:
+
+- an enclave image (the Keeper built to run in sealed hardware);
+- the master key released only to that image, by the cloud's key service, on the strength of
+  the enclave's attestation;
+- TLS that ends inside the enclave, so the machine around it cannot see tokens or feed it false
+  Google or Apple keys;
+- a published, reproducible build;
+- a check of the attestation by the client, or by outside auditors.
+
+How to run the Keeper as it is today, and that list as a checklist:
+[`deploy/keeper.md`](../../deploy/keeper.md).
+
 ## Known limits
 
 From the design (the design notes):
@@ -236,7 +370,8 @@ From the design (the design notes):
 3. **Values that were readable before a column was locked** may survive in backups, logs,
    replicas and old database pages. Scrub removes old row versions from the table file only. The
    claim is "unreadable to the server since this date".
-4. **Losing every device and the recovery code loses the locked data.** Nobody can recover it.
+4. **Losing every way in loses the locked data:** every device, every passkey and the recovery
+   code (and the Keeper, for an account that has one). Nobody can recover it.
 5. **Wiping the Key Gate's database locks every user out.** It is the server's data directory.
    Back it up together with Postgres ([Self-hosting](SELF_HOSTING.md#backups)).
 6. **Account emails are held by the Key Gate** so it can sign users in.
@@ -327,12 +462,27 @@ Found by the reviews, or left by their fixes:
     read locked values. This path has had AI security reviews only (see that section), and no
     outside audit.
 
+Added with passkeys and the Keeper (not yet reviewed):
+
+30. **Passkeys move trust to the passkey provider and tie the account to one site address.**
+    Whoever can use a person's passkey (their Apple, Google or password-manager account) and
+    can get a session for them opens their keys. A passkey works only on the site's own
+    address: moving the app to another domain strands it. Browser support for the passkey's
+    secret answer is recent and uneven, and was not tried on real browsers for these docs. See
+    [Passkeys](#passkeys).
+31. **The Keeper is a weaker promise, and this version is not sealed.** For an account with a
+    Keeper copy, whoever controls the person's Google or Apple account, Google or Apple
+    themselves, and whoever runs the Keeper together with the Key Gate's data can open the
+    person's keys. The Keeper runs as an ordinary program, so its operator can derive every
+    secret it gives out. Off by default. See
+    [The Keeper](#the-keeper-a-weaker-promise-off-by-default).
+
 What is planned next is listed in the [README](README.md#whats-next).
 
 ## Reporting a vulnerability
 
 Report privately, as described in the repository's [`SECURITY.md`](../../SECURITY.md). Do not
 open a public issue. Haystash DB is in scope: `crates/db`, `crates/gate`, `crates/core`
-(`locked.rs`, `custody.rs`), `crates/db-wasm`, `packages/db`, `packages/cli`, `apps/console`
+(`locked.rs`, `custody.rs`), `crates/keeper`, `crates/db-wasm`, `packages/db`, `packages/cli`, `apps/console`
 and `apps/journal`. A failing test, or a change to one of the tests above that shows a guarantee
 does not hold, is the most useful report.

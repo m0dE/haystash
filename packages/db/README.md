@@ -156,6 +156,85 @@ belongs to the account the server names, so the old account stays reachable too;
 The name the other device sees in `pendingDevices()` is `deviceName`, by default the browser
 and system ("Chrome on Linux", "Safari on iPhone"), or "Node.js".
 
+When the account has a passkey (below), `r.data.hasPasskey` is `true` and
+`r.data.usePasskey()` opens the keys with it; offer that first, then approval, then the code.
+With the Keeper (further below), `r.data.hasKeeper` and `r.data.useKeeper({ idToken })`.
+
+## Passkeys
+
+A passkey can take the place of the recovery code: one fingerprint or face prompt when it is
+set up, one on each new device, nothing to write down. It does not sign anyone in; it opens the
+keys after the person has signed in. Read its limits in
+[`docs/db/SECURITY.md`](../../docs/db/SECURITY.md#passkeys) (the passkey provider is trusted; a
+passkey works only on your site's own address; browser support is uneven).
+
+```js
+// After the first sign-in, which still returns r.data.recoveryCode:
+if (await db.auth.passkeys.supported()) {
+  // from a click (a button), not on page load:
+  const p = await db.auth.addPasskey({ name: 'Zoe' })
+  if (p.error) showOnce(r.data.recoveryCode)    // passkey_unsupported, passkey_cancelled, …
+} else {
+  showOnce(r.data.recoveryCode)
+}
+
+// On a new device:
+if (r.data.status === 'new_device' && r.data.hasPasskey) {
+  const u = await r.data.usePasskey()           // resolves like recover(code)
+  if (u.error) { /* passkey_cancelled, passkey_failed: offer approval or the code */ }
+}
+```
+
+| Call | Result |
+|---|---|
+| `db.auth.passkeys.supported()` | `Promise<boolean>`: the browser has WebAuthn and does not say the needed extension (PRF) is missing. `false` outside a browser. A `true` is not a promise: the passkey that gets made may still lack it. |
+| `db.auth.addPasskey({ name })` | Signed in; call it from a click. `{ data: { id } }`. Makes a passkey (the browser shows `name`), asks it once more for its secret answer, and seals the copy with that answer, so what is stored is known to open later. Errors: `passkey_unsupported` (no WebAuthn, or the passkey gives no answer; nothing is stored), `passkey_cancelled`, `passkey_exists`, `not_signed_in`. |
+| `db.auth.listPasskeys()` | `{ data: [{ id, name, created, lastUsed }] }`. |
+| `db.auth.removePasskey(id)` | Removes it from the account (not from the person's password manager). |
+| `r.data.usePasskey()` (new device) | Resolves like `recover(code)`. Errors: `no_passkey`, `passkey_cancelled`, `passkey_failed` (the passkey answered but the copy did not open). |
+
+Options: `createClient(url, { passkeys: { rpId, rpName } })`, both optional. `rpId` is the
+site the passkey belongs to, by default the page's host name; a passkey works only there.
+`credentials` replaces `navigator.credentials` (for tests). Outside a browser every passkey
+call is `passkey_unsupported`.
+
+The passkey's secret answer goes from the browser straight into the client's Rust code; it is
+never stored, logged or sent. An account holds up to 10 passkeys.
+
+A first sign-in still returns `recoveryCode`. Show it only when the passkey is unsupported or
+declined; a code that is never shown is simply never used, and `newRecoveryCode` gives a new
+one later.
+
+## The Keeper (optional)
+
+Only for apps that sign people in with Google or Apple, on a server with `HAYSTASH_KEEPER=on`
+and a Keeper running. **A weaker promise, and this version of the Keeper is not sealed:**
+whoever controls the person's Google or Apple account, or runs the Keeper with access to the
+server's data, can open their keys. Read
+[`docs/db/SECURITY.md`](../../docs/db/SECURITY.md#the-keeper-a-weaker-promise-off-by-default)
+first.
+
+```js
+const db = await createClient(url, { keeper: { url: 'https://keeper.example.com' } })
+
+const nonce = await db.auth.keeperNonce()          // pass it to your Google or Apple sign-in
+const idToken = await googleSignIn({ nonce })      // your own code
+await db.auth.setKeeper({ idToken })               // signed in: stores the Keeper copy
+
+// On a new device, after keeperNonce() and a sign-in with that nonce:
+const u = await r.data.useKeeper({ idToken })      // resolves like recover(code)
+
+await db.auth.removeKeeper()
+```
+
+- `keeper.url` comes from your code, never from the server; `https`, or `http` for
+  `localhost` and `127.0.0.1`.
+- `db.auth.keeperNonce()` → `Promise<string>`: makes a one-time key and returns the nonce for
+  it. Pass it to Google or Apple as it is. The id token that comes back is then good only with
+  this page's key; a copy elsewhere (your backend's) opens nothing.
+- Errors: `keeper_off`, `keeper_not_set`, `keeper_refused` (the Keeper did not accept the
+  token), `keeper_failed`, `keeper_unconfigured` (no `keeper.url`).
+
 ## Your app's own sign-in (tickets)
 
 If your app signs its users in itself (Google, Discord, its own passwords), it can keep doing
@@ -299,6 +378,11 @@ users.
 | `session_refused`, `resume_failed` | `resume` was refused (the stored session is deleted), or could not finish. | Show sign-in; or retry `resume()`. |
 | `not_signed_in` | A locked value or an account call needs a signed-in user. | Show sign-in. |
 | `recovery_failed`, `approval_failed` | The recovery code, or the typed approval code, was not accepted (or the server answered with an approval request that is not this device's). | Ask the person to check the code. |
+| `passkey_unsupported` | This browser, or the passkey made, cannot give the secret answer a passkey needs; or not a browser. Nothing was stored. | Show the recovery code instead. |
+| `passkey_cancelled` | The person closed the browser's passkey prompt. | Offer it again, or the code. |
+| `passkey_exists` | `addPasskey`: this passkey is already on the account. 409. | Nothing to do. |
+| `no_passkey`, `passkey_failed` | `usePasskey`: the account has no passkey; or the passkey answered but the copy did not open. | Offer approval or the recovery code. |
+| `keeper_off`, `keeper_not_set`, `keeper_refused`, `keeper_failed`, `keeper_unconfigured` | The Keeper: off on the server (403); no Keeper copy on the account (404); the Keeper refused the token; any other Keeper failure; no `keeper.url` given. | Offer the other ways in; for `keeper_unconfigured`, fix the options. |
 | `approval_abandoned` | The new device received keys that do not open with the code it shows (the second half was mistyped, or the server forged them): the request is given up. | Ask for approval again: a new code is shown. |
 | `locked_column` | A filter or ordering on a locked column (in any state, dropped included), or a server refusal of a locked value. | Fix the query: filter on other columns. |
 | `locked_primary_key` | The server names a locked column as the table's primary key. Its rows are refused and nothing is settled, so no opened value can be sent back as a "key". | Stop and tell the operator: an honest server never does this. |
@@ -314,8 +398,9 @@ users.
 
 - **No filtering, ordering or searching on a locked column.** The server cannot read it.
   `eq('body', …)` fails with `locked_column` before any request. Filter on other columns.
-- **Losing every device and the recovery code loses the locked data.** Nobody, including the
-  database owner, can get it back. Make sure users keep their recovery code.
+- **Losing every device, every passkey and the recovery code loses the locked data.** Nobody,
+  including the database owner, can get it back. Make sure users have a passkey or keep their
+  recovery code.
 - Locking protects what the values say, not whether they are genuine. A server that can write
   the column can swap one of a user's locked values for another of theirs, or replace it with
   a value of its own choosing. It cannot read them.
