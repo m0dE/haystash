@@ -523,10 +523,59 @@ Added with passkeys and the Keeper (AI reviews only; see those sections):
 
 What is planned next is listed in the [README](README.md#whats-next).
 
+## When Haystash hosts your project
+
+Haystash DB can also be run for you by Haystash (the hosted service; invite-only, not yet running
+publicly; see the site's `hosted.html`). Then Haystash is the **server operator** and the
+**malicious server** of the [threat model](#threat-model), for every hosted project. Nothing
+about locked columns changes; who holds what does.
+
+What Haystash holds for each project:
+
+- **The project's Postgres**, one database per project, at Neon (our database provider): your
+  tables, and the Key Gate's tables (schema `hs_gate`) with their secrets encrypted under the
+  project's master key.
+- **The project's master key, admin token and database connection string**, encrypted under
+  one control master key, in our own control database. The control master key is never in a
+  database: it is a file given to the program (`HAYSTASH_CLOUD_MASTER_KEY_FILE`), and the plan
+  is to keep a second, offline copy.
+- **Your developer account**: email, Argon2id password hash, plan, usage, Stripe customer id.
+  Card details are held by Stripe; we never see card numbers.
+
+What Haystash **can** do with that, like any operator of a self-hosted server: read and change
+every column that is not locked; see every app user's email, the password hashes of imported
+users, and the passwords sent at sign-in (they pass through our program); act as the Key Gate,
+so act as any user for unlocked data and take over accounts that have never signed in; replace
+a locked value with one of its own (limit 1); pause, delete and restore projects; and serve
+altered client code to apps that load it from the project's `/sdk/` (limit 2: bundle the
+client).
+
+What Haystash **cannot** do: read a locked value. Each user's key needs a factor that only the
+user's device, recovery code or passkey holds; the Key Gate's factor, which we hold, does not
+open it alone. A copy of a project's database, even together with our control master key and
+every project's master key, opens no locked value. Neon, holding the databases, sees locked
+values and the key store only encrypted, and your unlocked columns in the clear.
+
+Other things to know:
+
+- **One program serves every project**, each project in its own compartment with its own
+  database, pools and keys. Only the host router picks a compartment, and a request for one
+  project (wrong host, path or header tricks, another project's tokens) must never reach
+  another. A bug in that one program could still affect every project at once.
+- **Developers never get the admin token.** The dashboard acts on a project through the
+  program, adding the token itself; the command-line tool uses a revocable per-project CLI
+  token.
+- **Every action on the operator's admin page is in an audit list** (who, what, when). That
+  records what the admin page does; it does not stop someone with access to the machine.
+- **Backups:** Neon keeps 7 days of history per project; a restore brings data and key store
+  back to the same moment. Losing the control master key would lock every hosted project's
+  users out of their locked data for good, which is why it is kept in two places.
+- **Not reviewed from outside**, like the rest of Haystash DB.
+
 ## Reporting a vulnerability
 
 Report privately, as described in the repository's [`SECURITY.md`](../../SECURITY.md). Do not
-open a public issue. Haystash DB is in scope: `crates/db`, `crates/gate`, `crates/core`
+open a public issue. Haystash DB is in scope: `crates/db`, `crates/gate`, the hosted service, the hosted dashboard, `crates/core`
 (`locked.rs`, `custody.rs`), `crates/keeper`, `crates/db-wasm`, `packages/db`, `packages/cli`, `apps/console`
 and `apps/journal`. A failing test, or a change to one of the tests above that shows a guarantee
 does not hold, is the most useful report.

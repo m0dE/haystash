@@ -11,9 +11,11 @@
 </head>
 <body>
 <header class="wrap nav">
-  <a class="logo" href="/"><span class="logo-mark" aria-hidden="true"></span>Haystash DB</a>
+  <a class="logo" href="/index.html"><span class="logo-mark" aria-hidden="true"></span>Haystash DB</a>
   <nav aria-label="Main">
     <a href="/docs.html" aria-current="page">Docs</a>
+    <a href="/hosted.html">Hosted</a>
+    <a href="/self-hosting.html">Self-host</a>
   </nav>
 </header>
 
@@ -21,6 +23,8 @@
   <aside aria-label="Contents">
     <div class="group">Start</div>
     <a href="#quickstart">Quickstart</a>
+    <a href="/hosted.html">Hosted: getting started</a>
+    <a href="/self-hosting.html">Self-hosting</a>
     <a href="#concepts">Concepts</a>
     <div class="group">Build</div>
     <a href="#client">The JavaScript client</a>
@@ -28,7 +32,6 @@
     <a href="#migrating">Migrating an existing app</a>
     <div class="group">Operate</div>
     <a href="#console">The console and keys</a>
-    <a href="#self-hosting">Self-hosting</a>
     <a href="#api">HTTP API overview</a>
     <div class="group">Trust</div>
     <a href="#security">Security and limits</a>
@@ -39,53 +42,32 @@
     <h1>Docs</h1>
     <p style="margin-top:14px">Haystash DB is a Postgres database with a data API, sign-in and a JavaScript client, like Supabase or Neon. You can mark the columns that hold personal data as <b>locked</b>. A locked value is encrypted on the user's own device with a key the server never holds. The database, its backups, the server and anyone who copies them see only ciphertext for that column.</p>
     <p>Everything else is ordinary Postgres. You can connect with <code>psql</code>. Other columns stay readable and searchable. Postgres row-level security, written by the server, decides who reaches which rows.</p>
-    <p><b>Status: a prototype, not audited.</b> Nobody outside the project has reviewed the code. Do not put production data in it yet. This page is a short version of the developer docs in <code>docs/db/</code> in the repository; those pages have every detail.</p>
+    <p><b>Status: a prototype, not audited.</b> Nobody outside the project has reviewed the code. Do not put production data in it yet. The hosted service is invite-only and not open yet. This page is a short version of the developer docs in <code>docs/db/</code> in the repository; those pages have every detail.</p>
     <p class="agent-note"><b>Using an AI agent?</b> Point it at <a href="/llms.txt">/llms.txt</a>. This whole page is also plain Markdown in one file at <a href="/docs.md">/docs.md</a>.</p>
 
     <h2 id="quickstart">Quickstart</h2>
-    <p>You need the repository, Rust, Node 22, and Postgres 15 or later installed (the helper scripts use its <code>initdb</code>, <code>pg_ctl</code> and <code>psql</code>).</p>
-    <h3>1. Start Postgres and the server</h3>
-<pre><code>scripts/db-dev.sh</code></pre>
-    <p>This starts a private Postgres on <code>127.0.0.1:54329</code>, creates a database role that can create roles but is not a superuser, builds the server and starts it. On its first start the server prints two secrets:</p>
-<pre><code>Admin token: &lt;32 characters&gt;
-  (stored in .haystash-db/dev/admin.token; read it there later)
-Service key: hsk_&lt;43 characters&gt;
-  (shown only this once: only its hash is kept; copy it now, or rotate it later in the console)
-
-Haystash DB is running
-  Console:     http://127.0.0.1:7400/console/
-  Example app: http://127.0.0.1:7400/journal/
-  API:         http://127.0.0.1:7400  (data API /v1, Key Gate /gate)</code></pre>
-    <p>The <b>admin token</b> opens the console and the admin API. The <b>service key</b> is for your backend. The data directory (<code>.haystash-db/dev</code>) holds users, devices and the signed list of locked columns. <b>Losing it locks every user out of their locked data for good.</b></p>
-    <p>With Docker instead (Postgres 17 and the server):</p>
-<pre><code>cp deploy/db.env.example deploy/.env
-# put two different long random passwords in deploy/.env:
-#   POSTGRES_PASSWORD and HAYSTASH_DB_PASSWORD (letters and digits only)
-docker compose -f deploy/docker-compose.db.yml up -d --build
-docker compose -f deploy/docker-compose.db.yml logs server | grep -E 'Admin token|Service key'</code></pre>
-    <p>The Docker Compose setup was not tested on the machine these docs were written on.</p>
+    <h3>1. Get a server</h3>
+    <p>Two ways, with the same database, client and console:</p>
+    <ul>
+      <li><b><a href="/hosted.html">Hosted</a>:</b> Haystash runs it. Sign up, create a project, and copy its address and backend key. Invite-only, and not open yet.</li>
+      <li><b><a href="/self-hosting.html">Self-hosted</a>:</b> you run one server beside your own Postgres. <code>scripts/db-dev.sh</code> in the repository starts both on your machine, at <code>http://127.0.0.1:7400</code> (<a href="/self-hosting.html#run">how</a>).</li>
+    </ul>
+    <p>Below, <code>URL</code> is your server's address: the project address the dashboard shows when hosted, or <code>http://127.0.0.1:7400</code> on your machine.</p>
 
     <h3>2. Create a table and lock a column</h3>
-    <p>Open <code>http://127.0.0.1:7400/console/</code> and paste the admin token.</p>
+    <p>Hosted: open the project in the dashboard. Self-hosted: open <code>http://127.0.0.1:7400/console/</code> and paste the admin token.</p>
     <ol>
       <li><b>Tables → Create table.</b> Name it <code>notes</code>. Keep access <b>Owner</b>, so each signed-in user reaches only their own rows. The dialog suggests two columns, <code>title</code> and <code>body</code>, with <b>Lock</b> ticked on <code>body</code>.</li>
       <li>To lock a column later, press <b>Lock</b> on the table's <b>Columns</b> tab. The console first shows a dry run: what will happen to each row, and anything that blocks the lock. Type <code>notes.body</code> to confirm.</li>
     </ol>
-    <p>The same without the console:</p>
-<pre><code>TOKEN=$(cat .haystash-db/dev/admin.token)
-curl -s -X POST http://127.0.0.1:7400/admin/tables -H "x-admin-token: $TOKEN" \
-  -H 'content-type: application/json' \
-  -d '{"name":"notes","access":"owner","columns":[{"name":"title","type":"text"},{"name":"body","type":"text"}]}'
-curl -s -X POST http://127.0.0.1:7400/admin/tables/notes/columns/body/lock -H "x-admin-token: $TOKEN" \
-  -H 'content-type: application/json' -d '{}'
-# {"manifest_version":1,"state":"locked"}</code></pre>
+    <p>Self-hosted, the same works without the console, with the admin API (<a href="/self-hosting.html#run">example</a>).</p>
 
     <h3>3. Read and write from the client</h3>
     <p>The client is not on npm yet. Install it from the repository:</p>
 <pre><code>npm init -y &amp;&amp; npm install /path/to/haystash/packages/db</code></pre>
 <pre><code>import { createClient, fileStorage } from '@haystash/db'
 
-const db = await createClient('http://127.0.0.1:7400', {
+const db = await createClient(URL, {      // your server's address
   pinned: ['notes.body'],                  // refuse to run unless notes.body is locked
   storage: fileStorage('./device.json'),   // stay the same device between runs
   persistSession: true,
@@ -104,12 +86,13 @@ console.log(data.at(-1))     // { title: 'Monday', body: 'only I can read this' 
 console.log(stored.at(-1))   // { title: 'Monday', body: 'hs1.k.1._qmrOe7KdCJc5Owt…' }</code></pre>
     <p><code>device.json</code> is not encrypted (only its owner can read it). Keep it out of version control. In a browser, import the same client from the server with no build step:</p>
 <pre><code>&lt;script type="module"&gt;
-  import { createClient } from 'http://127.0.0.1:7400/sdk/db.js'
-  const db = await createClient('http://127.0.0.1:7400', { pinned: ['notes.body'] })
+  import { createClient } from 'https://&lt;ref&gt;.&lt;domain&gt;/sdk/db.js'
+  const db = await createClient('https://&lt;ref&gt;.&lt;domain&gt;', { pinned: ['notes.body'] })
 &lt;/script&gt;</code></pre>
-    <p>A page on another origin must be listed in <code>HAYSTASH_ORIGINS</code>. The dev script also serves an example app, a private journal, at <code>/journal/</code>. It needs a table <code>entries</code> with <code>title</code> and a locked <code>body</code>.</p>
+    <p>A page on another origin must be allowed: in the project's Settings (<b>Allowed app addresses</b>) when hosted, or in <code>HAYSTASH_ORIGINS</code> when self-hosted. The dev script also serves an example app, a private journal, at <code>/journal/</code>. It needs a table <code>entries</code> with <code>title</code> and a locked <code>body</code>.</p>
 
     <h3>4. Look at what Postgres stores</h3>
+    <p><code>includeStored()</code> above already shows it. On your own machine you can also ask Postgres directly:</p>
 <pre><code>$ psql postgres://haystash_server@127.0.0.1:54329/haystash_dev -c "SELECT title, left(body, 40) AS body FROM notes"
  title  |                   body
 --------+------------------------------------------
@@ -180,7 +163,7 @@ ERROR:  new row for relation "notes" violates check constraint "hs_lock_body"</c
     <p>The server keeps a <b>manifest</b>: the list of every column that is locked, or ever was. The Key Gate signs it. A column only moves forward (<code>locking</code> → <code>locked</code> → <code>dropped</code>), and a dropped column's name can never be used again.</p>
     <p>Every device remembers the highest version it has seen and every column on it. It stops working rather than accept a list that is older, drops a column, or moves one backwards. This stops a compromised server from quietly turning a lock off and receiving plaintext. A device that has never seen the list (a new browser, a script with no storage) has nothing to compare with, so apps should <b>pin</b> their locked columns in code:</p>
 <pre><code>const db = await createClient(url, { pinned: ['notes.body'] })</code></pre>
-    <p>One side effect: resetting a development server, or restoring an old backup, makes browsers that used it refuse it. That is the protection working. <a href="#self-hosting">Self-hosting</a> says how to recover after a restore.</p>
+    <p>One side effect: resetting a development server, or restoring an old backup, makes browsers that used it refuse it. That is the protection working. <a href="/self-hosting.html#restore">Self-hosting</a> says how to recover after a restore; on a hosted project, we do it as part of the restore.</p>
 
     <h3>What a locked column cannot do</h3>
     <table>
@@ -318,6 +301,7 @@ haystash lock t.col                (values wait for their owners)
 users sign in: keys made, values sealed
 purge what is left (optional), then scrub the table</code></pre>
     <p>The importer is <code>packages/cli</code> in the repository. It only reads your source database. Use a source role that can only read.</p>
+    <p>The commands below are for a self-hosted server, with its admin token. A hosted project uses a CLI token instead (<a href="/hosted.html#cli">how</a>).</p>
 <pre><code>cd packages/cli &amp;&amp; npm install
 export HAYSTASH_URL=http://127.0.0.1:7400
 export HAYSTASH_ADMIN_TOKEN=$(cat .haystash-db/dev/admin.token)
@@ -372,69 +356,14 @@ $ haystash lock memos.body</code></pre>
       </tbody>
     </table>
     <p>Destructive actions need a typed confirmation. The console never offers "unlock".</p>
+    <p>On a hosted project the same screens are in the dashboard, with Settings, Usage and CLI tokens beside them. You never see the admin token there; the dashboard acts for you.</p>
     <h3>Admin token</h3>
     <p>A random token the server makes on its first start, stored readable in <code>admin.token</code> in the data directory. It runs the console and the admin API, and has full power: it creates and deletes tables and users, imports, locks, purges and rotates the service key. It <b>cannot read locked values</b>, and it grants nothing on the data API. There is one admin token; more admins with separate permissions are not built yet.</p>
     <h3>Backend key (service key)</h3>
     <p>Starts with <code>hsk_</code>. It is shown once, at the first start, and the server keeps only its hash. Copy it then, or rotate it later in the console (<b>Connect</b>) or with <code>POST /admin/keys/rotate</code>; the old key stops working at once. It reaches every row, but sees only ciphertext in locked columns.</p>
 
-    <h2 id="self-hosting">Self-hosting</h2>
-<pre><code>browsers, apps, backends
-       │ HTTPS
-reverse proxy (TLS)          ← you provide it
-       │ HTTP
-haystash-db (one process)    data directory: Key Gate database and master key,
-  /gate  Key Gate                            admin.token, service key hash
-  /v1    data API
-  /admin admin API
-       │ SQL
-Postgres 15 or later</code></pre>
-    <ul>
-      <li><b>One server per app, beside its Postgres.</b> A second server started on the same database refuses to start. There is no cluster mode and no failover.</li>
-      <li><b>Docker Compose:</b> <code>deploy/docker-compose.db.yml</code> runs Postgres and the server (commands in the <a href="#quickstart">Quickstart</a>). Postgres is not published on the host. The server listens on <code>127.0.0.1:7400</code> only.</li>
-      <li><b>Without Docker:</b> <code>cargo build --release -p haystash-db</code>, then run <code>target/release/haystash-db</code> with <code>DATABASE_URL</code> and <code>HAYSTASH_DATA_DIR</code> set.</li>
-      <li><b>The Postgres role</b> must own its database and be able to create roles. It should not be a superuser.</li>
-    </ul>
-    <h3>Key settings</h3>
-    <table>
-      <thead><tr><th>Variable</th><th>Default</th><th>Meaning</th></tr></thead>
-      <tbody>
-        <tr><td><code>DATABASE_URL</code></td><td>required</td><td>Postgres connection string. Use <code>sslmode=require</code> (or <code>verify-full</code>) for a hosted Postgres.</td></tr>
-        <tr><td><code>HAYSTASH_DATA_DIR</code></td><td><code>.haystash-db</code></td><td>The data directory. Back it up with Postgres.</td></tr>
-        <tr><td><code>PORT</code>, <code>HAYSTASH_BIND</code></td><td><code>7400</code>, <code>127.0.0.1</code></td><td>Where it listens</td></tr>
-        <tr><td><code>HAYSTASH_ORIGINS</code></td><td>none</td><td>Browser origins allowed to call <code>/v1</code> and <code>/gate</code> from another site</td></tr>
-        <tr><td><code>HAYSTASH_TRUST_PROXY</code></td><td><code>0</code></td><td><code>1</code> only behind a reverse proxy that sets <code>X-Forwarded-For</code></td></tr>
-        <tr><td><code>HAYSTASH_PASSWORD_SIGNIN</code></td><td><code>on</code></td><td><code>off</code> when your app signs people in with tickets</td></tr>
-        <tr><td><code>HAYSTASH_KEEPER</code></td><td><code>off</code></td><td>The optional Keeper; a much weaker promise</td></tr>
-        <tr><td><code>HAYSTASH_EXAMPLES</code></td><td><code>0</code></td><td><code>1</code> serves the example app at <code>/journal/</code>; not for production</td></tr>
-      </tbody>
-    </table>
-    <p>Rate limits and the full list are in <code>docs/db/SELF_HOSTING.md</code> in the repository.</p>
-    <h3>TLS in front</h3>
-    <p>The server speaks plain HTTP. Anything beyond <code>127.0.0.1</code> must reach it through a reverse proxy that terminates TLS, because passwords, session tokens and the admin token travel in requests. A minimal nginx block:</p>
-<pre><code>server {
-  listen 443 ssl;
-  server_name db.example.com;
-  ssl_certificate     /etc/ssl/db.example.com/fullchain.pem;
-  ssl_certificate_key /etc/ssl/db.example.com/privkey.pem;
-  client_max_body_size 8m;
-
-  location / {
-    proxy_pass http://127.0.0.1:7400;
-    proxy_set_header Host $host;
-    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-    proxy_set_header X-Forwarded-Proto https;
-  }
-}</code></pre>
-    <h3>Backups</h3>
-    <p><b>Back up Postgres and the data directory together, at the same moment.</b> One without the other is not a backup. <b>If the data directory is lost, every user is locked out of their locked data for good</b>, and nobody, including you, can get it back.</p>
-<pre><code># stop the server first
-pg_dump -Fc -f backup.dump "$DATABASE_URL"
-cp -a "$HAYSTASH_DATA_DIR" backup-data      # all of it
-# start the server again</code></pre>
-    <p>Restoring an older backup makes devices that saw a newer list of locked columns refuse the server. The operator fixes this by signing the same list at a higher version (<code>POST /admin/manifest/skip</code>) and redoing any locks made after the backup. The steps are in <code>docs/db/SELF_HOSTING.md</code>. Backups made before a column was locked still hold its old values in plaintext.</p>
-
     <h2 id="api">HTTP API overview</h2>
-    <p>One server, several prefixes:</p>
+    <p>One server, several prefixes. A hosted project's address answers only <code>/v1</code>, <code>/gate</code>, <code>/sdk</code> and <code>/health</code>; its admin API is reached through the dashboard.</p>
     <table>
       <thead><tr><th>Prefix</th><th>What</th><th>Credential</th></tr></thead>
       <tbody>
@@ -472,6 +401,7 @@ cp -a "$HAYSTASH_DATA_DIR" backup-data      # all of it
       </tbody>
     </table>
     <p>The user's device is trusted: malware there sees what the user sees.</p>
+    <p>When Haystash hosts your project, Haystash is the server operator in this table. <a href="/hosted.html#what-we-see">What we can and cannot see</a> says it plainly.</p>
     <h3>The honest limits</h3>
     <ul>
       <li><b>Not audited.</b> Two internal reviews, done by AI reviewers, are not an audit.</li>
@@ -504,6 +434,11 @@ cp -a "$HAYSTASH_DATA_DIR" backup-data      # all of it
     </ul>
   </article>
 </div>
-<footer><div class="wrap">Haystash DB · Apache-2.0</div></footer>
+<footer>
+  <div class="wrap foot">
+    <p>Haystash DB · Apache-2.0</p>
+    <p><a href="/hosted.html">Hosted</a> <a href="/self-hosting.html">Self-hosting</a> <a href="/terms.html">Terms</a> <a href="/privacy.html">Privacy</a></p>
+  </div>
+</footer>
 </body>
 </html>

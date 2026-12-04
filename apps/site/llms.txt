@@ -1,13 +1,15 @@
 # Haystash DB
 
-> Haystash DB is a Postgres database with a data API, sign-in and a JavaScript client, like Supabase or Neon. Columns that hold personal data can be marked as locked: their values are encrypted on the user's own device with a key the server never holds, so the database, its backups, the server and its operator see only ciphertext for those columns. Everything else is ordinary Postgres, with row-level security written by the server. You run it yourself: one server beside your Postgres, with an admin console, a JavaScript client and an importer for existing Postgres and MongoDB data. It is a prototype and has not been audited.
+> Haystash DB is a Postgres database with a data API, sign-in and a JavaScript client, like Supabase or Neon. Columns that hold personal data can be marked as locked: their values are encrypted on the user's own device with a key the server never holds, so the database, its backups, the server and its operator see only ciphertext for those columns. Everything else is ordinary Postgres, with row-level security written by the server. You can run it yourself today (one server beside your Postgres, with an admin console, a JavaScript client and an importer for existing Postgres and MongoDB data). A hosted service run by Haystash is invite-only and not open yet. It is a prototype and has not been audited.
 
-Every page below is plain Markdown. Links are relative to the site you fetched this file from. `/docs.md` alone covers the whole docs.
+Every page below is plain Markdown. Links are relative to the site you fetched this file from. `/docs.md` covers the docs; the two setup pages are separate.
 
 ## Docs
 
-- [Docs](/docs.md): everything on the docs page in one file. Quickstart (Postgres and the server locally, the console, locking a column, the JavaScript client), concepts (locked columns, cells, keys, devices and recovery codes, access modes, the signed list of locked columns and `pinned`), the client by example, apps that keep their own sign-in (tickets), migrating from Postgres or MongoDB, the console and its keys, self-hosting, an HTTP API overview, the security model and its limits, and what's next.
+- [Docs](/docs.md): the docs page in one file. Quickstart (pick hosted or self-hosted, lock a column, the JavaScript client), concepts (locked columns, cells, keys, devices and recovery codes, access modes, the signed list of locked columns and `pinned`), the client by example, apps that keep their own sign-in (tickets), migrating from Postgres or MongoDB, the console and its keys, an HTTP API overview, the security model and its limits, and what's next.
+- [Hosted: getting started](/hosted.md): Haystash runs it for you (invite-only, not open yet). Sign up, confirm your email, create a project, save the backend key, connect your app, settings (allowed app addresses, password sign-in), the command-line tool with a CLI token, plans and prices, pausing, billing, backups, deleting, and what Haystash as host can and cannot see.
+- [Self-hosting](/self-hosting.md): run it yourself. What runs, running it locally, Docker Compose, the binary, settings, TLS in front, backups (Postgres and the master key file), restoring, upgrades (including the one-time move of `gate.db` into Postgres).
 
 ## Optional
 
-- [Docs as HTML](/docs.html): the same content as `/docs.md`.
+- [Docs as HTML](/docs.html), [Hosted as HTML](/hosted.html), [Self-hosting as HTML](/self-hosting.html): the same content as the Markdown files.
