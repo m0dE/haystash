@@ -1,5 +1,5 @@
 // Connect: the server URL, the service key, a client quickstart and the CLI import commands.
-import { api } from '../api.js';
+import { api, hosted, cliUrl, href } from '../api.js';
 import { h, mount, date, copyButton, confirmTyped, sheet, sheetHead, toast } from '../ui.js';
 
 function code(text, label) {
@@ -37,9 +37,12 @@ const db = createServiceClient('${url}', process.env.HAYSTASH_SERVICE_KEY)
 const { data, error } = await db.from('${firstOwned}').select('*')
 // Locked values come back as ciphertext: isLocked(value) === true`;
 
-  const cli = `export HAYSTASH_URL=${url}
+  const cli = (hosted() ? `# Make a token on the CLI tokens page first.
+export HAYSTASH_URL=${cliUrl() || url}
+export HAYSTASH_CLI_TOKEN=<your CLI token>
+` : `export HAYSTASH_URL=${url}
 export HAYSTASH_ADMIN_TOKEN=$(cat .haystash-db/admin.token)   # in the server's data directory
-
+`) + `
 # Copy tables from an existing database. Map the column that names each row's user to owner.
 haystash import postgres postgres://user@host/app --tables notes,profiles --owner notes=user_id
 haystash import mongodb mongodb://host --db app --collections notes --owner notes=userId
@@ -56,7 +59,9 @@ haystash lock notes.body`;
   const drawKey = k => mount(keySlot, h('div', { class: 'key-line' },
     h('div', null,
       h('p', { class: 'key-mask mono' }, 'hsk_', h('span', { class: 'mask', 'aria-label': 'hidden characters' }, '•'.repeat(12)), k.suffix),
-      h('p', { class: 'help' }, `Created ${date(k.created)}. The key itself is shown only once, when it is made: the server printed it at its first start, and Rotate shows the new one here. Only its hash is stored.`)),
+      h('p', { class: 'help' }, hosted()
+        ? `Created ${date(k.created)}. The key itself is shown only once, when it is made: when the project was created, or here after Rotate. Only its hash is stored.`
+        : `Created ${date(k.created)}. The key itself is shown only once, when it is made: the server printed it at its first start, and Rotate shows the new one here. Only its hash is stored.`)),
     h('button', { class: 'btn secondary', type: 'button', onclick: rotate }, 'Rotate key')));
 
   async function rotate() {
@@ -85,8 +90,12 @@ haystash lock notes.body`;
     h('section', { class: 'block', 'aria-labelledby': 'url-h' },
       h('div', { class: 'block-head' }, h('h2', { id: 'url-h' }, 'Server URL')),
       h('div', { class: 'key-line' }, h('p', { class: 'mono url' }, url), copyButton(url, 'Copy', 'URL copied')),
-      h('p', { class: 'help' }, 'Browser apps on another origin need it listed in ', h('code', null, 'HAYSTASH_ORIGINS'), ' on the server.')),
-    h('section', { class: 'block', 'aria-labelledby': 'tok-h' },
+      hosted()
+        ? h('p', { class: 'help' }, 'Browser apps need their address listed under Allowed app addresses in ', h('a', { href: href('settings') }, 'Settings'), '.')
+        : h('p', { class: 'help' }, 'Browser apps on another origin need it listed in ', h('code', null, 'HAYSTASH_ORIGINS'), ' on the server.')),
+    hosted() ? h('section', { class: 'block', 'aria-labelledby': 'tok-h' },
+      h('div', { class: 'block-head' }, h('h2', { id: 'tok-h' }, 'Command-line tool'),
+        h('p', { class: 'help' }, 'The command-line tool signs in with a CLI token made for this project on the ', h('a', { href: href('cli') }, 'CLI tokens'), ' page. A token works only for this project and can be revoked at any time.'))) : h('section', { class: 'block', 'aria-labelledby': 'tok-h' },
       h('div', { class: 'block-head' }, h('h2', { id: 'tok-h' }, 'Admin token'),
         h('p', { class: 'help' }, 'For this console and the command-line tool. It is in ', h('code', null, '<data dir>/admin.token'), ' on the server; the data directory is ', h('code', null, '.haystash-db'), ' unless the server was started with ', h('code', null, 'HAYSTASH_DATA_DIR'), '. Anyone with it can change every table and manage every user, but cannot read locked values.'))),
     h('section', { class: 'block', 'aria-labelledby': 'key-h' },

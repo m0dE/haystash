@@ -1,4 +1,4 @@
-import { api } from '../api.js';
+import { api, href } from '../api.js';
 import { h, mount, num, plural, date, icon, copyButton } from '../ui.js';
 import { stateTag, progressBar } from './parts.js';
 
@@ -31,7 +31,7 @@ export async function overview(main, _r, ctx) {
     const name = `${c.table}.${c.column}`;
     return h('li', { class: ['ledger-row', c.state] },
       h('div', { class: 'ledger-name' },
-        c.state === 'dropped' ? h('span', { class: 'mono' }, name) : h('a', { class: 'mono', href: `#/tables/${encodeURIComponent(c.table)}` }, name),
+        c.state === 'dropped' ? h('span', { class: 'mono' }, name) : h('a', { class: 'mono', href: href(`tables/${encodeURIComponent(c.table)}`) }, name),
         h('span', { class: 'ledger-type' }, c.type)),
       h('div', { class: 'ledger-state' }, stateTag(c.state),
         h('span', { class: 'ledger-since' }, c.state === 'dropped' ? 'Name retired' : `Since ${date(c.since)}`)),
@@ -39,11 +39,11 @@ export async function overview(main, _r, ctx) {
   });
 
   const steps = [
-    ['Create a table', 'Tables get an id, an owner and a created_at column unless you import them.', o.tables > 0, '#/tables'],
-    ['Choose who can reach it', 'Private by default. Owner lets each signed-in user reach only their own rows.', tables.some(t => t.access !== 'private'), tables[0] ? `#/tables/${encodeURIComponent(tables[0].name)}/access` : '#/tables'],
-    ['Import existing users, if you have any', 'They keep their passwords. Their values wait, readable, until each signs in.', o.imported_unclaimed > 0 || o.users > 0, '#/connect'],
-    ['Lock a column', 'Run the dry run first. It tells you exactly what will happen and what blocks it.', o.locked_columns + o.locking_columns > 0, '#/tables'],
-    ['Connect your app', 'The client encrypts locked columns on each user’s device before anything is sent.', o.users > 0, '#/connect'],
+    ['Create a table', 'Tables get an id, an owner and a created_at column unless you import them.', o.tables > 0, href('tables')],
+    ['Choose who can reach it', 'Private by default. Owner lets each signed-in user reach only their own rows.', tables.some(t => t.access !== 'private'), href(tables[0] ? `tables/${encodeURIComponent(tables[0].name)}/access` : 'tables')],
+    ['Import existing users, if you have any', 'They keep their passwords. Their values wait, readable, until each signs in.', o.imported_unclaimed > 0 || o.users > 0, href('connect')],
+    ['Lock a column', 'Run the dry run first. It tells you exactly what will happen and what blocks it.', o.locked_columns + o.locking_columns > 0, href('tables')],
+    ['Connect your app', 'The client encrypts locked columns on each user’s device before anything is sent.', o.users > 0, href('connect')],
   ];
 
   mount(main, h('div', { class: 'page' },

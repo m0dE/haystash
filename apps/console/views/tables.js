@@ -1,4 +1,4 @@
-import { api } from '../api.js';
+import { api, href } from '../api.js';
 import { h, mount, num, sheet, sheetHead, icon, toastMade, failed } from '../ui.js';
 import { ACCESS, TYPES, lockSummary, missingChecks } from './parts.js';
 
@@ -13,7 +13,7 @@ export async function tablesList(main, _r, ctx) {
     tables.length ? h('div', { class: 'table-wrap' }, h('table', { class: 'grid stack-grid tables-grid' },
       h('thead', null, h('tr', null, h('th', { scope: 'col' }, 'Table'), h('th', { scope: 'col' }, 'Access'), h('th', { scope: 'col', class: 'num' }, 'Rows'), h('th', { scope: 'col', class: 'num' }, 'Columns'), h('th', { scope: 'col' }, 'Locked columns'))),
       h('tbody', null, tables.map(t => h('tr', null,
-        h('th', { scope: 'row' }, h('a', { class: 'mono strong', href: `#/tables/${encodeURIComponent(t.name)}` }, t.name)),
+        h('th', { scope: 'row' }, h('a', { class: 'mono strong', href: href(`tables/${encodeURIComponent(t.name)}`) }, t.name)),
         h('td', { 'data-label': 'Access' }, ACCESS[t.access]?.title || t.access,
           missingChecks(t).length ? h('span', { class: 'policy-flag' }, icon('alert'), 'Database check missing')
             : t.policies_intact === false ? h('span', { class: 'policy-flag' }, icon('alert'), 'Rules changed outside the server') : null),
@@ -80,7 +80,7 @@ export function createTable(ctx) {
           toastMade(t, `Created ${created}`);
           close(t);
           await ctx.refreshRail?.();
-          location.hash = `#/tables/${encodeURIComponent(created)}`;
+          location.hash = href(`tables/${encodeURIComponent(created)}`);
         } catch (x) { failed(submit, err, x); }
       } },
         h('div', { class: 'field-row' }, h('label', { class: 'label', for: 'ct-name' }, 'Name'), name,

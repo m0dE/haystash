@@ -1,9 +1,35 @@
-// Every request the console makes goes through this module. The API lives at the same origin
-// as the console (`/admin/*` and `/gate/admin/*`), whatever path the console is served under.
-// The admin token is kept in sessionStorage: it lasts for this tab only.
+// Every request the console makes goes through this module. Standalone, the API lives at the
+// same origin as the console (`/admin/*` and `/gate/admin/*`), whatever path the console is served
+// under, and the admin token is kept in sessionStorage: it lasts for this tab only.
+//
+// The hosted dashboard reuses the console's views through `configure()`: a base URL that the
+// paths resolve against (`/api/projects/<ref>/`, so `/admin/tables` goes to
+// `/api/projects/<ref>/admin/tables`), cookie auth (the dashboard's session cookie; no token is
+// sent), the project's public URL for the Connect screen, and a prefix for the views' links.
 
 const KEY = 'haystash.console.token';
-const ROOT = new URL('/', location.href);
+const cfg = {
+  base: new URL('/', location.href),
+  auth: 'token',            // 'token': x-admin-token from sessionStorage; 'cookie': the session cookie
+  origin: null,             // the project's public URL; default: the base's origin
+  hashPrefix: '',           // views' links are '#/' + hashPrefix + path
+  hosted: false,            // wording for a project hosted by Haystash (Connect)
+  cliUrl: null,             // hosted: the URL the command-line tool uses with a CLI token
+};
+
+/**
+ * Point the views at another API. `base`: URL (or path) the views' paths resolve against;
+ * `auth`: 'token' | 'cookie'; `origin`: the URL apps use; `hashPrefix`: e.g. 'p/abc/';
+ * `hosted`: true for a Haystash-hosted project.
+ */
+export function configure(opts) {
+  if (opts.base !== undefined) cfg.base = new URL(opts.base, location.href);
+  for (const k of ['auth', 'origin', 'hashPrefix', 'hosted', 'cliUrl']) if (opts[k] !== undefined) cfg[k] = opts[k];
+}
+export const hosted = () => cfg.hosted;
+export const cliUrl = () => cfg.cliUrl;
+/** A link inside the views: `href('tables/notes')` → `#/tables/notes` (or `#/p/<ref>/tables/notes`). */
+export const href = (path = '') => '#/' + cfg.hashPrefix + path;
 
 export class ApiError extends Error {
   constructor(status, code, message, data = {}) { super(message); this.status = status; this.code = code; this.data = data; }
@@ -31,23 +57,26 @@ export const token = {
 let onUnauthorized = () => {};
 export function whenUnauthorized(fn) { onUnauthorized = fn; }
 
-async function call(method, path, body, tok = token.get()) {
+async function call(method, path, body, tok = cfg.auth === 'token' ? token.get() : null) {
   const headers = { accept: 'application/json' };
-  if (tok) headers['x-admin-token'] = tok;
+  if (tok && cfg.auth === 'token') headers['x-admin-token'] = tok;
   if (body !== undefined) headers['content-type'] = 'application/json';
   let r;
   try {
-    r = await fetch(new URL(path.replace(/^\//, ''), ROOT), { method, headers, body: body === undefined ? undefined : JSON.stringify(body), credentials: 'same-origin', cache: 'no-store' });
+    r = await fetch(new URL(path.replace(/^\//, ''), cfg.base), { method, headers, body: body === undefined ? undefined : JSON.stringify(body), credentials: 'same-origin', cache: 'no-store' });
   } catch {
     throw new ApiError(0, 'network', 'The server did not answer. Check that it is running.');
   }
   const data = await r.json().catch(() => ({}));
   if (!r.ok) {
-    // Admin API errors are {error: code, message}; Key Gate errors are {error: sentence}.
-    const code = data.message ? data.error : null;
-    const message = SAY[code] || (r.status === 409 && SAY_409[code]) || (data.message ? sentence(data.message) : data.error ? sentence(data.error) : `The server answered ${r.status}.`);
+    // Admin API errors are {error: code, message}; Key Gate errors are {error: sentence}; the
+    // hosted service's own errors (before the request reaches the project) are {error: {code, message}}.
+    const nested = data.error && typeof data.error === 'object' ? data.error : null;
+    const code = nested ? nested.code : data.message ? data.error : null;
+    const text = nested ? nested.message : data.message || data.error;
+    const message = SAY[code] || (r.status === 409 && SAY_409[code]) || (text ? sentence(text) : `The server answered ${r.status}.`);
     const err = new ApiError(r.status, code, message, data);
-    if (r.status === 401 && tok === token.get()) onUnauthorized(err);
+    if (r.status === 401 && (cfg.auth === 'cookie' || tok === token.get())) onUnauthorized(err);
     throw err;
   }
   return data;
@@ -97,6 +126,6 @@ export const api = {
   deleteUser: id => call('DELETE', `/gate/admin/users/${seg(id)}`),
   revokeDevice: id => call('POST', `/gate/admin/devices/${seg(id)}/revoke`, {}),
 
-  /** The origin the API is served from, for the Connect screen. */
-  origin: ROOT.origin,
+  /** The URL apps use, for the Connect screen: the API's origin, or the hosted project's URL. */
+  get origin() { return cfg.origin || cfg.base.origin; },
 };

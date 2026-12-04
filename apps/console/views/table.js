@@ -1,5 +1,5 @@
 // One table: columns (with lock, purge, scrub, drop), what the database holds, and access.
-import { api } from '../api.js';
+import { api, href } from '../api.js';
 import { h, mount, num, plural, counted, date, ago, icon, toast, toastMade, failed, confirmTyped, sheet, sheetHead, copyButton, cellForm, cellParts, plain, FORM_TEXT } from '../ui.js';
 import { ACCESS, TYPES, stateTag, progressBar, hasOwner, hasLocked, policiesWarning, checkFlag } from './parts.js';
 import { openLock, purgeColumn } from './lock.js';
@@ -16,7 +16,7 @@ export async function tableView(main, r, ctx) {
   const page = h('div', { class: ['page', tab === 'data' && 'wide'] },
     h('header', { class: 'page-head table-head' },
       h('div', null,
-        h('a', { class: 'crumb', href: '#/tables' }, icon('back'), 'Tables'),
+        h('a', { class: 'crumb', href: href('tables') }, icon('back'), 'Tables'),
         h('h1', { class: 'mono' }, t.name),
         h('p', { class: 'table-meta' },
           h('span', null, ACCESS[t.access]?.title || t.access, ' access'),
@@ -24,7 +24,7 @@ export async function tableView(main, r, ctx) {
           h('span', null, t.pk ? ['Primary key ', h('code', null, t.pk)] : 'No primary key')))),
     policiesWarning(t, async () => { await ctx.refreshRail?.(); dispatchEvent(new HashChangeEvent('hashchange')); }),
     h('nav', { class: 'tabs', 'aria-label': 'Table sections' },
-      TABS.map(([k, label]) => h('a', { href: `#/tables/${encodeURIComponent(t.name)}/${k}`, 'aria-current': k === tab ? 'page' : null }, label))),
+      TABS.map(([k, label]) => h('a', { href: href(`tables/${encodeURIComponent(t.name)}/${k}`), 'aria-current': k === tab ? 'page' : null }, label))),
     panel);
   mount(main, page);
   const reload = async () => { await ctx.refreshRail?.(); };
@@ -165,7 +165,7 @@ async function deleteTable(t, lockedNames, reloadRail) {
       lockedNames.length ? h('p', null, `Its locked ${lockedNames.length === 1 ? 'column' : 'columns'} `, lockedNames.map((n, i) => [i ? ', ' : '', h('code', null, n)]), ' will be marked dropped in the manifest, and the table name is retired for good.') : null],
     run: () => api.deleteTable(t.name, t.name),
   });
-  if (r) { toastMade(r, `Deleted ${t.name}`); await reloadRail(); location.hash = '#/tables'; }
+  if (r) { toastMade(r, `Deleted ${t.name}`); await reloadRail(); location.hash = href('tables'); }
 }
 
 // ---- What the database holds -------------------------------------------------------------
@@ -258,7 +258,7 @@ function accessTab(panel, t, reloadRail) {
   mount(panel, h('form', { class: 'access-form', novalidate: true, onsubmit: async e => {
     e.preventDefault(); err.textContent = '';
     save.disabled = true; save.classList.add('busy');
-    try { await api.setAccess(t.name, chosen); t.access = chosen; toast(`${t.name} is now ${ACCESS[chosen].title.toLowerCase()}`); await reloadRail(); location.hash = `#/tables/${encodeURIComponent(t.name)}/access`; dispatchEvent(new HashChangeEvent('hashchange')); }
+    try { await api.setAccess(t.name, chosen); t.access = chosen; toast(`${t.name} is now ${ACCESS[chosen].title.toLowerCase()}`); await reloadRail(); location.hash = href(`tables/${encodeURIComponent(t.name)}/access`); dispatchEvent(new HashChangeEvent('hashchange')); }
     catch (x) { failed(save, err, x); }
   } },
     h('fieldset', { class: 'choices' },

@@ -87,15 +87,17 @@ export function copyButton(text, label = 'Copy', what) {
 // ---- Dialogs -----------------------------------------------------------------------------
 /**
  * A modal sheet built on <dialog>. `render(close)` returns the content. Resolves with the value
- * passed to close(), or undefined if dismissed.
+ * passed to close(), or undefined if dismissed. `locked`: Escape and a click outside do not
+ * close it (for a secret shown once, until its owner says it is saved).
  */
-export function sheet({ label, wide = false, render, onClose }) {
+export function sheet({ label, wide = false, render, onClose, locked = false }) {
   return new Promise(resolve => {
     const d = h('dialog', { class: ['sheet', wide && 'wide'], 'aria-label': label });
     let value;
     const close = v => { value = v; d.close(); };
     d.addEventListener('close', () => { onClose?.(); d.remove(); resolve(value); });
-    d.addEventListener('mousedown', e => { if (e.target === d) close(); });
+    d.addEventListener('mousedown', e => { if (e.target === d && !locked) close(); });
+    if (locked) d.addEventListener('cancel', e => e.preventDefault());
     d.append(render(close));
     document.body.append(d);
     d.showModal();
