@@ -2259,10 +2259,22 @@ async fn a_dropped_column_back_with_its_constraint_stops_reconcile_with_advice()
         "{}",
         e.message
     );
-    // Following the advice clears it.
-    pg.batch_execute("ALTER TABLE diary DROP COLUMN entry")
-        .await
-        .unwrap();
+    // Following the advice clears it. The server may be building the table's index on owner at
+    // this moment (in the background, `CONCURRENTLY`), and Postgres may then stop this statement
+    // as the deadlock victim: an operator runs it again, and so does the test.
+    let mut tries = 0;
+    loop {
+        match pg.batch_execute("ALTER TABLE diary DROP COLUMN entry").await {
+            Ok(()) => break,
+            Err(e)
+                if e.code() == Some(&tokio_postgres::error::SqlState::T_R_DEADLOCK_DETECTED)
+                    && tries < 5 =>
+            {
+                tries += 1
+            }
+            Err(e) => panic!("{e:?}"),
+        }
+    }
     reconcile(s.st()).await.unwrap();
 }
 

@@ -3,7 +3,7 @@
 #   scripts/test-db.sh                      everything
 #   scripts/test-db.sh --rust-only          the Rust suites and the packages/db/pkg check
 #   scripts/test-db.sh --node-only          the Node and browser suites
-#   scripts/test-db.sh --no-browser         everything but the browser suites (console, e2e-console)
+#   scripts/test-db.sh --no-browser         everything but the browser suites (console and the e2e-console, e2e-own-signin, e2e-passkey suites)
 #   scripts/test-db.sh --only core,gate     only the named suites (combines with the flags above)
 #   scripts/test-db.sh --pg-image postgres:17
 #                                           the haystash-db Rust tests against that Postgres image,
@@ -18,8 +18,8 @@ cd "$(dirname "$0")/.." || exit 1
 export PATH="$HOME/.cargo/bin:$PATH"
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}"
 
-ALL=(core gate sdk db-wasm db pkg node-db cli console e2e-db e2e-console e2e-own-signin e2e-passkey)
-RUST=" core gate sdk db-wasm db pkg "
+ALL=(core gate keeper sdk db-wasm db pkg node-db cli console e2e-db e2e-console e2e-own-signin e2e-passkey)
+RUST=" core gate keeper sdk db-wasm db pkg "
 BROWSER=" console e2e-console e2e-own-signin e2e-passkey "
 NEEDS_PG=" db cli e2e-db e2e-console e2e-own-signin e2e-passkey "
 
@@ -63,7 +63,7 @@ skip_reason() {
 has_tests() { compgen -G "$1/*.test.mjs" >/dev/null || compgen -G "$1/*.test.js" >/dev/null; }
 present() {
   case "$1" in
-    core | gate | sdk | db-wasm | db) [[ -f "crates/$1/Cargo.toml" ]] ;;
+    core | gate | keeper | sdk | db-wasm | db) [[ -f "crates/$1/Cargo.toml" ]] ;;
     pkg) [[ -x scripts/build-db-wasm.sh && -d packages/db/pkg ]] ;;
     node-db) has_tests packages/db/test ;;
     cli) has_tests packages/cli/test ;;
@@ -89,7 +89,7 @@ pkg_check() {
 
 run_suite() {
   case "$1" in
-    core | gate | sdk | db-wasm | db) cargo test -p "haystash-$1" ;;
+    core | gate | keeper | sdk | db-wasm | db) cargo test -p "haystash-$1" ;;
     pkg) pkg_check ;;
     node-db) node --test packages/db/test/ ;;
     cli) node --test packages/cli/test/ ;;

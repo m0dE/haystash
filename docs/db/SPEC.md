@@ -453,7 +453,9 @@ address with a burst of 100, and at most 8 `/v1` requests in flight at once per 
 (both `429 rate_limited`). `/v1` uses a pool of 16 database connections; the admin API and the
 sealer have 4 of their own, so a busy data API cannot stall them. A table given `owner` or
 `public_read` access gets an index on its `owner` column (`hs_owner_<table>`, skipped when
-one already leads with `owner`).
+one already leads with `owner`). The index is built in the background without blocking the
+table; a schema change run by hand on that table during the build can be stopped by Postgres
+with `deadlock detected`, and running it again is the answer.
 
 A unique, primary-key or foreign-key violation answers a signed-in or anonymous caller with
 `409 conflict` and a sentence that names neither the constraint nor the value (the service key

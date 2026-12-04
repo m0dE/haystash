@@ -398,7 +398,7 @@ no downgrade.
 scripts/pg-dev.sh start          # the private Postgres on port 54329 the tests use
 scripts/test-db.sh               # every suite, in order; a summary at the end
 scripts/test-db.sh --no-browser  # without the console and browser suites
-scripts/test-db.sh --only db     # one suite: core gate sdk db-wasm db pkg node-db cli console e2e-db e2e-console
+scripts/test-db.sh --only db     # one suite: core gate keeper sdk db-wasm db pkg node-db cli console e2e-db e2e-console e2e-own-signin e2e-passkey
 ```
 
 The browser suites need `playwright-core` and Chromium (`/usr/bin/chromium`, or `CHROME=…`).
