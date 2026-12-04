@@ -21,8 +21,10 @@ use haystash_core::custody::{event_hash, LogHead, KIND_LOG_HEAD};
 use haystash_core::encoding::{b64, unb64};
 use haystash_core::kt::{self, Hash};
 
+pub mod anchor;
 pub mod custody;
 mod imports;
+mod integrity;
 mod manifest;
 pub mod migrate;
 pub mod pwlimit;
@@ -34,7 +36,9 @@ mod tickets;
 mod wraps;
 use custody::DeviceRecord;
 use haystash_core::{crypto, hlc::now_ms};
+pub use anchor::ManifestAnchor;
 pub use imports::{AccountState, ImportReport, ImportUser};
+use integrity::F;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::net::SocketAddr;
@@ -69,6 +73,10 @@ pub struct GateConfig {
     /// The highest `max_deletes_per_hour` the admin API may set. Fixed by the operator at start,
     /// so the admin token the deletion guard limits cannot lift its own limit.
     pub max_deletes_ceiling: i64,
+    /// Where the newest manifest version is anchored, outside the project's database, so SQL
+    /// access cannot roll the manifest back ([`anchor`]). A server: [`anchor::FileAnchor`] in its
+    /// data directory.
+    pub manifest_anchor: Arc<dyn ManifestAnchor>,
 }
 
 /// Minimum time, from the moment the request's password check starts (after any wait in the
@@ -125,6 +133,15 @@ pub struct Gate {
     /// One hold of the database at a time (`store`).
     turn: tokio::sync::Mutex<()>,
     master: [u8; 32],
+    /// Keys derived from `master` for the rows' integrity checks (`integrity`).
+    keys: integrity::Keys,
+    /// The manifest's rollback anchor (`anchor`).
+    anchor: Arc<dyn ManifestAnchor>,
+    /// How long a request waits for the database before `503 gate_unavailable` (`store`).
+    db_wait_ms: AtomicU64,
+    /// Set while the in-memory transparency log may lag the database (a sign-up's commit whose
+    /// request ended before its leaf was added); the next reader loads it again.
+    kt_dirty: AtomicBool,
     sign: crypto::SigningKey,
     admin_token: String,
     services: Vec<(String, Vec<u8>)>,
@@ -189,7 +206,15 @@ const UNLOCK_REVOKED: &str = "unlock refused: device revoked";
 const UNLOCK_INCOMPLETE: &str = "unlock refused: device setup incomplete";
 const PASSWORD_SIGNIN_OFF: &str = "sign-in with a password is turned off on this platform";
 const DEVICE_REQUIRED: &str = "finish signing in on this device first";
-const CODES: [(StatusCode, &str, &str); 11] = [
+const GATE_UNAVAILABLE: &str = "the Key Gate is busy or cannot reach its database; try again shortly";
+/// Postgres cannot store NUL characters in text, and no field of the gate needs one.
+const NUL_REFUSED: &str = "text must not contain NUL characters";
+const CODES: [(StatusCode, &str, &str); 12] = [
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        GATE_UNAVAILABLE,
+        "gate_unavailable",
+    ),
     (StatusCode::UNAUTHORIZED, SESSION_EXPIRED, "session_expired"),
     (StatusCode::CONFLICT, EMAIL_TAKEN, "email_taken"),
     (StatusCode::FORBIDDEN, UNLOCK_REVOKED, "device_revoked"),
@@ -269,7 +294,18 @@ impl IntoResponse for ApiError {
 
 impl From<DbError> for ApiError {
     fn from(e: DbError) -> Self {
-        ApiError(StatusCode::INTERNAL_SERVER_ERROR, format!("database: {e}"))
+        match e.kind() {
+            store::DbErrorKind::Unavailable => {
+                ApiError(StatusCode::SERVICE_UNAVAILABLE, GATE_UNAVAILABLE.into())
+            }
+            store::DbErrorKind::Integrity => ApiError(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "the Key Gate refused a record that was changed outside it".into(),
+            ),
+            store::DbErrorKind::Database => {
+                ApiError(StatusCode::INTERNAL_SERVER_ERROR, format!("database: {e}"))
+            }
+        }
     }
 }
 
@@ -302,78 +338,189 @@ fn bearer(headers: &HeaderMap) -> Option<&str> {
         .and_then(|v| v.strip_prefix("Bearer "))
 }
 
-/// How a request's session is stored: the hash of its bearer token.
-fn session_hash(headers: &HeaderMap) -> Option<Vec<u8>> {
-    bearer(headers).map(|t| crypto::sha256(t.as_bytes()).to_vec())
+/// The columns of a `users` row (aliased `u`) that [`Gate::user_from`] reads and checks.
+const USER_COLS: &str = "u.id, u.status, u.pw, u.sign_pub, u.box_pub, u.entry, u.mac";
+
+/// The fields of a `users` row that its MAC covers, as stored (`pw` sealed).
+pub(crate) struct UserRow {
+    pub(crate) id: String,
+    pub(crate) status: String,
+    pub(crate) pw: String,
+    pub(crate) sign_pub: String,
+    pub(crate) box_pub: String,
+    pub(crate) entry: String,
+}
+
+impl Gate {
+    /// How a request's session is stored: the keyed hash of its bearer token.
+    fn session_hash(&self, headers: &HeaderMap) -> Option<Vec<u8>> {
+        bearer(headers).map(|t| self.token_hash(t))
+    }
+
+    pub(crate) fn user_mac(&self, u: &UserRow) -> Vec<u8> {
+        self.row_mac(
+            "users",
+            &[
+                F::S(&u.id),
+                F::S(&u.status),
+                F::S(&u.pw),
+                F::S(&u.sign_pub),
+                F::S(&u.box_pub),
+                F::S(&u.entry),
+            ],
+        )
+    }
+
+    /// The `users` row read with [`USER_COLS`] from column `at` on, checked.
+    pub(crate) fn user_from(&self, r: &tokio_postgres::Row, at: usize) -> DbResult<UserRow> {
+        let u = UserRow {
+            id: r.get(at),
+            status: r.get(at + 1),
+            pw: r.get(at + 2),
+            sign_pub: r.get(at + 3),
+            box_pub: r.get(at + 4),
+            entry: r.get(at + 5),
+        };
+        let mac: Option<Vec<u8>> = r.get(at + 6);
+        if mac.is_some_and(|m| crypto::ct_eq(&m, &self.user_mac(&u))) {
+            return Ok(u);
+        }
+        Err(integrity::integrity_failure("users", &u.id))
+    }
+
+    /// The checked `users` row of `id`.
+    pub(crate) async fn user_in(&self, db: &impl GenericClient, id: &str) -> DbResult<Option<UserRow>> {
+        match db
+            .query_opt(&format!("SELECT {USER_COLS} FROM users u WHERE u.id=$1"), &[&id])
+            .await?
+        {
+            Some(r) => Ok(Some(self.user_from(&r, 0)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Store `u`'s status and password (as stored) with its new MAC.
+    pub(crate) async fn put_user(&self, db: &impl GenericClient, u: &UserRow) -> DbResult<u64> {
+        Ok(db
+            .execute(
+                "UPDATE users SET status=$2, pw=$3, mac=$4 WHERE id=$1",
+                &[&u.id, &u.status, &u.pw, &self.user_mac(u)],
+            )
+            .await?)
+    }
+
+    /// The checked signing key of `user`'s account.
+    pub(crate) async fn sign_pub_in(&self, db: &impl GenericClient, user: &str) -> ApiResult<String> {
+        Ok(self
+            .user_in(db, user)
+            .await?
+            .ok_or_else(|| not_found("no such user"))?
+            .sign_pub)
+    }
+
+    pub(crate) fn session_mac(&self, hash: &[u8], user: &str, device: Option<&str>, expires: i64) -> Vec<u8> {
+        self.row_mac(
+            "sessions",
+            &[F::B(hash), F::S(user), F::from(device), F::I(expires)],
+        )
+    }
+
+    pub(crate) fn device_mac(&self, id: &str, user: &str, sign_pub: &str, status: &str) -> Vec<u8> {
+        self.row_mac(
+            "devices",
+            &[F::S(id), F::S(user), F::S(sign_pub), F::S(status)],
+        )
+    }
 }
 
 /// The live session stored under `hash`, and the device it belongs to (none yet after `/login`),
 /// read under the caller's hold of the database: a handler that decides on the session and
 /// acts on it under that one hold cannot be overtaken by a revocation or sign-out in between.
+/// The session row and its account's row are both checked.
 async fn session_in(
+    g: &Gate,
     db: &impl GenericClient,
     hash: &[u8],
 ) -> ApiResult<(Session, Option<String>)> {
     let row = db
         .query_opt(
-            "SELECT s.user_id, s.expires, u.status, s.device_id FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.hash=$1",
+            &format!("SELECT s.user_id, s.expires, s.device_id, s.mac, {USER_COLS} FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.hash=$1"),
             &[&hash],
         )
         .await?;
-    let row: Option<(String, i64, String, Option<String>)> =
-        row.map(|r| (r.get(0), r.get(1), r.get(2), r.get(3)));
-    match row {
-        Some((user, exp, status, device)) if exp as u64 > now_ms() => {
-            if status == "suspended" || status == "deleted" {
-                return Err(forbidden(format!("account {status}")));
-            }
-            db.execute(
-                "UPDATE users SET last_seen=$2 WHERE id=$1",
-                &[&user, &(now_ms() as i64)],
-            )
-            .await?;
-            Ok((Session { user }, device))
-        }
-        _ => Err(unauthorized(SESSION_EXPIRED)),
+    let Some(row) = row else {
+        return Err(unauthorized(SESSION_EXPIRED));
+    };
+    let (user, exp, device): (String, i64, Option<String>) = (row.get(0), row.get(1), row.get(2));
+    let mac: Option<Vec<u8>> = row.get(3);
+    g.check_row(
+        "sessions",
+        &user,
+        &[F::B(hash), F::S(&user), F::from(device.as_deref()), F::I(exp)],
+        mac.as_deref(),
+    )?;
+    let account = g.user_from(&row, 4)?;
+    if exp as u64 <= now_ms() {
+        return Err(unauthorized(SESSION_EXPIRED));
     }
+    if account.status == "suspended" || account.status == "deleted" {
+        return Err(forbidden(format!("account {}", account.status)));
+    }
+    db.execute(
+        "UPDATE users SET last_seen=$2 WHERE id=$1",
+        &[&user, &(now_ms() as i64)],
+    )
+    .await?;
+    Ok((Session { user }, device))
 }
 
 /// The live session of a request that belongs to a device, under the caller's hold of the
 /// database. A session that belongs to no device yet (after `/login` or `/ticket`, before an
 /// unlock or enrolment) cannot revoke devices or grants or send mail: `403 device_required`.
-async fn device_session_in(db: &impl GenericClient, headers: &HeaderMap) -> ApiResult<Session> {
-    let hash = session_hash(headers).ok_or_else(|| unauthorized("sign in required"))?;
-    match session_in(db, &hash).await? {
+async fn device_session_in(g: &Gate, db: &impl GenericClient, headers: &HeaderMap) -> ApiResult<Session> {
+    let hash = g.session_hash(headers).ok_or_else(|| unauthorized("sign in required"))?;
+    match session_in(g, db, &hash).await? {
         (s, Some(_)) => Ok(s),
         (_, None) => Err(forbidden(DEVICE_REQUIRED)),
     }
 }
 
-/// Tie a session that belongs to no device yet to `device` (SPEC §7 item 11). Callers have
-/// already refused a session that belongs to another device (one session, one device).
-async fn tie_session(db: &impl GenericClient, hash: &[u8], device: &str) -> DbResult<()> {
-    db.execute(
-        "UPDATE sessions SET device_id=$2 WHERE hash=$1 AND device_id IS NULL",
-        &[&hash, &device],
-    )
-    .await?;
+/// Tie a session that belongs to no device yet to `device` (SPEC §7 item 11), with its new MAC.
+/// Callers have already checked the session (one session, one device).
+async fn tie_session(g: &Gate, db: &impl GenericClient, hash: &[u8], device: &str) -> DbResult<()> {
+    let row = db
+        .query_opt(
+            "UPDATE sessions SET device_id=$2 WHERE hash=$1 AND device_id IS NULL RETURNING user_id, expires",
+            &[&hash, &device],
+        )
+        .await?;
+    if let Some(r) = row {
+        let mac = g.session_mac(hash, r.get(0), Some(device), r.get(1));
+        db.execute("UPDATE sessions SET mac=$2 WHERE hash=$1", &[&hash, &mac])
+            .await?;
+    }
     Ok(())
 }
 
 /// Mark a device revoked and end its sessions, in `db`'s transaction. Returns whether `id` was
 /// a device of `user` (any user's when `None`).
-async fn revoke_device(db: &impl GenericClient, id: &str, user: Option<&str>) -> DbResult<bool> {
-    let n = db
-        .execute(
-            "UPDATE devices SET status='revoked', secret=NULL, wrap=NULL WHERE id=$1 AND ($2::text IS NULL OR user_id=$2)",
+async fn revoke_device(g: &Gate, db: &impl GenericClient, id: &str, user: Option<&str>) -> DbResult<bool> {
+    let row = db
+        .query_opt(
+            "UPDATE devices SET status='revoked', secret=NULL, wrap=NULL WHERE id=$1 AND ($2::text IS NULL OR user_id=$2)
+               RETURNING user_id, sign_pub",
             &[&id, &user],
         )
         .await?;
-    if n == 1 {
-        db.execute("DELETE FROM sessions WHERE device_id=$1", &[&id])
-            .await?;
-    }
-    Ok(n == 1)
+    let Some(r) = row else {
+        return Ok(false);
+    };
+    let mac = g.device_mac(id, r.get(0), r.get(1), "revoked");
+    db.execute("UPDATE devices SET mac=$2 WHERE id=$1", &[&id, &mac])
+        .await?;
+    db.execute("DELETE FROM sessions WHERE device_id=$1", &[&id])
+        .await?;
+    Ok(true)
 }
 
 fn key_of(s: &str, len: usize) -> Option<Vec<u8>> {
@@ -461,6 +608,10 @@ impl Gate {
             search_path,
             turn: tokio::sync::Mutex::new(()),
             master: cfg.master_key,
+            keys: integrity::Keys::derive(&cfg.master_key),
+            anchor: cfg.manifest_anchor,
+            db_wait_ms: AtomicU64::new(store::DATABASE_WAIT_MS),
+            kt_dirty: AtomicBool::new(false),
             sign,
             admin_token: cfg.admin_token,
             services: cfg.services,
@@ -505,6 +656,7 @@ impl Gate {
         });
         let _ = gate.me.set(Arc::downgrade(&gate));
         gate.check_master_key().await?;
+        gate.check_manifest_anchor().await?;
         gate.load_kt_leaves().await?;
         // Password checks wait until the dummy matches the costliest import on record, so the
         // first ones after a start are not checked against a cheaper one. `Ready` lets the
@@ -554,6 +706,11 @@ impl Gate {
     /// Read the key-transparency log's leaves into memory (at start, and after a migration).
     pub(crate) async fn load_kt_leaves(&self) -> DbResult<()> {
         let db = self.db().await?;
+        self.load_kt_leaves_in(&*db).await
+    }
+
+    /// [`Gate::load_kt_leaves`] under the caller's hold of the database.
+    async fn load_kt_leaves_in(&self, db: &impl GenericClient) -> DbResult<()> {
         let rows = db.query("SELECT entry FROM kt ORDER BY idx", &[]).await?;
         let leaves: Vec<Hash> = rows
             .iter()
@@ -675,25 +832,79 @@ impl Gate {
         c
     }
 
-    /// Write `user`'s key-transparency row in `db`'s transaction, at index `size` (the number
-    /// of leaves now; every append is made under the database hold, so it cannot change before
-    /// the commit); returns the leaf hash to push once the transaction commits.
+    /// Write `user`'s key-transparency row in `db`'s transaction, at the next index the
+    /// database has (every append is made under the database hold, so it cannot change before
+    /// the commit); returns the index and the leaf hash to add once the transaction commits.
+    /// When the in-memory log does not match the database (a leaf that was never added because
+    /// its request ended right after its commit), it is read again first.
     async fn kt_insert(
+        &self,
         db: &impl GenericClient,
-        size: usize,
         user: &str,
         entry: &Claim,
-    ) -> DbResult<Hash> {
+    ) -> DbResult<(usize, Hash)> {
+        let size = store::count(db, "kt").await? as usize;
+        if self.kt_leaves.lock().unwrap().len() != size {
+            self.load_kt_leaves_in(db).await?;
+        }
         let leaf = kt::leaf(user, entry);
         db.execute(
             "INSERT INTO kt(idx, user_id, entry, at) VALUES($1, $2, $3, $4)",
             &[&(size as i64), &user, &leaf, &(now_ms() as i64)],
         )
         .await?;
-        Ok(kt::leaf_hash(&leaf))
+        Ok((size, kt::leaf_hash(&leaf)))
+    }
+
+    /// Read the in-memory log again if a sign-up may have left it behind (`kt_dirty`).
+    async fn kt_fresh(&self) {
+        if self.kt_dirty.load(Ordering::Acquire) {
+            match self.load_kt_leaves().await {
+                Ok(()) => self.kt_dirty.store(false, Ordering::Release),
+                Err(e) => tracing::warn!("the transparency log could not be read again: {e}"),
+            }
+        }
+    }
+
+    /// Tests only: lose the newest in-memory leaf, as a sign-up whose request ended between its
+    /// commit and adding the leaf would.
+    #[doc(hidden)]
+    pub fn forget_last_kt_leaf(&self) {
+        self.kt_leaves.lock().unwrap().pop();
+    }
+
+    /// Tests only: how long a request waits for the database before `503 gate_unavailable`.
+    #[doc(hidden)]
+    pub fn set_database_wait_ms(&self, ms: u64) {
+        self.db_wait_ms.store(ms, Ordering::Relaxed);
+    }
+
+    /// Tests only: sign `user`'s row as it now stands, after a test changed it in SQL to build
+    /// a state the gate itself could hold (not to test the integrity checks).
+    #[doc(hidden)]
+    pub async fn resign_user_row(&self, user: &str) -> anyhow::Result<()> {
+        let db = self.db().await?;
+        let r = db
+            .query_one(
+                "SELECT id, status, pw, sign_pub, box_pub, entry FROM users WHERE id=$1",
+                &[&user],
+            )
+            .await?;
+        let u = UserRow {
+            id: r.get(0),
+            status: r.get(1),
+            pw: r.get(2),
+            sign_pub: r.get(3),
+            box_pub: r.get(4),
+            entry: r.get(5),
+        };
+        db.execute("UPDATE users SET mac=$2 WHERE id=$1", &[&u.id, &self.user_mac(&u)])
+            .await?;
+        Ok(())
     }
 
     async fn kt_proof_for(&self, user: &str) -> Option<Value> {
+        self.kt_fresh().await;
         let idx: i64 = self
             .db()
             .await
@@ -708,6 +919,9 @@ impl Gate {
         let sth = self.sth();
         let size = self.head_of(&sth)?.size as usize;
         let leaves = self.kt_leaves.lock().unwrap();
+        if idx < 0 || idx as usize >= size || size > leaves.len() {
+            return None;
+        }
         Some(
             json!({ "index": idx, "sth": sth, "inclusion": kt::encode_proof(&kt::inclusion_proof(idx as usize, &leaves[..size])) }),
         )
@@ -726,6 +940,7 @@ impl Gate {
 
     /// Hand the latest tree head to every witness with a consistency proof from what each saw.
     pub async fn sync_witnesses(&self) -> usize {
+        self.kt_fresh().await;
         let _g = self.witness_lock.lock().await;
         let sth = self.sth();
         let Some(head) = self.head_of(&sth) else {
@@ -871,7 +1086,7 @@ impl Gate {
     async fn deletion_allowed(&self, db: &impl GenericClient, id: &str) -> ApiResult<()> {
         let limit = self
             .policy_in(db)
-            .await
+            .await?
             .max_deletes_per_hour
             .min(self.max_deletes_ceiling);
         let recent: i64 = db
@@ -884,7 +1099,7 @@ impl Gate {
         if recent < limit {
             return Ok(());
         }
-        Gate::log_in(
+        self.log_in(
             db,
             id,
             "account_delete_refused",
@@ -930,21 +1145,30 @@ impl Gate {
             .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "bad secret".into()))
     }
 
+    /// The policy in force; the default when none was set. A policy that cannot be read, or
+    /// fails its integrity check, is logged and answered with the default.
     pub async fn policy(&self) -> Policy {
-        match self.db().await {
+        let read = match self.db().await {
             Ok(db) => self.policy_in(&*db).await,
-            Err(_) => Policy::default(),
-        }
+            Err(e) => Err(e),
+        };
+        read.unwrap_or_else(|e| {
+            tracing::error!("the Key Gate's policy cannot be read: {e}");
+            Policy::default()
+        })
     }
 
     /// Append to the user's hash-chained access log.
     pub async fn log(&self, user: &str, kind: &str, risk: &str, detail: Value) {
         if let Ok(db) = self.db().await {
-            let _ = Self::log_in(&*db, user, kind, risk, detail).await;
+            let _ = self.log_in(&*db, user, kind, risk, detail).await;
         }
     }
 
+    /// Append to `user`'s access log in `db`: the entry's public chain hash (which clients check,
+    /// `custody::verify_log`) and its MAC (which only the gate can make, `integrity`).
     async fn log_in(
+        &self,
         db: &impl GenericClient,
         user: &str,
         kind: &str,
@@ -963,8 +1187,8 @@ impl Gate {
         let detail = detail.to_string();
         let hash = event_hash(&prev, user, kind, &detail, at);
         db.execute(
-            "INSERT INTO events(user_id, kind, risk, detail, at, hash) VALUES($1, $2, $3, $4, $5, $6)",
-            &[&user, &kind, &risk, &detail, &(at as i64), &hash],
+            "INSERT INTO events(user_id, kind, risk, detail, at, hash, mac) VALUES($1, $2, $3, $4, $5, $6, $7)",
+            &[&user, &kind, &risk, &detail, &(at as i64), &hash, &self.event_mac(user, &hash)],
         )
         .await?;
         Ok(())
@@ -973,9 +1197,9 @@ impl Gate {
     // ---- session / admin auth (also used by the host app) ---------------------
 
     pub async fn session(&self, headers: &HeaderMap) -> ApiResult<Session> {
-        let hash = session_hash(headers).ok_or_else(|| unauthorized("sign in required"))?;
+        let hash = self.session_hash(headers).ok_or_else(|| unauthorized("sign in required"))?;
         let db = self.db().await?;
-        Ok(session_in(&*db, &hash).await?.0)
+        Ok(session_in(self, &*db, &hash).await?.0)
     }
 
     pub fn require_admin(&self, headers: &HeaderMap) -> ApiResult<()> {
@@ -1001,39 +1225,42 @@ impl Gate {
         device: Option<&str>,
     ) -> DbResult<String> {
         let tok = b64(&crypto::random::<32>());
-        let exp = now_ms() + self.policy_in(db).await.session_hours * 3_600_000;
+        let exp = (now_ms() + self.policy_in(db).await?.session_hours * 3_600_000) as i64;
+        let hash = self.token_hash(&tok);
         db.execute(
-            "INSERT INTO sessions(hash, user_id, created, expires, device_id) VALUES($1, $2, $3, $4, $5)",
+            "INSERT INTO sessions(hash, user_id, created, expires, device_id, mac) VALUES($1, $2, $3, $4, $5, $6)",
             &[
-                &crypto::sha256(tok.as_bytes()).to_vec(),
+                &hash,
                 &user,
                 &(now_ms() as i64),
-                &(exp as i64),
+                &exp,
                 &device,
+                &self.session_mac(&hash, user, device, exp),
             ],
         )
         .await?;
         Ok(tok)
     }
 
-    async fn policy_in(&self, db: &impl GenericClient) -> Policy {
-        db.query_opt("SELECT v FROM policy WHERE k='policy'", &[])
-            .await
-            .ok()
-            .flatten()
-            .and_then(|r| serde_json::from_str(&r.get::<_, String>(0)).ok())
-            .unwrap_or_default()
+    /// The policy in force, its row checked; the default when none was set.
+    async fn policy_in(&self, db: &impl GenericClient) -> DbResult<Policy> {
+        let Some(r) = db
+            .query_opt("SELECT v, mac FROM policy WHERE k='policy'", &[])
+            .await?
+        else {
+            return Ok(Policy::default());
+        };
+        let (v, mac): (String, Option<Vec<u8>>) = (r.get(0), r.get(1));
+        self.check_row("policy", "policy", &[F::S("policy"), F::S(&v)], mac.as_deref())?;
+        Ok(serde_json::from_str(&v).unwrap_or_default())
     }
 
     pub async fn user_status(&self, user: &str) -> Option<String> {
-        self.db()
-            .await
-            .ok()?
-            .query_opt("SELECT status FROM users WHERE id=$1", &[&user])
-            .await
-            .ok()
-            .flatten()
-            .map(|r| r.get(0))
+        let db = self.db().await.ok()?;
+        match self.user_in(&*db, user).await {
+            Ok(u) => u.map(|u| u.status),
+            Err(_) => None,
+        }
     }
 
     pub async fn user_name(&self, user: &str) -> Option<(String, String)> {
@@ -1049,17 +1276,16 @@ impl Gate {
 
     /// Active user id for an email (for host apps adding members by email).
     pub async fn find_user(&self, email: &str) -> Option<String> {
-        self.db()
-            .await
-            .ok()?
+        let db = self.db().await.ok()?;
+        let r = db
             .query_opt(
-                "SELECT id FROM users WHERE email=$1 AND status='active'",
+                &format!("SELECT {USER_COLS} FROM users u WHERE u.email=$1 AND u.status='active'"),
                 &[&email.trim().to_lowercase()],
             )
             .await
             .ok()
-            .flatten()
-            .map(|r| r.get(0))
+            .flatten()?;
+        self.user_from(&r, 0).ok().map(|u| u.id)
     }
 
     pub async fn active_grant(&self, id: &str) -> ApiResult<GrantRow> {
@@ -1080,7 +1306,7 @@ impl Gate {
         let tx = db.transaction().await?;
         tx.execute("UPDATE grants SET uses = uses + 1 WHERE id=$1", &[&id])
             .await?;
-        Self::log_in(
+        self.log_in(
             &tx,
             &g.0.user,
             "grant_used",
@@ -1149,6 +1375,7 @@ impl Gate {
             .route("/admin/invites", post(admin_invite).get(admin_invites))
             .route("/admin/imports", get(imports::admin_imports))
             .route("/admin/imports/:id", delete(imports::admin_delete_import))
+            .layer(axum::middleware::from_fn(refuse_nul))
             .layer(axum::middleware::from_fn_with_state(
                 self.clone(),
                 gate_rate_limit,
@@ -1176,7 +1403,49 @@ async fn gate_rate_limit(
     next.run(req).await
 }
 
+/// The largest request body the gate reads (axum's own default for JSON bodies).
+const BODY_LIMIT: usize = 2 * 1024 * 1024;
+
+/// Refuse, with `400`, any request whose path, query or JSON body holds a NUL character:
+/// Postgres cannot store one in text, and no field of the gate needs one.
+async fn refuse_nul(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    let (parts, body) = req.into_parts();
+    if parts.uri.to_string().to_ascii_lowercase().contains("%00") {
+        return bad(NUL_REFUSED).into_response();
+    }
+    let bytes = match axum::body::to_bytes(body, BODY_LIMIT).await {
+        Ok(b) => b,
+        Err(_) => {
+            return ApiError(StatusCode::PAYLOAD_TOO_LARGE, "request body too large".into())
+                .into_response()
+        }
+    };
+    if has_nul(&bytes) {
+        return bad(NUL_REFUSED).into_response();
+    }
+    next.run(axum::extract::Request::from_parts(parts, axum::body::Body::from(bytes)))
+        .await
+}
+
+/// A raw NUL byte, or a JSON string or key that decodes to one.
+fn has_nul(body: &[u8]) -> bool {
+    fn in_value(v: &Value) -> bool {
+        match v {
+            Value::String(s) => s.contains('\0'),
+            Value::Array(a) => a.iter().any(in_value),
+            Value::Object(o) => o.iter().any(|(k, v)| k.contains('\0') || in_value(v)),
+            _ => false,
+        }
+    }
+    if body.contains(&0) {
+        return true;
+    }
+    body.windows(6).any(|w| w.eq_ignore_ascii_case(b"\\u0000"))
+        && serde_json::from_slice::<Value>(body).is_ok_and(|v| in_value(&v))
+}
+
 async fn kt_sth(State(g): G) -> Json<Claim> {
+    g.kt_fresh().await;
     Json(g.sth())
 }
 
@@ -1190,6 +1459,7 @@ async fn kt_consistency_route(
     State(g): G,
     Query(q): Query<ConsistencyQuery>,
 ) -> ApiResult<Json<Value>> {
+    g.kt_fresh().await;
     let proof = g
         .kt_consistency(q.from, q.to)
         .ok_or_else(|| bad("no such tree sizes"))?;
@@ -1342,19 +1612,25 @@ async fn signup_checked(
     // Every signup does one hash verification, so none of these differ in work done.
     let (import, holder, attempt) = {
         let mut db = g.db().await?;
-        let import = imports::import_for(&*db, &email).await?;
-        let holder: Option<Holder> = db
+        let import = imports::import_for(&g, &*db, &email).await?;
+        let holder: Option<Holder> = match db
             .query_opt(
-                "SELECT id, status, pw, created FROM users WHERE email=$1",
+                &format!("SELECT {USER_COLS}, u.created FROM users u WHERE u.email=$1"),
                 &[&email],
             )
             .await?
-            .map(|r| Holder {
-                id: r.get(0),
-                status: r.get(1),
-                pw: r.get(2),
-                created: r.get(3),
-            });
+        {
+            Some(r) => {
+                let u = g.user_from(&r, 0)?;
+                Some(Holder {
+                    pw: g.open_pw("users", &u.id, &u.pw)?,
+                    id: u.id,
+                    status: u.status,
+                    created: r.get(7),
+                })
+            }
+            None => None,
+        };
         // An attempt at a taken email is counted before its check (one step with the lockout
         // check), unless it is a restart of an unfinished sign-up old enough to need no
         // password, which never counted. An account without a password (made through tickets,
@@ -1458,10 +1734,11 @@ async fn signup_checked(
     // `/signup/complete` (SPEC §7 item 16).
     let mut db = g.db().await?;
     let tx = db.transaction().await?;
-    let policy = g.policy_in(&tx).await;
+    let policy = g.policy_in(&tx).await?;
     if claim.is_none() && policy.invite_only {
-        // A restart may present the invite its unfinished sign-up used.
-        let code = r.invite.as_deref().unwrap_or("");
+        // A restart may present the invite its unfinished sign-up used. Codes are stored as
+        // keyed hashes.
+        let code = g.invite_hash(r.invite.as_deref().unwrap_or(""));
         let ok: Option<String> = tx
             .query_opt(
                 "SELECT email FROM invites WHERE code=$1 AND (used IS NULL OR $2::bool)",
@@ -1482,7 +1759,7 @@ async fn signup_checked(
     }
     let conflict = || ApiError(StatusCode::CONFLICT, EMAIL_TAKEN.into());
     let user = match &claim {
-        Some(i) if imports::begin_claim(&tx, &i.id, &email).await? => i.id.clone(),
+        Some(i) if imports::begin_claim(g, &tx, &i.id, &email).await? => i.id.clone(),
         Some(_) => return Err(conflict()),
         None => {
             // If the unfinished sign-up was finished or replaced meanwhile, nothing is removed
@@ -1544,14 +1821,22 @@ impl Gate {
         let dsecret = crypto::random::<32>();
         let rsecret = crypto::random::<32>();
         let now = now_ms() as i64;
+        let row = UserRow {
+            id: user.into(),
+            status: "pending".into(),
+            pw: self.seal_pw("users", user, pw),
+            sign_pub: k.sign_pub.into(),
+            box_pub: k.box_pub.into(),
+            entry: serde_json::to_string(k.entry).unwrap(),
+        };
         tx.execute(
-            "INSERT INTO users(id, email, name, pw, status, created, sign_pub, box_pub, entry, recovery_secret) VALUES($1, $2, $3, $4, 'pending', $5, $6, $7, $8, $9)",
-            &[&user, &email, &name, &pw, &now, &k.sign_pub, &k.box_pub, &serde_json::to_string(k.entry).unwrap(), &self.enc_secret(&format!("{user}/recovery"), &rsecret)],
+            "INSERT INTO users(id, email, name, pw, status, created, sign_pub, box_pub, entry, recovery_secret, mac) VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
+            &[&user, &email, &name, &row.pw, &row.status, &now, &row.sign_pub, &row.box_pub, &row.entry, &self.enc_secret(&format!("{user}/recovery"), &rsecret), &self.user_mac(&row)],
         )
         .await?;
         tx.execute(
-            "INSERT INTO devices(id, user_id, name, sign_pub, secret, status, created) VALUES($1, $2, $3, $4, $5, 'active', $6)",
-            &[&device, &user, &k.device.name, &k.device.key, &self.enc_secret(&device, &dsecret), &now],
+            "INSERT INTO devices(id, user_id, name, sign_pub, secret, status, created, mac) VALUES($1, $2, $3, $4, $5, 'active', $6, $7)",
+            &[&device, &user, &k.device.name, &k.device.key, &self.enc_secret(&device, &dsecret), &now, &self.device_mac(&device, user, &k.device.key, "active")],
         )
         .await?;
         let session = self.new_session(tx, user, Some(&device)).await?;
@@ -1576,16 +1861,22 @@ async fn signup_complete(
     h: HeaderMap,
     Json(r): Json<CompleteReq>,
 ) -> ApiResult<Json<Value>> {
-    let hash = session_hash(&h).ok_or_else(|| unauthorized("sign in required"))?;
+    let hash = g.session_hash(&h).ok_or_else(|| unauthorized("sign in required"))?;
     let mut db = g.db().await?;
-    let (user, tied): (String, Option<String>) = db
+    let (user, tied, expires, mac): (String, Option<String>, i64, Option<Vec<u8>>) = db
         .query_opt(
-            "SELECT user_id, device_id FROM sessions WHERE hash=$1 AND expires>$2",
+            "SELECT user_id, device_id, expires, mac FROM sessions WHERE hash=$1 AND expires>$2",
             &[&hash, &(now_ms() as i64)],
         )
         .await?
-        .map(|r| (r.get(0), r.get(1)))
+        .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3)))
         .ok_or_else(|| unauthorized(SESSION_EXPIRED))?;
+    g.check_row(
+        "sessions",
+        &user,
+        &[F::B(&hash), F::S(&user), F::from(tied.as_deref()), F::I(expires)],
+        mac.as_deref(),
+    )?;
     unb64(&r.device_wrap).map_err(|_| bad("bad wrap"))?;
     unb64(&r.recovery_wrap).map_err(|_| bad("bad wrap"))?;
     if tied.as_deref() != Some(r.device_id.as_str()) {
@@ -1614,16 +1905,26 @@ async fn signup_complete(
             None => Err(bad("device already set up")),
         };
     }
+    let mut account = g
+        .user_in(&tx, &user)
+        .await?
+        .filter(|u| u.status == "pending")
+        .ok_or_else(|| bad("device already set up"))?;
+    account.status = "active".into();
+    g.put_user(&tx, &account).await?;
     tx.execute(
-        "UPDATE users SET recovery_wrap=$2, status='active' WHERE id=$1 AND status='pending'",
+        "UPDATE users SET recovery_wrap=$2 WHERE id=$1",
         &[&user, &r.recovery_wrap],
     )
     .await?;
     // A claim is finished: the account is no longer an import (SPEC §7.4).
-    let claimed: Option<String> = tx
+    let claimed: Option<String> = match tx
         .query_opt("DELETE FROM imports WHERE id=$1 RETURNING pw", &[&user])
         .await?
-        .map(|r| r.get(0));
+    {
+        Some(r) => Some(g.open_pw("imports", &user, r.get(0))?),
+        None => None,
+    };
     let (entry, device_name): (String, String) = tx
         .query_one(
             "SELECT u.entry, d.name FROM users u JOIN devices d ON d.user_id=u.id WHERE u.id=$1 AND d.id=$2",
@@ -1634,10 +1935,10 @@ async fn signup_complete(
     let entry: Claim = serde_json::from_str(&entry).map_err(|_| internal("stored entry"))?;
     // The account enters the key-transparency log in the transaction that completes it, so a
     // completed account always has its entry; the in-memory leaf follows the commit, under the
-    // same database hold as every append.
-    let size = g.kt_leaves.lock().unwrap().len();
-    let leaf = Gate::kt_insert(&tx, size, &user, &entry).await?;
-    Gate::log_in(
+    // same database hold as every append. Should this request end between the two, `kt_dirty`
+    // stays set and the next reader loads the log again (and the next append checks it).
+    let (idx, leaf) = g.kt_insert(&tx, &user, &entry).await?;
+    g.log_in(
         &tx,
         &user,
         "account_created",
@@ -1645,12 +1946,21 @@ async fn signup_complete(
         json!({ "device": r.device_id, "device_name": device_name, "claimed": claimed.is_some() }),
     )
     .await?;
-    tx.commit().await?;
-    g.kt_leaves.lock().unwrap().push(leaf);
-    drop(db);
+    // Started before the commit, so it runs even if this request ends right after it (it
+    // waits for the database, so it sees the committed rows).
     if let Some(pw) = claimed {
         g.in_background(move |g| async move { g.dummy_after_removal(&pw).await });
     }
+    g.kt_dirty.store(true, Ordering::Release);
+    tx.commit().await?;
+    {
+        let mut leaves = g.kt_leaves.lock().unwrap();
+        if leaves.len() == idx {
+            leaves.push(leaf);
+            g.kt_dirty.store(false, Ordering::Release);
+        }
+    }
+    drop(db);
     let g2 = g.clone();
     tokio::spawn(async move {
         g2.sync_witnesses().await;
@@ -1719,16 +2029,22 @@ async fn login_checked(
             .attempt_begin(&mut db, &email, true)
             .await?
             .ok_or_else(imports::too_many_attempts)?;
-        let target: Target = match imports::import_for(&*db, &email).await? {
+        let target: Target = match imports::import_for(&g, &*db, &email).await? {
             Some(i) => (None, Some(i.pw), None, true),
-            None => db
+            None => match db
                 .query_opt(
-                    "SELECT id, pw, status FROM users WHERE email=$1",
+                    &format!("SELECT {USER_COLS} FROM users u WHERE u.email=$1"),
                     &[&email],
                 )
                 .await?
-                .map(|r| (Some(r.get(0)), Some(r.get(1)), Some(r.get(2)), false))
-                .unwrap_or((None, None, None, false)),
+            {
+                Some(r) => {
+                    let u = g.user_from(&r, 0)?;
+                    let pw = g.open_pw("users", &u.id, &u.pw)?;
+                    (Some(u.id), Some(pw), Some(u.status), false)
+                }
+                None => (None, None, None, false),
+            },
         };
         // An account without a password (`''`: made through tickets, or imported without a
         // hash) is answered exactly as an unknown email: the dummy check, and nothing recorded
@@ -1779,7 +2095,7 @@ fn account_closed(status: &str) -> ApiError {
 }
 
 async fn logout(State(g): G, h: HeaderMap) -> ApiResult<Json<Value>> {
-    if let Some(hash) = session_hash(&h) {
+    if let Some(hash) = g.session_hash(&h) {
         g.db()
             .await?
             .execute("DELETE FROM sessions WHERE hash=$1", &[&hash])
@@ -1807,21 +2123,16 @@ async fn devices_json(db: &impl GenericClient, user: &str) -> DbResult<Vec<Value
 async fn me(State(g): G, h: HeaderMap) -> ApiResult<Json<Value>> {
     let s = g.session(&h).await?;
     let db = g.db().await?;
-    let (email, name, status, created, sign_pub, box_pub): (
-        String,
-        String,
-        String,
-        i64,
-        String,
-        String,
-    ) = db
+    let r = db
         .query_one(
-            "SELECT email, name, status, created, sign_pub, box_pub FROM users WHERE id=$1",
+            &format!("SELECT {USER_COLS}, u.email, u.name, u.created FROM users u WHERE u.id=$1"),
             &[&s.user],
         )
-        .await
-        .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3), r.get(4), r.get(5)))?;
-    let policy = g.policy_in(&*db).await;
+        .await?;
+    let u = g.user_from(&r, 0)?;
+    let (status, sign_pub, box_pub) = (u.status, u.sign_pub, u.box_pub);
+    let (email, name, created): (String, String, i64) = (r.get(7), r.get(8), r.get(9));
+    let policy = g.policy_in(&*db).await?;
     let keeper = g.keeper && wraps::keeper_set_in(&*db, &s.user).await?;
     Ok(Json(
         json!({ "id": s.user, "email": email, "name": name, "status": status, "created": created, "sign_pub": sign_pub, "box_pub": box_pub,
@@ -1838,13 +2149,13 @@ struct UnlockReq {
 
 /// HTTP around `custody::decide_unlock`, the one place the gate decides to release its factor.
 async fn unlock(State(g): G, h: HeaderMap, Json(r): Json<UnlockReq>) -> ApiResult<Json<Value>> {
-    let hash = session_hash(&h).ok_or_else(|| unauthorized("sign in required"))?;
+    let hash = g.session_hash(&h).ok_or_else(|| unauthorized("sign in required"))?;
     // The session, the decision and the release under one hold of the database: a revocation
     // or sign-out that lands first wins.
     let mut db = g.db().await?;
-    let (s, tied) = session_in(&*db, &hash).await?;
+    let (s, tied) = session_in(&g, &*db, &hash).await?;
     if tied.as_deref().is_some_and(|d| d != r.device_id) {
-        Gate::log_in(
+        g.log_in(
             &*db,
             &s.user,
             "unlock_denied",
@@ -1854,15 +2165,28 @@ async fn unlock(State(g): G, h: HeaderMap, Json(r): Json<UnlockReq>) -> ApiResul
         .await?;
         return Err(forbidden(OTHER_DEVICE));
     }
-    let policy = g.policy_in(&*db).await;
+    let policy = g.policy_in(&*db).await?;
     let now = now_ms();
-    let dev: Option<DeviceRow> = db
+    let dev: Option<DeviceRow> = match db
         .query_opt(
-            "SELECT sign_pub, wrap, secret, status, name FROM devices WHERE id=$1 AND user_id=$2",
+            "SELECT sign_pub, wrap, secret, status, name, mac FROM devices WHERE id=$1 AND user_id=$2",
             &[&r.device_id, &s.user],
         )
         .await?
-        .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3), r.get(4)));
+    {
+        Some(row) => {
+            let d: DeviceRow = (row.get(0), row.get(1), row.get(2), row.get(3), row.get(4));
+            let mac: Option<Vec<u8>> = row.get(5);
+            g.check_row(
+                "devices",
+                &r.device_id,
+                &[F::S(&r.device_id), F::S(&s.user), F::S(&d.0), F::S(&d.3)],
+                mac.as_deref(),
+            )?;
+            Some(d)
+        }
+        None => None,
+    };
     let recent: i64 = db
         .query_one(
             "SELECT COUNT(*) FROM events WHERE user_id=$1 AND kind='unlock' AND at>$2",
@@ -1884,7 +2208,7 @@ async fn unlock(State(g): G, h: HeaderMap, Json(r): Json<UnlockReq>) -> ApiResul
         recent,
         policy.max_unlocks_per_minute,
     ) {
-        Gate::log_in(
+        g.log_in(
             &*db,
             &s.user,
             "unlock_denied",
@@ -1914,8 +2238,8 @@ async fn unlock(State(g): G, h: HeaderMap, Json(r): Json<UnlockReq>) -> ApiResul
         &[&r.device_id, &(now as i64)],
     )
     .await?;
-    tie_session(&tx, &hash, &r.device_id).await?;
-    Gate::log_in(
+    tie_session(&g, &tx, &hash, &r.device_id).await?;
+    g.log_in(
         &tx,
         &s.user,
         "unlock",
@@ -1940,10 +2264,10 @@ async fn recovery_budget_in(g: &Gate, db: &impl GenericClient, user: &str) -> Ap
         )
         .await?
         .get(0);
-    if n < g.policy_in(db).await.max_recoveries_per_day {
+    if n < g.policy_in(db).await?.max_recoveries_per_day {
         return Ok(());
     }
-    Gate::log_in(
+    g.log_in(
         db,
         user,
         "recovery_denied",
@@ -1972,7 +2296,7 @@ async fn recover(State(g): G, h: HeaderMap) -> ApiResult<Json<Value>> {
         return Err(forbidden("recovery is not available for this account"));
     };
     let rs = g.dec_secret(&format!("{}/recovery", s.user), &secret)?;
-    Gate::log_in(&*db, &s.user, "recovery_started", "medium", json!({})).await?;
+    g.log_in(&*db, &s.user, "recovery_started", "medium", json!({})).await?;
     Ok(Json(
         json!({ "recovery_gate_secret": b64(&rs), "recovery_wrap": wrap }),
     ))
@@ -2005,14 +2329,11 @@ async fn replace_recovery(
 ) -> ApiResult<Json<Value>> {
     let s = g.session(&h).await?;
     let mut db = g.db().await?;
-    let user_pub: String = db
-        .query_one("SELECT sign_pub FROM users WHERE id=$1", &[&s.user])
-        .await?
-        .get(0);
+    let user_pub = g.sign_pub_in(&*db, &s.user).await?;
     let Some((wrap, ticket)) =
         custody::check_recovery_replace(&user_pub, &s.user, &r.proof, now_ms())
     else {
-        Gate::log_in(
+        g.log_in(
             &*db,
             &s.user,
             "recovery_replace_denied",
@@ -2038,7 +2359,7 @@ async fn replace_recovery(
     if n != 1 {
         return Err(forbidden("this account can't change its recovery code"));
     }
-    Gate::log_in(&tx, &s.user, "recovery_replaced", "medium", json!({})).await?;
+    g.log_in(&tx, &s.user, "recovery_replaced", "medium", json!({})).await?;
     tx.commit().await?;
     Ok(Json(json!({ "ok": true })))
 }
@@ -2056,15 +2377,15 @@ async fn register_device(
     h: HeaderMap,
     Json(r): Json<RegisterDeviceReq>,
 ) -> ApiResult<Json<Value>> {
-    let hash = session_hash(&h).ok_or_else(|| unauthorized("sign in required"))?;
+    let hash = g.session_hash(&h).ok_or_else(|| unauthorized("sign in required"))?;
     // The session, the decision and the release under one hold of the database (see `unlock`).
     let mut db = g.db().await?;
-    let (s, tied) = session_in(&*db, &hash).await?;
+    let (s, tied) = session_in(&g, &*db, &hash).await?;
     if r.name.is_empty() || r.name.len() > 80 {
         return Err(bad("device name must be 1-80 characters"));
     }
     if tied.is_some() {
-        Gate::log_in(
+        g.log_in(
             &*db,
             &s.user,
             "device_denied",
@@ -2074,12 +2395,9 @@ async fn register_device(
         .await?;
         return Err(forbidden(OTHER_DEVICE));
     }
-    let user_pub: String = db
-        .query_one("SELECT sign_pub FROM users WHERE id=$1", &[&s.user])
-        .await?
-        .get(0);
+    let user_pub = g.sign_pub_in(&*db, &s.user).await?;
     if !custody::check_device(&user_pub, &s.user, &r.key, &r.proof) {
-        Gate::log_in(
+        g.log_in(
             &*db,
             &s.user,
             "device_denied",
@@ -2096,12 +2414,12 @@ async fn register_device(
     // The sign-in that enrolls this device (after recovery or approval) now belongs to it.
     let tx = db.transaction().await?;
     tx.execute(
-        "INSERT INTO devices(id, user_id, name, sign_pub, secret, status, created) VALUES($1, $2, $3, $4, $5, 'active', $6)",
-        &[&id, &s.user, &r.name, &r.key, &g.enc_secret(&id, &secret), &(now_ms() as i64)],
+        "INSERT INTO devices(id, user_id, name, sign_pub, secret, status, created, mac) VALUES($1, $2, $3, $4, $5, 'active', $6, $7)",
+        &[&id, &s.user, &r.name, &r.key, &g.enc_secret(&id, &secret), &(now_ms() as i64), &g.device_mac(&id, &s.user, &r.key, "active")],
     )
     .await?;
-    tie_session(&tx, &hash, &id).await?;
-    Gate::log_in(
+    tie_session(&g, &tx, &hash, &id).await?;
+    g.log_in(
         &tx,
         &s.user,
         "device_added",
@@ -2148,12 +2466,12 @@ async fn revoke_own_device(
     Path(id): Path<String>,
 ) -> ApiResult<Json<Value>> {
     let mut db = g.db().await?;
-    let s = device_session_in(&*db, &h).await?;
+    let s = device_session_in(&g, &*db, &h).await?;
     let tx = db.transaction().await?;
-    if !revoke_device(&tx, &id, Some(&s.user)).await? {
+    if !revoke_device(&g, &tx, &id, Some(&s.user)).await? {
         return Err(not_found("no such device"));
     }
-    Gate::log_in(
+    g.log_in(
         &tx,
         &s.user,
         "device_revoked",
@@ -2194,7 +2512,7 @@ async fn create_pending(
         &[&id, &s.user, &r.name, &r.sign_pub, &r.box_pub, &code, &(now_ms() as i64)],
     )
     .await?;
-    Gate::log_in(
+    g.log_in(
         &tx,
         &s.user,
         "device_approval_requested",
@@ -2259,10 +2577,7 @@ async fn approve_pending(
         .await?
         .map(|r| (r.get(0), r.get(1)))
         .ok_or_else(|| not_found("no such request"))?;
-    let user_pub: String = db
-        .query_one("SELECT sign_pub FROM users WHERE id=$1", &[&s.user])
-        .await?
-        .get(0);
+    let user_pub = g.sign_pub_in(&*db, &s.user).await?;
     if !custody::check_approval(&user_pub, &id, &box_pub, &r.proof) {
         return Err(forbidden("approval must be signed by one of your devices"));
     }
@@ -2273,7 +2588,7 @@ async fn approve_pending(
         &[&id, &r.sealed],
     )
     .await?;
-    Gate::log_in(
+    g.log_in(
         &tx,
         &s.user,
         "device_approved",
@@ -2286,6 +2601,31 @@ async fn approve_pending(
 }
 
 // ---- Access log -------------------------------------------------------------------
+
+impl Gate {
+    /// Check `user`'s whole access log before the gate signs its head: every entry's chain hash
+    /// links to the one before, and every entry carries the gate's MAC over its hash.
+    async fn check_log_in(&self, db: &impl GenericClient, user: &str) -> DbResult<()> {
+        let rows = db
+            .query(
+                "SELECT seq, kind, detail, at, hash, mac FROM events WHERE user_id=$1 ORDER BY seq",
+                &[&user],
+            )
+            .await?;
+        let mut prev = String::new();
+        for r in rows {
+            let (seq, kind, detail, at, hash): (i64, String, String, i64, String) =
+                (r.get(0), r.get(1), r.get(2), r.get(3), r.get(4));
+            let mac: Option<Vec<u8>> = r.get(5);
+            if event_hash(&prev, user, &kind, &detail, at as u64) != hash {
+                return Err(integrity::integrity_failure("events", &format!("{user} #{seq}")));
+            }
+            self.check_event(user, seq, &hash, mac.as_deref())?;
+            prev = hash;
+        }
+        Ok(())
+    }
+}
 
 async fn events_json(db: &impl GenericClient, user: &str, limit: i64) -> DbResult<Vec<Value>> {
     let mut v: Vec<Value> = db
@@ -2309,6 +2649,7 @@ async fn events_json(db: &impl GenericClient, user: &str, limit: i64) -> DbResul
 async fn my_events(State(g): G, h: HeaderMap) -> ApiResult<Json<Value>> {
     let s = g.session(&h).await?;
     let db = g.db().await?;
+    g.check_log_in(&*db, &s.user).await?;
     let events = events_json(&*db, &s.user, 1_000_000).await?;
     let head = events
         .last()
@@ -2345,15 +2686,16 @@ async fn directory(State(g): G, h: HeaderMap, Query(q): Query<DirQuery>) -> ApiR
         (_, Some(i)) => ("id", i.clone()),
         _ => return Err(bad("email or id required")),
     };
-    let row: Option<(String, String, String, String, String, String)> = db
+    let r = db
         // An email finds only an account that signs in with it: one without a password (made
         // through tickets) shows an email for display only, which the app's backend sets, so
         // it is found by id alone, the name its directory entry carries (SPEC §7 item 17).
-        .query_opt(&format!("SELECT id, email, name, sign_pub, box_pub, entry FROM users WHERE {col}=$1 AND status='active' AND ($2::bool OR pw!='')"), &[&val, &(col == "id")])
+        .query_opt(&format!("SELECT {USER_COLS}, u.email, u.name FROM users u WHERE u.{col}=$1 AND u.status='active' AND ($2::bool OR u.pw!='')"), &[&val, &(col == "id")])
         .await?
-        .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3), r.get(4), r.get(5)));
-    let (id, email, name, sp, bp, entry) =
-        row.ok_or_else(|| not_found("no active user with that address"))?;
+        .ok_or_else(|| not_found("no active user with that address"))?;
+    let u = g.user_from(&r, 0)?;
+    let (email, name): (String, String) = (r.get(7), r.get(8));
+    let (id, sp, bp, entry) = (u.id, u.sign_pub, u.box_pub, u.entry);
     drop(db);
     let kt = g.kt_proof_for(&id).await;
     Ok(Json(
@@ -2370,7 +2712,7 @@ struct MailReq {
 
 async fn send_mail(State(g): G, h: HeaderMap, Json(r): Json<MailReq>) -> ApiResult<Json<Value>> {
     let db = g.db().await?;
-    let s = device_session_in(&*db, &h).await?;
+    let s = device_session_in(&g, &*db, &h).await?;
     if r.blob.len() > 64 * 1024 || r.kind.len() > 40 {
         return Err(bad("message too large"));
     }
@@ -2452,7 +2794,7 @@ async fn create_grant(
         &[&id, &s.user, &r.grantee, &r.label, &r.stream, &r.sealed, &(expires as i64), &(now_ms() as i64)],
     )
     .await?;
-    Gate::log_in(
+    g.log_in(
         &tx,
         &s.user,
         "grant_created",
@@ -2492,7 +2834,7 @@ async fn my_grants(State(g): G, h: HeaderMap) -> ApiResult<Json<Value>> {
 
 async fn revoke_grant(State(g): G, h: HeaderMap, Path(id): Path<String>) -> ApiResult<Json<Value>> {
     let mut db = g.db().await?;
-    let s = device_session_in(&*db, &h).await?;
+    let s = device_session_in(&g, &*db, &h).await?;
     let tx = db.transaction().await?;
     let n = tx
         .execute(
@@ -2503,7 +2845,7 @@ async fn revoke_grant(State(g): G, h: HeaderMap, Path(id): Path<String>) -> ApiR
     if n != 1 {
         return Err(not_found("no active grant with that id"));
     }
-    Gate::log_in(
+    g.log_in(
         &tx,
         &s.user,
         "grant_revoked",
@@ -2625,11 +2967,11 @@ async fn admin_set_status(
     risk: &str,
 ) -> ApiResult<()> {
     let mut db = g.db().await?;
-    let status: String = db
-        .query_opt("SELECT status FROM users WHERE id=$1", &[&id])
+    let mut account = g
+        .user_in(&*db, id)
         .await?
-        .map(|r| r.get(0))
         .ok_or_else(|| not_found("no such user"))?;
+    let status = account.status.clone();
     if status == "pending" {
         // An unfinished signup or claim: it has no usable keys yet, and making it active here
         // would bypass `/signup/complete` (and leave a claim's import behind).
@@ -2642,13 +2984,13 @@ async fn admin_set_status(
         return Err(bad(format!("user is {status}")));
     }
     let tx = db.transaction().await?;
-    tx.execute("UPDATE users SET status=$2 WHERE id=$1", &[&id, &to])
-        .await?;
+    account.status = to.into();
+    g.put_user(&tx, &account).await?;
     if to != "active" {
         tx.execute("DELETE FROM sessions WHERE user_id=$1", &[&id])
             .await?;
     }
-    Gate::log_in(&tx, id, kind, risk, json!({ "by": "platform" })).await?;
+    g.log_in(&tx, id, kind, risk, json!({ "by": "platform" })).await?;
     tx.commit().await?;
     Ok(())
 }
@@ -2700,7 +3042,7 @@ async fn admin_signout(
     let n = tx
         .execute("DELETE FROM sessions WHERE user_id=$1", &[&id])
         .await?;
-    Gate::log_in(
+    g.log_in(
         &tx,
         &id,
         "signed_out_everywhere",
@@ -2735,25 +3077,40 @@ async fn admin_delete_user(
     g.deletion_allowed(&*db, &id).await?;
     let tx = db.transaction().await?;
     // An account without a password frees its display email (it never signed in with it).
-    let n = tx
-        .execute(
+    // The row is not checked first: a deletion shreds whatever the row holds.
+    let row = tx
+        .query_opt(
             "UPDATE users SET status='deleted', recovery_secret=NULL, recovery_wrap=NULL, pw='!',
                               email=CASE WHEN pw='' THEN 'id:' || id ELSE email END
-                            WHERE id=$1 AND status!='deleted'",
+                            WHERE id=$1 AND status!='deleted' RETURNING sign_pub, box_pub, entry",
             &[&id],
         )
-        .await?;
-    if n != 1 {
-        return Err(not_found("no such user"));
-    }
+        .await?
+        .ok_or_else(|| not_found("no such user"))?;
+    let deleted = UserRow {
+        id: id.clone(),
+        status: "deleted".into(),
+        pw: "!".into(),
+        sign_pub: row.get(0),
+        box_pub: row.get(1),
+        entry: row.get(2),
+    };
+    g.put_user(&tx, &deleted).await?;
     // An unfinished claim must not be claimable again once its account is deleted.
     tx.execute("DELETE FROM imports WHERE id=$1", &[&id]).await?;
-    let d = tx
-        .execute(
-            "UPDATE devices SET status='revoked', secret=NULL, wrap=NULL WHERE user_id=$1",
+    let shredded = tx
+        .query(
+            "UPDATE devices SET status='revoked', secret=NULL, wrap=NULL WHERE user_id=$1 RETURNING id, sign_pub",
             &[&id],
         )
         .await?;
+    for r in &shredded {
+        let device: String = r.get(0);
+        let mac = g.device_mac(&device, &id, r.get(1), "revoked");
+        tx.execute("UPDATE devices SET mac=$2 WHERE id=$1", &[&device, &mac])
+            .await?;
+    }
+    let d = shredded.len() as u64;
     tx.execute("DELETE FROM sessions WHERE user_id=$1", &[&id])
         .await?;
     // Passkey and Keeper wraps hold gate halves too.
@@ -2764,7 +3121,7 @@ async fn admin_delete_user(
         &[&id, &(now_ms() as i64)],
     )
     .await?;
-    Gate::log_in(
+    g.log_in(
         &tx,
         &id,
         "account_deleted",
@@ -2789,8 +3146,8 @@ async fn admin_revoke_device(
         .await?
         .map(|r| r.get(0))
         .ok_or_else(|| not_found("no such device"))?;
-    revoke_device(&tx, &id, None).await?;
-    Gate::log_in(
+    revoke_device(&g, &tx, &id, None).await?;
+    g.log_in(
         &tx,
         &user,
         "device_revoked",
@@ -2835,7 +3192,7 @@ async fn admin_events(
 /// may have been lowered since it was stored.
 async fn admin_get_policy(State(g): G, h: HeaderMap) -> ApiResult<Json<Policy>> {
     g.require_admin(&h)?;
-    let mut p = g.policy().await;
+    let mut p = g.policy_in(&*g.db().await?).await?;
     p.max_deletes_per_hour = p.max_deletes_per_hour.min(g.max_deletes_ceiling);
     Ok(Json(p))
 }
@@ -2850,7 +3207,7 @@ async fn admin_put_policy(
 ) -> ApiResult<Json<Policy>> {
     g.require_admin(&h)?;
     let mut db = g.db().await?;
-    let old = g.policy_in(&*db).await;
+    let old = g.policy_in(&*db).await?;
     let given = v
         .as_object()
         .ok_or_else(|| bad("policy must be an object"))?;
@@ -2881,13 +3238,14 @@ async fn admin_put_policy(
         .collect();
     changed.sort();
     let tx = db.transaction().await?;
+    let v = after.to_string();
     tx.execute(
-        "INSERT INTO policy(k, v) VALUES('policy', $1) ON CONFLICT (k) DO UPDATE SET v=excluded.v",
-        &[&after.to_string()],
+        "INSERT INTO policy(k, v, mac) VALUES('policy', $1, $2) ON CONFLICT (k) DO UPDATE SET v=excluded.v, mac=excluded.mac",
+        &[&v, &g.row_mac("policy", &[F::S("policy"), F::S(&v)])],
     )
     .await?;
     if !changed.is_empty() {
-        Gate::log_in(
+        g.log_in(
             &tx,
             POLICY_LOG,
             "policy_changed",
@@ -2930,7 +3288,7 @@ async fn admin_invite(
         .await?
         .execute(
             "INSERT INTO invites(code, email, name, created) VALUES($1, $2, $3, $4)",
-            &[&code, &email, &r.name.trim(), &(now_ms() as i64)],
+            &[&g.invite_hash(&code), &email, &r.name.trim(), &(now_ms() as i64)],
         )
         .await?;
     Ok(Json(json!({ "code": code, "email": email })))
@@ -2941,12 +3299,13 @@ async fn admin_invites(State(g): G, h: HeaderMap) -> ApiResult<Json<Value>> {
     let db = g.db().await?;
     let rows: Vec<Value> = db
         .query(
-            "SELECT code, email, name, created, used FROM invites ORDER BY created DESC LIMIT 200",
+            "SELECT email, name, created, used FROM invites ORDER BY created DESC LIMIT 200",
             &[],
         )
         .await?
         .iter()
-        .map(|r| json!({ "code": r.get::<_, String>(0), "email": r.get::<_, String>(1), "name": r.get::<_, String>(2), "created": r.get::<_, i64>(3), "used": r.get::<_, Option<i64>>(4) }))
+        // The code itself is shown once, when the invite is made: only its keyed hash is kept.
+        .map(|r| json!({ "email": r.get::<_, String>(0), "name": r.get::<_, String>(1), "created": r.get::<_, i64>(2), "used": r.get::<_, Option<i64>>(3) }))
         .collect();
     Ok(Json(json!({ "invites": rows })))
 }
@@ -2976,6 +3335,7 @@ mod tests {
             not_found(wraps::NO_SUCH_PASSKEY),
             forbidden(wraps::KEEPER_OFF),
             not_found(wraps::KEEPER_NOT_SET),
+            ApiError::from(DbError::new(store::DbErrorKind::Unavailable, "busy")),
         ];
         assert_eq!(raised.len(), CODES.len());
         for (status, sentence, code) in CODES {

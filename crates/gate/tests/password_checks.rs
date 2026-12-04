@@ -43,6 +43,7 @@ async fn start() -> TestGate {
         rate_per_sec: 0.0,
         trust_forwarded: false,
         max_deletes_ceiling: 20,
+        manifest_anchor: db.anchor.clone(),
     })
     .await
     .unwrap();
@@ -666,6 +667,7 @@ async fn the_first_checks_after_a_start_use_the_costly_dummy() {
         rate_per_sec: 0.0,
         trust_forwarded: false,
         max_deletes_ceiling: 20,
+        manifest_anchor: t.db.anchor.clone(),
     })
     .await
     .unwrap();

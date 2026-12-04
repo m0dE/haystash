@@ -11,7 +11,7 @@
 use crate::catalog::{self, LockState};
 use crate::error::ApiError;
 use crate::AppState;
-use anyhow::{anyhow, bail};
+use anyhow::{anyhow, bail, Context};
 use haystash_core::claim::Claim;
 use haystash_core::crypto::VerifyKey;
 use haystash_core::encoding::unb64;
@@ -43,7 +43,13 @@ fn open(gate: &Gate, claim: &Claim) -> Result<ManifestBody, String> {
 
 /// The gate's current manifest, verified. Fails if it belongs to another project.
 pub(crate) async fn load(gate: &Gate, project: &str) -> anyhow::Result<Manifest> {
-    let Some(claim) = gate.manifest().await else {
+    // "None" only when the gate is sure there is none: an error (unreadable, or rolled back
+    // behind the manifest anchor) stops the start rather than treating locked columns as open.
+    let Some(claim) = gate
+        .latest_manifest()
+        .await
+        .context("cannot read the Key Gate's manifest")?
+    else {
         return Ok(Manifest::default());
     };
     let body = open(gate, &claim).map_err(|e| anyhow!(e))?;

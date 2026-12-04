@@ -38,7 +38,7 @@ Configuration, by flag or environment variable:
 | Variable | Default | Meaning |
 |---|---|---|
 | `DATABASE_URL` | required | Postgres 15+ connection string. `sslmode=require` (or `verify-ca`, `verify-full`) in it makes the server use TLS to Postgres, checking the certificate against the system's trusted roots, or against the PEM file named by `sslrootcert` when that is given; hosted Postgres needs it. Without an `sslmode` (or with `disable`, `allow`, `prefer`) the connection is not encrypted, which is meant for a database on the same machine or private network. At start the server waits up to 60 s for Postgres to accept connections. The role must own the database and be able to create roles. |
-| `HAYSTASH_DATA_DIR` | `.haystash-db` | Holds `gate.master.key`, `admin.token`, `service.key.hash`. The Key Gate's tables are in Postgres (schema `hs_gate`, §7), so a backup is Postgres plus this directory, taken together with the server stopped. A `gate.db` left by a release that kept the Key Gate in SQLite is moved into Postgres once at start and renamed `gate.db.migrated` (§7). Created with mode 0700; secrets 0600. |
+| `HAYSTASH_DATA_DIR` | `.haystash-db` | Holds `gate.master.key`, `admin.token`, `service.key.hash`, `manifest.anchor` (the newest manifest version the Key Gate signed and its hash; §7). The Key Gate's tables are in Postgres (schema `hs_gate`, §7), so a backup is Postgres plus this directory, taken together with the server stopped. A `gate.db` left by a release that kept the Key Gate in SQLite is moved into Postgres once at start and renamed `gate.db.migrated` (§7). Created with mode 0700; secrets 0600. |
 | `PORT` | `7400` | Listen port. |
 | `HAYSTASH_BIND` | `127.0.0.1` | Listen address. |
 | `HAYSTASH_ORIGINS` | none | Comma-separated browser origins allowed to call `/v1` and `/gate` (CORS). `*` allows any. `/admin` never sends CORS headers. |
@@ -582,7 +582,27 @@ key halves, wrapped shares) is encrypted under the master key, which stays in
 `gate.master.key` in the data directory and never enters Postgres, so a dump of the database
 alone opens nothing. `hs_gate.meta` holds the gate's public signing key (derived from the master
 key); a start with another master key is refused. The gate's reads and writes take turns, one
-at a time per server, as they did in SQLite.
+at a time per server, as they did in SQLite; a wait for its turn or a connection longer than
+10 s, or a statement longer than 15 s, answers 503 `gate_unavailable`. At start the gate refuses
+a schema it does not own wholly (another owner of the schema or anything in it, or any right or
+default privilege for another role) and the reserved names `public`, `haystash`,
+`information_schema` and `pg_*`. A request to the gate with a NUL character in its path, query or a
+JSON string answers 400 (Postgres text cannot hold one).
+
+**Integrity against SQL access** (schema version 2). Keys derived from the master key with
+HKDF: `gate-token-hash` (session tokens and tickets are stored as HMAC of their SHA-256),
+`gate-invite-hash` (invite codes stored as HMAC), `gate-row-mac` and `gate-event-mac`. Column
+`mac` of users (id, status, password, keys, entry; not email), devices, sessions, tickets,
+policy and wraps (user, kind, ref) holds an HMAC over the row's fields; a row whose MAC does
+not match is refused and logged as an integrity error. Events keep their public SHA-256 chain
+and add an HMAC of (user, hash); the chain and the MACs are checked before `/events` signs a
+head. Passwords (`users.pw`, `imports.pw`) are sealed under the master key, bound to the table
+and id. The manifest has a rollback anchor outside Postgres (`ManifestAnchor`: the data
+directory's `manifest.anchor`, or the host's store): it is written after each new version
+before the caller is answered, and the gate refuses to start, or to serve or extend the
+manifest, while the newest stored version is older than it, or the same version with another
+claim. Not covered: deleted rows, an old copy of a whole row put back, the attempt counters,
+and the pending, grants, mailbox and imports tables.
 
 **Moving from `gate.db`.** A release before this one kept these tables in `gate.db` in the data
 directory. At start, if `gate.db` is there, the server copies all of it into `hs_gate` in one

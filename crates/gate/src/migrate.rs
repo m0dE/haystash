@@ -1,8 +1,11 @@
 //! The one-time move of a Key Gate kept in SQLite (`gate.db`, every release before the gate
 //! moved to Postgres) into the gate's Postgres schema (`docs/db/SELF_HOSTING.md`, "Upgrading").
 //!
-//! Every row of every table is copied, as stored: the secrets stay sealed under the same master
-//! key, which never enters the database. The whole copy is one Postgres transaction, made under
+//! Every row of every table is copied: the secrets stay sealed under the same master key, which
+//! never enters the database. On the way, what the Postgres schema keeps differently is made so
+//! (`integrity`): password hashes are sealed, token hashes and invite codes keyed, and the rows
+//! that grant power and the access-log entries get their MACs. NUL characters, which Postgres
+//! cannot store, are dropped from names; anywhere else they stop the move, naming the row. The whole copy is one Postgres transaction, made under
 //! the gate's hold of the database, and checked row count by row count before it commits, so a
 //! migration that stops for any reason leaves the schema as it was. It refuses to copy into a
 //! schema that already holds gate data.
@@ -167,6 +170,10 @@ async fn copy(
 ) -> anyhow::Result<MigrateReport> {
     let mut db = gate.db().await?;
     let tx = db.transaction().await.map_err(DbError::from)?;
+    // A large file's copy may take longer than one ordinary statement is allowed (`store`).
+    tx.batch_execute("SET LOCAL statement_timeout = 0")
+        .await
+        .map_err(DbError::from)?;
     for table in DATA_TABLES {
         if store::count(&tx, table).await? > 0 {
             bail!(
@@ -208,9 +215,16 @@ async fn copy(
             .map(|c| c.name.as_str())
             .collect::<Vec<_>>()
             .join(", ");
-        let types: Vec<Type> = cols.iter().map(|c| c.ty.clone()).collect();
+        // The rows' MACs go in a column of their own, made here.
+        let with_mac = MAC_TABLES.contains(&table);
+        let mut types: Vec<Type> = cols.iter().map(|c| c.ty.clone()).collect();
+        let mut copy_names = names.clone();
+        if with_mac {
+            types.push(Type::BYTEA);
+            copy_names.push_str(", mac");
+        }
         let sink = tx
-            .copy_in(&format!("COPY {table} ({names}) FROM STDIN BINARY"))
+            .copy_in(&format!("COPY {table} ({copy_names}) FROM STDIN BINARY"))
             .await
             .map_err(DbError::from)?;
         let writer = BinaryCopyInWriter::new(sink, &types);
@@ -228,13 +242,17 @@ async fn copy(
             if batch.is_empty() {
                 break;
             }
-            for (rowid, values) in batch {
+            for (rowid, mut values) in batch {
                 after = rowid;
-                let boxed = values
+                let mac = shape_row(gate, table, &cols, &mut values, rowid)?;
+                let mut boxed = values
                     .into_iter()
                     .zip(&cols)
                     .map(|(v, col)| to_param(v, col, table))
                     .collect::<anyhow::Result<Vec<_>>>()?;
+                if with_mac {
+                    boxed.push(Box::new(mac));
+                }
                 let refs: Vec<&(dyn ToSql + Sync)> = boxed
                     .iter()
                     .map(|b| b.as_ref() as &(dyn ToSql + Sync))
@@ -255,8 +273,18 @@ async fn copy(
         }
         report.rows.push((table.to_string(), copied));
     }
-    // The master key must be the one the file's secrets were sealed under: one device secret
-    // and one recovery secret, if there are any, must open.
+    // The master key must be the one the file's secrets were sealed under: one device secret,
+    // one recovery secret and one wrap's gate half, if there are any, must open, and every
+    // manifest must carry the gate's signature (the master key's signing key).
+    let wrap = tx
+        .query_opt("SELECT user_id, secret FROM wraps LIMIT 1", &[])
+        .await
+        .map_err(DbError::from)?;
+    let manifests = tx
+        .query("SELECT claim FROM manifest", &[])
+        .await
+        .map_err(DbError::from)?;
+    let signed = manifests.iter().all(|r| gate.signed_manifest(r.get(0)));
     let device = tx
         .query_opt("SELECT id, secret FROM devices WHERE secret IS NOT NULL LIMIT 1", &[])
         .await
@@ -269,7 +297,9 @@ async fn copy(
         .await
         .map_err(DbError::from)?;
     let opens = device.is_none_or(|r| gate.opens(r.get(0), r.get(1)))
-        && recovery.is_none_or(|r| gate.opens(&format!("{}/recovery", r.get::<_, String>(0)), r.get(1)));
+        && recovery.is_none_or(|r| gate.opens(&format!("{}/recovery", r.get::<_, String>(0)), r.get(1)))
+        && wrap.is_none_or(|r| gate.opens(&crate::wraps::context(r.get(0)), r.get(1)))
+        && signed;
     if !opens {
         bail!(
             "the master key (gate.master.key) is not the one gate.db's secrets are sealed under; \
@@ -310,8 +340,151 @@ async fn copy(
     drop(db);
     drop(conn);
     gate.load_kt_leaves().await?;
+    // The moved manifest is anchored (`anchor`) from now on.
+    gate.check_manifest_anchor().await?;
     gate.refresh_dummy().await;
     Ok(report)
+}
+
+/// The tables whose rows get a MAC on the way (`integrity`).
+const MAC_TABLES: [&str; 7] = ["users", "devices", "sessions", "tickets", "policy", "wraps", "events"];
+
+/// Columns that are display text only: a NUL character in them is dropped rather than stopping
+/// the move.
+const DISPLAY: [(&str, &str); 7] = [
+    ("users", "name"),
+    ("devices", "name"),
+    ("pending", "name"),
+    ("grants", "label"),
+    ("wraps", "name"),
+    ("invites", "name"),
+    ("imports", "name"),
+];
+
+/// Make one row of `table` what the Postgres schema keeps (see the module documentation), and
+/// return its MAC (`None` for tables without one).
+fn shape_row(
+    gate: &Gate,
+    table: &str,
+    cols: &[Column],
+    v: &mut [Val],
+    rowid: i64,
+) -> anyhow::Result<Option<Vec<u8>>> {
+    let at = |name: &str| cols.iter().position(|c| c.name == name);
+    for (i, c) in cols.iter().enumerate() {
+        let shown = row_name(cols, v, rowid);
+        if let Val::Text(t) = &mut v[i] {
+            if t.contains('\0') {
+                if DISPLAY.contains(&(table, c.name.as_str())) {
+                    *t = t.replace('\0', "");
+                } else {
+                    bail!(
+                        "gate.db table {table}, column {}, {shown}: holds a NUL character, which \
+                         Postgres cannot store; nothing was moved. Remove it in gate.db first, for \
+                         example: sqlite3 gate.db \"UPDATE {table} SET {} = replace({}, char(0), '') \
+                         WHERE rowid = {rowid}\" (with the server stopped), then start again.",
+                        c.name,
+                        c.name,
+                        c.name
+                    );
+                }
+            }
+        }
+    }
+    let text = |v: &[Val], name: &str| -> anyhow::Result<Option<String>> {
+        match at(name).map(|i| &v[i]) {
+            Some(Val::Text(t)) => Ok(Some(t.clone())),
+            Some(Val::Null) | None => Ok(None),
+            Some(_) => bail!("gate.db table {table}, column {name}: a value of an unexpected kind"),
+        }
+    };
+    let need = |v: &[Val], name: &str| -> anyhow::Result<String> {
+        text(v, name)?.with_context(|| format!("gate.db table {table}: {name} missing"))
+    };
+    let int = |v: &[Val], name: &str| -> anyhow::Result<i64> {
+        match at(name).map(|i| &v[i]) {
+            Some(Val::Int(n)) => Ok(*n),
+            _ => bail!("gate.db table {table}, column {name}: a value of an unexpected kind"),
+        }
+    };
+    let mut set = |v: &mut [Val], name: &str, to: Val| {
+        if let Some(i) = at(name) {
+            v[i] = to;
+        }
+    };
+    let keyed = |v: &mut [Val], set: &mut dyn FnMut(&mut [Val], &str, Val)| -> anyhow::Result<Vec<u8>> {
+        let old = match at("hash").map(|i| &v[i]) {
+            Some(Val::Blob(b)) => b.clone(),
+            _ => bail!("gate.db table {table}, column hash: a value of an unexpected kind"),
+        };
+        let hash = gate.keyed_token_hash(&old);
+        set(v, "hash", Val::Blob(hash.clone()));
+        Ok(hash)
+    };
+    Ok(match table {
+        "users" => {
+            let id = need(v, "id")?;
+            let row = crate::UserRow {
+                pw: gate.seal_pw("users", &id, &need(v, "pw")?),
+                status: need(v, "status")?,
+                sign_pub: need(v, "sign_pub")?,
+                box_pub: need(v, "box_pub")?,
+                entry: need(v, "entry")?,
+                id,
+            };
+            set(v, "pw", Val::Text(row.pw.clone()));
+            Some(gate.user_mac(&row))
+        }
+        "imports" => {
+            let sealed = gate.seal_pw("imports", &need(v, "id")?, &need(v, "pw")?);
+            set(v, "pw", Val::Text(sealed));
+            None
+        }
+        "invites" => {
+            let hashed = gate.invite_hash(&need(v, "code")?);
+            set(v, "code", Val::Text(hashed));
+            None
+        }
+        "sessions" => {
+            let hash = keyed(v, &mut set)?;
+            let device = text(v, "device_id")?;
+            Some(gate.session_mac(&hash, &need(v, "user_id")?, device.as_deref(), int(v, "expires")?))
+        }
+        "tickets" => {
+            let hash = keyed(v, &mut set)?;
+            Some(crate::tickets::ticket_mac(
+                gate,
+                &hash,
+                &need(v, "user_id")?,
+                &need(v, "kind")?,
+                int(v, "expires")?,
+            ))
+        }
+        "devices" => Some(gate.device_mac(
+            &need(v, "id")?,
+            &need(v, "user_id")?,
+            &need(v, "sign_pub")?,
+            &need(v, "status")?,
+        )),
+        "policy" => {
+            let (k, val) = (need(v, "k")?, need(v, "v")?);
+            Some(gate.row_mac("policy", &[crate::F::S(&k), crate::F::S(&val)]))
+        }
+        "wraps" => {
+            let (user, kind, reference) = (need(v, "user_id")?, need(v, "kind")?, need(v, "ref")?);
+            Some(gate.row_mac("wraps", &crate::wraps::wrap_fields(&user, &kind, &reference)))
+        }
+        "events" => Some(gate.event_mac(&need(v, "user_id")?, &need(v, "hash")?)),
+        _ => None,
+    })
+}
+
+/// How an error names a row: its `id` when it has a readable one, else its SQLite rowid.
+fn row_name(cols: &[Column], v: &[Val], rowid: i64) -> String {
+    match cols.iter().position(|c| c.name == "id").map(|i| &v[i]) {
+        Some(Val::Text(id)) if !id.contains('\0') => format!("row id {id}"),
+        _ => format!("rowid {rowid}"),
+    }
 }
 
 /// The columns of the gate's `table`, in order, without the ones Postgres numbers itself

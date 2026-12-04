@@ -30,6 +30,7 @@ async fn start(rate_per_sec: f64, trust_forwarded: bool) -> TestGate {
         rate_per_sec,
         trust_forwarded,
         max_deletes_ceiling: 20,
+        manifest_anchor: db.anchor.clone(),
     })
     .await
     .unwrap();

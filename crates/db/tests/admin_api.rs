@@ -1209,8 +1209,11 @@ async fn manifest_skip_recovers_from_a_restored_backup() {
     assert_eq!(s.st().manifest_version(), 1);
 
     // Back up the Key Gate's tables at version 1.
+    // The manifest anchor in the data directory is backed up with them (SELF_HOSTING.md).
     let cfg = s.stop().await;
     copy_gate_tables(&s, "hs_gate", "gate_backup").await;
+    let anchor = s.dir.join("manifest.anchor");
+    let anchor_backup = std::fs::read(&anchor).unwrap();
     s.resume(cfg).await;
     let mut device = haystash_core::locked::ManifestState::default();
     assert_eq!(device_accepts(&s, &mut device).await, Ok(1));
@@ -1242,6 +1245,7 @@ async fn manifest_skip_recovers_from_a_restored_backup() {
     // Restore the backup: version 1 again, which the device refuses.
     let cfg = s.stop().await;
     copy_gate_tables(&s, "gate_backup", "hs_gate").await;
+    std::fs::write(&anchor, &anchor_backup).unwrap();
     s.resume(cfg).await;
     assert_eq!(s.st().manifest_version(), 1);
     assert_eq!(

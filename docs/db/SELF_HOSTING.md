@@ -178,19 +178,29 @@ CREATE DATABASE myapp OWNER app_owner;
 | `gate.master.key` | The key that encrypts the Key Gate's secrets, which are in Postgres (schema `hs_gate`) | **Every user is locked out of their locked data, for good.** |
 | `admin.token` | The admin token, readable | A new one is made at the next start |
 | `service.key.hash` | The SHA-256 of the service key | A new key is made and printed at the next start |
+| `manifest.anchor` | The newest version of the list of locked columns the Key Gate signed, and its hash. The server refuses to start while Postgres holds an older list, so locks cannot be rolled back by deleting rows in SQL | Made again at the next start from what Postgres holds (the rollback check starts over from there) |
 
 The Key Gate's tables (users, emails, password hashes, devices, wrapped key shares, imported
 users, the signed list of locked columns) are in Postgres, schema `hs_gate`, which only the
 server's own role can read. Their secrets are encrypted under `gate.master.key`, so a database
 dump without the data directory opens nothing, and the data directory without the dump holds no
 users. Losing the `hs_gate` tables locks every user out just as losing the key does.
+Password hashes are encrypted too, and session tokens, tickets and invite codes are kept only as
+keyed hashes, so the invite list (`GET /gate/admin/invites`) no longer shows codes: a code is
+shown once, when it is made. Rows that grant power carry a MAC under the master key: a row
+changed in SQL is refused and logged as `Key Gate integrity`. At start the server checks that its
+own role owns `hs_gate` and everything in it and that no other role holds any right on it, and
+refuses to start otherwise.
 
 **Upgrading from a release that kept the Key Gate in `gate.db`.** The first start of this
 release moves `gate.db` into Postgres, all of it in one transaction, and renames the file
 `gate.db.migrated`; the log says how many rows moved. It does this once: it refuses if
 `hs_gate` already holds users, or if the file's secrets do not open under `gate.master.key`
 (the wrong data directory), and then stops without changing anything. Users signed in before
-device-bound sessions sign in again. `gate.db.migrated` still holds the encrypted secrets and
+device-bound sessions sign in again. The move also checks the master key against a wrapped key
+and the signed list of locked columns. A NUL character in a name is dropped; anywhere else the
+move stops and names the table, column and row (no values), with the `sqlite3` command that
+removes it. `gate.db.migrated` still holds the encrypted secrets and
 password hashes: keep it with your backups until you trust the move, then delete it. Back up
 both Postgres and the data directory before upgrading.
 
@@ -301,7 +311,11 @@ still missing (`manifest_downgrade`), and accepted it once that column was locke
    rm -rf "$HAYSTASH_DATA_DIR" && cp -a backup-data "$HAYSTASH_DATA_DIR"
    ```
 
-   Start the server. `GET /admin/manifest` shows the restored version.
+   Start the server. `GET /admin/manifest` shows the restored version. The data directory's
+   `manifest.anchor` must come from the same backup: with a newer one the server refuses to
+   start ("behind the version ... the manifest anchor holds"), because that is what a rollback
+   in SQL looks like. If you restored Postgres alone on purpose, delete `manifest.anchor`
+   before starting, then continue with step 3.
 3. **Skip versions** past the highest one any device can have seen:
 
    ```sh

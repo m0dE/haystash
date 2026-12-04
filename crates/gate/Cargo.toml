@@ -20,6 +20,7 @@ tokio-postgres.workspace = true
 deadpool-postgres.workspace = true
 anyhow.workspace = true
 futures.workspace = true
+async-trait = "0.1"
 
 [features]
 # `test_util`: a gate on a fresh database of the dev Postgres, for tests here and in other crates.

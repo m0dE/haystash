@@ -476,7 +476,7 @@ async fn raw_import(t: &TestGate, id: &str, email: &str) {
         .await
         .execute(
             "INSERT INTO imports(id, email, name, pw, created) VALUES($1, $2, NULL, $3, 0)",
-            &[&id, &email, &argon2_hash(PW)],
+            &[&id, &email, &haystash_gate::test_util::sealed_pw(&t.gate, "imports", id, &argon2_hash(PW))],
         )
         .await
         .unwrap();

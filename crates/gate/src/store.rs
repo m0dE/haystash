@@ -17,7 +17,7 @@ use std::ops::{Deref, DerefMut};
 pub use deadpool_postgres::GenericClient;
 
 /// The schema version this build reads and writes (`meta.schema_version`).
-pub const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 2;
 
 /// The schema the gate uses unless told otherwise.
 pub const DEFAULT_SCHEMA: &str = "hs_gate";
@@ -25,11 +25,39 @@ pub const DEFAULT_SCHEMA: &str = "hs_gate";
 /// A database error, as the gate reports it: the Postgres error code and message, never the
 /// detail (which can quote values from a row).
 #[derive(Debug)]
-pub struct DbError(pub String);
+pub struct DbError {
+    pub(crate) kind: DbErrorKind,
+    message: String,
+}
+
+/// What kind of failure a [`DbError`] is, which decides how it is answered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DbErrorKind {
+    /// Anything else the database refused: answered 500.
+    Database,
+    /// The database did not answer in time, or could not be reached: answered
+    /// `503 gate_unavailable`.
+    Unavailable,
+    /// A row failed its integrity check (changed outside the gate): answered 500, and logged.
+    Integrity,
+}
+
+impl DbError {
+    pub(crate) fn new(kind: DbErrorKind, message: impl Into<String>) -> DbError {
+        DbError {
+            kind,
+            message: message.into(),
+        }
+    }
+
+    pub fn kind(&self) -> DbErrorKind {
+        self.kind
+    }
+}
 
 impl std::fmt::Display for DbError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.message)
     }
 }
 
@@ -37,17 +65,36 @@ impl std::error::Error for DbError {}
 
 impl From<tokio_postgres::Error> for DbError {
     fn from(e: tokio_postgres::Error) -> Self {
-        DbError(describe(&e))
+        let unavailable = match e.as_db_error() {
+            // query_canceled (statement_timeout), too_many_connections, admin_shutdown,
+            // crash_shutdown, cannot_connect_now.
+            Some(db) => matches!(db.code().code(), "57014" | "53300" | "57P01" | "57P02" | "57P03"),
+            // No answer from the server at all: a closed or broken connection.
+            None => {
+                e.is_closed()
+                    || std::error::Error::source(&e).is_some_and(|s| s.is::<std::io::Error>())
+            }
+        };
+        let kind = match unavailable {
+            true => DbErrorKind::Unavailable,
+            false => DbErrorKind::Database,
+        };
+        DbError::new(kind, describe(&e))
     }
 }
 
 impl From<PoolError> for DbError {
     fn from(e: PoolError) -> Self {
-        DbError(match e {
-            PoolError::Backend(e) => describe(&e),
-            PoolError::Timeout(_) => "no database connection free in time".into(),
-            other => format!("no database connection: {other}"),
-        })
+        match e {
+            PoolError::Backend(e) => e.into(),
+            PoolError::Timeout(_) => {
+                DbError::new(DbErrorKind::Unavailable, "no database connection free in time")
+            }
+            other => DbError::new(
+                DbErrorKind::Unavailable,
+                format!("no database connection: {other}"),
+            ),
+        }
     }
 }
 
@@ -58,6 +105,13 @@ pub(crate) fn describe(e: &tokio_postgres::Error) -> String {
         None => e.to_string(),
     }
 }
+
+/// How long a request waits for its turn at the database and for a connection, unless set
+/// otherwise ([`Gate::set_database_wait_ms`]).
+pub const DATABASE_WAIT_MS: u64 = 10_000;
+
+/// The longest one statement of the gate may run (`statement_timeout`).
+const STATEMENT_TIMEOUT: &str = "15s";
 
 pub type DbResult<T> = Result<T, DbError>;
 
@@ -82,10 +136,20 @@ impl DerefMut for Db<'_> {
 
 impl Gate {
     /// The database, in turn (see the module documentation). The connection's `search_path` is
-    /// the gate's schema alone for as long as it is held.
+    /// the gate's schema alone for as long as it is held. Waiting for the turn and for a
+    /// connection is bounded: past the limit the answer is `503 gate_unavailable`.
     pub(crate) async fn db(&self) -> DbResult<Db<'_>> {
-        let turn = self.turn.lock().await;
-        let conn = self.pool.get().await?;
+        let wait = std::time::Duration::from_millis(
+            self.db_wait_ms.load(std::sync::atomic::Ordering::Relaxed),
+        );
+        let busy = || DbError::new(DbErrorKind::Unavailable, "the Key Gate's database is busy");
+        let deadline = tokio::time::Instant::now() + wait;
+        let turn = tokio::time::timeout_at(deadline, self.turn.lock())
+            .await
+            .map_err(|_| busy())?;
+        let conn = tokio::time::timeout_at(deadline, self.pool.get())
+            .await
+            .map_err(|_| busy())??;
         conn.batch_execute(&self.search_path).await?;
         Ok(Db { _turn: turn, conn })
     }
@@ -105,20 +169,32 @@ pub(crate) fn search_path(schema: &str) -> anyhow::Result<String> {
     if !ok {
         bail!("Key Gate configuration: schema must be a lower-case name of letters, digits and _");
     }
-    Ok(format!("SET search_path TO {schema}"))
+    if ["public", "haystash", "information_schema"].contains(&schema) || schema.starts_with("pg_") {
+        bail!("Key Gate configuration: schema {schema} is reserved; the gate needs a schema of its own (hs_gate)");
+    }
+    Ok(format!(
+        "SET search_path TO {schema}; SET statement_timeout = '{STATEMENT_TIMEOUT}'"
+    ))
 }
 
 /// Every table of the gate. Integers that were SQLite `INTEGER` are `bigint` (milliseconds,
 /// counts), blobs are `bytea`, and the two `AUTOINCREMENT` sequences are identities.
+///
+/// Protected against SQL access to the database (`integrity`): `mac` is an HMAC, under a key
+/// derived from the master key, over the fields of the row that grant power (users, devices,
+/// sessions, tickets, policy, wraps) or over an access-log entry's chain hash (events);
+/// `sessions.hash` and `tickets.hash` are keyed hashes of the tokens; `users.pw` and
+/// `imports.pw` are sealed under the master key (`''` and `'!'` stay as they are: no password,
+/// deleted); `invites.code` is a keyed hash of the code.
 const TABLES: &str = "
 CREATE TABLE meta(k text PRIMARY KEY, v text NOT NULL);
 CREATE TABLE users(id text PRIMARY KEY, email text UNIQUE NOT NULL, name text NOT NULL, pw text NOT NULL, status text NOT NULL,
   created bigint NOT NULL, sign_pub text NOT NULL, box_pub text NOT NULL, entry text NOT NULL, recovery_wrap text, recovery_secret bytea,
-  last_seen bigint, failed_logins bigint NOT NULL DEFAULT 0, locked_until bigint NOT NULL DEFAULT 0);
+  last_seen bigint, failed_logins bigint NOT NULL DEFAULT 0, locked_until bigint NOT NULL DEFAULT 0, mac bytea);
 CREATE TABLE devices(id text PRIMARY KEY, user_id text NOT NULL, name text NOT NULL, sign_pub text NOT NULL, wrap text, secret bytea,
-  status text NOT NULL, created bigint NOT NULL, last_unlock bigint, unlocks bigint NOT NULL DEFAULT 0);
+  status text NOT NULL, created bigint NOT NULL, last_unlock bigint, unlocks bigint NOT NULL DEFAULT 0, mac bytea);
 CREATE INDEX devices_user ON devices(user_id);
-CREATE TABLE sessions(hash bytea PRIMARY KEY, user_id text NOT NULL, created bigint NOT NULL, expires bigint NOT NULL, device_id text);
+CREATE TABLE sessions(hash bytea PRIMARY KEY, user_id text NOT NULL, created bigint NOT NULL, expires bigint NOT NULL, device_id text, mac bytea);
 CREATE INDEX sessions_user ON sessions(user_id);
 CREATE INDEX sessions_device ON sessions(device_id);
 CREATE TABLE pending(id text PRIMARY KEY, user_id text NOT NULL, name text NOT NULL, sign_pub text NOT NULL, box_pub text NOT NULL,
@@ -129,20 +205,20 @@ CREATE INDEX mailbox_to ON mailbox(to_user, seq);
 CREATE TABLE grants(id text PRIMARY KEY, user_id text NOT NULL, grantee text NOT NULL, label text NOT NULL, stream text NOT NULL, sealed text NOT NULL,
   expires bigint NOT NULL, revoked bigint, created bigint NOT NULL, uses bigint NOT NULL DEFAULT 0);
 CREATE TABLE events(seq bigint GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, user_id text NOT NULL, kind text NOT NULL, risk text NOT NULL,
-  detail text NOT NULL, at bigint NOT NULL, hash text NOT NULL);
+  detail text NOT NULL, at bigint NOT NULL, hash text NOT NULL, mac bytea);
 CREATE INDEX events_user ON events(user_id, seq);
 CREATE TABLE invites(code text PRIMARY KEY, email text NOT NULL, name text NOT NULL, created bigint NOT NULL, used bigint);
-CREATE TABLE policy(k text PRIMARY KEY, v text NOT NULL);
+CREATE TABLE policy(k text PRIMARY KEY, v text NOT NULL, mac bytea);
 CREATE TABLE kt(idx bigint PRIMARY KEY, user_id text NOT NULL, entry bytea NOT NULL, at bigint NOT NULL);
 CREATE TABLE imports(id text PRIMARY KEY, email text UNIQUE NOT NULL, name text, pw text NOT NULL, created bigint NOT NULL, deleted bigint);
 CREATE TABLE attempts(email_hash bytea PRIMARY KEY, fails bigint NOT NULL DEFAULT 0, locked_until bigint NOT NULL DEFAULT 0,
   updated bigint NOT NULL DEFAULT 0);
 CREATE TABLE manifest(version bigint PRIMARY KEY, claim text NOT NULL, created bigint NOT NULL);
 CREATE TABLE tickets(hash bytea PRIMARY KEY, user_id text NOT NULL, kind text NOT NULL, expires bigint NOT NULL, created bigint NOT NULL,
-  n bigint GENERATED BY DEFAULT AS IDENTITY UNIQUE);
+  n bigint GENERATED BY DEFAULT AS IDENTITY UNIQUE, mac bytea);
 CREATE INDEX tickets_user ON tickets(user_id, kind);
 CREATE TABLE wraps(id text PRIMARY KEY, user_id text NOT NULL, kind text NOT NULL, ref text NOT NULL, name text NOT NULL,
-  wrap text NOT NULL, secret bytea NOT NULL, created bigint NOT NULL, last_used bigint, UNIQUE(user_id, kind, ref));
+  wrap text NOT NULL, secret bytea NOT NULL, created bigint NOT NULL, last_used bigint, mac bytea, UNIQUE(user_id, kind, ref));
 ";
 
 /// The gate's data tables, in the order the migration from `gate.db` copies them.
@@ -214,8 +290,93 @@ pub(crate) async fn prepare(pool: &Pool, schema: &str) -> anyhow::Result<()> {
     ))
     .await
     .map_err(DbError::from)?;
+    check_rights(&tx, schema).await?;
     tx.commit().await.map_err(DbError::from)?;
     // The pool's next user resets the connection; nothing else to undo here.
+    Ok(())
+}
+
+/// The schema and everything in it belong to the gate's own role, and no other role holds any
+/// right on them, now or by default for what is made later: the API roles (and anyone else with
+/// SQL access short of the owner or a superuser) can neither read nor change the gate's rows.
+async fn check_rights(tx: &impl GenericClient, schema: &str) -> anyhow::Result<()> {
+    let owner: bool = tx
+        .query_one(
+            "SELECT nspowner = (SELECT oid FROM pg_roles WHERE rolname = current_user)
+               FROM pg_namespace WHERE nspname = $1",
+            &[&schema],
+        )
+        .await
+        .map_err(DbError::from)?
+        .get(0);
+    if !owner {
+        bail!("the Key Gate schema {schema} is owned by another role; the server's own role must own it");
+    }
+    let foreign: Vec<String> = tx
+        .query(
+            "SELECT c.relname::text FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+               WHERE n.nspname = $1 AND c.relowner <> (SELECT oid FROM pg_roles WHERE rolname = current_user)",
+            &[&schema],
+        )
+        .await
+        .map_err(DbError::from)?
+        .iter()
+        .map(|r| r.get(0))
+        .collect();
+    if !foreign.is_empty() {
+        bail!(
+            "the Key Gate schema {schema} holds objects another role owns ({}); the server's own role must own them",
+            foreign.join(", ")
+        );
+    }
+    // Every grantee of every right on the schema, its tables and sequences, and its functions,
+    // other than the owner.
+    let granted: Vec<(String, String)> = tx
+        .query(
+            "WITH me AS (SELECT oid FROM pg_roles WHERE rolname = current_user),
+             acls AS (
+               SELECT nspname::text AS what, (aclexplode(nspacl)).grantee FROM pg_namespace WHERE nspname = $1
+               UNION ALL
+               SELECT c.relname::text, (aclexplode(c.relacl)).grantee FROM pg_class c
+                 JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1
+               UNION ALL
+               SELECT p.proname::text, (aclexplode(p.proacl)).grantee FROM pg_proc p
+                 JOIN pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname = $1)
+             SELECT what, CASE WHEN grantee = 0 THEN 'PUBLIC' ELSE grantee::regrole::text END
+               FROM acls WHERE grantee <> (SELECT oid FROM me)",
+            &[&schema],
+        )
+        .await
+        .map_err(DbError::from)?
+        .iter()
+        .map(|r| (r.get(0), r.get(1)))
+        .collect();
+    if let Some((what, who)) = granted.first() {
+        bail!(
+            "role {who} holds rights on {what} in the Key Gate schema {schema}; nobody but the \
+             server's own role may (REVOKE them)"
+        );
+    }
+    let defaults: Vec<String> = tx
+        .query(
+            "SELECT DISTINCT CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE a.grantee::regrole::text END
+               FROM pg_default_acl d JOIN pg_namespace n ON n.oid = d.defaclnamespace,
+                    aclexplode(d.defaclacl) a
+               WHERE n.nspname = $1 AND a.grantee <> (SELECT oid FROM pg_roles WHERE rolname = current_user)",
+            &[&schema],
+        )
+        .await
+        .map_err(DbError::from)?
+        .iter()
+        .map(|r| r.get(0))
+        .collect();
+    if !defaults.is_empty() {
+        bail!(
+            "default privileges in the Key Gate schema {schema} grant rights to {}; nobody but \
+             the server's own role may have any (ALTER DEFAULT PRIVILEGES ... REVOKE)",
+            defaults.join(", ")
+        );
+    }
     Ok(())
 }
 

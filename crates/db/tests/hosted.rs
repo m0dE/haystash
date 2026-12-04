@@ -96,6 +96,7 @@ fn spec(reference: &str, db: &TestDb) -> ProjectSpec {
         master_key: haystash_core::crypto::random::<32>(),
         admin_token: haystash_core::encoding::b64(&haystash_core::crypto::random::<24>()),
         settings: ProjectSettings::default(),
+        anchor: Arc::new(haystash_gate::anchor::MemoryAnchor::default()),
     }
 }
 

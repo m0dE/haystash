@@ -224,6 +224,10 @@ async fn start_locked(
         master_key: master,
         admin_token,
         key_store: auth::KeyStore::File(dir.join("service.key.hash")),
+        // The manifest's rollback anchor lives beside the master key, outside Postgres.
+        manifest_anchor: Arc::new(haystash_gate::anchor::FileAnchor::new(
+            dir.join("manifest.anchor"),
+        )),
     };
     let (state, service_key) =
         compartment::build(cfg, pools, secrets, Some(dir.join("gate.db"))).await?;

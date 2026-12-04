@@ -37,6 +37,8 @@ use std::time::{Duration, Instant};
 use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
 use tower::ServiceExt;
 
+pub use haystash_gate::ManifestAnchor;
+
 /// Everything a compartment needs to load one project. `Debug` hides the secrets.
 #[derive(Clone)]
 pub struct ProjectSpec {
@@ -45,6 +47,9 @@ pub struct ProjectSpec {
     pub master_key: [u8; 32],
     pub admin_token: String,
     pub settings: ProjectSettings,
+    /// Where the project's Key Gate keeps its manifest anchor, outside the project's database
+    /// (Haystash Cloud: the control database).
+    pub anchor: Arc<dyn haystash_gate::ManifestAnchor>,
 }
 
 impl std::fmt::Debug for ProjectSpec {
@@ -623,6 +628,7 @@ async fn load_compartment(spec: &ProjectSpec, deadline: Instant) -> anyhow::Resu
         master_key: spec.master_key,
         admin_token: spec.admin_token.clone(),
         key_store: KeyStore::Postgres,
+        manifest_anchor: spec.anchor.clone(),
     };
     let state = match compartment::build(cfg, pools, secrets, None).await {
         Ok((state, _)) => state,

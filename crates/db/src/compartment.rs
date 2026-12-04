@@ -32,6 +32,9 @@ pub(crate) struct Secrets {
     pub master_key: [u8; 32],
     pub admin_token: String,
     pub key_store: KeyStore,
+    /// Where the Key Gate anchors its newest manifest, outside this project's database
+    /// (`haystash_gate::anchor`).
+    pub manifest_anchor: Arc<dyn haystash_gate::ManifestAnchor>,
 }
 
 /// The connections of one compartment.
@@ -67,6 +70,7 @@ pub(crate) async fn build(
             rate_per_sec: cfg.rate_per_sec.unwrap_or(GATE_RATE_PER_SEC),
             trust_forwarded: cfg.trust_proxy,
             max_deletes_ceiling: 20,
+            manifest_anchor: secrets.manifest_anchor.clone(),
         },
         GateOptions {
             signups_per_hour: cfg.signups_per_hour,

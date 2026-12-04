@@ -612,6 +612,8 @@ async fn break_box_key(s: &Server, user: &str) {
         .await
         .unwrap();
     assert_eq!(n, 1);
+    // As the gate would have written it: a row changed outside the gate is refused instead.
+    s.st().gate.resign_user_row(user).await.unwrap();
 }
 
 #[tokio::test]

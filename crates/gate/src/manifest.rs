@@ -5,7 +5,8 @@
 
 use crate::Gate;
 use haystash_core::claim::Claim;
-use haystash_core::crypto::VerifyKey;
+use haystash_core::crypto::{self, VerifyKey};
+use haystash_core::encoding::b64;
 use haystash_core::hlc::now_ms;
 use haystash_core::locked::{advance, skip, ManifestBody, ManifestColumn, KIND_MANIFEST};
 use crate::store::{DbError, GenericClient};
@@ -18,23 +19,109 @@ fn db_err(e: impl Into<DbError>) -> String {
     format!("database: {}", e.into())
 }
 
-/// The latest stored claim, as stored.
-async fn latest(db: &impl GenericClient) -> Result<Option<String>, DbError> {
+/// The latest stored version and claim, as stored.
+async fn latest(db: &impl GenericClient) -> Result<Option<(u64, String)>, DbError> {
     Ok(db
         .query_opt(
-            "SELECT claim FROM manifest ORDER BY version DESC LIMIT 1",
+            "SELECT version, claim FROM manifest ORDER BY version DESC LIMIT 1",
             &[],
         )
         .await?
-        .map(|r| r.get(0)))
+        .map(|r| (r.get::<_, i64>(0) as u64, r.get(1))))
+}
+
+/// What the anchor keeps of a stored claim: the SHA-256 of its text, base64url.
+fn claim_hash(text: &str) -> String {
+    b64(&crypto::sha256(text.as_bytes()))
 }
 
 impl Gate {
-    /// The current signed manifest, if a column was ever locked.
+    /// Refuse a stored manifest that is behind the anchor (`anchor`): an older version than the
+    /// newest the gate signed, none at all after one was signed, or another claim at the same
+    /// version. A stored manifest ahead of the anchor (the anchor was not written after the last
+    /// version, a crash in between) is fine; `catch_up` then moves the anchor on.
+    async fn behind_anchor(&self, stored: Option<&(u64, String)>, catch_up: bool) -> Result<(), String> {
+        let anchor = self
+            .anchor
+            .load()
+            .await
+            .map_err(|e| format!("the manifest anchor cannot be read: {e:#}"))?;
+        let refused = |msg: String| {
+            tracing::error!("Key Gate integrity: {msg}");
+            Err(msg)
+        };
+        match (anchor, stored) {
+            (None, None) => Ok(()),
+            (Some((v, _)), None) => refused(format!(
+                "the manifest anchor holds version {v} but the Key Gate's database holds no manifest: its rows were deleted or restored from an older backup without the anchor"
+            )),
+            (Some((v, h)), Some((sv, text))) if *sv < v || (*sv == v && claim_hash(text) != h) => refused(format!(
+                "the Key Gate's database holds manifest version {sv}, behind the version {v} the manifest anchor holds: its rows were rolled back outside the gate (or the database was restored without the anchor that belongs to it)"
+            )),
+            (Some((v, _)), Some((sv, _))) if *sv == v => Ok(()),
+            (_, Some((sv, text))) => {
+                if catch_up {
+                    self.anchor
+                        .store(*sv, &claim_hash(text))
+                        .await
+                        .map_err(|e| format!("the manifest anchor cannot be written: {e:#}"))?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Whether `text` is a manifest claim this gate signed (the migration's master-key check).
+    pub(crate) fn signed_manifest(&self, text: &str) -> bool {
+        let Ok(key) = VerifyKey::from_bytes(self.sign.public()) else {
+            return false;
+        };
+        serde_json::from_str::<Claim>(text)
+            .ok()
+            .is_some_and(|c| c.open::<ManifestBody>(KIND_MANIFEST, &key).is_ok())
+    }
+
+    /// At start: the stored manifest is not behind the anchor (moving the anchor up to it when
+    /// the anchor lags).
+    pub(crate) async fn check_manifest_anchor(&self) -> anyhow::Result<()> {
+        let db = self.db().await?;
+        let stored = latest(&*db).await?;
+        self.behind_anchor(stored.as_ref(), true)
+            .await
+            .map_err(|e| anyhow::anyhow!("{e}"))
+    }
+
+    /// The current signed manifest, if a column was ever locked; an error when it cannot be
+    /// read, does not verify, or is behind the manifest anchor (rolled back outside the gate).
+    pub async fn latest_manifest(&self) -> anyhow::Result<Option<Claim>> {
+        let db = self.db().await?;
+        let stored = latest(&*db).await?;
+        self.behind_anchor(stored.as_ref(), false)
+            .await
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        let Some((_, text)) = stored else {
+            return Ok(None);
+        };
+        let claim: Claim = serde_json::from_str(&text)
+            .map_err(|_| anyhow::anyhow!("the stored manifest is not a claim"))?;
+        let key = VerifyKey::from_bytes(self.sign.public()).map_err(|e| anyhow::anyhow!("{e}"))?;
+        claim
+            .open::<ManifestBody>(KIND_MANIFEST, &key)
+            .map_err(|_| anyhow::anyhow!("the stored manifest does not verify"))?;
+        Ok(Some(claim))
+    }
+
+    /// [`Gate::latest_manifest`], with every failure logged and answered `None`. A server
+    /// deciding which columns are locked must use `latest_manifest`, which tells "none" from
+    /// "cannot tell".
     pub async fn manifest(&self) -> Option<Claim> {
-        let db = self.db().await.ok()?;
-        let text = latest(&*db).await.ok().flatten()?;
-        serde_json::from_str(&text).ok()
+        match self.latest_manifest().await {
+            Ok(m) => m,
+            Err(e) => {
+                tracing::error!("the Key Gate's manifest cannot be served: {e:#}");
+                None
+            }
+        }
     }
 
     /// Apply `changes` to the stored manifest with `advance`, sign the result and store it. The
@@ -50,6 +137,8 @@ impl Gate {
         let next = advance(prev.as_ref(), project, changes, now_ms()).map_err(|e| e.to_string())?;
         let claim = self.store_manifest(&tx, &next).await?;
         tx.commit().await.map_err(db_err)?;
+        self.anchor_to(&claim, next.version).await?;
+        drop(db);
         Ok(claim)
     }
 
@@ -71,7 +160,7 @@ impl Gate {
             ..skip(&prev, by).map_err(|e| e.to_string())?
         };
         let claim = self.store_manifest(&tx, &next).await?;
-        Gate::log_in(
+        self.log_in(
             &tx,
             MANIFEST_LOG,
             "manifest_skipped",
@@ -81,6 +170,8 @@ impl Gate {
         .await
         .map_err(db_err)?;
         tx.commit().await.map_err(db_err)?;
+        self.anchor_to(&claim, next.version).await?;
+        drop(db);
         Ok(claim)
     }
 
@@ -90,7 +181,9 @@ impl Gate {
         &self,
         tx: &impl GenericClient,
     ) -> Result<Option<ManifestBody>, String> {
-        let Some(text) = latest(tx).await.map_err(db_err)? else {
+        let stored = latest(tx).await.map_err(db_err)?;
+        self.behind_anchor(stored.as_ref(), false).await?;
+        let Some((_, text)) = stored else {
             return Ok(None);
         };
         let key = VerifyKey::from_bytes(self.sign.public()).map_err(|e| e.to_string())?;
@@ -99,6 +192,17 @@ impl Gate {
             .and_then(|c| c.open(KIND_MANIFEST, &key).ok())
             .ok_or("the stored manifest does not verify")?;
         Ok(Some(body))
+    }
+
+    /// Move the anchor to `claim` (as stored), under the caller's hold of the database, before
+    /// the caller is answered. If this fails the version is stored but not anchored; the next
+    /// start anchors it.
+    async fn anchor_to(&self, claim: &Claim, version: u64) -> Result<(), String> {
+        let text = serde_json::to_string(claim).expect("claims serialize");
+        self.anchor
+            .store(version, &claim_hash(&text))
+            .await
+            .map_err(|e| format!("the manifest anchor cannot be written: {e:#}"))
     }
 
     async fn store_manifest(

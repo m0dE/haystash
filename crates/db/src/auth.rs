@@ -170,6 +170,16 @@ pub async fn caller(st: &AppState, headers: &HeaderMap) -> Result<Caller, ApiErr
     if headers.contains_key("authorization") {
         let session = st.gate.session(headers).await.map_err(|e| match e.0 {
             StatusCode::FORBIDDEN => ApiError::forbidden("account_not_active", e.1),
+            // The gate could not tell (its database is busy or out of reach): not a reason to
+            // sign in again.
+            StatusCode::SERVICE_UNAVAILABLE => ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "gate_unavailable",
+                "the Key Gate is busy or cannot reach its database; try again shortly",
+            ),
+            // A row the gate refused (`haystash_gate` integrity checks) is not the caller's
+            // session being wrong either.
+            StatusCode::INTERNAL_SERVER_ERROR => ApiError::internal(e.1),
             _ => ApiError::unauthorized("sign in again: the session is not valid"),
         })?;
         return match st.gate.account_state(&session.user).await {

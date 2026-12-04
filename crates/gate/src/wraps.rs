@@ -10,7 +10,7 @@
 
 use crate::custody::check_wrap_add;
 use crate::{
-    bad, device_session_in, forbidden, not_found, parse_body, recovery_budget_in, session_hash,
+    bad, device_session_in, forbidden, not_found, parse_body, recovery_budget_in,
     session_in, unauthorized, ApiError, ApiResult, Gate, G,
 };
 use axum::body::Bytes;
@@ -21,6 +21,7 @@ use haystash_core::claim::Claim;
 use haystash_core::custody::WrapProof;
 use haystash_core::encoding::{b64, unb64};
 use haystash_core::{crypto, hlc::now_ms};
+use crate::integrity::F;
 use crate::store::{DbResult, GenericClient};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -42,8 +43,14 @@ const PASSKEY: &str = "passkey";
 const KEEPER: &str = "keeper";
 
 /// The sealing context of a wrap's gate half: one per user, apart from the recovery secret's.
-fn context(user: &str) -> String {
+pub(crate) fn context(user: &str) -> String {
     format!("{user}/wrap")
+}
+
+/// The fields of a wrap row its MAC covers (`integrity`): whose it is and which it is. (The
+/// row's `id` is not among them: a Keeper wrap set again keeps its first id.)
+pub(crate) fn wrap_fields<'a>(user: &'a str, kind: &'a str, reference: &'a str) -> [F<'a>; 3] {
+    [F::S(user), F::S(kind), F::S(reference)]
 }
 
 /// A WebAuthn credential id as base64url text: 1 to 1400 characters of `A-Z a-z 0-9 - _`.
@@ -65,7 +72,7 @@ fn keeper_on(g: &Gate) -> ApiResult<()> {
 /// `POST /wraps/new`: a fresh gate half and the gate's sealed copy of it bound to this user, as
 /// `/recovery/new` gives. Nothing is recorded until the wrap comes back with its ticket.
 pub(crate) async fn new_half(State(g): G, h: HeaderMap) -> ApiResult<Json<Value>> {
-    let s = device_session_in(&*g.db().await?, &h).await?;
+    let s = device_session_in(&g, &*g.db().await?, &h).await?;
     let secret = crypto::random::<32>();
     let ticket = g.enc_secret(&context(&s.user), &secret);
     Ok(Json(
@@ -88,14 +95,11 @@ async fn checked_add(
     kind: &str,
     proof: &Claim,
 ) -> ApiResult<(WrapProof, Vec<u8>)> {
-    let user_pub: String = db
-        .query_one("SELECT sign_pub FROM users WHERE id=$1", &[&user])
-        .await?
-        .get(0);
+    let user_pub = g.sign_pub_in(db, user).await?;
     let p = check_wrap_add(&user_pub, user, kind, proof, now_ms())
         .filter(|p| kind != KEEPER || p.r#ref.is_empty());
     let Some(p) = p else {
-        Gate::log_in(
+        g.log_in(
             db,
             user,
             "wrap_denied",
@@ -132,7 +136,7 @@ pub(crate) async fn add_passkey(
     Json(r): Json<AddReq>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
     let mut db = g.db().await?;
-    let s = device_session_in(&*db, &h).await?;
+    let s = device_session_in(&g, &*db, &h).await?;
     let (p, ticket) = checked_add(&g, &*db, &s.user, PASSKEY, &r.proof).await?;
     if !valid_credential(&p.r#ref) {
         return Err(bad(
@@ -165,11 +169,12 @@ pub(crate) async fn add_passkey(
         return Err(bad(TOO_MANY_PASSKEYS));
     }
     tx.execute(
-        "INSERT INTO wraps(id, user_id, kind, ref, name, wrap, secret, created) VALUES($1, $2, $3, $4, $5, $6, $7, $8)",
-        &[&crate::new_id("w"), &s.user, &PASSKEY, &p.r#ref, &name, &p.wrap, &ticket, &(now_ms() as i64)],
+        "INSERT INTO wraps(id, user_id, kind, ref, name, wrap, secret, created, mac) VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+        &[&crate::new_id("w"), &s.user, &PASSKEY, &p.r#ref, &name, &p.wrap, &ticket, &(now_ms() as i64),
+          &g.row_mac("wraps", &wrap_fields(&s.user, PASSKEY, &p.r#ref))],
     )
     .await?;
-    Gate::log_in(
+    g.log_in(
         &tx,
         &s.user,
         "passkey_added",
@@ -211,21 +216,28 @@ async fn open_wrap(
     event: &str,
     detail: Value,
 ) -> ApiResult<Option<Json<Value>>> {
-    let hash = session_hash(h).ok_or_else(|| unauthorized("sign in required"))?;
+    let hash = g.session_hash(h).ok_or_else(|| unauthorized("sign in required"))?;
     // The session, the budget and the release under one hold of the lock (see `unlock`).
     let mut db = g.db().await?;
-    let (s, _) = session_in(&*db, &hash).await?;
+    let (s, _) = session_in(g, &*db, &hash).await?;
     recovery_budget_in(g, &*db, &s.user).await?;
-    let row: Option<(String, String, Vec<u8>)> = db
+    let row = db
         .query_opt(
-            "SELECT id, wrap, secret FROM wraps WHERE user_id=$1 AND kind=$2 AND ref=$3",
+            "SELECT id, wrap, secret, mac FROM wraps WHERE user_id=$1 AND kind=$2 AND ref=$3",
             &[&s.user, &kind, &reference],
         )
-        .await?
-        .map(|r| (r.get(0), r.get(1), r.get(2)));
-    let Some((id, wrap, secret)) = row else {
+        .await?;
+    let Some(row) = row else {
         return Ok(None);
     };
+    let (id, wrap, secret): (String, String, Vec<u8>) = (row.get(0), row.get(1), row.get(2));
+    let mac: Option<Vec<u8>> = row.get(3);
+    g.check_row(
+        "wraps",
+        &id,
+        &wrap_fields(&s.user, kind, reference),
+        mac.as_deref(),
+    )?;
     let half = g.dec_secret(&context(&s.user), &secret)?;
     let tx = db.transaction().await?;
     tx.execute(
@@ -233,7 +245,7 @@ async fn open_wrap(
         &[&id, &(now_ms() as i64)],
     )
     .await?;
-    Gate::log_in(&tx, &s.user, event, "medium", detail).await?;
+    g.log_in(&tx, &s.user, event, "medium", detail).await?;
     tx.commit().await?;
     Ok(Some(Json(
         json!({ "gate_secret": b64(&half), "wrap": wrap }),
@@ -274,7 +286,7 @@ async fn remove_wrap(
     detail: Value,
 ) -> ApiResult<bool> {
     let mut db = g.db().await?;
-    let s = device_session_in(&*db, h).await?;
+    let s = device_session_in(g, &*db, h).await?;
     let tx = db.transaction().await?;
     let n = tx
         .execute(
@@ -285,7 +297,7 @@ async fn remove_wrap(
     if n == 0 {
         return Ok(false);
     }
-    Gate::log_in(&tx, &s.user, event, "medium", detail).await?;
+    g.log_in(&tx, &s.user, event, "medium", detail).await?;
     tx.commit().await?;
     Ok(true)
 }
@@ -346,7 +358,7 @@ pub(crate) async fn passkeys_in(db: &impl GenericClient, user: &str) -> DbResult
 pub(crate) async fn set_keeper(State(g): G, h: HeaderMap, body: Bytes) -> ApiResult<Json<Value>> {
     keeper_on(&g)?;
     let mut db = g.db().await?;
-    let s = device_session_in(&*db, &h).await?;
+    let s = device_session_in(&g, &*db, &h).await?;
     let r: AddReq = parse_body(&body)?;
     let (p, ticket) = checked_add(&g, &*db, &s.user, KEEPER, &r.proof).await?;
     let name = p.name.trim();
@@ -356,13 +368,14 @@ pub(crate) async fn set_keeper(State(g): G, h: HeaderMap, body: Bytes) -> ApiRes
     active(&*db, &s.user).await?;
     let tx = db.transaction().await?;
     tx.execute(
-        "INSERT INTO wraps(id, user_id, kind, ref, name, wrap, secret, created) VALUES($1, $2, $3, '', $4, $5, $6, $7)
+        "INSERT INTO wraps(id, user_id, kind, ref, name, wrap, secret, created, mac) VALUES($1, $2, $3, '', $4, $5, $6, $7, $8)
          ON CONFLICT(user_id, kind, ref) DO UPDATE SET name=excluded.name, wrap=excluded.wrap, secret=excluded.secret,
-           created=excluded.created, last_used=NULL",
-        &[&crate::new_id("w"), &s.user, &KEEPER, &name, &p.wrap, &ticket, &(now_ms() as i64)],
+           created=excluded.created, last_used=NULL, mac=excluded.mac",
+        &[&crate::new_id("w"), &s.user, &KEEPER, &name, &p.wrap, &ticket, &(now_ms() as i64),
+          &g.row_mac("wraps", &wrap_fields(&s.user, KEEPER, ""))],
     )
     .await?;
-    Gate::log_in(&tx, &s.user, "keeper_set", "medium", json!({})).await?;
+    g.log_in(&tx, &s.user, "keeper_set", "medium", json!({})).await?;
     tx.commit().await?;
     Ok(Json(json!({ "ok": true })))
 }

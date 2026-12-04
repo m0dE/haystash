@@ -50,6 +50,7 @@ async fn start_with(opts: GateOptions) -> TestGate {
             rate_per_sec: 0.0,
             trust_forwarded: false,
             max_deletes_ceiling: 20,
+            manifest_anchor: db.anchor.clone(),
         },
         opts,
     )
@@ -384,7 +385,7 @@ async fn ticket_for_unknown_id_creates_a_waiting_account() {
         .collect();
     assert!(shown.contains(&(json!("app-1"), json!("ada@x.com"), json!("Ada"))));
     assert!(shown.contains(&(json!("app_2"), json!("id:app_2"), Value::Null)));
-    // Only the ticket's SHA-256 is kept.
+    // Only a keyed hash of the ticket is kept (not even its plain SHA-256).
     let stored: Vec<Vec<u8>> = t
         .sql()
         .await
@@ -394,7 +395,8 @@ async fn ticket_for_unknown_id_creates_a_waiting_account() {
         .iter()
         .map(|r| r.get(0))
         .collect();
-    assert!(stored.contains(&crypto::sha256(ticket.as_bytes()).to_vec()));
+    assert!(stored.iter().all(|h| h.len() == 32));
+    assert!(!stored.contains(&crypto::sha256(ticket.as_bytes()).to_vec()));
     assert!(!stored
         .iter()
         .any(|h| h == ticket.as_bytes() || *h == unb64(&ticket).unwrap()));
@@ -1029,25 +1031,18 @@ async fn the_tickets_table_holds_only_the_hash() {
             .map(|r| (r.get(0), r.get(1), r.get(2)))
             .collect::<Vec<(Vec<u8>, String, String)>>()
     };
-    assert_eq!(
-        rows().await,
-        [(
-            crypto::sha256(ticket.as_bytes()).to_vec(),
-            "hash-only".to_string(),
-            "signin".to_string()
-        )]
-    );
+    let keyed = |secret: &str, kind: &str, rows: Vec<(Vec<u8>, String, String)>| {
+        assert_eq!(rows.len(), 1);
+        let (hash, user, k) = &rows[0];
+        assert_eq!((user.as_str(), k.as_str()), ("hash-only", kind));
+        assert_eq!(hash.len(), 32);
+        assert_ne!(hash, &crypto::sha256(secret.as_bytes()).to_vec(), "a keyed hash");
+    };
+    keyed(&ticket, "signin", rows().await);
     // The pass too.
     let (_, r) = t.redeem(&ticket).await;
     let pass = r["enroll"].as_str().unwrap();
-    assert_eq!(
-        rows().await,
-        [(
-            crypto::sha256(pass.as_bytes()).to_vec(),
-            "hash-only".to_string(),
-            "enroll".to_string()
-        )]
-    );
+    keyed(pass, "enroll", rows().await);
     // Nowhere in a dump of the whole database.
     let out = std::process::Command::new("pg_dump")
         .arg(&t.db.url)

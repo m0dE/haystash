@@ -275,13 +275,16 @@ impl Gate {
         let hashes: Vec<String> = {
             let rows = match self.db().await {
                 Ok(db) => db
-                    .query("SELECT pw FROM imports WHERE deleted IS NULL", &[])
+                    .query("SELECT id, pw FROM imports WHERE deleted IS NULL", &[])
                     .await
                     .map_err(DbError::from),
                 Err(e) => Err(e),
             };
             match rows {
-                Ok(rows) => rows.iter().map(|r| r.get(0)).collect(),
+                Ok(rows) => rows
+                    .iter()
+                    .filter_map(|r| self.open_pw("imports", r.get(0), r.get(1)).ok())
+                    .collect(),
                 Err(e) => {
                     tracing::warn!("password dummy not refreshed: {e}");
                     return;
@@ -325,17 +328,21 @@ impl Gate {
         if prefix != self.dummy().prefix {
             return;
         }
+        // The hashes are sealed, so each is opened to see its kind.
         let others = match self.db().await {
             Ok(db) => db
-                .query_opt(
-                    "SELECT 1 FROM imports WHERE deleted IS NULL AND starts_with(pw, $1) LIMIT 1",
-                    &[&prefix],
-                )
+                .query("SELECT id, pw FROM imports WHERE deleted IS NULL", &[])
                 .await
-                .map_err(DbError::from),
+                .map_err(DbError::from)
+                .map(|rows| {
+                    rows.iter().any(|r| {
+                        self.open_pw("imports", r.get(0), r.get(1))
+                            .is_ok_and(|pw| pw.starts_with(&prefix))
+                    })
+                }),
             Err(e) => Err(e),
         };
-        if !matches!(others, Ok(Some(_))) {
+        if !matches!(others, Ok(true)) {
             self.refresh_dummy_locked(&one_at_a_time).await;
         }
     }
@@ -373,13 +380,11 @@ pub(crate) fn no_email(id: &str) -> String {
 
 /// [`Gate::account_state`] under the caller's hold of the database.
 pub(crate) async fn account_state_in(
+    g: &Gate,
     db: &impl GenericClient,
     id: &str,
 ) -> DbResult<AccountState> {
-    let status: Option<String> = db
-        .query_opt("SELECT status FROM users WHERE id=$1", &[&id])
-        .await?
-        .map(|r| r.get(0));
+    let status: Option<String> = g.user_in(db, id).await?.map(|u| u.status);
     if status.as_deref() == Some("deleted") {
         return Ok(AccountState::Deleted);
     }
@@ -410,26 +415,40 @@ pub(crate) fn too_many_attempts() -> ApiError {
     )
 }
 
-pub(crate) async fn import_for(db: &impl GenericClient, email: &str) -> DbResult<Option<Import>> {
-    Ok(db
+/// The import of `email`, its password hash opened.
+pub(crate) async fn import_for(
+    g: &Gate,
+    db: &impl GenericClient,
+    email: &str,
+) -> DbResult<Option<Import>> {
+    let Some(r) = db
         .query_opt(
             "SELECT id, pw, name, deleted IS NOT NULL FROM imports WHERE email=$1",
             &[&email],
         )
         .await?
-        .map(|r| Import {
-            id: r.get(0),
-            pw: r.get(1),
-            name: r.get(2),
-            deleted: r.get(3),
-        }))
+    else {
+        return Ok(None);
+    };
+    let id: String = r.get(0);
+    Ok(Some(Import {
+        pw: g.open_pw("imports", &id, r.get(1))?,
+        id,
+        name: r.get(2),
+        deleted: r.get(3),
+    }))
 }
 
 /// Make way for a claim of import `id`: the import must still be there, and an unfinished
 /// account left by an earlier attempt at the same claim is discarded. False if the id or email
 /// now belongs to some other account.
-pub(crate) async fn begin_claim(db: &impl GenericClient, id: &str, email: &str) -> DbResult<bool> {
-    if import_for(db, email)
+pub(crate) async fn begin_claim(
+    g: &Gate,
+    db: &impl GenericClient,
+    id: &str,
+    email: &str,
+) -> DbResult<bool> {
+    if import_for(g, db, email)
         .await?
         .is_none_or(|i| i.id != id || i.deleted)
     {
@@ -561,6 +580,11 @@ impl Gate {
         if row.email.is_some() && !crate::valid_email(email) {
             return Ok(Some("invalid email"));
         }
+        // Postgres cannot store NUL in text.
+        let nul = |s: &Option<String>| s.as_deref().is_some_and(|s| s.contains('\0'));
+        if nul(&row.email) || nul(&row.name) || nul(&row.password_hash) {
+            return Ok(Some("contains a NUL character"));
+        }
         // No password is stored as `''`, which no check ever verifies (§7.17).
         let pw = match &row.password_hash {
             Some(hash) if hash_kind(hash).is_none() => {
@@ -600,7 +624,7 @@ impl Gate {
         }
         db.execute(
             "INSERT INTO imports(id, email, name, pw, created) VALUES($1, $2, $3, $4, $5)",
-            &[&row.id, &email, &name, &pw, &now],
+            &[&row.id, &email, &name, &self.seal_pw("imports", &row.id, pw), &now],
         )
         .await?;
         Ok(None)
@@ -610,22 +634,26 @@ impl Gate {
     /// claim still in progress (its keys may yet be replaced).
     pub async fn box_public(&self, user: &str) -> Option<Vec<u8>> {
         let db = self.db().await.ok()?;
-        let b: String = db
+        let r = db
             .query_opt(
-                "SELECT box_pub FROM users WHERE id=$1 AND status IN ('active','suspended')
-                   AND NOT EXISTS (SELECT 1 FROM imports WHERE id=$1)",
+                &format!(
+                    "SELECT {} FROM users u WHERE u.id=$1 AND u.status IN ('active','suspended')
+                       AND NOT EXISTS (SELECT 1 FROM imports WHERE id=$1)",
+                    crate::USER_COLS
+                ),
                 &[&user],
             )
             .await
             .ok()
-            .flatten()?
-            .get(0);
-        unb64(&b).ok()
+            .flatten()?;
+        // A row changed outside the gate is never sealed to (`integrity`, logged there).
+        let u = self.user_from(&r, 0).ok()?;
+        unb64(&u.box_pub).ok()
     }
 
     pub async fn account_state(&self, id: &str) -> AccountState {
         match self.db().await {
-            Ok(db) => account_state_in(&*db, id)
+            Ok(db) => account_state_in(self, &*db, id)
                 .await
                 .unwrap_or(AccountState::Unknown),
             Err(_) => AccountState::Unknown,
@@ -683,7 +711,7 @@ impl Gate {
             )
             .await?
             .get(0);
-        let locked = fails >= self.policy_in(&tx).await.lock_after_failed_logins;
+        let locked = fails >= self.policy_in(&tx).await?.lock_after_failed_logins;
         if locked {
             tx.execute(
                 "UPDATE attempts SET locked_until=$2, fails=0 WHERE email_hash=$1",
@@ -710,7 +738,7 @@ impl Gate {
     ) -> DbResult<()> {
         match user {
             Some(user) if attempt.locked => {
-                Gate::log_in(
+                self.log_in(
                     db,
                     user,
                     "login_locked",
@@ -720,7 +748,7 @@ impl Gate {
                 .await
             }
             Some(user) if attempt.counted => {
-                Gate::log_in(db, user, kind, "low", json!({})).await
+                self.log_in(db, user, kind, "low", json!({})).await
             }
             _ => Ok(()),
         }
@@ -768,7 +796,7 @@ pub(crate) async fn admin_delete_import(
 ) -> ApiResult<Json<Value>> {
     g.require_admin(&h)?;
     let mut db = g.db().await?;
-    let Some(hash) = db
+    let Some(stored) = db
         .query_opt(
             "SELECT pw FROM imports WHERE id=$1 AND deleted IS NULL",
             &[&id],
@@ -778,6 +806,8 @@ pub(crate) async fn admin_delete_import(
     else {
         return Err(not_found("no such import"));
     };
+    // Only to step the dummy afterwards; a hash that does not open steps nothing.
+    let hash = g.open_pw("imports", &id, &stored).unwrap_or_default();
     g.deletion_allowed(&*db, &id).await?;
     let tx = db.transaction().await?;
     tx.execute(
@@ -787,7 +817,7 @@ pub(crate) async fn admin_delete_import(
     )
     .await?;
     discard_unfinished(&tx, &id).await?;
-    Gate::log_in(
+    g.log_in(
         &tx,
         &id,
         "account_deleted",
@@ -844,7 +874,7 @@ mod tests {
         for (id, hash) in rows {
             db.execute(
                 "INSERT INTO imports(id, email, name, pw, created) VALUES($1, $2, NULL, $3, 0)",
-                &[id, &format!("{id}@x.com"), hash],
+                &[id, &format!("{id}@x.com"), &g.seal_pw("imports", id, hash)],
             )
             .await
             .unwrap();

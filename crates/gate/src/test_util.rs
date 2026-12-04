@@ -58,10 +58,12 @@ fn on_cluster(sql: String) {
 }
 
 /// A database `hs_gate_test_<random>` on the test cluster, dropped (with its connections) when
-/// this is dropped.
+/// this is dropped. Every configuration it makes shares one manifest anchor (in memory), as a
+/// server's restarts share its data directory.
 pub struct TestDb {
     pub name: String,
     pub url: String,
+    pub anchor: Arc<crate::anchor::MemoryAnchor>,
 }
 
 impl TestDb {
@@ -74,6 +76,7 @@ impl TestDb {
         TestDb {
             url: with_database(&dev_url(), &name),
             name,
+            anchor: Arc::new(crate::anchor::MemoryAnchor::default()),
         }
     }
 
@@ -83,7 +86,8 @@ impl TestDb {
     }
 
     /// A gate configuration on this database: a fresh pool, schema `hs_gate`, a random master
-    /// key, admin token [`ADMIN_TOKEN`], no services or witnesses, no rate limit.
+    /// key, admin token [`ADMIN_TOKEN`], no services or witnesses, no rate limit, this
+    /// database's manifest anchor.
     pub fn config(&self) -> GateConfig {
         GateConfig {
             pool: self.pool(),
@@ -95,6 +99,7 @@ impl TestDb {
             rate_per_sec: 0.0,
             trust_forwarded: false,
             max_deletes_ceiling: 20,
+            manifest_anchor: self.anchor.clone(),
         }
     }
 
@@ -124,4 +129,10 @@ pub async fn test_gate(opts: GateOptions) -> (Arc<Gate>, TestDb) {
     let db = TestDb::create();
     let gate = Gate::open_with(db.config(), opts).await.expect("open the gate");
     (gate, db)
+}
+
+/// A password hash as `gate` stores it in `table` (`users` or `imports`) for `id`: sealed under
+/// its master key. For tests that write rows directly.
+pub fn sealed_pw(gate: &Gate, table: &str, id: &str, pw: &str) -> String {
+    gate.seal_pw(table, id, pw)
 }

@@ -43,6 +43,7 @@ async fn start_with(opts: GateOptions) -> TestGate {
         rate_per_sec: 0.0,
         trust_forwarded: false,
         max_deletes_ceiling: 20,
+        manifest_anchor: db.anchor.clone(),
     };
     let gate = Gate::open_with(cfg, opts).await.unwrap();
     gate.set_failure_floor_ms(0);
@@ -937,4 +938,25 @@ async fn deleting_an_account_removes_its_wraps() {
     assert_eq!(count(a.user.clone()).await, 0);
     assert_eq!(count(b.user.clone()).await, 2, "another account's stay");
     assert_eq!(t.me(&b_session).await["passkeys"], 1);
+}
+
+/// A wrap row moved to another credential in SQL (SPEC §7 storage: rows that grant power carry
+/// a MAC) is refused, not opened.
+#[tokio::test]
+async fn a_wrap_row_changed_in_sql_is_refused() {
+    let t = start().await;
+    let (a, session) = t.account("ada@x.com").await;
+    let ((st, _), _, _) = t.add_passkey(&a, &session, CRED).await;
+    assert_eq!(st, 201);
+    t.db
+        .client()
+        .await
+        .execute("UPDATE wraps SET ref='other'", &[])
+        .await
+        .unwrap();
+    let (st, r) = t
+        .call("POST", "/passkeys/open", Some(&session), Some(json!({ "id": "other" })))
+        .await;
+    assert_ne!(st, 200, "{r}");
+    assert!(r.get("gate_secret").is_none(), "{r}");
 }

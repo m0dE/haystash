@@ -22,6 +22,7 @@ use axum::Json;
 use haystash_core::claim::Claim;
 use haystash_core::encoding::b64;
 use haystash_core::{crypto, hlc::now_ms};
+use crate::integrity::F;
 use crate::store::{DbError, DbResult, GenericClient};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -90,18 +91,22 @@ impl std::fmt::Display for MintError {
 
 impl std::error::Error for MintError {}
 
-/// A new ticket or pass: what the device is given, and the hash that is stored.
-fn new_secret() -> (String, Vec<u8>) {
+/// A new ticket or pass: what the device is given, and the keyed hash that is stored.
+fn new_secret(g: &Gate) -> (String, Vec<u8>) {
     let secret = b64(&crypto::random::<32>());
-    let hash = hash_of(&secret);
+    let hash = g.token_hash(&secret);
     (secret, hash)
 }
 
-fn hash_of(secret: &str) -> Vec<u8> {
-    crypto::sha256(secret.as_bytes()).to_vec()
+pub(crate) fn ticket_mac(g: &Gate, hash: &[u8], user: &str, kind: &str, expires: i64) -> Vec<u8> {
+    g.row_mac(
+        "tickets",
+        &[F::B(hash), F::S(user), F::S(kind), F::I(expires)],
+    )
 }
 
 async fn store(
+    g: &Gate,
     db: &impl GenericClient,
     hash: &[u8],
     user: &str,
@@ -109,23 +114,41 @@ async fn store(
     lifetime_ms: u64,
 ) -> DbResult<()> {
     let now = now_ms();
+    let expires = (now + lifetime_ms) as i64;
     db.execute(
-        "INSERT INTO tickets(hash, user_id, kind, expires, created) VALUES($1, $2, $3, $4, $5)",
-        &[&hash, &user, &kind, &((now + lifetime_ms) as i64), &(now as i64)],
+        "INSERT INTO tickets(hash, user_id, kind, expires, created, mac) VALUES($1, $2, $3, $4, $5, $6)",
+        &[&hash, &user, &kind, &expires, &(now as i64), &ticket_mac(g, hash, user, kind, expires)],
     )
     .await?;
     Ok(())
 }
 
-/// Consume a live ticket of `kind`: the one statement that finds it also deletes it.
-async fn consume(db: &impl GenericClient, secret: &str, kind: &str) -> DbResult<Option<String>> {
-    Ok(db
+/// Consume a live ticket of `kind`: the one statement that finds it also deletes it. Its row is
+/// checked before it is used.
+async fn consume(
+    g: &Gate,
+    db: &impl GenericClient,
+    secret: &str,
+    kind: &str,
+) -> DbResult<Option<String>> {
+    let hash = g.token_hash(secret);
+    let Some(r) = db
         .query_opt(
-            "DELETE FROM tickets WHERE hash=$1 AND kind=$2 AND expires>$3 RETURNING user_id",
-            &[&hash_of(secret), &kind, &(now_ms() as i64)],
+            "DELETE FROM tickets WHERE hash=$1 AND kind=$2 AND expires>$3 RETURNING user_id, expires, mac",
+            &[&hash, &kind, &(now_ms() as i64)],
         )
         .await?
-        .map(|r| r.get(0)))
+    else {
+        return Ok(None);
+    };
+    let (user, expires, mac): (String, i64, Option<Vec<u8>>) = (r.get(0), r.get(1), r.get(2));
+    g.check_row(
+        "tickets",
+        &user,
+        &[F::B(&hash), F::S(&user), F::S(kind), F::I(expires)],
+        mac.as_deref(),
+    )?;
+    Ok(Some(user))
 }
 
 /// Does `id` have a password: a users or imports row whose `pw` is not `''`? A deleted
@@ -211,11 +234,12 @@ impl Gate {
         if !imports::valid_id(id) {
             return Err(MintError::InvalidId);
         }
+        // Text with a NUL character cannot be stored; like any other unusable value, ignored.
         let email = email
             .map(|e| e.trim().to_lowercase())
-            .filter(|e| valid_email(e));
-        let name = display_name(name);
-        let (ticket, hash) = new_secret();
+            .filter(|e| valid_email(e) && !e.contains('\0'));
+        let name = display_name(name).filter(|n| !n.contains('\0'));
+        let (ticket, hash) = new_secret(self);
         let minted = mint_in(self, id, email.as_deref(), name, &hash).await;
         match minted {
             Ok(Ok(())) => Ok(Ticket {
@@ -242,7 +266,7 @@ async fn mint_in(
     let mut db = g.db().await?;
     let tx = db.transaction().await?;
     let now = now_ms() as i64;
-    match account_state_in(&tx, id).await? {
+    match account_state_in(g, &tx, id).await? {
         AccountState::Suspended => return Ok(Err(MintError::Suspended)),
         AccountState::Deleted => return Ok(Err(MintError::Deleted)),
         AccountState::Unknown => {
@@ -259,7 +283,7 @@ async fn mint_in(
     }
     tx.execute("DELETE FROM tickets WHERE expires<=$1", &[&now])
         .await?;
-    store(&tx, hash, id, SIGNIN, SIGNIN_SECONDS * 1000).await?;
+    store(g, &tx, hash, id, SIGNIN, SIGNIN_SECONDS * 1000).await?;
     tx.execute(
         "DELETE FROM tickets WHERE user_id=$1 AND kind=$2 AND hash NOT IN
            (SELECT hash FROM tickets WHERE user_id=$1 AND kind=$2 ORDER BY created DESC, n DESC LIMIT $3)",
@@ -307,18 +331,18 @@ pub(crate) async fn redeem(
         .ticket;
     let mut db = g.db().await?;
     let tx = db.transaction().await?;
-    let Some(user) = consume(&tx, &ticket, SIGNIN).await? else {
+    let Some(user) = consume(&g, &tx, &ticket, SIGNIN).await? else {
         return Err(unauthorized(NOT_VALID));
     };
-    let answer = match account_state_in(&tx, &user).await? {
+    let answer = match account_state_in(&g, &tx, &user).await? {
         AccountState::Active => {
             let session = g.new_session(&tx, &user, None).await?;
             Ok(json!({ "user_id": user, "enrolled": true, "session": session }))
         }
         AccountState::Suspended => Err(account_closed("suspended")),
         AccountState::Imported | AccountState::Pending => {
-            let (pass, hash) = new_secret();
-            store(&tx, &hash, &user, ENROLL, ENROLL_MS).await?;
+            let (pass, hash) = new_secret(&g);
+            store(&g, &tx, &hash, &user, ENROLL, ENROLL_MS).await?;
             Ok(json!({ "user_id": user, "enrolled": false, "enroll": pass }))
         }
         AccountState::Deleted | AccountState::Unknown => Err(unauthorized(NOT_VALID)),
@@ -359,7 +383,7 @@ pub(crate) async fn enroll(
     let mut db = g.db().await?;
     // Every refusal below drops the transaction, so the pass is spent only by a success.
     let tx = db.transaction().await?;
-    let user = consume(&tx, &r.enroll, ENROLL)
+    let user = consume(&g, &tx, &r.enroll, ENROLL)
         .await?
         .ok_or_else(|| unauthorized(PASS_NOT_VALID))?;
     let keys = NewKeys {
@@ -369,7 +393,7 @@ pub(crate) async fn enroll(
         device: &r.device,
     };
     check_new_keys(&no_email(&user), &keys)?;
-    let (email, name) = on_record(&tx, &user).await?;
+    let (email, name) = on_record(&g, &tx, &user).await?;
     let name = name
         .or_else(|| display_name(r.name.as_deref()).map(str::to_string))
         .unwrap_or_else(|| user.clone());
@@ -385,14 +409,21 @@ pub(crate) async fn enroll(
 /// progress, is refused (409). Returns the email and name on
 /// record (the import's, else the discarded sign-up's). The email falls back to `id:<user>` if
 /// another account now holds it.
-async fn on_record(db: &impl GenericClient, user: &str) -> ApiResult<(String, Option<String>)> {
-    let row: Option<(String, String, String)> = db
+async fn on_record(
+    g: &Gate,
+    db: &impl GenericClient,
+    user: &str,
+) -> ApiResult<(String, Option<String>)> {
+    let row: Option<(String, String, String)> = match db
         .query_opt(
-            "SELECT status, email, name FROM users WHERE id=$1",
+            &format!("SELECT {}, u.email, u.name FROM users u WHERE u.id=$1", crate::USER_COLS),
             &[&user],
         )
         .await?
-        .map(|r| (r.get(0), r.get(1), r.get(2)));
+    {
+        Some(r) => Some((g.user_from(&r, 0)?.status, r.get(7), r.get(8))),
+        None => None,
+    };
     // An ordinary password sign-up in progress (no import behind it) is never discarded.
     let ordinary: bool = db
         .query_one(
