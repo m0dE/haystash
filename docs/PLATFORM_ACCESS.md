@@ -171,7 +171,7 @@ from the design, and they differ by what kind of terabyte is meant:
 | Kind of "terabytes" | Supported? | How |
 |---|---|---|
 | **Total across all users** (a million users with a megabyte each) | Yes | Data is already split into one stream per user, team or project, and each stream lives on 3 nodes. More data means more nodes, and no device holds more than its own share. |
-| **Large files** (photos, video, documents) | Yes, once file storage is built | Files are stored as encrypted chunks and fetched when opened. Only a small row describing each file syncs to devices. Not built yet (the project plan). |
+| **Large files** (photos, video, documents) | Yes, once file storage is built | Files are stored as encrypted chunks and fetched when opened. Only a small row describing each file syncs to devices. Not built yet. |
 | **One team with a very large history** | Yes, with partial sync | Split by project or time period into zones, sync only the zones a device opens, and archive cold ones (erasure-coded archives exist). |
 | **One dataset of terabytes that must be queried as a whole** (analytics or search over everything) | No | A device can't hold it and the servers can't read it. This is the cost of zero-knowledge, and no end-to-end encrypted system avoids it. That data belongs in an ordinary database, or in a zone a service may read. |
 
