@@ -14,4 +14,3 @@ haystash-core.workspace = true
 haystash-sdk = { workspace = true, features = ["native"] }
 serde_json.workspace = true
 tokio.workspace = true
-reqwest.workspace = true

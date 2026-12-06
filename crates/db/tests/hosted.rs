@@ -139,7 +139,7 @@ async fn host(mode: HostMode, idle: Duration) -> Host {
         comps,
         dir,
         base,
-        http: reqwest::Client::new(),
+        http: haystash_db::tls::http_client(),
         server,
         _dbs: vec![a, b],
     }

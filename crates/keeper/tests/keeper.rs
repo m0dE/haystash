@@ -216,7 +216,7 @@ async fn keeper_with(issuers: Vec<Issuer>, origins: &[&str], trust_proxy: bool) 
     });
     Keeper {
         base: format!("http://127.0.0.1:{port}"),
-        http: reqwest::Client::new(),
+        http: haystash_keeper::tls::http_client(),
     }
 }
 

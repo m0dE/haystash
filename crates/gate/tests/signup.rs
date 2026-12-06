@@ -64,7 +64,7 @@ async fn start_with(trust_forwarded: bool) -> TestGate {
     TestGate {
         gate,
         base,
-        http: reqwest::Client::new(),
+        http: haystash_gate::tls::http_client(),
         cfg,
         server,
         db,

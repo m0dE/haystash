@@ -1371,7 +1371,7 @@ async fn static_files_are_served_safely() {
     }
     let web_dir = web.clone();
     let s = start_configured(TestDb::create(), move |c| c.web_dir = web_dir).await;
-    let plain = reqwest::Client::builder()
+    let plain = haystash_db::tls::http_client_builder()
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .unwrap();

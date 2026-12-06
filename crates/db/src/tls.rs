@@ -11,6 +11,9 @@
 //! - `sslrootcert=<file>` (PEM) replaces the system's roots, for a database with its own CA;
 //! - the system's roots are `SSL_CERT_FILE`, else the usual bundle paths; when none is found,
 //!   Mozilla's root list compiled into the binary is used.
+//!
+//! The rustls provider is aws-lc-rs, which offers and prefers the hybrid post-quantum key
+//! exchange X25519MLKEM768 (classical X25519 after it, for a Postgres that lacks it).
 
 use anyhow::{bail, Context};
 use std::future::Future;
@@ -23,6 +26,9 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio_postgres::tls::{ChannelBinding, MakeTlsConnect, TlsConnect, TlsStream};
 use tokio_rustls::rustls::pki_types::ServerName;
 use tokio_rustls::rustls::{self, ClientConfig, RootCertStore};
+
+/// The post-quantum HTTPS client helpers, for this crate's users (see `haystash_gate::tls`).
+pub use haystash_gate::tls::{http_client, http_client_builder, install_provider};
 
 /// How the server talks to Postgres.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -225,7 +231,7 @@ impl MakeRustls {
     /// Returns where the roots came from, for the startup log.
     pub fn new(root_file: Option<&Path>) -> anyhow::Result<(MakeRustls, String)> {
         let (roots, source) = roots(root_file)?;
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let config = ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .context("cannot set up TLS")?
@@ -321,6 +327,21 @@ impl<S: AsyncRead + AsyncWrite + Unpin> TlsStream for RustlsStream<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn postgres_tls_prefers_post_quantum_key_exchange() {
+        let (tls, _) = MakeRustls::new(None).unwrap();
+        let groups: Vec<_> = tls
+            .config
+            .crypto_provider()
+            .kx_groups
+            .iter()
+            .map(|g| g.name())
+            .collect();
+        assert_eq!(groups.first(), Some(&rustls::NamedGroup::X25519MLKEM768));
+        // Classical X25519 is still offered, after it, for a Postgres without ML-KEM.
+        assert!(groups.contains(&rustls::NamedGroup::X25519));
+    }
 
     fn mode(url: &str) -> Mode {
         split(url).unwrap().0

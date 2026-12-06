@@ -258,15 +258,12 @@ Records ciphertext and key exchanges today to break them with a quantum computer
 - **Residual risk:** data sealed **before** the hybrid scheme was deployed (X25519 only) is
   exposed to a future quantum adversary; re-key long-lived streams after upgrading. Post-quantum
   schemes are young; the hybrid construction keeps classical security if one turns out weak.
-- **Residual risk (transport):** TLS key exchange is classical only. The node's built-in TLS uses
-  the rustls `ring` provider (X25519, P-256, P-384; no ML-KEM group), and the reference
-  deployment uses the distribution's Caddy package, which may not offer X25519MLKEM768. A
-  recorded TLS session therefore exposes transport metadata and signed read requests to a future
-  quantum adversary, but **not** content or keys: those are end-to-end hybrid regardless of TLS.
-  To close this, offer X25519MLKEM768 on TLS (an ML-KEM-capable rustls provider, or Caddy built
-  with Go 1.24 or later).
-  Checked live on 6 December 2026: `haystash.com` does not offer X25519MLKEM768. For the hosted
-  database, unlocked columns, sign-in passwords and API tokens rely on TLS alone; see
+- **Transport:** TLS offers and prefers the hybrid X25519MLKEM768 key exchange: the node and
+  every HTTPS client use rustls with `aws-lc-rs` (`prefer-post-quantum`), and the reference
+  deployment installs Caddy 2.10+ and checks it with `scripts/pq-tls-check.py` on every deploy.
+  Before December 2026 TLS was classical, so traffic recorded then exposes transport metadata,
+  signed read requests and (for the hosted database) unlocked columns and API tokens; rotate
+  the tokens. Content and keys are end-to-end hybrid regardless of TLS. See
   [`QUANTUM.md`](QUANTUM.md).
 
 **Review note (December 2026, "AI broke RSA" reports).** No RSA-2048 key has been publicly

@@ -93,7 +93,6 @@ input[type=text]:focus { outline: none; border-color: var(--locked); }
 
 /* Hero: the headline, then the database itself, wide. */
 .hero { padding-top: 64px; padding-bottom: 80px; display: grid; grid-template-columns: minmax(0, 1fr); gap: 52px; }
-.hero h1 { max-width: 19ch; }
 .hero .lede, .lede { font-size: 20px; line-height: 1.55; color: var(--ink-2); max-width: 58ch; margin-top: 22px; }
 .hero .ctas { display: flex; gap: 12px; margin-top: 30px; flex-wrap: wrap; }
 
@@ -211,4 +210,52 @@ footer { padding: 40px 0 64px; border-top: 1px solid var(--line); color: var(--i
   .leak tbody th { width: auto; padding: 0 0 8px; border: 0; font-size: 17px; }
   .leak td { border: 0; padding: 8px 12px; border-radius: var(--r); }
   .leak td::before { content: attr(data-label); display: block; font-size: 13px; color: var(--ink-3); font-weight: 500; }
+}
+
+/* Home: the headline is the claim, set as large as the page allows. */
+.nowrap { white-space: nowrap; }
+.hero h1 { max-width: none; font-size: clamp(38px, 12vw, 128px); line-height: 0.94; letter-spacing: -0.045em; }
+.hero .scope { position: relative; margin: 18px 0 0; padding-left: 18px; max-width: 58ch; font-size: 16px; color: var(--ink); font-weight: 500; }
+/* Hatched like the console's "waiting" values: the same mark as the limits below. */
+.hero .scope::before { content: ""; position: absolute; left: 0; top: 3px; bottom: 3px; width: 6px; border-radius: 3px; background: repeating-linear-gradient(135deg, var(--amber) 0 2px, var(--amber-hatch) 2px 6px); }
+
+/* The two-part key, drawn like the logo mark: one plain half, one locked half. */
+.split { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(0, 0.82fr); margin-top: 36px; align-items: stretch; }
+.split p { margin: 0; }
+.split-part { padding: 22px 24px 20px; border: 1.5px solid var(--ink); display: flex; flex-direction: column; gap: 4px; }
+.split-user { background: var(--surface); border-right: 0; border-radius: 12px 0 0 12px; }
+.split-gate { background: var(--locked); color: var(--locked-ink); border-left-style: dashed; border-radius: 0 12px 12px 0; }
+.split-name { font-family: var(--display); font-weight: 600; font-size: 21px; letter-spacing: -0.015em; line-height: 1.2; }
+.split-alt { font-size: 15px; color: var(--ink-2); }
+.split-gate .split-alt { color: inherit; opacity: 0.8; }
+.split-alone { margin-top: auto !important; padding-top: 18px; font-size: 14px; font-weight: 500; color: var(--ink-3); }
+.split-gate .split-alone { color: inherit; opacity: 0.7; }
+.split-key { position: relative; display: flex; align-items: center; gap: 14px; padding: 0 0 0 64px; }
+.split-key::before { content: "="; position: absolute; left: 0; width: 64px; text-align: center; font: 600 30px var(--display); color: var(--ink-3); }
+.split-key-mark { width: 44px; height: 44px; flex: none; border-radius: 10px; border: 1.5px solid var(--ink); background: linear-gradient(90deg, var(--surface) 0 50%, var(--locked) 50% 100%); }
+#spof .table-scroll { margin-top: 44px; }
+#spof .note { margin-top: 18px; }
+
+/* Quantum: the algorithms, each hybrid pair shown as its two halves. */
+.spec { margin: 0; }
+.spec > div { display: grid; grid-template-columns: 9.5em minmax(0, 1fr); gap: 4px 20px; padding: 16px 0; border-top: 1px solid var(--line); }
+.spec > div:last-child { border-bottom: 1px solid var(--line); }
+.spec dt { font-family: var(--display); font-weight: 600; font-size: 17px; }
+.spec dd { margin: 0; color: var(--ink-2); line-height: 1.75; }
+.algo { font-family: var(--mono); font-size: 0.86em; color: var(--ink); background: var(--paper-2); padding: 2px 7px; border-radius: 4px; white-space: nowrap; }
+.algo.pq { background: var(--locked-tint); color: var(--locked); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--locked) 35%, transparent); }
+.plus { color: var(--ink-3); padding: 0 1px; }
+.spec-key { font-size: 14px; color: var(--ink-3); margin: 14px 0 0; }
+#quantum .lede-sm + .lede-sm { margin-top: 0; }
+
+@media (max-width: 900px) {
+  .split { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+  .split-key { grid-column: 1 / -1; padding: 18px 0 0; }
+  .split-key::before { position: static; width: auto; }
+}
+@media (max-width: 600px) {
+  .split { grid-template-columns: minmax(0, 1fr); }
+  .split-user { border-radius: 12px 12px 0 0; border-right: 1.5px solid var(--ink); border-bottom: 0; }
+  .split-gate { border-radius: 0 0 12px 12px; border-left-style: solid; border-top-style: dashed; }
+  .spec > div { grid-template-columns: minmax(0, 1fr); }
 }

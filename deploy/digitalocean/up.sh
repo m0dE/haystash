@@ -56,7 +56,7 @@ for i in "${!NODES[@]}"; do
   name=$(name_of "${NODES[$i]}"); ip=${IPS[$i]}
   log "Installing $name ($ip)"
   wait_ssh "$ip"
-  put "$ip" "$ROOT/target/release/haystash-node" "$HERE/remote/haystash-node-ctl" "$HERE/remote/node-setup.sh" "$CONTROL_KEY.pub" /root/
+  put "$ip" "$ROOT/target/release/haystash-node" "$HERE/remote/haystash-node-ctl" "$HERE/remote/node-setup.sh" "$HERE/../cloud/remote/caddy.sh" "$CONTROL_KEY.pub" /root/
   on "$ip" "mv /root/control_ed25519.pub /root/control.pub && bash /root/node-setup.sh $name ${HOSTS[$i]}"
 done
 
@@ -102,7 +102,7 @@ fi
 APP_HOST=$(host_of "$APP_IP")
 log "Installing the app server ($APP_IP)"
 wait_ssh "$APP_IP"
-put "$APP_IP" "$ROOT/target/release/casefile" "$STATE/web.tar.gz" "$STATE/network.json" "$HERE/remote/app-setup.sh" /root/
+put "$APP_IP" "$ROOT/target/release/casefile" "$STATE/web.tar.gz" "$STATE/network.json" "$HERE/remote/app-setup.sh" "$HERE/../cloud/remote/caddy.sh" /root/
 on "$APP_IP" "bash /root/app-setup.sh $APP_HOST $(secret demo_password)"
 
 # ---- wait for HTTPS everywhere ------------------------------------------------------------

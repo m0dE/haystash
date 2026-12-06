@@ -31,10 +31,16 @@ tower-http = { version = "0.6", features = ["cors", "fs", "timeout"] }
 hyper = { version = "1", features = ["server", "http1", "http2"] }
 hyper-util = { version = "0.1", features = ["server-auto", "tokio", "service"] }
 tower = "0.5"
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
+# TLS everywhere is rustls with the aws-lc-rs provider and `prefer-post-quantum`, so the hybrid
+# post-quantum group X25519MLKEM768 is offered and preferred. ring's TLS provider is not compiled
+# in, so nothing can fall back to classical-only key exchange.
+rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12", "logging"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12", "logging"] }
 rustls-pemfile = "2"
-rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rcgen = { version = "0.13", default-features = false, features = ["aws_lc_rs", "pem"] }
+# `-no-provider`: reqwest 0.12 has no aws-lc-rs feature. It uses the process-default rustls
+# provider, which each crate installs (aws-lc-rs) before building a client; see `tls` helpers.
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-webpki-roots-no-provider"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 futures = "0.3"
 tokio-tungstenite = "0.24"

@@ -68,7 +68,7 @@ pub mod native {
         #[allow(clippy::new_ret_no_self)]
         pub fn new(timeout: std::time::Duration) -> Http {
             Arc::new(Native(
-                reqwest::Client::builder()
+                crate::tls::http_client_builder()
                     .timeout(timeout)
                     .pool_max_idle_per_host(64)
                     .build()

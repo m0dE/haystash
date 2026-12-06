@@ -45,7 +45,7 @@ async fn stack(nodes: usize) -> Stack {
         net,
         dir,
         run,
-        http: reqwest::Client::new(),
+        http: haystash_gate::tls::http_client(),
     }
 }
 
@@ -654,7 +654,7 @@ async fn p4_escape_hatch_works_with_the_platform_gone_and_can_be_disabled() {
     let state = s.run.state.clone();
     drop(s.run); // the platform disappears; only the storage nodes remain
     tokio::time::sleep(Duration::from_millis(200)).await;
-    assert!(reqwest::Client::new()
+    assert!(haystash_gate::tls::http_client()
         .get(format!("{base}/gate/v1/info"))
         .timeout(Duration::from_secs(1))
         .send()
@@ -1358,7 +1358,7 @@ async fn nodes_serve_tls_and_enforce_rate_limits_and_quotas() {
     };
     let node = haystash_node::start(cfg).await.unwrap();
     let url = format!("https://localhost:{}", node.addr.port());
-    let https = reqwest::Client::builder()
+    let https = haystash_gate::tls::http_client_builder()
         .add_root_certificate(reqwest::Certificate::from_pem(cert.cert.pem().as_bytes()).unwrap())
         .build()
         .unwrap();
@@ -1370,7 +1370,7 @@ async fn nodes_serve_tls_and_enforce_rate_limits_and_quotas() {
         .status()
         .is_success());
     assert!(
-        reqwest::Client::new()
+        haystash_gate::tls::http_client()
             .get(format!("{url}/v1/health"))
             .send()
             .await
@@ -1443,7 +1443,7 @@ async fn behind_a_proxy_each_client_has_its_own_rate_limit_and_exempt_addresses_
     };
     let node = haystash_node::start(cfg).await.unwrap();
     let url = format!("http://{}/v1/health", node.addr);
-    let http = reqwest::Client::new();
+    let http = haystash_gate::tls::http_client();
     let metrics = http
         .get(format!("http://{}/metrics", node.addr))
         .send()

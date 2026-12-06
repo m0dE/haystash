@@ -28,4 +28,9 @@ hyper.workspace = true
 hyper-util.workspace = true
 tower.workspace = true
 tokio-rustls.workspace = true
+rustls.workspace = true
 rustls-pemfile.workspace = true
+
+[dev-dependencies]
+# A throwaway certificate for the TLS tests.
+rcgen.workspace = true
