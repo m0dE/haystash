@@ -14,11 +14,13 @@
 Please report vulnerabilities **privately**. Do not open a public issue, pull request or
 discussion for a suspected vulnerability.
 
-- **Email:** `security@example.org`
-- **GitHub:** "Report a vulnerability" (private security advisories) on this repository, once enabled.
+- **GitHub:** open the [Security tab of m0dE/haystash](https://github.com/m0dE/haystash/security)
+  and choose **Report a vulnerability** (GitHub private vulnerability reporting). Only the
+  maintainers see the report.
 
-> **TODO (maintainers):** `security@example.org` is a placeholder. Replace it with a monitored
-> address (and publish a PGP key or enable GitHub private advisories).
+> **Maintainers:** private vulnerability reporting must stay enabled on `m0dE/haystash`
+> (Settings › Code security); the publishing script refuses to publish while it is off.
+> TODO: add a monitored email address (and a PGP key) as a second channel.
 
 Include as much of the following as you can:
 

@@ -58,14 +58,14 @@ The design below fixes both.
 - **For developers:** present Haystash as an *encrypted database*. Developers declare tables,
   call `insert`, `update`, `delete` and `list`, and attach permissions to tables. That is what
   app builders want to buy: "Supabase, but your servers can't read it", not "encrypted
-  storage". It also matches the project plan's top risk: developers find raw streams and keys too
+  storage". It also addresses the top adoption risk: developers find raw streams and keys too
   hard.
 - **For the network:** don't build a server-side database that checks ACLs and runs queries.
   - A server can only check "may the billing worker touch table A?" if it can see which table
     an op touches. Today nodes can't, because table names are inside the ciphertext.
   - A server-checked ACL is only as strong as the server, and an honest server is exactly the
     assumption we sell against.
-  - Queries stay on the device, as in the project plan.
+  - Queries stay on the device.
 
 So the permission model has to be **cryptographic**:
 
@@ -189,7 +189,7 @@ from the design, and they differ by what kind of terabyte is meant:
 ### 2.4 What to take from Supabase
 
 1. **Wrap a proven engine.** Covered in §2.1.
-2. **Time to first result.** A new project works in minutes from a pasted snippet. the project plan's
+2. **Time to first result.** A new project works in minutes from a pasted snippet. The
    target is first sync in under 10 minutes; treat that as a launch requirement.
 3. **Open source and self-hostable, with a hosted version that is easier.** Trust comes from
    the first and revenue from the second. Haystash already has both halves.
@@ -297,7 +297,7 @@ be enforced by **readers**, the same way Rule R′ already checks authorship.
 - **Revoking or shrinking a capability means rotating the zone** (M5, unchanged): new keys,
   sealed only to whoever is still allowed. Capability expiry is advisory, because a writer
   chooses its own op version (HLC) and could backdate it. The guarantee comes from rotation.
-  This is the same honest limit the project plan states for consent grants.
+  Consent grants have the same honest limit.
 
 ### 3.4 What each permission costs in trust
 
@@ -339,14 +339,14 @@ Prefer these options in order:
    - The user sees "This app's servers can read: Shipping." Everything else stays
      zero-knowledge.
 3. **Later: confidential compute.** The service runs in an attested enclave, so the user can
-   check what it does with the key (the project plan).
+   check what it does with the key.
 
 ### 4.3 The platform's own records (e.g. which plan a customer is on)
 
 Some data belongs to the platform, not the user, and the third party is already the system of
 record for it: Stripe customer ids, subscription status, invoices. That data should live in the
 platform's ordinary database. Mirror only what the client needs into a platform-writable zone.
-This is the "hybrid is normal" rule from the project plan.
+Hybrid is normal: not everything has to be end-to-end encrypted.
 
 ### 4.4 The platform editing customers' data (support fixes, moderation, migrations)
 
@@ -409,7 +409,7 @@ user can reach and remove their own data without asking the platform.
   could read (it may have kept a copy), and third parties such as Stripe. Deleting from
   Haystash doesn't delete those. The manifest helps here: it is an exact list of which data
   could have left the encrypted zone, so the platform knows what else it must delete.
-- Get counsel to confirm the wording before it goes on the site (as the project plan already says).
+- Get counsel to confirm the wording before it goes on the site.
 
 ---
 
@@ -435,7 +435,7 @@ change, and can I prove it?*
 4. **Encrypted memory for assistants.** A ready-made `memory` table with search done on the
    device: text and embedding indexes are built locally and synced as encrypted data like
    everything else. The server never sees memories or queries. This is the "AI assistant
-   memory" launch market in the project plan.
+   memory" use case.
 5. **A personal vault across apps.** A user's own vault, with their preferences and memory,
    that they grant to each AI app with scoped, revocable access. Users carry their context
    between assistants instead of each vendor keeping its own copy.
@@ -444,7 +444,7 @@ change, and can I prove it?*
 cloud model, the model provider sees that data, and Haystash can't change that. What Haystash
 controls is *which* tables can be read, a log of each grant, and a clean cut-off. For data
 that must not leave at all, the options are a model on the device, or later a model inside an
-attested enclave (the project plan).
+attested enclave.
 
 ---
 

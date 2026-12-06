@@ -41,8 +41,8 @@ Casefile demo all use rustls with the `ring` provider, which has no ML-KEM group
 
 **What a recording of today's traffic would expose later:**
 
-- **unlocked columns**, which is most of an app's data in the hosted database (for the pilot app,
-  everything that isn't locked);
+- **unlocked columns**, which is most of an app's data in the hosted database (for most
+  apps, everything that isn't locked);
 - **passwords** sent at sign-in;
 - the **admin token** and **service key** if they are sent and not rotated afterwards. These
   last until someone rotates them. A session token expires, so it matters less;
