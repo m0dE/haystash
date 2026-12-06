@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Docs · Haystash DB</title>
-  <meta name="description" content="How to build on Haystash DB, a Postgres database with a data API, sign-in and a JavaScript client, where columns holding personal data can be locked: encrypted on the user's device with a key the server never holds.">
+  <meta name="description" content="Build on Haystash DB: Postgres with a data API, sign-in and a JavaScript client. Columns with personal data can be locked, encrypted on the user's device with a key the server never holds.">
   <link rel="stylesheet" href="/fonts/fonts.css">
   <link rel="stylesheet" href="/site.css">
   <link rel="alternate" type="text/markdown" href="/docs.md" title="These docs as Markdown">
@@ -40,30 +40,28 @@
 
   <article>
     <h1>Docs</h1>
-    <p style="margin-top:14px">Haystash DB is a Postgres database with a data API, sign-in and a JavaScript client, like Supabase or Neon. You can mark the columns that hold personal data as <b>locked</b>. A locked value is encrypted on the user's own device with a key the server never holds. The database, its backups, the server and anyone who copies them see only ciphertext for that column.</p>
-    <p>Everything else is ordinary Postgres. You can connect with <code>psql</code>. Other columns stay readable and searchable. Postgres row-level security, written by the server, decides who reaches which rows.</p>
-    <p><b>Status: a prototype, not audited.</b> Nobody outside the project has reviewed the code. Do not put production data in it yet. The hosted service is invite-only and not open yet. This page is a short version of the developer docs in <code>docs/db/</code> in the repository; those pages have every detail.</p>
-    <p class="agent-note"><b>Using an AI agent?</b> Point it at <a href="/llms.txt">/llms.txt</a>. This whole page is also plain Markdown in one file at <a href="/docs.md">/docs.md</a>.</p>
+    <p style="margin-top:14px">Haystash DB is Postgres with a data API, sign-in and a JavaScript client, like Supabase or Neon. Columns you mark <b>locked</b> are encrypted on the user's device with a key the server never holds, so the database, backups, server and anyone who copies them see only ciphertext. Everything else is ordinary, searchable Postgres you can reach with <code>psql</code>. Row-level security, written by the server, decides who reaches which rows.</p>
+    <p><b>Status: a prototype, not audited.</b> Don't store production data yet. Hosted is invite-only. Full docs: <code>docs/db/</code> in the repository.</p>
+    <p class="agent-note"><b>AI agents:</b> use <a href="/llms.txt">/llms.txt</a>, or this page as Markdown at <a href="/docs.md">/docs.md</a>.</p>
 
     <h2 id="quickstart">Quickstart</h2>
     <h3>1. Get a server</h3>
-    <p>Two ways, with the same database, client and console:</p>
     <ul>
-      <li><b><a href="/hosted.html">Hosted</a>:</b> Haystash runs it. Sign up, create a project, and copy its address and backend key. Invite-only, and not open yet.</li>
-      <li><b><a href="/self-hosting.html">Self-hosted</a>:</b> you run one server beside your own Postgres. <code>scripts/db-dev.sh</code> in the repository starts both on your machine, at <code>http://127.0.0.1:7400</code> (<a href="/self-hosting.html#run">how</a>).</li>
+      <li><b><a href="/hosted.html">Hosted</a>:</b> Haystash runs it. Create a project and copy its address and backend key.</li>
+      <li><b><a href="/self-hosting.html">Self-hosted</a>:</b> run one server beside your own Postgres. <code>scripts/db-dev.sh</code> starts both at <code>http://127.0.0.1:7400</code> (<a href="/self-hosting.html#run">how</a>).</li>
     </ul>
-    <p>Below, <code>URL</code> is your server's address: the project address the dashboard shows when hosted, or <code>http://127.0.0.1:7400</code> on your machine.</p>
+    <p>Both have the same database, client and console. <code>URL</code> below means your server's address.</p>
 
     <h3>2. Create a table and lock a column</h3>
-    <p>Hosted: open the project in the dashboard. Self-hosted: open <code>http://127.0.0.1:7400/console/</code> and paste the admin token.</p>
+    <p>Use the dashboard (hosted), or <code>http://127.0.0.1:7400/console/</code> with the admin token (self-hosted).</p>
     <ol>
-      <li><b>Tables → Create table.</b> Name it <code>notes</code>. Keep access <b>Owner</b>, so each signed-in user reaches only their own rows. The dialog suggests two columns, <code>title</code> and <code>body</code>, with <b>Lock</b> ticked on <code>body</code>.</li>
-      <li>To lock a column later, press <b>Lock</b> on the table's <b>Columns</b> tab. The console first shows a dry run: what will happen to each row, and anything that blocks the lock. Type <code>notes.body</code> to confirm.</li>
+      <li><b>Tables → Create table</b>, named <code>notes</code>. Keep access <b>Owner</b> so users reach only their own rows. Keep the suggested <code>title</code> and <code>body</code>, with <b>Lock</b> ticked on <code>body</code>.</li>
+      <li>To lock a column later, press <b>Lock</b> on the <b>Columns</b> tab, check the dry run (effect on each row, blockers) and type <code>notes.body</code> to confirm.</li>
     </ol>
-    <p>Self-hosted, the same works without the console, with the admin API (<a href="/self-hosting.html#run">example</a>).</p>
+    <p>Self-hosted also works through the admin API (<a href="/self-hosting.html#run">example</a>).</p>
 
     <h3>3. Read and write from the client</h3>
-    <p>The client is not on npm yet. Install it from the repository:</p>
+    <p>The client isn't on npm yet. Install it from the repository:</p>
 <pre><code>npm init -y &amp;&amp; npm install /path/to/haystash/packages/db</code></pre>
 <pre><code>import { createClient, fileStorage } from '@haystash/db'
 
@@ -84,15 +82,15 @@ await db.from('notes').insert({ title: 'Monday', body: 'only I can read this' })
 const { data, stored } = await db.from('notes').select('title, body').includeStored()
 console.log(data.at(-1))     // { title: 'Monday', body: 'only I can read this' }
 console.log(stored.at(-1))   // { title: 'Monday', body: 'hs1.k.1._qmrOe7KdCJc5Owt…' }</code></pre>
-    <p><code>device.json</code> is not encrypted (only its owner can read it). Keep it out of version control. In a browser, import the same client from the server with no build step:</p>
+    <p><code>device.json</code> is unencrypted (readable only by its owner); keep it out of version control. Browsers can import the client from the server, no build step:</p>
 <pre><code>&lt;script type="module"&gt;
   import { createClient } from 'https://&lt;ref&gt;.&lt;domain&gt;/sdk/db.js'
   const db = await createClient('https://&lt;ref&gt;.&lt;domain&gt;', { pinned: ['notes.body'] })
 &lt;/script&gt;</code></pre>
-    <p>A page on another origin must be allowed: in the project's Settings (<b>Allowed app addresses</b>) when hosted, or in <code>HAYSTASH_ORIGINS</code> when self-hosted. The dev script also serves an example app, a private journal, at <code>/journal/</code>. It needs a table <code>entries</code> with <code>title</code> and a locked <code>body</code>.</p>
+    <p>Allow other origins in Settings, <b>Allowed app addresses</b> (hosted), or <code>HAYSTASH_ORIGINS</code> (self-hosted). The dev script also serves an example journal at <code>/journal/</code>, which needs a table <code>entries</code> with <code>title</code> and a locked <code>body</code>.</p>
 
     <h3>4. Look at what Postgres stores</h3>
-    <p><code>includeStored()</code> above already shows it. On your own machine you can also ask Postgres directly:</p>
+    <p><code>includeStored()</code> shows it. Locally, you can also query Postgres:</p>
 <pre><code>$ psql postgres://haystash_server@127.0.0.1:54329/haystash_dev -c "SELECT title, left(body, 40) AS body FROM notes"
  title  |                   body
 --------+------------------------------------------
@@ -100,55 +98,44 @@ console.log(stored.at(-1))   // { title: 'Monday', body: 'hs1.k.1._qmrOe7KdCJc5O
 
 $ psql … -c "INSERT INTO notes(owner, title, body) VALUES ('someone', 'x', 'plain text')"
 ERROR:  new row for relation "notes" violates check constraint "hs_lock_body"</code></pre>
-    <p>Postgres itself refuses plaintext in a locked column, even from the role that owns the table. To stop, press Ctrl-C in the terminal running <code>scripts/db-dev.sh</code>, then run <code>scripts/pg-dev.sh stop</code>.</p>
+    <p>Postgres rejects plaintext in a locked column, even from the table's owner role. To stop, press Ctrl-C in <code>scripts/db-dev.sh</code>, then run <code>scripts/pg-dev.sh stop</code>.</p>
 
     <h2 id="concepts">Concepts</h2>
     <h3>Locked columns</h3>
-    <p>A table is ordinary Postgres. Any column whose values are personal can be locked. From then on:</p>
-    <ul>
-      <li><b>Writing:</b> the user's device encrypts the value before the request is built. The client never sends plaintext for a locked column.</li>
-      <li><b>Reading:</b> the server returns the stored text and the device decrypts it. The app gets plain values.</li>
-      <li><b>Who can read it:</b> only the row's <b>owner</b>, on any of their devices. Every table with a locked column has an <code>owner</code> column holding a user id.</li>
-      <li><b>Who cannot:</b> the server, the Postgres administrator, a backup, your backend, other users, and you as the database owner.</li>
-    </ul>
-    <p>A locked column is stored as <code>text</code> and is always nullable. Ten types can be locked: <code>text integer bigint numeric boolean timestamptz date jsonb uuid double precision</code>. The device checks the type before writing and returns the right JavaScript type when reading.</p>
+    <p>The device encrypts locked values before sending and decrypts them on read; plaintext never leaves it. Only the row's <b>owner</b> can read them, on any of their devices, so these tables need an <code>owner</code> column holding a user id.</p>
+    <p>Locked columns are stored as nullable <code>text</code>. Ten types can be locked: <code>text integer bigint numeric boolean timestamptz date jsonb uuid double precision</code>. The device checks the type on write and restores it on read.</p>
 
     <h3>Cells: what the database stores</h3>
-    <p>The text stored in a locked column for one row is a <b>cell</b>. It has one of three forms:</p>
+    <p>A <b>cell</b> is one row's stored value in a locked column:</p>
     <table>
       <thead><tr><th>Form</th><th>Looks like</th><th>Made by</th></tr></thead>
       <tbody>
         <tr><td>Device</td><td><code>hs1.k.1.E92QpQnk…</code></td><td>The owner's device, on every write</td></tr>
-        <tr><td>Sealed</td><td><code>hs1.s.1.H5asjWDr…</code></td><td>The server, while locking a column that already had values. Only the owner's device can open it.</td></tr>
-        <tr><td>Waiting</td><td><code>hs0."eggs, flour"</code></td><td>The server, for a value whose owner has no keys yet. It is still plaintext, marked. It exists only while a column is locking.</td></tr>
+        <tr><td>Sealed</td><td><code>hs1.s.1.H5asjWDr…</code></td><td>The server, when locking a column with existing values; only the owner's device opens it</td></tr>
+        <tr><td>Waiting</td><td><code>hs0."eggs, flour"</code></td><td>The server, for an owner with no keys yet: marked plaintext, only while a column is locking</td></tr>
       </tbody>
     </table>
-    <p>A cell is bound to its project, table, column and owner. Copied into another row, or changed by one character, it does not open. When a device reads a Sealed or Waiting cell, it re-encrypts it as a Device cell in the background. Values are padded, so a cell's length shows only a size range. Locked columns take more space than the values they hold.</p>
+    <p>Cells are bound to their project, table, column and owner: moved or changed by one character, they won't open. Devices rewrite Sealed and Waiting cells they read as Device cells. Padding means length shows only a size range, and locked columns take more space.</p>
 
     <h3>The two-part key</h3>
-    <p>Each user has a <b>root key</b>, made on their device at sign-up. Every column key is derived from it on the device; it never leaves the device in the clear. The root key is stored only wrapped under two parts held by different parties:</p>
-    <ul>
-      <li>the device's own secret, or the user's recovery code (or a passkey), <b>and</b></li>
-      <li>a secret held by the <b>Key Gate</b>, the part of the server that handles sign-in and keys.</li>
-    </ul>
-    <p>Neither the Key Gate nor a device alone can unwrap it. Signing in says who the person is; it does not open a key by itself.</p>
+    <p>Each user's <b>root key</b> is made on their device at sign-up and never leaves it in the clear; column keys derive from it. It is stored wrapped under two parts held by different parties: the device secret, recovery code or passkey, <b>and</b> a secret held by the <b>Key Gate</b> (the server's sign-in and key service). Neither unwraps it alone, so signing in opens no key.</p>
 
     <h3>Devices and recovery codes</h3>
     <table>
       <thead><tr><th>Situation</th><th>What happens</th></tr></thead>
       <tbody>
-        <tr><td>Sign up</td><td>The device makes the keys. The user gets a <b>recovery code</b>, shown once.</td></tr>
-        <tr><td>Sign in on a device used before</td><td>The device unlocks with its stored secret and the Key Gate's share.</td></tr>
-        <tr><td>Sign in on a new device</td><td>The answer is <code>new_device</code>. The user types a code shown on the new device into a device that is already signed in (<b>approval</b>), uses their <b>passkey</b>, or enters the <b>recovery code</b>.</td></tr>
-        <tr><td>Lost recovery code</td><td>A signed-in device makes a new one. The old one stops working.</td></tr>
-        <tr><td>A device is revoked</td><td>Its sessions end at once. The user's other devices stay signed in.</td></tr>
-        <tr><td>Lost every device, every passkey and the recovery code</td><td>The locked values are gone. Nobody, including you, can get them back.</td></tr>
+        <tr><td>Sign up</td><td>The device makes the keys and shows a <b>recovery code</b> once.</td></tr>
+        <tr><td>Sign in on a known device</td><td>It unlocks with its stored secret and the Key Gate's share.</td></tr>
+        <tr><td>Sign in on a new device</td><td>The answer is <code>new_device</code>. The user types a code shown on the new device into a signed-in one (<b>approval</b>), uses a <b>passkey</b>, or enters the <b>recovery code</b>.</td></tr>
+        <tr><td>Lost recovery code</td><td>A signed-in device makes a new one; the old one stops working.</td></tr>
+        <tr><td>A device is revoked</td><td>Its sessions end at once; other devices stay signed in.</td></tr>
+        <tr><td>Lost every device, every passkey and the recovery code</td><td>The locked values are gone for good, for you too.</td></tr>
       </tbody>
     </table>
-    <p>A <b>passkey</b> can replace the recovery code where the browser supports it: one fingerprint or face check on a new device, nothing to write down. It moves trust to the passkey provider (Apple, Google, a password manager) and works only on your site's own address. An optional, off-by-default <b>Keeper</b> service lets a new device open the keys with a Google or Apple sign-in alone. It is a much weaker promise; read <code>docs/db/SECURITY.md</code> in the repository before turning it on.</p>
+    <p>A <b>passkey</b> can replace the recovery code where browsers support it: one fingerprint or face check. It shifts trust to the provider (Apple, Google, a password manager) and works only on your site's address. An optional <b>Keeper</b>, off by default, opens a new device's keys with only a Google or Apple sign-in. That is a much weaker promise; read <code>docs/db/SECURITY.md</code> first.</p>
 
     <h3>Access modes</h3>
-    <p>Each table has one of three modes. Postgres enforces them with row-level security policies the server writes.</p>
+    <p>Postgres enforces each table's mode through server-written row-level security.</p>
     <table>
       <thead><tr><th>Mode</th><th>Signed-in users</th><th>Visitors</th><th>Your backend (service key)</th></tr></thead>
       <tbody>
@@ -157,13 +144,12 @@ ERROR:  new row for relation "notes" violates check constraint "hs_lock_body"</c
         <tr><td><code>public_read</code></td><td>Read every row; change only their own</td><td>Read every row</td><td>Every row</td></tr>
       </tbody>
     </table>
-    <p>A table with a locked column must be <code>private</code> or <code>owner</code>. The <code>owner</code> column defaults to the signed-in user's id, and a user cannot change it.</p>
+    <p>Tables with a locked column must be <code>private</code> or <code>owner</code>. <code>owner</code> defaults to the signed-in user's id, and users can't change it.</p>
 
     <h3>The signed list of locked columns, and <code>pinned</code></h3>
-    <p>The server keeps a <b>manifest</b>: the list of every column that is locked, or ever was. The Key Gate signs it. A column only moves forward (<code>locking</code> → <code>locked</code> → <code>dropped</code>), and a dropped column's name can never be used again.</p>
-    <p>Every device remembers the highest version it has seen and every column on it. It stops working rather than accept a list that is older, drops a column, or moves one backwards. This stops a compromised server from quietly turning a lock off and receiving plaintext. A device that has never seen the list (a new browser, a script with no storage) has nothing to compare with, so apps should <b>pin</b> their locked columns in code:</p>
+    <p>The server keeps a <b>manifest</b> of every column ever locked, signed by the Key Gate. Columns only move forward (<code>locking</code> → <code>locked</code> → <code>dropped</code>), and dropped names are retired. Devices remember the highest version and columns they have seen, and stop rather than accept a list that is older, drops a column or moves one backwards. A compromised server therefore can't silently turn a lock off. A device with no history (a new browser, a script without storage) has nothing to compare, so <b>pin</b> locked columns in code:</p>
 <pre><code>const db = await createClient(url, { pinned: ['notes.body'] })</code></pre>
-    <p>One side effect: resetting a development server, or restoring an old backup, makes browsers that used it refuse it. That is the protection working. <a href="/self-hosting.html#restore">Self-hosting</a> says how to recover after a restore; on a hosted project, we do it as part of the restore.</p>
+    <p>Browsers that used a dev server will refuse it after a reset or an old-backup restore. Recovery: <a href="/self-hosting.html#restore">Self-hosting</a>; hosted restores include it.</p>
 
     <h3>What a locked column cannot do</h3>
     <table>
@@ -174,7 +160,7 @@ ERROR:  new row for relation "notes" violates check constraint "hs_lock_body"</c
         <tr><td>Lock the primary key or the <code>owner</code> column</td><td>Lock the other columns</td></tr>
         <tr><td>Make the table <code>public_read</code></td><td>Use <code>owner</code></td></tr>
         <tr><td>Change a row's owner</td><td>Delete the row and insert it again as the new owner</td></tr>
-        <tr><td>Read it, or write a value, with the service key</td><td>Have the user's device write it; the backend may write <code>null</code></td></tr>
+        <tr><td>Read or write it with the service key</td><td>Have the user's device write it; the backend may write <code>null</code></td></tr>
         <tr><td>Rename or unlock it</td><td>Drop the column (its name is retired)</td></tr>
         <tr><td>Share it with another user</td><td>Not built yet</td></tr>
         <tr><td>Trust it against the server</td><td>Treat locked values as confidential, not tamper-proof</td></tr>
@@ -182,7 +168,7 @@ ERROR:  new row for relation "notes" violates check constraint "hs_lock_body"</c
     </table>
 
     <h2 id="client">The JavaScript client</h2>
-    <p><code>@haystash/db</code> works in browsers and Node 22. Install it from the repository (<code>packages/db</code>), or import it in a browser from the server's <code>/sdk/db.js</code>. Bundling it with your app is safer: then the database server cannot change the code that runs with the user's keys. Every call resolves to <code>{ data, error }</code> and does not throw for a server error. The full reference is <code>packages/db/README.md</code> in the repository.</p>
+    <p><code>@haystash/db</code> runs in browsers and Node 22. Install it from <code>packages/db</code> or import it from the server's <code>/sdk/db.js</code>. Bundling is safer: the database server can't change code that handles user keys. Calls resolve to <code>{ data, error }</code> instead of throwing. Reference: <code>packages/db/README.md</code>.</p>
     <h3>Connect</h3>
 <pre><code>import { createClient } from '@haystash/db'
 
@@ -230,7 +216,7 @@ await db.from('entries').delete().eq('title', 'Draft')
 
 await db.from('entries').select().is('body', null)   // error.code 'locked_column': body is locked
 await db.from('entries').update({ title: 'x' })      // error.code 'filter_required'</code></pre>
-    <p>Builder methods: <code>select insert update delete eq neq gt gte lt lte like ilike in is not order limit range single maybeSingle includeStored</code>. A filter or an order on a locked column is refused before the request is sent.</p>
+    <p>Builder methods: <code>select insert update delete eq neq gt gte lt lte like ilike in is not order limit range single maybeSingle includeStored</code>. Filters and orders on locked columns are refused before sending.</p>
     <h3>What the server stores: <code>includeStored()</code></h3>
 <pre><code>const { data, stored } = await db.from('notes').select('title, body').includeStored()
 // data[0].body   === 'only I can read this'
@@ -244,10 +230,10 @@ const { data } = await svc.from('entries').select('title, body')
 isLocked(data[0].body)                                    // true: the backend sees only the cell
 await svc.from('entries').update({ body: 'from the backend' }).eq('title', 'Tuesday')
 // error: { code: 'locked_column', status: 403 }</code></pre>
-    <p>The service key reaches every row of every table, whatever the access mode. For locked columns it sees only ciphertext, and it can write only <code>null</code> to them. Keep it on your server, never in a browser.</p>
+    <p>The service key reaches every row regardless of access mode, but sees only ciphertext in locked columns and can write only <code>null</code> there. Never put it in a browser.</p>
 
     <h2 id="own-sign-in">Your app's own sign-in</h2>
-    <p>If your app already signs people in (Google, Discord, or passwords it checks itself), it can keep doing so. After your own login check, your backend asks Haystash for a <b>ticket</b> for that person, using the service key. The browser hands the ticket to the client. A ticket says only who the person is: it works once, for 60 seconds, and opens no key. Keys still come from the device, an approval, a passkey or the recovery code.</p>
+    <p>Keep your own sign-in (Google, Discord, passwords). After your login check, your backend uses the service key to mint a <b>ticket</b>, and the browser passes it to the client. A ticket proves identity only: it works once, for 60 seconds, and opens no key. Keys still come from the device, an approval, a passkey or the recovery code.</p>
     <h3>On your backend</h3>
 <pre><code>import { createServiceClient } from '@haystash/db'
 
@@ -260,7 +246,7 @@ app.post('/api/haystash-ticket', async (req, res) =&gt; {
   if (error) return res.status(502).json({ code: error.code })
   res.json({ userId: me.id, ticket: data.ticket })
 })</code></pre>
-    <p><code>id</code> is your own user id (letters, digits, <code>_</code> and <code>-</code>, up to 64 characters). It becomes the Haystash user id, the value in <code>owner</code> columns. <code>email</code> and <code>name</code> are optional and only shown in the console.</p>
+    <p><code>id</code> is your user id (letters, digits, <code>_</code> and <code>-</code>, up to 64 characters) and becomes the Haystash user id in <code>owner</code> columns. <code>email</code> and <code>name</code> are optional, shown only in the console.</p>
     <h3>In the browser</h3>
 <pre><code>const db = await createClient('https://db.example.com', { pinned: ['notes.body'] })
 
@@ -276,16 +262,15 @@ if (!db.auth.user) {                   // a stored session resumes without a tic
 await db.auth.signOut()</code></pre>
     <h3>Before you use it</h3>
     <ul>
-      <li>Your backend, and anyone who holds the service key, can get a ticket for any user. That lets them act as that user for unlocked data, and take over an account that has never signed in. It does not let them read anything a user's device has locked.</li>
-      <li>Mint a ticket only for the person your own session proves.</li>
-      <li>Set <code>HAYSTASH_PASSWORD_SIGNIN=off</code> on the server to close its own email-and-password sign-up and sign-in. Tickets are then the only way in.</li>
-      <li>To move existing users, import them with <code>haystash import users --external</code> (see <a href="#migrating">Migrating</a>).</li>
+      <li>Anyone with the service key can mint a ticket for any user, act as them on unlocked data, and take over accounts that never signed in. They still can't read locked data. Mint tickets only for the person your session proves.</li>
+      <li><code>HAYSTASH_PASSWORD_SIGNIN=off</code> turns off the server's own email-and-password sign-up and sign-in, so tickets are the only way in.</li>
+      <li>Move existing users with <code>haystash import users --external</code> (<a href="#migrating">Migrating</a>).</li>
     </ul>
-    <p><code>apps/own-signin</code> in the repository is a small working example. With <code>scripts/db-dev.sh</code> running, start it with <code>scripts/own-signin-demo.sh</code>.</p>
+    <p>Example: <code>apps/own-signin</code>. With <code>scripts/db-dev.sh</code> running, start it with <code>scripts/own-signin-demo.sh</code>.</p>
 
     <h2 id="migrating">Migrating an existing app</h2>
     <h3>What fits</h3>
-    <p>A column fits if <b>only the row's owner ever needs to read it</b>, and your server never needs to filter, sort, search, join or process it. Each row needs an owner who can sign in to Haystash.</p>
+    <p>A column fits if <b>only the row's owner reads it</b> and your server never filters, sorts, searches, joins or processes it. Every row needs an owner who can sign in.</p>
     <table>
       <thead><tr><th>Fits</th><th>Does not fit (in this version)</th></tr></thead>
       <tbody>
@@ -300,18 +285,17 @@ haystash lock t.col --dry-run      (fix blockers, repeat)
 haystash lock t.col                (values wait for their owners)
 users sign in: keys made, values sealed
 purge what is left (optional), then scrub the table</code></pre>
-    <p>The importer is <code>packages/cli</code> in the repository. It only reads your source database. Use a source role that can only read.</p>
-    <p>The commands below are for a self-hosted server, with its admin token. A hosted project uses a CLI token instead (<a href="/hosted.html#cli">how</a>).</p>
+    <p>The importer (<code>packages/cli</code>) only reads the source; use a read-only role. These commands use a self-hosted admin token; hosted projects use a CLI token (<a href="/hosted.html#cli">how</a>).</p>
 <pre><code>cd packages/cli &amp;&amp; npm install
 export HAYSTASH_URL=http://127.0.0.1:7400
 export HAYSTASH_ADMIN_TOKEN=$(cat .haystash-db/dev/admin.token)
 alias haystash="node $PWD/bin/haystash.js"</code></pre>
     <h3>Import users</h3>
-    <p>Import users first, so the rows you import next have owners the Key Gate knows. With their password hashes:</p>
+    <p>Import users first, so rows get owners the Key Gate knows. With password hashes:</p>
 <pre><code>haystash import users --from postgres://app@db.internal:5432/app --source accounts \
   --id id --email email --hash password_hash --name display_name --where "deleted_at IS NULL"</code></pre>
-    <p>Accepted hashes: bcrypt up to cost 12, and Argon2 in PHC form up to 64 MiB and 4 passes. An imported user's first sign-in with their old password <b>claims</b> the account: the device makes their keys and they get a recovery code. A second factor from the old system is not checked at claim.</p>
-    <p>If your app keeps its own sign-in, import users without hashes and sign them in with <a href="#own-sign-in">tickets</a>:</p>
+    <p>Accepted: bcrypt up to cost 12; Argon2 (PHC form) up to 64 MiB and 4 passes. A user's first sign-in with their old password <b>claims</b> the account: the device makes keys and shows a recovery code. Old second factors aren't checked.</p>
+    <p>Apps keeping their own sign-in import without hashes and use <a href="#own-sign-in">tickets</a>:</p>
 <pre><code>haystash import users --from postgres://app@db.internal:5432/app --source accounts \
   --id id --email email --name display_name --external</code></pre>
     <h3>Import tables</h3>
@@ -322,7 +306,7 @@ haystash import postgres postgres://app@db.internal:5432/app --tables memos \
 # from MongoDB
 haystash import mongodb mongodb://db.internal:27017/shop --collections addresses \
   --owner addresses=userId --access owner --skip-unknown-owners</code></pre>
-    <p><code>--owner</code> copies the given column into a new <code>owner</code> column. <code>--skip-unknown-owners</code> leaves out rows whose owner was not imported, because such rows would block every lock. Defaults, indexes, foreign keys, constraints, triggers and views are not copied. Tables need a single-column primary key.</p>
+    <p><code>--owner</code> copies a column into a new <code>owner</code> column. <code>--skip-unknown-owners</code> skips rows with unimported owners, which would block every lock. Defaults, indexes, foreign keys, constraints, triggers and views aren't copied. Tables need a single-column primary key.</p>
     <h3>Lock, with a dry run first</h3>
 <pre><code>$ haystash lock memos.body --dry-run
 Locking memos.body (text)
@@ -332,38 +316,37 @@ Locking memos.body (text)
 No blockers.
 
 $ haystash lock memos.body</code></pre>
-    <p>The dry run changes nothing. It lists any <b>blockers</b> with a fix: no primary key or <code>owner</code> column, a <code>public_read</code> table, rows without a known owner, an index, default, foreign key or view on the column, an unsupported type, values that cannot be stored exactly, or values over 1 MiB.</p>
+    <p>The dry run changes nothing and lists <b>blockers</b> with fixes: no primary key or <code>owner</code> column, a <code>public_read</code> table, rows without a known owner, an index, default, foreign key or view on the column, an unsupported type, values not storable exactly, or values over 1 MiB.</p>
     <h3>Waiting values</h3>
-    <p>Once the lock starts, every device encrypts new values. Values whose owner has keys are sealed within about a minute. Values of imported users who have not signed in yet stay as <b>waiting</b> cells: still readable in the database, marked, and counted in the console. Each is sealed after that user's first sign-in. The column becomes <code>locked</code> when none are left. Follow progress in the console or with <code>haystash status</code>.</p>
+    <p>Once locking starts, devices encrypt all new values, and values whose owners have keys are sealed within about a minute. Imported users who haven't signed in keep <b>waiting</b> cells (readable, marked, counted in the console) until their first sign-in. The column turns <code>locked</code> when none remain. Track it in the console or with <code>haystash status</code>.</p>
     <h3>Purge and scrub</h3>
     <ul>
-      <li><b>Purge</b> finishes the lock without waiting. It seals what it can, then sets the remaining waiting values to <code>NULL</code>. <b>Those values are deleted.</b> It has a dry run and needs a typed confirmation. It is in the console and the admin API (not yet in the command-line tool).</li>
-      <li><b>Scrub</b> (recommended) rewrites the table with <code>VACUUM (FULL, ANALYZE)</code>, so old plaintext row versions do not linger on disk. It cannot reach backups, replicas or logs made before. Expire those yourself.</li>
+      <li><b>Purge</b> finishes now: it seals what it can and sets remaining waiting values to <code>NULL</code>. <b>Those values are deleted.</b> It has a dry run and a typed confirmation, in the console and admin API only.</li>
+      <li><b>Scrub</b> (recommended) runs <code>VACUUM (FULL, ANALYZE)</code> so old plaintext row versions leave the disk. Earlier backups, replicas and logs are untouched; expire them yourself.</li>
     </ul>
-    <p>There is no unlock. Keep the old database serving the app until the Haystash copy is checked, and try the whole procedure on a copy first.</p>
+    <p>There is no unlock. Keep the old database live until the Haystash copy is checked, and rehearse on a copy first.</p>
 
     <h2 id="console">The console and keys</h2>
-    <p>The server serves an admin console at <code>/console/</code>. It is static files with no build step, in light and dark.</p>
+    <p>Admin console at <code>/console/</code>: static files, no build step, light and dark.</p>
     <table>
       <thead><tr><th>Screen</th><th>Shows and does</th></tr></thead>
       <tbody>
         <tr><td>Overview</td><td>What is locked, waiting values left, users, a getting-started checklist</td></tr>
         <tr><td>Tables</td><td>Create tables; each column's lock state; <b>Lock</b> with a dry run, progress, purge and scrub</td></tr>
-        <tr><td>Data</td><td>"What the database holds": rows exactly as stored, locked cells shown as ciphertext</td></tr>
+        <tr><td>Data</td><td>Rows as stored; locked cells as ciphertext</td></tr>
         <tr><td>Access</td><td>The three access modes</td></tr>
         <tr><td>Users</td><td>Users, devices, imported users; suspend, sign out, revoke a device, delete</td></tr>
         <tr><td>Connect</td><td>The URL, the service key (rotate), client and import snippets</td></tr>
       </tbody>
     </table>
-    <p>Destructive actions need a typed confirmation. The console never offers "unlock".</p>
-    <p>On a hosted project the same screens are in the dashboard, with Settings, Usage and CLI tokens beside them. You never see the admin token there; the dashboard acts for you.</p>
+    <p>Destructive actions need a typed confirmation; there is no unlock. Hosted projects have these screens in the dashboard, plus Settings, Usage and CLI tokens, and the dashboard holds the admin token for you.</p>
     <h3>Admin token</h3>
-    <p>A random token the server makes on its first start, stored readable in <code>admin.token</code> in the data directory. It runs the console and the admin API, and has full power: it creates and deletes tables and users, imports, locks, purges and rotates the service key. It <b>cannot read locked values</b>, and it grants nothing on the data API. There is one admin token; more admins with separate permissions are not built yet.</p>
+    <p>Random, made on first start, stored readable in <code>admin.token</code> in the data directory. It has full power over the console and admin API (tables, users, imports, locks, purges, service-key rotation) but <b>cannot read locked values</b> and grants nothing on the data API. There is only one; multiple admins aren't built yet.</p>
     <h3>Backend key (service key)</h3>
-    <p>Starts with <code>hsk_</code>. It is shown once, at the first start, and the server keeps only its hash. Copy it then, or rotate it later in the console (<b>Connect</b>) or with <code>POST /admin/keys/rotate</code>; the old key stops working at once. It reaches every row, but sees only ciphertext in locked columns.</p>
+    <p>Starts with <code>hsk_</code> and is shown once, at first start; the server keeps only its hash. Rotate it in <b>Connect</b> or with <code>POST /admin/keys/rotate</code>; the old key stops working at once.</p>
 
     <h2 id="api">HTTP API overview</h2>
-    <p>One server, several prefixes. A hosted project's address answers only <code>/v1</code>, <code>/gate</code>, <code>/sdk</code> and <code>/health</code>; its admin API is reached through the dashboard.</p>
+    <p>A hosted project's address answers only <code>/v1</code>, <code>/gate</code>, <code>/sdk</code> and <code>/health</code>; its admin API goes through the dashboard.</p>
     <table>
       <thead><tr><th>Prefix</th><th>What</th><th>Credential</th></tr></thead>
       <tbody>
@@ -383,54 +366,51 @@ $ haystash lock memos.body</code></pre>
         <tr><td>Admin token</td><td><code>x-admin-token: &lt;token&gt;</code></td></tr>
       </tbody>
     </table>
-    <p>Main data routes: <code>GET /v1/manifest</code>, <code>GET /v1/schema</code>, <code>GET</code>/<code>POST</code>/<code>PATCH</code>/<code>DELETE /v1/rows/{table}</code>, <code>POST /v1/settle/{table}</code>, and <code>POST /v1/auth/ticket</code> (service key only). Errors are JSON, <code>{"error": "&lt;code&gt;", "message": "…"}</code>; branch on <code>error</code>. The Key Gate routes carry signed and wrapped key material, so use the JavaScript client rather than calling them by hand.</p>
-    <p>The full reference, with filters, limits, every route and every error code, is <code>docs/db/API.md</code> in the repository. The exact contract is <code>docs/db/SPEC.md</code>.</p>
+    <p>Main data routes: <code>GET /v1/manifest</code>, <code>GET /v1/schema</code>, <code>GET</code>/<code>POST</code>/<code>PATCH</code>/<code>DELETE /v1/rows/{table}</code>, <code>POST /v1/settle/{table}</code>, and <code>POST /v1/auth/ticket</code> (service key only). Errors are JSON, <code>{"error": "&lt;code&gt;", "message": "…"}</code>; branch on <code>error</code>. Use the JavaScript client for Key Gate routes; they carry signed, wrapped key material. Full reference: <code>docs/db/API.md</code>; exact contract: <code>docs/db/SPEC.md</code>.</p>
 
     <h2 id="security">Security and limits</h2>
-    <p>A locked column's values are encrypted on the owner's device under a key derived from their root key, which the server never holds. The database, its backups, the server and its operator see ciphertext for those columns. Postgres refuses plaintext in a locked column. Devices check the signed list of locked columns, so a compromised database or server cannot quietly switch a lock off for a device that has seen it, or for an app that pins its columns.</p>
     <h3>Threat model in brief</h3>
     <table>
       <thead><tr><th>Who</th><th>Locked values</th><th>Everything else</th></tr></thead>
       <tbody>
-        <tr><td>Someone with a copy of the database or a backup</td><td>Ciphertext only</td><td>Readable: other columns, row ids, owners, timestamps, each cell's size range</td></tr>
-        <tr><td>The database administrator</td><td>Cannot read them or insert plaintext. Can delete rows, set cells to <code>NULL</code> or swap one user's cells.</td><td>Readable</td></tr>
-        <tr><td>The server operator</td><td>Cannot read them: the Key Gate holds only one part of each key</td><td>Readable, plus every user's email and the passwords sent at sign-in</td></tr>
-        <tr><td>A malicious server</td><td>Cannot read stored cells. Can replace a locked value with one of its own, withhold rows, or serve altered client code.</td><td>Readable</td></tr>
-        <tr><td>Another user</td><td>Cannot read or change other users' rows</td><td>Rows of <code>public_read</code> tables</td></tr>
-        <tr><td>A network attacker</td><td>Nothing with TLS in front; everything without it</td><td>As for locked values</td></tr>
+        <tr><td>Anyone with a database copy or backup</td><td>Ciphertext only</td><td>Readable: other columns, row ids, owners, timestamps, cell size ranges</td></tr>
+        <tr><td>The database administrator</td><td>Can't read or insert plaintext; can delete rows, null cells or swap one user's cells</td><td>Readable</td></tr>
+        <tr><td>The server operator</td><td>Can't read: the Key Gate holds only one part of each key</td><td>Readable, plus emails and passwords sent at sign-in</td></tr>
+        <tr><td>A malicious server</td><td>Can't read stored cells; can substitute its own values, withhold rows or serve altered client code</td><td>Readable</td></tr>
+        <tr><td>Another user</td><td>Can't read or change others' rows</td><td><code>public_read</code> rows</td></tr>
+        <tr><td>A network attacker</td><td>Nothing behind TLS; everything without it</td><td>Same</td></tr>
       </tbody>
     </table>
-    <p>The user's device is trusted: malware there sees what the user sees.</p>
-    <p>When Haystash hosts your project, Haystash is the server operator in this table. <a href="/hosted.html#what-we-see">What we can and cannot see</a> says it plainly.</p>
-    <h3>The honest limits</h3>
+    <p>The user's device is trusted: malware there sees what the user sees. When hosted, Haystash is the server operator (<a href="/hosted.html#what-we-see">what we can and cannot see</a>).</p>
+    <h3>Known limits</h3>
     <ul>
-      <li><b>Not audited.</b> Two internal reviews, done by AI reviewers, are not an audit.</li>
-      <li><b>Locked columns cannot be searched,</b> filtered, sorted, indexed or joined.</li>
-      <li><b>A malicious app update</b> can read whatever the user unlocks. So can altered client code: if apps load the client from the server's <code>/sdk/</code>, a compromised server can serve tampered code. Bundling the client keeps the two apart.</li>
-      <li><b>The server can replace a value.</b> It cannot read a locked value, but it can swap in one of its own. Locked values are confidential, not tamper-proof.</li>
-      <li><b>Lost device and recovery code means lost data.</b> A user who loses every device, every passkey and the recovery code loses their locked values. Nobody can recover them.</li>
+      <li><b>Not audited:</b> only two internal AI reviews.</li>
+      <li><b>No search:</b> locked columns can't be filtered, sorted, indexed or joined.</li>
+      <li><b>App code is trusted:</b> a malicious app update can read what the user unlocks, and a compromised server can serve tampered client code from <code>/sdk/</code>. Bundle the client.</li>
+      <li><b>Not tamper-proof:</b> the server can't read a value but can replace it.</li>
+      <li><b>Losing every device, passkey and the recovery code loses the locked values.</b></li>
       <li><b>Values readable before a lock</b> may survive in backups, logs, replicas and old database pages. The claim is "unreadable to the server since this date".</li>
-      <li><b>Waiting values are readable</b> until their owner first signs in, or until you purge them.</li>
-      <li><b>Metadata is not hidden:</b> row ids, owners, timestamps, unlocked columns, whether a locked value is empty, and its size range.</li>
-      <li><b>One process, no failover,</b> and the Key Gate and the API run in that one process.</li>
+      <li><b>Waiting values are readable</b> until first sign-in or purge.</li>
+      <li><b>Metadata is visible:</b> row ids, owners, timestamps, unlocked columns, whether a locked value is empty, and its size range.</li>
+      <li><b>One process, no failover,</b> shared by the Key Gate and the API.</li>
       <li><b>No email verification</b> at sign-up yet.</li>
     </ul>
-    <p>The full threat model, each guarantee with its test, and all known limits are in <code>docs/db/SECURITY.md</code> in the repository. Report problems privately, as described in the repository's <code>SECURITY.md</code>.</p>
+    <p>Full threat model, guarantees with tests, and all limits: <code>docs/db/SECURITY.md</code>. Report problems privately as described in the repository's <code>SECURITY.md</code>.</p>
 
     <h2 id="whats-next">What's next</h2>
-    <p>Not built yet, roughly in the order a real app needs them:</p>
+    <p>Not built yet, roughly in order of need:</p>
     <ul>
-      <li>sign-in with Google or Discord run by Haystash itself (today your app runs it and hands over a ticket);</li>
-      <li>a sealed Keeper, running in attested hardware;</li>
-      <li>sharing a locked value with another user (so no private messages between two people yet);</li>
-      <li>write-only services: a webhook or backend that adds locked data without reading it;</li>
-      <li>exact-match lookup on a locked column, such as finding an account by email;</li>
-      <li>a second factor when an imported user claims their account;</li>
-      <li>the Key Gate and the API in separate processes;</li>
-      <li>more than one admin, with separate permissions;</li>
-      <li><code>purge</code> and <code>scrub</code> in the command-line tool;</li>
-      <li>email verification at sign-up;</li>
-      <li>an external security audit.</li>
+      <li>Google or Discord sign-in run by Haystash (today your app runs it and passes a ticket)</li>
+      <li>a sealed Keeper in attested hardware</li>
+      <li>sharing a locked value with another user (so no private messages yet)</li>
+      <li>write-only services: a webhook or backend that adds locked data without reading it</li>
+      <li>exact-match lookup on a locked column, e.g. account by email</li>
+      <li>a second factor when an imported user claims an account</li>
+      <li>separate processes for the Key Gate and the API</li>
+      <li>multiple admins with separate permissions</li>
+      <li><code>purge</code> and <code>scrub</code> in the CLI</li>
+      <li>email verification at sign-up</li>
+      <li>an external security audit</li>
     </ul>
   </article>
 </div>

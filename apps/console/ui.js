@@ -167,7 +167,7 @@ export function cellForm(v) {
 export const FORM_TEXT = {
   device: { name: 'Device cell', line: 'Encrypted on the owner’s device under the column key. Only the owner’s devices can open it.' },
   sealed: { name: 'Sealed cell', line: 'Sealed by the server to the owner’s public key while the column was locking. Only the owner can open it; their device re-encrypts it as a device cell the next time they read it.' },
-  waiting: { name: 'Waiting', line: 'Still readable by anyone with access to the database. Its owner has no keys yet: a user who has not signed in since the import, or has not finished signing up. It is sealed to them when they sign in, or removed by a purge. A value whose owner already has keys stays waiting only until the sealer’s next pass.' },
+  waiting: { name: 'Waiting', line: 'Still readable by anyone with database access. Its owner has no keys yet (not signed in since the import, or not finished signing up). It is sealed to them when they sign in, or removed by a purge. If the owner already has keys, it is sealed on the sealer’s next pass.' },
 };
 
 /** Splits a cell into its visible prefix and the rest. */

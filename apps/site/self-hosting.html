@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Self-hosting · Haystash DB</title>
-  <meta name="description" content="How to run Haystash DB yourself: one server beside your Postgres. Running it locally, with Docker Compose or by hand; settings; TLS in front; backups of Postgres and the master key file; restoring; upgrades.">
+  <meta name="description" content="Run Haystash DB yourself, one server beside your Postgres: local setup, Docker Compose, settings, TLS, backups, restoring and upgrades.">
   <link rel="stylesheet" href="/fonts/fonts.css">
   <link rel="stylesheet" href="/site.css">
   <link rel="alternate" type="text/markdown" href="/self-hosting.md" title="This page as Markdown">
@@ -38,8 +38,7 @@
 
   <article>
     <h1>Self-hosting</h1>
-    <p style="margin-top:14px">Run Haystash DB yourself: one server process beside your own Postgres. This is how it works today. If you'd rather not run a server, see <a href="/hosted.html">Hosted</a> (invite-only, not open yet).</p>
-    <p>This page is the short version. <code>docs/db/SELF_HOSTING.md</code> in the repository has every setting, rate limits and timeouts, TLS to Postgres, and how to run the tests.</p>
+    <p style="margin-top:14px">Run one server process beside your own Postgres. To skip running a server, see <a href="/hosted.html">Hosted</a> (invite-only, not open yet). <code>docs/db/SELF_HOSTING.md</code> in the repository has every setting, rate limits, timeouts, TLS to Postgres and how to run the tests.</p>
 
     <h2 id="what-runs">What runs</h2>
 <pre><code>browsers, apps, backends
@@ -54,15 +53,15 @@ haystash-db (one process)    data directory: gate.master.key (opens the Key Gate
 Postgres 15 or later         your tables, and the Key Gate's (schema hs_gate: users,
                              devices, wrapped keys, the signed list of locked columns)</code></pre>
     <ul>
-      <li><b>One server per app, beside its Postgres.</b> A second server started on the same database refuses to start. There is no cluster mode and no failover.</li>
-      <li><b>The Key Gate's data is in Postgres</b>, in schema <code>hs_gate</code>, which only the server's own role can read. Its secrets are encrypted under <code>gate.master.key</code> in the data directory. A database dump without that file opens nothing.</li>
-      <li><b>The Postgres role</b> must own its database and be able to create roles. It should not be a superuser.</li>
+      <li><b>One server per app.</b> A second server on the same database refuses to start. No cluster mode, no failover.</li>
+      <li><b>Key Gate data</b> in <code>hs_gate</code> is readable only by the server's role; its secrets are encrypted under <code>gate.master.key</code>.</li>
+      <li><b>The Postgres role</b> must own its database and be able to create roles, but should not be a superuser.</li>
     </ul>
 
     <h2 id="run">Run it on your machine</h2>
-    <p>You need the repository, Rust, Node 22, and Postgres 15 or later installed (the helper scripts use its <code>initdb</code>, <code>pg_ctl</code> and <code>psql</code>).</p>
+    <p>You need the repository, Rust, Node 22 and Postgres 15+ (for <code>initdb</code>, <code>pg_ctl</code> and <code>psql</code>).</p>
 <pre><code>scripts/db-dev.sh</code></pre>
-    <p>This starts a private Postgres on <code>127.0.0.1:54329</code>, creates a database role that can create roles but is not a superuser, builds the server and starts it. On its first start the server prints two secrets:</p>
+    <p>This starts a private Postgres on <code>127.0.0.1:54329</code>, creates a non-superuser role that can create roles, then builds and starts the server. The first start prints two secrets:</p>
 <pre><code>Admin token: &lt;32 characters&gt;
   (stored in .haystash-db/dev/admin.token; read it there later)
 Service key: hsk_&lt;43 characters&gt;
@@ -72,8 +71,8 @@ Haystash DB is running
   Console:     http://127.0.0.1:7400/console/
   Example app: http://127.0.0.1:7400/journal/
   API:         http://127.0.0.1:7400  (data API /v1, Key Gate /gate)</code></pre>
-    <p>The <b>admin token</b> opens the console and the admin API. The <b>service key</b> is for your backend (see <a href="/docs.html#console">The console and keys</a>). The data directory (<code>.haystash-db/dev</code>) holds the master key of the Key Gate. <b>Losing it locks every user out of their locked data for good.</b></p>
-    <p>Then follow the <a href="/docs.html#quickstart">Quickstart</a> from step 2 with <code>http://127.0.0.1:7400</code> as the address. The same steps without the console:</p>
+    <p>The <b>admin token</b> opens the console and admin API; the <b>service key</b> is for your backend (see <a href="/docs.html#console">The console and keys</a>). The data directory <code>.haystash-db/dev</code> holds the Key Gate's master key: <b>lose it and every user loses their locked data for good.</b></p>
+    <p>Continue with the <a href="/docs.html#quickstart">Quickstart</a> from step 2 at <code>http://127.0.0.1:7400</code>, or without the console:</p>
 <pre><code>TOKEN=$(cat .haystash-db/dev/admin.token)
 curl -s -X POST http://127.0.0.1:7400/admin/tables -H "x-admin-token: $TOKEN" \
   -H 'content-type: application/json' \
@@ -81,16 +80,15 @@ curl -s -X POST http://127.0.0.1:7400/admin/tables -H "x-admin-token: $TOKEN" \
 curl -s -X POST http://127.0.0.1:7400/admin/tables/notes/columns/body/lock -H "x-admin-token: $TOKEN" \
   -H 'content-type: application/json' -d '{}'
 # {"manifest_version":1,"state":"locked"}</code></pre>
-    <p>To stop, press Ctrl-C in the terminal running <code>scripts/db-dev.sh</code>, then run <code>scripts/pg-dev.sh stop</code>.</p>
+    <p>To stop: Ctrl-C in the <code>scripts/db-dev.sh</code> terminal, then <code>scripts/pg-dev.sh stop</code>.</p>
 
     <h2 id="docker">Docker Compose</h2>
-    <p><code>deploy/docker-compose.db.yml</code> runs Postgres 17 and the server. Postgres is not published on the host. The server listens on <code>127.0.0.1:7400</code> only.</p>
+    <p><code>deploy/docker-compose.db.yml</code> runs Postgres 17 (not published on the host) and the server (on <code>127.0.0.1:7400</code> only). We haven’t tested this setup yet.</p>
 <pre><code>cp deploy/db.env.example deploy/.env
 # put two different long random passwords in deploy/.env:
 #   POSTGRES_PASSWORD and HAYSTASH_DB_PASSWORD (letters and digits only)
 docker compose -f deploy/docker-compose.db.yml up -d --build
 docker compose -f deploy/docker-compose.db.yml logs server | grep -E 'Admin token|Service key'</code></pre>
-    <p>The Docker Compose setup was not tested on the machine these docs were written on.</p>
 
     <h2 id="binary">Without Docker</h2>
 <pre><code>cargo build --release -p haystash-db
@@ -102,7 +100,7 @@ DATABASE_URL=postgres://app_owner@db-host:5432/myapp HAYSTASH_DATA_DIR=/var/lib/
       <thead><tr><th>Variable</th><th>Default</th><th>Meaning</th></tr></thead>
       <tbody>
         <tr><td><code>DATABASE_URL</code></td><td>required</td><td>Postgres connection string. Use <code>sslmode=require</code> (or <code>verify-full</code>) for a hosted Postgres.</td></tr>
-        <tr><td><code>HAYSTASH_DATA_DIR</code></td><td><code>.haystash-db</code></td><td>The data directory: the Key Gate's master key, the admin token, the service key's hash. Back it up with Postgres.</td></tr>
+        <tr><td><code>HAYSTASH_DATA_DIR</code></td><td><code>.haystash-db</code></td><td>Key Gate master key, admin token, service key hash. Back it up with Postgres.</td></tr>
         <tr><td><code>PORT</code>, <code>HAYSTASH_BIND</code></td><td><code>7400</code>, <code>127.0.0.1</code></td><td>Where it listens</td></tr>
         <tr><td><code>HAYSTASH_ORIGINS</code></td><td>none</td><td>Browser origins allowed to call <code>/v1</code> and <code>/gate</code> from another site</td></tr>
         <tr><td><code>HAYSTASH_TRUST_PROXY</code></td><td><code>0</code></td><td><code>1</code> only behind a reverse proxy that sets <code>X-Forwarded-For</code></td></tr>
@@ -111,10 +109,10 @@ DATABASE_URL=postgres://app_owner@db-host:5432/myapp HAYSTASH_DATA_DIR=/var/lib/
         <tr><td><code>HAYSTASH_EXAMPLES</code></td><td><code>0</code></td><td><code>1</code> serves the example app at <code>/journal/</code>; not for production</td></tr>
       </tbody>
     </table>
-    <p>Each setting can also be a flag (<code>--port 9000</code>). Rate limits and the full list are in <code>docs/db/SELF_HOSTING.md</code>.</p>
+    <p>Each setting also works as a flag (<code>--port 9000</code>).</p>
 
     <h2 id="tls">TLS in front</h2>
-    <p>The server speaks plain HTTP. Anything beyond <code>127.0.0.1</code> must reach it through a reverse proxy that terminates TLS, because passwords, session tokens and the admin token travel in requests. A minimal nginx block:</p>
+    <p>The server speaks plain HTTP, and requests carry passwords, session tokens and the admin token. Anything beyond <code>127.0.0.1</code> must go through a TLS-terminating reverse proxy, such as nginx:</p>
 <pre><code>server {
   listen 443 ssl;
   server_name db.example.com;
@@ -129,33 +127,33 @@ DATABASE_URL=postgres://app_owner@db-host:5432/myapp HAYSTASH_DATA_DIR=/var/lib/
     proxy_set_header X-Forwarded-Proto https;
   }
 }</code></pre>
-    <p>Make the proxy offer the hybrid post-quantum key exchange X25519MLKEM768, so recorded traffic can’t be decrypted later by a quantum computer. Caddy 2.10 or later does this by default. nginx needs OpenSSL 3.5 or later and <code>ssl_ecdh_curve X25519MLKEM768:X25519:prime256v1;</code>. Check with <code>python3 scripts/pq-tls-check.py db.example.com</code>.</p>
-    <p>Behind it, set <code>HAYSTASH_TRUST_PROXY=1</code>.</p>
+    <p>Make the proxy offer the hybrid post-quantum key exchange X25519MLKEM768, so recorded traffic can’t be decrypted later by a quantum computer. Caddy 2.10+ does this by default; nginx needs OpenSSL 3.5+ and <code>ssl_ecdh_curve X25519MLKEM768:X25519:prime256v1;</code>. Check with <code>python3 scripts/pq-tls-check.py db.example.com</code>.</p>
+    <p>Then set <code>HAYSTASH_TRUST_PROXY=1</code>.</p>
 
     <h2 id="backups">Backups</h2>
-    <p><b>Back up Postgres and the data directory together, at the same moment.</b> One without the other is not a backup. Postgres holds your tables and the Key Gate's (users, their encrypted keys, the signed list of locked columns). The data directory holds <code>gate.master.key</code>, the key that opens those keys. <b>If that file is lost, every user is locked out of their locked data for good</b>, and nobody, including you, can get it back.</p>
+    <p><b>Back up Postgres and the data directory together, at the same moment.</b> Postgres holds your tables and the Key Gate's (users, encrypted keys, the signed list of locked columns); <code>gate.master.key</code> in the data directory opens those keys. <b>Lose that file and every user loses their locked data for good</b>; nobody, including you, can recover it.</p>
 <pre><code># stop the server first
 pg_dump -Fc -f backup.dump "$DATABASE_URL"
 cp -a "$HAYSTASH_DATA_DIR" backup-data      # all of it
 # start the server again, after pg_dump has finished</code></pre>
-    <p>Keep the master key file somewhere other than the database dumps: a dump alone opens nothing, and that is the point. Backups made before a column was locked still hold its old values in plaintext. Expire them on your own schedule.</p>
+    <p>Store the master key file apart from the dumps, so a dump alone opens nothing. Backups from before a column was locked still hold its plaintext; expire them on your own schedule.</p>
 
     <h2 id="restore">Restoring a backup</h2>
-    <p>Restore Postgres and the data directory together, from the same backup, with the server stopped. Then keep users away until you have done two things:</p>
+    <p>With the server stopped, restore Postgres and the data directory from the same backup. Keep users away until you:</p>
     <ol>
-      <li><b>Skip versions</b> of the signed list of locked columns. Devices that saw a newer list refuse an older one (<code>manifest_rollback</code>): they can't tell a restore from a server rolling a lock back. <code>POST /admin/manifest/skip</code> signs the same list at a higher version.</li>
-      <li><b>Redo every lock</b> (and every drop) made after the backup.</li>
+      <li><b>Skip versions</b> of the signed list of locked columns: <code>POST /admin/manifest/skip</code> signs the same list at a higher version. Otherwise devices that saw a newer list refuse it (<code>manifest_rollback</code>), since a restore looks like a server rolling a lock back.</li>
+      <li><b>Redo every lock</b> (and drop) made after the backup.</li>
     </ol>
-    <p>Everything since the backup is gone, including accounts created since. The exact commands are in <code>docs/db/SELF_HOSTING.md</code>.</p>
+    <p>Everything since the backup is gone, including new accounts. Exact commands: <code>docs/db/SELF_HOSTING.md</code>.</p>
 
     <h2 id="upgrades">Upgrades</h2>
     <ol>
       <li>Back up Postgres and the data directory.</li>
-      <li>Stop the server, replace the binary and the static files (<code>apps/</code>, <code>packages/db/</code>), start it.</li>
-      <li>At start the server adds what is missing to its schemas and checks every lock constraint against the signed list of locked columns. A missing one stops it, with a message.</li>
+      <li>Stop the server, replace the binary and static files (<code>apps/</code>, <code>packages/db/</code>), start it.</li>
+      <li>On start it adds anything missing to its schemas and checks every lock constraint against the signed list. A missing constraint stops it with a message.</li>
     </ol>
-    <p><b>Upgrading from a release that kept the Key Gate in <code>gate.db</code>:</b> the first start moves <code>gate.db</code> into Postgres (<code>hs_gate</code>), all of it in one transaction, and renames the file <code>gate.db.migrated</code>. The log says how many rows moved. It does this once. It refuses, and changes nothing, if <code>hs_gate</code> already holds users or if the file's secrets don't open under <code>gate.master.key</code> (the wrong data directory). Some users may have to sign in again. Keep <code>gate.db.migrated</code> with your backups until you trust the move, then delete it: it still holds encrypted secrets and password hashes.</p>
-    <p>There is no downgrade. An upgrade between released versions has not been tested yet.</p>
+    <p><b>From a release that kept the Key Gate in <code>gate.db</code>:</b> the first start moves it into Postgres (<code>hs_gate</code>) in one transaction, renames it <code>gate.db.migrated</code> and logs the row count. It runs once, and refuses without changing anything if <code>hs_gate</code> already has users or the file's secrets don't open under <code>gate.master.key</code> (wrong data directory). Some users may need to sign in again. Keep <code>gate.db.migrated</code> with your backups until you trust the move, then delete it: it still holds encrypted secrets and password hashes.</p>
+    <p>There is no downgrade, and upgrades between released versions are untested.</p>
   </article>
 </div>
 <footer>
