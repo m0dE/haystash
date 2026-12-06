@@ -7,6 +7,8 @@
 pub mod account;
 pub mod net;
 pub mod session;
+#[cfg(feature = "native")]
+pub mod tls;
 pub mod transport;
 pub mod vault;
 pub mod wraps;

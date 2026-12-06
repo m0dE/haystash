@@ -2,14 +2,17 @@
 # Runs on a fresh Ubuntu 24.04 droplet as root: installs the app server (homepage, docs,
 # network status, todo example, Casefile and its Key Gate) behind Caddy. Idempotent.
 # Usage: app-setup.sh <public hostname> <demo password>
-# Expects /root/casefile, /root/web.tar.gz and /root/network.json uploaded beforehand.
+# Expects /root/casefile, /root/web.tar.gz, /root/network.json and /root/caddy.sh
+# (the production server scripts: Caddy 2.10+ from Caddy's repository, post-quantum TLS) uploaded
+# beforehand.
 set -euo pipefail
 HOST=$1 PASSWORD=$2
 export DEBIAN_FRONTEND=noninteractive
 
-if ! command -v caddy >/dev/null; then
+bash /root/caddy.sh
+if ! command -v ufw >/dev/null; then
   apt-get update -q
-  apt-get install -yq caddy ufw >/dev/null
+  apt-get install -yq ufw >/dev/null
 fi
 id casefile >/dev/null 2>&1 || useradd --system --home-dir /var/lib/casefile --shell /usr/sbin/nologin casefile
 install -d -o casefile -g casefile -m 700 /var/lib/casefile

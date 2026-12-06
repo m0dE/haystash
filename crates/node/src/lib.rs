@@ -6,6 +6,7 @@
 //! Operational limits (rate, quota, timeouts, TLS) protect availability, not confidentiality.
 
 pub mod store;
+pub mod tls;
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Query, State};
@@ -348,13 +349,24 @@ fn tls_acceptor(
     cert: &std::path::Path,
     key: &std::path::Path,
 ) -> std::io::Result<tokio_rustls::TlsAcceptor> {
-    use tokio_rustls::rustls;
+    Ok(tokio_rustls::TlsAcceptor::from(Arc::new(
+        tls_server_config(cert, key)?,
+    )))
+}
+
+/// The node's TLS server settings (`--tls-cert`/`--tls-key`): TLS 1.3 and 1.2 over rustls with
+/// aws-lc-rs, which offers and prefers the hybrid post-quantum key exchange X25519MLKEM768
+/// (classical X25519 and the NIST curves after it, for clients that lack it).
+pub fn tls_server_config(
+    cert: &std::path::Path,
+    key: &std::path::Path,
+) -> std::io::Result<rustls::ServerConfig> {
     let certs = rustls_pemfile::certs(&mut std::io::BufReader::new(std::fs::File::open(cert)?))
         .collect::<Result<Vec<_>, _>>()?;
     let key = rustls_pemfile::private_key(&mut std::io::BufReader::new(std::fs::File::open(key)?))?
         .ok_or_else(|| std::io::Error::other("no private key"))?;
     let mut c = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
+        rustls::crypto::aws_lc_rs::default_provider(),
     ))
     .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
     .map_err(std::io::Error::other)?
@@ -362,7 +374,7 @@ fn tls_acceptor(
     .with_single_cert(certs, key)
     .map_err(std::io::Error::other)?;
     c.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-    Ok(tokio_rustls::TlsAcceptor::from(Arc::new(c)))
+    Ok(c)
 }
 
 async fn serve_tls(
@@ -969,7 +981,7 @@ async fn replicate(State(n): S, h: HeaderMap, Query(q): Query<Since>) -> R<Value
 
 /// Pull from one peer forever. A peer can withhold, but cannot inject: every op passes Rule N.
 async fn gossip(n: Arc<Node>, peer: String) {
-    let http = reqwest::Client::builder()
+    let http = tls::http_client_builder()
         .timeout(Duration::from_secs(10))
         .build()
         .unwrap();

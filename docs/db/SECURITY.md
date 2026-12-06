@@ -484,12 +484,12 @@ Found by the reviews, or left by their fixes:
     shows `locking` until the next schema change or the next start completes it; the
     background job does not. Values are protected throughout: the constraint is the stricter
     one.
-26. **Key material in memory.** The Rust code wipes secrets, key seeds and the approval secret
-    when it drops them (by overwriting, not with a dedicated crate). It cannot wipe the
-    post-quantum private keys (the library has no way to), copies left by moves, or anything in
-    JavaScript: the device factors as read from storage, passwords as typed, the session token,
-    the recovery code, the approval code, and every opened value. Those stay in memory until it
-    is reused.
+26. **Key material in memory.** The Rust code wipes secrets, key seeds, the approval secret and
+    the post-quantum private keys when it drops them (by overwriting, not with a dedicated
+    crate). It cannot wipe copies left by moves, the working copies the post-quantum library
+    makes on the stack while it signs or opens, or anything in JavaScript: the device factors
+    as read from storage, passwords as typed, the session token, the recovery code, the
+    approval code, and every opened value. Those stay in memory until it is reused.
 27. **Device factors on disk outside a browser.** `fileStorage(path)` keeps a device's factors
     and session in a plain JSON file, readable only by its owner (mode 0600) but not encrypted:
     anyone who can read the file can act as that device. Browsers keep them encrypted under a
@@ -534,13 +534,14 @@ What is planned next is listed in the [README](README.md#whats-next).
     before the anchor existed is not caught. Restoring a backup needs the `manifest.anchor` of
     the same backup, or the server will not start
     ([Self-hosting](SELF_HOSTING.md#restoring-a-backup)).
-33. **Only locked values are post-quantum.** Locked cells and keys use hybrid X25519 + ML-KEM-768
-    and Ed25519 + ML-DSA-65 end to end. Everything else (unlocked columns, passwords sent at
-    sign-in, the admin token and service key, Waiting cells) is protected only by TLS, and the
-    TLS in front of the server decides whether that is post-quantum. Haystash's own TLS (rustls
-    with `ring`) and the Caddy that the reference deployment installs are classical as of December 2026,
-    so someone who records that traffic now could read it with a future quantum computer. See
-    [Is Haystash quantum-proof?](../QUANTUM.md).
+33. **End-to-end post-quantum protection covers locked values only.** Locked cells and keys use
+    hybrid X25519 + ML-KEM-768 and Ed25519 + ML-DSA-65 end to end. Everything else (unlocked
+    columns, passwords sent at sign-in, the admin token and service key, Waiting cells) is
+    protected in transit by TLS. Haystash's own TLS (rustls with `aws-lc-rs`) and the Caddy that
+    the reference deployment installs (2.10+) offer the hybrid post-quantum key exchange
+    X25519MLKEM768. A proxy you put in front yourself must offer it too; check with
+    `scripts/pq-tls-check.py`. Traffic sent before December 2026 used classical TLS, so rotate
+    the service key and admin token. See [Is Haystash quantum-proof?](../QUANTUM.md).
 
 ## When Haystash hosts your project
 

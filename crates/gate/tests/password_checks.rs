@@ -69,7 +69,7 @@ async fn start() -> TestGate {
 
 /// A client whose requests come from `ip` (any 127.0.0.0/8 address on Linux).
 fn client(ip: [u8; 4]) -> reqwest::Client {
-    reqwest::Client::builder()
+    haystash_gate::tls::http_client_builder()
         .local_address(std::net::IpAddr::from(ip))
         .build()
         .unwrap()

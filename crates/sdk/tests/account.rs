@@ -418,7 +418,7 @@ async fn session_sign_in_points_imported_users_to_account() {
 
 /// An admin call to the gate, as the console would make it.
 async fn admin(t: &TestGate, path: &str) {
-    let r = reqwest::Client::new()
+    let r = haystash_sdk::tls::http_client()
         .post(format!("{}/gate/v1{path}", t.p.base))
         .header("x-admin-token", haystash_gate::test_util::ADMIN_TOKEN)
         .send()

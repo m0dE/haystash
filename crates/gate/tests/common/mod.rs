@@ -41,7 +41,7 @@ pub async fn serve(gate: Arc<Gate>) -> Served {
 
 impl Served {
     pub async fn call(&self, method: &str, path: &str, auth: Option<&str>, body: Option<Value>) -> (u16, Value) {
-        let mut req = reqwest::Client::new().request(
+        let mut req = haystash_gate::tls::http_client().request(
             reqwest::Method::from_bytes(method.as_bytes()).unwrap(),
             format!("{}{path}", self.base),
         );

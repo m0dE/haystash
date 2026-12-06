@@ -55,7 +55,7 @@ async fn start_with(opts: GateOptions) -> TestGate {
     });
     TestGate {
         base,
-        http: reqwest::Client::new(),
+        http: haystash_gate::tls::http_client(),
         server,
         _gate: gate,
         db,

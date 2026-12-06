@@ -17,7 +17,7 @@ pub async fn seed(run: &Running) -> Result<(), haystash_sdk::Error> {
     let p = Platform::new(&run.base_url, http);
     let net = run.state.net.clone();
     let admin = |path: &str, body: Value| {
-        let c = reqwest::Client::new()
+        let c = haystash_gate::tls::http_client()
             .put(format!("{}{path}", run.base_url))
             .header("x-admin-token", &run.admin_token)
             .json(&body);

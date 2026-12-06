@@ -4,8 +4,8 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
-  <title>Haystash DB: Postgres with private columns locked to each user</title>
-  <meta name="description" content="Haystash DB is a Postgres database with a data API, sign-in and a JavaScript client. Mark the columns that hold personal data as locked: they are encrypted on the user's device, so the database, its backups and your servers see only ciphertext.">
+  <title>Haystash DB: Quantum-Proof Database. Postgres with private columns locked to each user</title>
+  <meta name="description" content="Haystash DB is Postgres with a data API, sign-in and a JavaScript client. Locked columns are encrypted on the user's device with hybrid post-quantum cryptography, and each user's key needs two parts held in two places, so a breach of the database, the server or the host yields only ciphertext. Columns you don't lock are ordinary Postgres.">
   <link rel="stylesheet" href="/fonts/fonts.css">
   <link rel="stylesheet" href="/site.css">
 </head>
@@ -22,8 +22,9 @@
 <main>
   <section class="wrap hero">
     <div class="hero-text">
-      <h1>A Postgres database where the private columns are locked to each user.</h1>
-      <p class="lede">Mark the columns that hold personal data as locked. They’re encrypted on the user’s device, so the database, its backups, your servers and anyone who breaches them see only ciphertext. Everything else is ordinary Postgres.</p>
+      <h1><span class="nowrap">Quantum-Proof</span> Database</h1>
+      <p class="lede">Haystash DB is Postgres with a data API, sign-in and a JavaScript client. The columns you lock are encrypted on each user’s device with post-quantum cryptography, and their keys open only with two parts kept in two places. Breach the database, the server, the hosting platform or Haystash itself, and the locked columns are still ciphertext.</p>
+      <p class="scope">Only locked columns get this. Columns you don’t lock are as readable as in any Postgres.</p>
       <div class="ctas">
         <a class="btn" href="/app/#/signup">Start a project <span class="btn-note">invite-only</span></a>
         <a class="btn ghost" href="/self-hosting.html">Self-host</a>
@@ -36,19 +37,69 @@
     </figure>
   </section>
 
-  <section class="band" id="leaks">
+  <section class="band" id="spof">
     <div class="wrap">
-      <h2>What a leak exposes</h2>
-      <p class="lede-sm">Row-level security decides who may ask for a row. It does nothing once someone has the data itself. Locked columns stay ciphertext wherever the data ends up.</p>
-      <div class="table-scroll"><table class="compare leak" aria-label="What a leak exposes: plain Postgres compared with Haystash DB">
-        <thead><tr><th scope="col">If this leaks</th><th scope="col">Plain Postgres</th><th scope="col" class="locked-col">Haystash DB <span class="tag">locked</span></th></tr></thead>
+      <h2>No single point of failure</h2>
+      <p class="lede-sm">A user’s key is never stored whole in one place. It opens only when two parts meet, and neither part opens it alone. Whoever breaks into one place still holds half a key.</p>
+      <div class="split" role="img" aria-label="A user's key opens only with two parts: the user's device, recovery code or passkey, together with the server's Key Gate. Either part alone opens nothing.">
+        <div class="split-part split-user">
+          <p class="split-name">The user’s device</p>
+          <p class="split-alt">or their recovery code, or their passkey</p>
+          <p class="split-alone">Alone, opens nothing</p>
+        </div>
+        <div class="split-part split-gate">
+          <p class="split-name">The server’s Key Gate</p>
+          <p class="split-alt">kept on the server</p>
+          <p class="split-alone">Alone, opens nothing</p>
+        </div>
+        <div class="split-key">
+          <span class="split-key-mark" aria-hidden="true"></span>
+          <div><p class="split-name">The user’s key</p><p class="split-alt">opens only when both meet</p></div>
+        </div>
+      </div>
+      <div class="table-scroll"><table class="compare leak" aria-label="What a breach exposes: plain Postgres compared with Haystash DB">
+        <thead><tr><th scope="col">If an attacker gets</th><th scope="col">Plain Postgres</th><th scope="col" class="locked-col">Haystash DB <span class="tag">locked</span></th></tr></thead>
         <tbody>
           <tr><th scope="row">A copy of the database, or a backup</th><td class="bad" data-label="Plain Postgres">Everything is readable</td><td class="locked-col" data-label="Haystash DB"><span class="ok">Ciphertext</span> in locked columns</td></tr>
-          <tr><th scope="row">A mistake in your access rules</th><td class="bad" data-label="Plain Postgres">Other users’ rows leak</td><td class="locked-col" data-label="Haystash DB"><span class="ok">Ciphertext</span> in locked columns</td></tr>
           <tr><th scope="row">The server, or whoever runs it</th><td class="bad" data-label="Plain Postgres">Reads everything</td><td class="locked-col" data-label="Haystash DB">Reads everything <span class="ok">but locked columns</span></td></tr>
+          <tr><th scope="row">The hosting platform, or Haystash itself</th><td class="bad" data-label="Plain Postgres">Reads everything</td><td class="locked-col" data-label="Haystash DB">Reads everything <span class="ok">but locked columns</span></td></tr>
+          <tr><th scope="row">A mistake in your access rules</th><td class="bad" data-label="Plain Postgres">Other users’ rows leak</td><td class="locked-col" data-label="Haystash DB"><span class="ok">Ciphertext</span> in locked columns</td></tr>
+          <tr><th scope="row">SQL access as the table’s owner</th><td class="bad" data-label="Plain Postgres">Reads and writes everything</td><td class="locked-col" data-label="Haystash DB"><span class="ok">Ciphertext</span>, and Postgres refuses plaintext in a locked column</td></tr>
         </tbody>
       </table></div>
       <p class="note">Columns you don’t lock stay as readable as in any Postgres. That is the trade: locked columns can’t be searched or sorted by the server, so you lock only what needs it.</p>
+    </div>
+  </section>
+
+  <section class="band" id="quantum">
+    <div class="wrap grid2">
+      <div>
+        <h2>Quantum-proof where it matters</h2>
+        <p class="lede-sm">Someone can record encrypted data today and keep it until a quantum computer can break it. That is called “harvest now, decrypt later”, and it is why locked columns use post-quantum cryptography already.</p>
+        <p class="lede-sm">Every scheme is hybrid: a classical algorithm and a post-quantum one, combined. An attacker has to break both.</p>
+        <p class="note">The post-quantum code comes from libcrux, by Cryspen, built with formal-verification tooling. It is not a FIPS-validated module, and Haystash has not been audited.</p>
+      </div>
+      <div>
+      <dl class="spec">
+        <div>
+          <dt>Locked values</dt>
+          <dd><span class="algo">AES-256-GCM</span>, encrypted on the user’s device before they leave it</dd>
+        </div>
+        <div>
+          <dt>Keys</dt>
+          <dd><span class="algo">X25519</span> <span class="plus">+</span> <span class="algo pq">ML-KEM-768</span>, sealed with both (NIST FIPS 203)</dd>
+        </div>
+        <div>
+          <dt>Signatures</dt>
+          <dd><span class="algo">Ed25519</span> <span class="plus">+</span> <span class="algo pq">ML-DSA-65</span> on every record, receipt and key change (NIST FIPS 204)</dd>
+        </div>
+        <div>
+          <dt>Connections</dt>
+          <dd><span class="algo">X25519MLKEM768</span>, the hybrid post-quantum key exchange for TLS</dd>
+        </div>
+      </dl>
+      <p class="spec-key"><span class="algo pq">Shaded</span> is the post-quantum half of each pair.</p>
+      </div>
     </div>
   </section>
 
@@ -65,8 +116,8 @@
           <p>Reads and writes go through the client, as with any database API. It encrypts locked columns on the user’s device before anything is sent, and decrypts them when they come back. Your app sees plain values.</p>
         </li>
         <li>
-          <h3>A key needs two parts</h3>
-          <p>A user’s key opens only with their device (or recovery code, or passkey) together with the server’s Key Gate. Neither opens it alone. And Postgres itself refuses plaintext in a locked column, even from the table’s owner.</p>
+          <h3>Users sign in as usual</h3>
+          <p>Signing in brings the user’s part of the key together with the Key Gate’s. On a new device they approve it from one they already use, or use their passkey or recovery code.</p>
         </li>
       </ol>
     </div>
@@ -173,9 +224,10 @@ const { data } = await db.from('notes')
         <p class="lede-sm">Read these before you trust it with anything. The <a href="/docs.html#security">security docs</a> list every known limit.</p>
       </div>
       <ul class="limits">
-        <li><b>It’s a prototype.</b> Nobody outside the project has reviewed the code. Don’t put production data in it yet.</li>
+        <li><b>It’s a prototype.</b> Nobody outside the project has reviewed the code, and nothing is certified. Don’t put production data in it yet.</li>
+        <li><b>Quantum-proof covers locked columns only.</b> Columns you don’t lock are as readable as in any Postgres, to the server and to anyone who copies the database.</li>
         <li><b>The server can’t search locked columns.</b> No filtering, sorting, indexing or joining on them.</li>
-        <li><b>Your app’s code runs with the user’s keys.</b> A malicious app update can read what the user can. So can a server that serves altered client code, if your app loads the client from it: bundle the client with your app.</li>
+        <li><b>Your app’s code runs with the user’s keys.</b> A malicious app update can read what the user can, and so can malware on the user’s device. So can a server that serves altered client code, if your app loads the client from it: bundle the client with your app.</li>
         <li><b>Locked means private, not tamper-proof.</b> A compromised server can’t read a locked value, but it can replace one.</li>
         <li><b>Lost every way in means lost data.</b> If a user loses every device, every passkey and their recovery code, their locked values are gone. Nobody can get them back.</li>
       </ul>

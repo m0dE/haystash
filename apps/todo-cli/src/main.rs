@@ -35,7 +35,9 @@ fn fail(msg: impl std::fmt::Display) -> ! {
 async fn registry(network: &str) -> Value {
     if network.starts_with("http://") || network.starts_with("https://") {
         let url = format!("{}/api/config", network.trim_end_matches('/'));
-        let cfg: Value = reqwest::get(&url)
+        let cfg: Value = haystash_sdk::tls::http_client()
+            .get(&url)
+            .send()
             .await
             .unwrap_or_else(|e| fail(format!("can't reach {url}: {e}")))
             .json()

@@ -1,14 +1,17 @@
 #!/usr/bin/env bash
 # Runs on a fresh Ubuntu 24.04 droplet as root: installs a Haystash storage node behind Caddy
 # (automatic HTTPS). Idempotent. Usage: node-setup.sh <node name> <public hostname>
-# Expects /root/haystash-node, /root/haystash-node-ctl and /root/control.pub uploaded beforehand.
+# Expects /root/haystash-node, /root/haystash-node-ctl, /root/control.pub and /root/caddy.sh
+# (the production server scripts: Caddy 2.10+ from Caddy's repository, post-quantum TLS) uploaded
+# beforehand.
 set -euo pipefail
 NAME=$1 HOST=$2
 export DEBIAN_FRONTEND=noninteractive
 
-if ! command -v caddy >/dev/null || ! command -v sqlite3 >/dev/null; then
+bash /root/caddy.sh
+if ! command -v sqlite3 >/dev/null || ! command -v ufw >/dev/null; then
   apt-get update -q
-  apt-get install -yq caddy sqlite3 ufw >/dev/null
+  apt-get install -yq sqlite3 ufw >/dev/null
 fi
 
 id haystash >/dev/null 2>&1 || useradd --system --home-dir /var/lib/haystash-node --shell /usr/sbin/nologin haystash

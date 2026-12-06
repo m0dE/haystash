@@ -147,7 +147,7 @@ impl Ctx {
     async fn node_stats(&self) -> Vec<Value> {
         // Nodes cache their store totals for 5 s; wait so the numbers include the last burst.
         tokio::time::sleep(Duration::from_millis(5200)).await;
-        let http = reqwest::Client::new();
+        let http = haystash_sdk::tls::http_client();
         let mut out = vec![];
         for u in &self.run.node_urls {
             let v = match http.get(format!("{u}/v1/stats")).send().await {
@@ -726,7 +726,7 @@ async fn s8_adversarial(c: &mut Ctx, r: &mut Report) {
         .into_iter()
         .map(|i| c.run.node_urls[i].clone())
         .collect();
-    let http = reqwest::Client::new();
+    let http = haystash_sdk::tls::http_client();
     let t = Instant::now();
     let attacks = (0..attackers).map(|a| {
         let (http, urls, victim, template) =
@@ -1084,7 +1084,7 @@ async fn main() {
         .and_then(|i| args.get(i + 1))
         .cloned()
         .unwrap_or_else(|| "docs/STRESS_REPORT.md".into());
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    haystash_sdk::tls::install_provider();
     let flag = |name: &str| {
         args.iter()
             .position(|a| a == name)

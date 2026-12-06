@@ -219,7 +219,7 @@ pub async fn start(cfg: Config) -> std::io::Result<Running> {
         data_dir: cfg.data_dir.clone(),
         admin_token: admin_token.clone(),
         demo: cfg.demo,
-        http: reqwest::Client::builder()
+        http: haystash_gate::tls::http_client_builder()
             .timeout(std::time::Duration::from_secs(10))
             .build()
             .unwrap(),
