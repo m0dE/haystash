@@ -399,7 +399,7 @@ How to run the Keeper as it is today, and that list as a checklist:
 
 ## Known limits
 
-From the design (the design notes):
+From the design:
 
 1. **A compromised server can replace a locked value** with one of its own, or swap two of one
    user's cells in the same column. It cannot read them. A database administrator can do the
@@ -544,8 +544,8 @@ What is planned next is listed in the [README](README.md#whats-next).
 
 ## When Haystash hosts your project
 
-Haystash DB can also be run for you by Haystash (the hosted service; invite-only, not yet running
-publicly; see the site's `hosted.html`). Then Haystash is the **server operator** and the
+Haystash DB can also be run for you by Haystash (invite-only, not yet running publicly; see the
+site's `hosted.html`; the hosted control plane is not part of this repository). Then Haystash is the **server operator** and the
 **malicious server** of the [threat model](#threat-model), for every hosted project. Nothing
 about locked columns changes; who holds what does.
 
@@ -597,7 +597,7 @@ Other things to know:
 ## Reporting a vulnerability
 
 Report privately, as described in the repository's [`SECURITY.md`](../../SECURITY.md). Do not
-open a public issue. Haystash DB is in scope: `crates/db`, `crates/gate`, the hosted service, the hosted dashboard, `crates/core`
+open a public issue. Haystash DB is in scope: `crates/db`, `crates/gate`, `crates/core`
 (`locked.rs`, `custody.rs`), `crates/keeper`, `crates/db-wasm`, `packages/db`, `packages/cli`, `apps/console`
-and `apps/journal`. A failing test, or a change to one of the tests above that shows a guarantee
+and `apps/journal`, and so is the hosted service. A failing test, or a change to one of the tests above that shows a guarantee
 does not hold, is the most useful report.

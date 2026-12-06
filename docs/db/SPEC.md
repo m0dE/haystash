@@ -1,8 +1,7 @@
 # Haystash DB: technical contract
 
 *The single source of truth for everyone building Haystash DB. Intent and scope are in
-the design notes.
-If code and this document disagree, fix one of them in the same change. "MUST" marks a
+[`README.md`](README.md). If code and this document disagree, fix one of them in the same change. "MUST" marks a
 security rule that has a named test in §11.*
 
 ## 1. Layout

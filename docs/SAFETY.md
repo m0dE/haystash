@@ -154,7 +154,7 @@ Mitigations, in rough order of effort:
 
 ### 3.3 Detection and rehearsal
 
-- **Detection.** A reset only helps if someone knows to use it. the project plan describes tripwires
+- **Detection.** A reset only helps if someone knows to use it. The project plan describes tripwires
   (decoy streams that legitimate clients never request). Add alerts on the admin and unlock
   patterns that indicate misuse.
 - **A lockdown switch.** One action that pauses all unlocks while an incident is investigated.

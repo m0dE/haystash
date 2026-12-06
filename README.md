@@ -112,7 +112,7 @@ One monorepo: the network, the SDKs, the website and the example apps.
 | `apps/casefile` | **Casefile**, a demo SaaS (case management for small law firms) with accounts, teams, an end-user app and a platform admin console. Its server serves every web surface above, and either runs a local 5-node network or uses a hosted one (`--network`). |
 | `deploy/digitalocean` | Scripts that create, update, monitor, load-test and delete the hosted network. |
 | `crates/stress` | Load, chaos, geo-latency and adversarial scenarios, run locally (`docs/STRESS_REPORT.md`) or against a hosted network (`docs/STRESS_REPORT_HOSTED.md`). |
-| `docs/` | `DESIGN.md` (spec and proofs), `THREAT_MODEL.md`, `OPERATORS.md`, the project plan (strategy), `PLATFORM_ACCESS.md` (proposal: tables, per-table permissions, third-party integrations), a market review (competitors, demand and build order, December 2026), `SAFETY.md` (proposal: learned permissions, key-compromise recovery, lockout risks), `proofs/` (ProVerif). |
+| `docs/` | `DESIGN.md` (spec and proofs), `THREAT_MODEL.md`, `OPERATORS.md`, `PLATFORM_ACCESS.md` (proposal: tables, per-table permissions, third-party integrations), `SAFETY.md` (proposal: learned permissions, key-compromise recovery, lockout risks), `proofs/` (ProVerif). |
 
 ## Run it
 
@@ -305,7 +305,7 @@ What's public:
 
 Casefile (shared demo accounts and an admin console) is behind a password. All four nodes
 currently have one operator: this shows the software working on real machines, not yet
-independence between operators (the project plan).
+independence between operators (planned for a later phase).
 
 A production deployment for a real SaaS also needs:
 - the Key Gate's master key in a KMS or HSM

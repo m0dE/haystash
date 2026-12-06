@@ -2,7 +2,7 @@
 
 *Status: proposal. Nothing here is built yet. It answers two questions from the team:*
 
-> **Revised 3 December 2026.** a market review §6 changes the
+> **Revised 3 December 2026.** A market review changed the
 > build order: start with three permission levels (private, service can write, service can
 > read and write) and add the per-action capabilities in §3.3 only when a customer needs them.
 > The closest competitor found that developers struggled with permissions enforced by keys.
@@ -450,7 +450,7 @@ attested enclave (the project plan).
 
 ## 8. Build plan
 
-*Superseded in order by a market review §6. The steps and their
+*Superseded in order by the revised build order at the top of this page. The steps and their
 properties still apply.*
 
 Each step ships on its own and comes with a property test in `apps/casefile/tests/properties.rs`.

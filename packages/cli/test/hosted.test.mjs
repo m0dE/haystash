@@ -1,5 +1,5 @@
 // Hosted projects: HAYSTASH_URL=<site>/api/cli/<ref> with HAYSTASH_CLI_TOKEN, sent as
-// x-haystash-cli-token (the hosted service `ANY /api/cli/:ref/admin/*`). Fake servers only.
+// x-haystash-cli-token (the hosted service's `ANY /api/cli/:ref/admin/*`). Fake servers only.
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';

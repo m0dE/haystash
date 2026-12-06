@@ -17,9 +17,8 @@ discussion for a suspected vulnerability.
 - **Email:** `security@example.org`
 - **GitHub:** "Report a vulnerability" (private security advisories) on this repository, once enabled.
 
-> **Maintainers:** `security@example.org` is a placeholder. Replace it with a monitored address
-> (and publish a PGP key or enable GitHub private advisories) **before this repository is made
-> public.**
+> **TODO (maintainers):** `security@example.org` is a placeholder. Replace it with a monitored
+> address (and publish a PGP key or enable GitHub private advisories).
 
 Include as much of the following as you can:
 

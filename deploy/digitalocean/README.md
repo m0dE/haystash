@@ -64,6 +64,6 @@ They need an authenticated `doctl`, `cargo` and `jq`. Secrets and generated file
 
 All four nodes are run by one operator, the account owner. That demonstrates that the software
 works on real machines over the real internet. It does not demonstrate independence between
-operators, which comes from different people running the nodes (the project plan). The
+operators, which comes from different people running the nodes (planned for a later phase). The
 protocol already treats every node as untrusted: clients verify every receipt against the keys
 pinned in `network.json`.

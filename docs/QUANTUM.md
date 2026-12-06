@@ -33,7 +33,7 @@ Closing the main gap is a configuration change, not a redesign (gap 1 below).
 Live check on 6 December 2026: `haystash.com` refuses `X25519MLKEM768`, the hybrid
 post-quantum TLS group, and accepts plain `X25519`. The same probe gets `X25519MLKEM768` from
 cloudflare.com and google.com, so the probe works. The cause is the Debian `caddy` package that
-the production server scripts installs. It is older than Caddy 2.10, the first version that
+the production server's setup installs. It is older than Caddy 2.10, the first version that
 offers the hybrid group by default.
 
 The servers' own TLS has the same gap: the node, the hosted database's TLS to Postgres and the
