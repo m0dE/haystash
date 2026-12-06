@@ -3,11 +3,26 @@
 **An open, zero-knowledge, local-first data network. Your servers can be hacked; your users'
 data can't.**
 
+[Website](https://haystash.com) · [Docs](https://haystash.com/docs.html) ·
+[Self-hosting](https://haystash.com/self-hosting.html) · [Contributing](CONTRIBUTING.md) ·
+[Security](SECURITY.md) · [License: Apache-2.0](LICENSE)
+
 Apps keep their working data on the device and use Haystash to sync and store it. Everything is
 encrypted on the user's device before it leaves, with post-quantum hybrid cryptography.
 Independent storage nodes hold only signed ciphertext, so there is no single point of failure.
 The platform that runs the app keeps **control** (who may unlock, from which device, under
 which policy) without ever having **access** (it can't read anything on its own).
+
+This repository holds two products built on the same cryptography:
+
+- **[Haystash DB](#haystash-db-postgres-with-locked-columns)**: Postgres with a data API,
+  sign-in and a JavaScript client, where columns with personal data can be **locked** (encrypted
+  on each user's device with a key the server never holds). This is what
+  [haystash.com](https://haystash.com) offers.
+- **The Haystash network**: the local-first, end-to-end encrypted sync network described below.
+
+**Status:** both are prototypes. No external security audit has been done yet; see
+[Limits](#limits-stated-plainly) before using either in production.
 
 ## The design in one page
 
@@ -297,4 +312,9 @@ A production deployment for a real SaaS also needs:
 - `--no-demo`
 - nodes run by separate operators
 
-License: Apache-2.0. Security reports: see `SECURITY.md`.
+## Contributing, security and license
+
+- Contributions are welcome: see [`CONTRIBUTING.md`](CONTRIBUTING.md).
+- Please report vulnerabilities privately as described in [`SECURITY.md`](SECURITY.md), not in
+  public issues.
+- Licensed under the [Apache License 2.0](LICENSE).
