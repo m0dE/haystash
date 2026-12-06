@@ -2,7 +2,7 @@
 # Runs on a fresh Ubuntu 24.04 droplet as root: installs a Haystash storage node behind Caddy
 # (automatic HTTPS). Idempotent. Usage: node-setup.sh <node name> <public hostname>
 # Expects /root/haystash-node, /root/haystash-node-ctl, /root/control.pub and /root/caddy.sh
-# (the production server scripts: Caddy 2.10+ from Caddy's repository, post-quantum TLS) uploaded
+# (deploy/caddy.sh: Caddy 2.10+ from Caddy's repository, post-quantum TLS) uploaded
 # beforehand.
 set -euo pipefail
 NAME=$1 HOST=$2

@@ -3,7 +3,7 @@
 # network status, todo example, Casefile and its Key Gate) behind Caddy. Idempotent.
 # Usage: app-setup.sh <public hostname> <demo password>
 # Expects /root/casefile, /root/web.tar.gz, /root/network.json and /root/caddy.sh
-# (the production server scripts: Caddy 2.10+ from Caddy's repository, post-quantum TLS) uploaded
+# (deploy/caddy.sh: Caddy 2.10+ from Caddy's repository, post-quantum TLS) uploaded
 # beforehand.
 set -euo pipefail
 HOST=$1 PASSWORD=$2

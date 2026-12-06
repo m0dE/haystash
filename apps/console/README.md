@@ -9,7 +9,7 @@ The server serves this directory at `/console/` and the API at the same origin (
 `/gate/admin/*`). Every API call goes through `api.js`, which resolves paths against the
 origin root, so the console works under any path.
 
-The hosted dashboard (the hosted dashboard) reuses the views for a project's Overview, Tables, Users
+The hosted service's dashboard (not in this repository) reuses the views for a project's Overview, Tables, Users
 and Connect pages: it calls `configure({base, auth: 'cookie', origin, hashPrefix, hosted, cliUrl})`
 from `api.js`, so the same paths resolve against `/api/projects/<ref>/`, no admin token is sent
 (the session cookie is), and the views' links use `href()` (`#/p/<ref>/tables/…`).

@@ -3,11 +3,26 @@
 **An open, zero-knowledge, local-first data network. Your servers can be hacked; your users'
 data can't.**
 
+[Website](https://haystash.com) · [Docs](https://haystash.com/docs.html) ·
+[Self-hosting](https://haystash.com/self-hosting.html) · [Contributing](CONTRIBUTING.md) ·
+[Security](SECURITY.md) · [License: Apache-2.0](LICENSE)
+
 Apps keep their working data on the device and use Haystash to sync and store it. Everything is
 encrypted on the user's device before it leaves, with post-quantum hybrid cryptography.
 Independent storage nodes hold only signed ciphertext, so there is no single point of failure.
 The platform that runs the app keeps **control** (who may unlock, from which device, under
 which policy) without ever having **access** (it can't read anything on its own).
+
+This repository holds two products built on the same cryptography:
+
+- **[Haystash DB](#haystash-db-postgres-with-locked-columns)**: Postgres with a data API,
+  sign-in and a JavaScript client, where columns with personal data can be **locked** (encrypted
+  on each user's device with a key the server never holds). This is what
+  [haystash.com](https://haystash.com) offers.
+- **The Haystash network**: the local-first, end-to-end encrypted sync network described below.
+
+**Status:** both are prototypes. No external security audit has been done yet; see
+[Limits](#limits-stated-plainly) before using either in production.
 
 ## The design in one page
 
@@ -97,7 +112,7 @@ One monorepo: the network, the SDKs, the website and the example apps.
 | `apps/casefile` | **Casefile**, a demo SaaS (case management for small law firms) with accounts, teams, an end-user app and a platform admin console. Its server serves every web surface above, and either runs a local 5-node network or uses a hosted one (`--network`). |
 | `deploy/digitalocean` | Scripts that create, update, monitor, load-test and delete the hosted network. |
 | `crates/stress` | Load, chaos, geo-latency and adversarial scenarios, run locally (`docs/STRESS_REPORT.md`) or against a hosted network (`docs/STRESS_REPORT_HOSTED.md`). |
-| `docs/` | `DESIGN.md` (spec and proofs), `THREAT_MODEL.md`, `OPERATORS.md`, the project plan (strategy), `PLATFORM_ACCESS.md` (proposal: tables, per-table permissions, third-party integrations), a market review (competitors, demand and build order, December 2026), `SAFETY.md` (proposal: learned permissions, key-compromise recovery, lockout risks), `proofs/` (ProVerif). |
+| `docs/` | `DESIGN.md` (spec and proofs), `THREAT_MODEL.md`, `OPERATORS.md`, `PLATFORM_ACCESS.md` (proposal: tables, per-table permissions, third-party integrations), `SAFETY.md` (proposal: learned permissions, key-compromise recovery, lockout risks), `proofs/` (ProVerif). |
 
 ## Run it
 
@@ -290,11 +305,16 @@ What's public:
 
 Casefile (shared demo accounts and an admin console) is behind a password. All four nodes
 currently have one operator: this shows the software working on real machines, not yet
-independence between operators (the project plan).
+independence between operators (planned for a later phase).
 
 A production deployment for a real SaaS also needs:
 - the Key Gate's master key in a KMS or HSM
 - `--no-demo`
 - nodes run by separate operators
 
-License: Apache-2.0. Security reports: see `SECURITY.md`.
+## Contributing, security and license
+
+- Contributions are welcome: see [`CONTRIBUTING.md`](CONTRIBUTING.md).
+- Please report vulnerabilities privately as described in [`SECURITY.md`](SECURITY.md), not in
+  public issues.
+- Licensed under the [Apache License 2.0](LICENSE).

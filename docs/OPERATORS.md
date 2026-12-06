@@ -189,7 +189,7 @@ durability.
 
 ## Roadmap: permissionless participation
 
-The network opens up in stages (see the project plan):
+The network opens up in stages:
 
 1. **Now:** the project and self-hosting platforms run nodes.
 2. **Phase 2:** a set of independent, vetted operators, with placement rules for operator,

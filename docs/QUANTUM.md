@@ -24,7 +24,7 @@ Some things are outside Haystash's control or are a deliberate choice. Those are
 | Sealing keys to a person or device (`box_seal`, `seal_secret`) | Hybrid X25519 + ML-KEM-768 (FIPS 203). The key is derived from both shared secrets, so an attacker must break both. |
 | Signatures (ops, receipts, device proofs, manifests, key log) | Hybrid Ed25519 + ML-DSA-65 (FIPS 204). A signature counts only if both halves verify. |
 | Locked cells in the hosted database | Device cells: AES-256 under the user's key. Sealed cells: hybrid `box_seal`. Reads return ciphertext, and the device opens it. |
-| TLS: haystash.com | Caddy 2.10+ from Caddy's own repository, which offers X25519MLKEM768 by default. the production server scripts installs it, and the production server scripts runs `scripts/pq-tls-check.py` after it. |
+| TLS: haystash.com | Caddy 2.10+ from Caddy's own repository, which offers X25519MLKEM768 by default. The production server's setup installs it, and every deploy runs `scripts/pq-tls-check.py` after it. |
 | TLS: Haystash's own servers and clients | rustls with the `aws-lc-rs` provider and `prefer-post-quantum`, so X25519MLKEM768 comes first. This covers the node, TLS to Postgres, and every outgoing HTTPS client (gate, keeper, node, sdk, cloud, Stripe, Neon, SMTP). The `ring` TLS provider is gone, so nothing falls back to classical TLS without anyone noticing. Tests: `crates/node/tests/pq_tls.rs`, which runs a real handshake offering only X25519MLKEM768, and `postgres_tls_prefers_x25519mlkem768` in `crates/db/src/tls.rs`. |
 | Key Gate secrets, integrity MACs, master keys | Symmetric: 256-bit keys, HMAC-SHA256, HKDF. |
 | Passwords and recovery codes at rest | Argon2id / bcrypt. A quantum computer adds little against these. |
@@ -40,7 +40,7 @@ Some things are outside Haystash's control or are a deliberate choice. Those are
    cloudflare.com and google.com.
 2. **Traffic sent before the fix.** Recorded traffic can't be protected after the fact. After
    the first deploy with post-quantum TLS, **rotate every project's service key and the admin
-   token** (see the production server scripts). Treat passwords typed before then as recorded, which
+   token**. Treat passwords typed before then as recorded, which
    matters only if someone reuses them.
 3. **The documents claimed more than was true.** `docs/db/SECURITY.md` limit 33 now says what is
    covered, and the homepage says plainly that only locked columns are end-to-end encrypted.

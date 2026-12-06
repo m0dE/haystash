@@ -4,8 +4,7 @@
 MongoDB, with existing users (with their password hashes, or signed in by your app itself),
 then locking columns on live data. It
 walks through each step with the commands and what they print, explains every blocker the dry
-run can report, and says what can and cannot be undone. a private pilot assessment is a worked
-assessment of a real app; read it first if you are unsure what fits.*
+run can report, and says what can and cannot be undone.*
 
 Every command on this page was run against a real server, with a small Postgres source (four
 accounts, five notes) and a small MongoDB source started for the purpose. Host names and
@@ -440,9 +439,3 @@ There is one admin token, with full power: it creates and deletes tables, import
 purges and rotates the service key. The importer reads it from `HAYSTASH_ADMIN_TOKEN` (a token
 given with `--admin-token` ends up in your shell history; the tool warns). Run imports from a
 machine you trust, over `https` or on the server itself.
-
-## A worked assessment
-
-a private pilot assessment applies all of this to a real app on MongoDB: which collections fit
-(few), how its bcrypt hashes import, the exact pilot commands, and what the app would need from
-Haystash next.

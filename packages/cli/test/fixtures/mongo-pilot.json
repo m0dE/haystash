@@ -1,0 +1,278 @@
+{
+  "note": "Synthetic data shaped like a real app's MongoDB collections; no real user data.",
+  "users": [
+    {
+      "_id": "6571c0a2e4b19f3d2a8c1001",
+      "email": "mossfern@example.com",
+      "username": "mossfern",
+      "passwordHash": "$2b$10$m83N7RLpFf2WZoVu2kf7Ju8KjcavSdjaHh3nJPMiyb1DgNPQdqWJ2",
+      "password": "correct-horse-41"
+    },
+    {
+      "_id": "65a3f7d1b2c84e0f9d6a2002",
+      "email": "pixel.otter@example.com",
+      "username": "PixelOtter",
+      "passwordHash": "$2b$10$XKfNfQwWKfcfGJLapgAfQuAM.lLq.VJ9KPrBn62btxVjQiQbkEan2",
+      "password": "Lantern#Maple7"
+    },
+    {
+      "_id": "66010b9e7c3d5a4f8e1b3003",
+      "email": "quartzkid@example.com",
+      "username": "quartz_kid",
+      "passwordHash": "$2b$10$97dDn4KjqNThyRl41n4.OO4cn1ZYhTKK3/wW/qE3rZtknVpKp/lZe",
+      "password": "pixel moss river"
+    },
+    {
+      "_id": "66d2e4a8f1b07c3e5a9d4004",
+      "email": "lanternfox@example.com",
+      "username": "LanternFox",
+      "passwordHash": "$2b$10$u080GwPE/kVkrSR6soBRYOZstyPP/n3Afb5TP/4Zzi7sslG/BPeD.",
+      "password": "quartz-otter-2026"
+    },
+    {
+      "_id": "6744c3b5a9e2d81f0c7b5005",
+      "email": "tiny.rocket@example.com",
+      "username": "tinyrocket",
+      "passwordHash": "$2b$10$CdoXR17MdjbQakI2EoXzV.lN6bcfoqrRm3F8mCcK1E4EU3A9PdR1C",
+      "password": "Tiny!Rocket88"
+    }
+  ],
+  "collections": {
+    "user_mutes": {
+      "ownerField": "userId",
+      "lockFields": [
+        "muted"
+      ],
+      "docs": [
+        {
+          "_id": {
+            "$oid": "6740a1b2c3d4e5f6a7b8c901"
+          },
+          "userId": "6571c0a2e4b19f3d2a8c1001",
+          "muted": "65a3f7d1b2c84e0f9d6a2002",
+          "at": {
+            "$date": "2026-09-14T18:02:11.000Z"
+          }
+        },
+        {
+          "_id": {
+            "$oid": "6740a1b2c3d4e5f6a7b8c902"
+          },
+          "userId": "6571c0a2e4b19f3d2a8c1001",
+          "muted": "66d2e4a8f1b07c3e5a9d4004",
+          "at": {
+            "$date": "2026-10-02T07:45:00.000Z"
+          }
+        },
+        {
+          "_id": {
+            "$oid": "6740a1b2c3d4e5f6a7b8c903"
+          },
+          "userId": "65a3f7d1b2c84e0f9d6a2002",
+          "muted": "6571c0a2e4b19f3d2a8c1001",
+          "at": {
+            "$date": "2026-08-30T21:13:52.000Z"
+          }
+        },
+        {
+          "_id": {
+            "$oid": "6740a1b2c3d4e5f6a7b8c904"
+          },
+          "userId": "65a3f7d1b2c84e0f9d6a2002",
+          "muted": "66010b9e7c3d5a4f8e1b3003",
+          "at": {
+            "$date": "2026-11-05T16:20:37.000Z"
+          }
+        },
+        {
+          "_id": {
+            "$oid": "6740a1b2c3d4e5f6a7b8c905"
+          },
+          "userId": "65a3f7d1b2c84e0f9d6a2002",
+          "muted": "6744c3b5a9e2d81f0c7b5005",
+          "at": {
+            "$date": "2026-11-21T09:01:03.000Z"
+          }
+        },
+        {
+          "_id": {
+            "$oid": "6740a1b2c3d4e5f6a7b8c906"
+          },
+          "userId": "66010b9e7c3d5a4f8e1b3003",
+          "muted": "6744c3b5a9e2d81f0c7b5005",
+          "at": {
+            "$date": "2026-07-19T12:30:00.000Z"
+          }
+        },
+        {
+          "_id": {
+            "$oid": "6740a1b2c3d4e5f6a7b8c907"
+          },
+          "userId": "66d2e4a8f1b07c3e5a9d4004",
+          "muted": "65a3f7d1b2c84e0f9d6a2002",
+          "at": {
+            "$date": "2026-10-28T23:59:59.000Z"
+          }
+        },
+        {
+          "_id": {
+            "$oid": "6740a1b2c3d4e5f6a7b8c908"
+          },
+          "userId": "66d2e4a8f1b07c3e5a9d4004",
+          "muted": "66010b9e7c3d5a4f8e1b3003",
+          "at": {
+            "$date": "2026-11-30T14:07:26.000Z"
+          }
+        },
+        {
+          "_id": {
+            "$oid": "6740a1b2c3d4e5f6a7b8c909"
+          },
+          "userId": "6744c3b5a9e2d81f0c7b5005",
+          "muted": "6571c0a2e4b19f3d2a8c1001",
+          "at": {
+            "$date": "2026-12-01T08:15:42.000Z"
+          }
+        }
+      ]
+    },
+    "push_subscriptions": {
+      "ownerField": "userId",
+      "lockFields": [
+        "ua"
+      ],
+      "docs": [
+        {
+          "_id": "bb74b5f03eaac08d04c873c4e2024f8bab2c307eefff8055ce9a83da95af0bb8",
+          "userId": "6571c0a2e4b19f3d2a8c1001",
+          "endpoint": "https://fcm.googleapis.com/fcm/send/js7a6ZqUu85pK4cL2JhBag:APA91b6oAvUJ3A0yhAZ1099XYqWaOpS5pP_cTy4TiezJifiT2vpAwcjuN2j1HRPhsKz5j5m9aMIRjHPI2xaL52MTc9HlIw3O_3Jr4AuB9LuM6dDr4FD_zRN3baQlKgWOMMcsnEtDjlyw",
+          "keys": {
+            "p256dh": "BFsGTgI_JQnkolSmQgMuE7jO1yBDRAmk2OQMcR_N-mHBC_GOJfq_MbJ5UN9fdtc87RuIV1_M_upUrTfveE20ydg",
+            "auth": "fv0WS3I3H3-QmVsPJIM81w"
+          },
+          "ua": "Chrome on Android",
+          "createdAt": {
+            "$date": "2026-09-01T10:00:00.000Z"
+          },
+          "lastOkAt": {
+            "$date": "2026-12-02T19:44:10.000Z"
+          },
+          "failures": 0
+        },
+        {
+          "_id": "8488cf9bfc230b4ea8fe88dff51d56523c51020b7c186c23c5d4b5bb668c28d6",
+          "userId": "6571c0a2e4b19f3d2a8c1001",
+          "endpoint": "https://updates.push.services.mozilla.com/wpush/v2/c2Uzlo0-2xT5v1bGunI59r6vVXOir4mjX7jcDej-SuLmt5gpl6gI5A5zcaqv4SqmEuqY_ZCV4_SSjKdk2NAkHEcq1vzeYzL7Dm0jrSOqMt3ozZxTU1mGLyrbLrBAbAbM3t1hR50Op4g2iTCUpc5P4AHLIQ_DEqKV",
+          "keys": {
+            "p256dh": "BL9TPCVQJJW8zIffgJ_D9F-Zg38WOc6pCIa16KnZqEzs5mquRnieF1tuDq2QhKcunBB2JkNW8V2en90JPS2Dva0",
+            "auth": "C_X1ZHPPhNCwrd-PMmAp0g"
+          },
+          "ua": "Firefox on Windows",
+          "createdAt": {
+            "$date": "2026-10-11T08:12:30.000Z"
+          },
+          "lastOkAt": {
+            "$date": "2026-12-01T22:03:51.000Z"
+          },
+          "failures": 0
+        },
+        {
+          "_id": "e7af8d5d3d4d0e12d66c098da4c0f4d0d16aaf1296573697cd95c733dbf71272",
+          "userId": "65a3f7d1b2c84e0f9d6a2002",
+          "endpoint": "https://web.push.apple.com/qLcnO0mbaUDfNc9EXgq6YctImTMny0jpLzpxiYAS1pFqPlciVBo5gUrXc7B8WpzZlcfOLgJIFXlWynFek1SvlxB1Yh_U7Dhx02BxhMA7YEC3jRR9GBvX8X9DUMcTW9VCKN_3EQWLqES1uBOowC8",
+          "keys": {
+            "p256dh": "BI6vOCcc5d4IkPPAnepD-kq70yQxp4l2gi_EJyQ4zV4lFCr_WeSE-FapFaDZOBlZjhQB_LVNLsljZPp8pP3Ec6Q",
+            "auth": "WdcSqnI0XaRBoMc-pi3FlQ"
+          },
+          "ua": "Safari on iOS",
+          "createdAt": {
+            "$date": "2026-11-03T17:40:05.000Z"
+          },
+          "failures": 0
+        },
+        {
+          "_id": "1b50fec8d4282c5039dd9097fce1e6d0bfe45a4959cd78b020a648558fafe6c0",
+          "userId": "65a3f7d1b2c84e0f9d6a2002",
+          "endpoint": "https://fcm.googleapis.com/fcm/send/HlcF12QcbUResMqhAiw-tA:APA91bm76T-Pr-pfXsaOf6WihaYx2kM24w6KF2xByaeYvEwtZ0VeBgbLpSNsoHa1QV1jXo0Q5uR5qVNFrS5KA4_jijaVyjpfsO5H2z-VpERpm8LrYQ9febPIHvWuzPTvgek7ua4mpbBg",
+          "keys": {
+            "p256dh": "BCR7F4N_y310iXz88ZXbrFPH9Q_MD6AVuTkzwCn_uiWgPT1abhx_q7Uriaa36iMtEpxCDdXWUhAaxnFGg8Mk4HM",
+            "auth": "B5RJSH_xwVgl3hOhmA8RuA"
+          },
+          "ua": "Edge on Windows",
+          "createdAt": {
+            "$date": "2026-08-22T06:55:18.000Z"
+          },
+          "lastOkAt": {
+            "$date": "2026-11-29T13:21:00.000Z"
+          },
+          "failures": 2
+        },
+        {
+          "_id": "d913d3901e179be66ee1b59acb3adf895570477a87730c6ece462f5fcb9d28e9",
+          "userId": "66010b9e7c3d5a4f8e1b3003",
+          "endpoint": "https://fcm.googleapis.com/fcm/send/cdGhEDZGAhW2zKeaCCHyNA:APA91b7DcTiV8cXBC6HseNl7Sy8E3Z50HzhDWaBxR7DKRRUZYcGNP_yS7RqJLUzl4sBbwmIiyVF3L7wXOFymBenVPGOHjqR6kEjKkshUop0ZVIP4m0kOzE1h2j18YwN0ahSiNh5OikjA",
+          "keys": {
+            "p256dh": "BDOpq9InuF1wBsjR959U_ccmPByrftZresdgSG5R4LIKWo69FfZHNNQE0Ewpwcfo7wh1zDmHW9pVSNBbzbEmZXg",
+            "auth": "vybciRMgnILuaowgRjJRSQ"
+          },
+          "ua": "Chrome on ChromeOS",
+          "createdAt": {
+            "$date": "2026-07-30T15:05:44.000Z"
+          },
+          "lastOkAt": {
+            "$date": "2026-12-03T06:10:27.000Z"
+          },
+          "failures": 0
+        },
+        {
+          "_id": "e9bfb6109b0abcce837312e0b771c5df2541da3b1735e56f4f6839709b042e31",
+          "userId": "66d2e4a8f1b07c3e5a9d4004",
+          "endpoint": "https://fcm.googleapis.com/fcm/send/rDFSeffsWlExG1cQyWMLqQ:APA91bzhdB0O0Ajla3bB6D8zCBS2xJoc8--uKr_3UDASsLJOLkKVSjr-IOw873IO9PwHUTyGEcppf7I0WRYV3GX8tvxOH35RZvn0WBQkJmQ7FKZXxAIaHH-7vWz89DaoggwS1pDABCDw",
+          "keys": {
+            "p256dh": "BCCFgvuHvgVan_QC8jeJYUwsHSnVq-r2MLNs6KKZevT0dPlp87QjaLvUbYOwD16tulgwGbwNzgWUlPDEsneJyIQ",
+            "auth": "eJbEtuxSdBauA25XNurdaA"
+          },
+          "ua": "Samsung Internet on Android",
+          "createdAt": {
+            "$date": "2026-10-19T20:33:09.000Z"
+          },
+          "lastOkAt": {
+            "$date": "2026-11-30T18:00:00.000Z"
+          },
+          "failures": 1
+        },
+        {
+          "_id": "aee6359846bcd26fddf513f394978c8c77d4eb6c0a8683caf19b299b889434bb",
+          "userId": "66d2e4a8f1b07c3e5a9d4004",
+          "endpoint": "https://updates.push.services.mozilla.com/wpush/v2/dHZ6UGTFtMXqUPVIVVkBoCGBJRdCIAONRk_eNChVIVnNkHD9sphPU-yKBV3P56e81xmqJiXpuFQL8ts7YwxhR9A6jnG9cXv0NlYne8FxuWgvcNoW4eV52VjgIMr-uRlH_k6LZSuY612DTtWM4HJvuW9HzqkXEVcD",
+          "keys": {
+            "p256dh": "BGXXoBsQm0Jm1BlTG-KRl0T-FFNt5vmWFKFEvcUd-KuO_sa7SNWsQXcE8cfg3HV7jxWpK-hTo4DuniE-CV9ocMA",
+            "auth": "KILpL2VOU0V_9Kp7eRTtxA"
+          },
+          "ua": "Firefox on Linux",
+          "createdAt": {
+            "$date": "2026-11-25T11:11:11.000Z"
+          },
+          "failures": 0
+        },
+        {
+          "_id": "ba30af430aeca22bd6747b2404b0717a6bca07f17480371d0a993ddd7ccb9033",
+          "userId": "6744c3b5a9e2d81f0c7b5005",
+          "endpoint": "https://fcm.googleapis.com/fcm/send/1AzxHQaYN_BMN9SyLMO05g:APA91bSWJzfoyM1wF1JbOJ-xW8GTJoEoMFJH93VZI-9gd7sNdZPJl8VbID0rBOI4CGAZ0oc3eDwwUFR-aqm1O4kDSI0-nZlYEoBJYrd0tsqLq_Cb_31d6dh278AQrNoNbyjgHONX8ZcQ",
+          "keys": {
+            "p256dh": "BK6zbEN8rmoyaHIXV65e1by8FA53C4Gz_qUF_7mpngHnXiP7qBg1AD__8BEy8kDp2KcZo__nOTuhiZhODCZSSSc",
+            "auth": "ku_f-AC3aoKVVkoAhsWmbw"
+          },
+          "ua": "Opera on Windows",
+          "createdAt": {
+            "$date": "2026-12-02T09:48:36.000Z"
+          },
+          "lastOkAt": {
+            "$date": "2026-12-02T21:30:12.000Z"
+          },
+          "failures": 0
+        }
+      ]
+    }
+  }
+}

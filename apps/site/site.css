@@ -79,6 +79,8 @@ pre { background: var(--code-bg); color: var(--code-ink); padding: 20px 22px; bo
 .nav nav { display: flex; gap: 24px; margin-left: auto; }
 .nav nav a { color: var(--ink-2); text-decoration: none; font-weight: 500; }
 .nav nav a:hover, .nav nav a[aria-current=page] { color: var(--ink); }
+.nav nav a.nav-gh { display: inline-flex; align-items: center; gap: 6px; }
+.nav nav a.nav-gh svg { fill: currentColor; flex: none; }
 
 /* Buttons and fields */
 .btn { display: inline-flex; align-items: center; gap: 8px; padding: 11px 18px; border-radius: var(--r); border: 1.5px solid var(--ink); background: var(--ink); color: var(--paper); font: 500 15.5px var(--sans); text-decoration: none; cursor: pointer; white-space: nowrap; }

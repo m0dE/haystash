@@ -29,15 +29,14 @@ writes for you.
   can replace one, as with any column. See [Security](SECURITY.md).
 - **Not for values the server must read.** Email addresses used for sign-in, anything a backend
   job must process, values shared between two users: none of these can be locked in this version.
-  a private pilot assessment is a worked example of how little of a real app fits.
 - **Not highly available.** One server process and one Postgres. There is no cluster mode.
 
 ## Hosted or self-hosted
 
 Today you run it yourself: one server beside your Postgres ([Self-hosting](SELF_HOSTING.md)).
 Haystash can also run it for you: sign up, create a project, copy its address and backend key
-into your app; each project gets its own Postgres (the hosted service, the dashboard in
-the hosted dashboard). The hosted service is invite-only and not yet running publicly; the site's
+into your app; each project gets its own Postgres. The hosted service's control plane (accounts,
+billing, the dashboard) is not part of this repository. The hosted service is invite-only and not yet running publicly; the site's
 `hosted.html` describes it, and [Security](SECURITY.md#when-haystash-hosts-your-project) says
 what Haystash as host can and cannot see.
 
@@ -394,14 +393,13 @@ that. Read [Security](SECURITY.md#the-keeper-a-weaker-promise-off-by-default) an
 | [API](API.md) | You are writing code: the data API, the admin API, the JavaScript client by example, errors. |
 | [Self-hosting](SELF_HOSTING.md) | You are running it: Docker Compose, every setting, TLS, backups, upgrades, limits, tests. |
 | [SPEC.md](SPEC.md) | You need the exact contract (cell format, manifest rules, every route). |
-| a private pilot assessment | You want a worked assessment of a real app against version 1. |
 
 The client's own reference is [`packages/db/README.md`](../../packages/db/README.md); the
 importer's is [`packages/cli/README.md`](../../packages/cli/README.md).
 
 ## What's next
 
-Not built yet, in rough order of what a real app needs (from a private pilot assessment):
+Not built yet, in rough order of what a real app needs:
 
 - sign-in with Google or Discord run by Haystash itself (today your app runs it and hands
   Haystash a ticket: [Your app keeps its own sign-in](#your-app-keeps-its-own-sign-in)).
