@@ -124,7 +124,7 @@ function signIn(message) {
       await refreshContext();
       render();
     } catch (x) {
-      err.textContent = x.status === 401 ? 'The server did not accept that token. Check for missing characters and try again.' : x.message;
+      err.textContent = x.status === 401 ? 'The server did not accept that token. Check for missing characters.' : x.message;
       btn.disabled = false; btn.classList.remove('busy'); input.select();
     }
   } },
@@ -132,10 +132,10 @@ function signIn(message) {
     h('h1', null, 'Sign in to the console'),
     h('label', { class: 'label', for: 'token' }, 'Admin token'),
     input,
-    h('p', { id: 'token-help', class: 'help' }, 'The server printed it the first time it started. It is also in the file ', h('code', null, 'admin.token'), ' in the server’s data directory, ', h('code', null, '.haystash-db'), ' by default. The console keeps it for this tab only and forgets it when the tab closes.'),
+    h('p', { id: 'token-help', class: 'help' }, 'The server printed it on first start. It is also in ', h('code', null, 'admin.token'), ' in the server’s data directory (', h('code', null, '.haystash-db'), ' by default). The console keeps it for this tab only.'),
     err,
     btn,
-    h('p', { class: 'help reset-hint' }, h('strong', null, 'Started the server over with a new data directory?'), ' It then has a new admin token and a new signing key. Apps in this browser that used the old server will refuse the new one, as they should, until you clear this site’s data in the browser’s settings.'));
+    h('p', { class: 'help reset-hint' }, h('strong', null, 'Started the server with a new data directory?'), ' It has a new admin token and signing key. Apps in this browser will refuse it until you clear this site’s data in the browser settings.'));
 
   mount(root, h('main', { class: 'signin' }, form, specimen()));
   input.focus();
@@ -152,7 +152,7 @@ function specimen() {
       h('div', { class: 'spec-row' },
         h('p', { class: 'spec-who' }, 'What the database holds'),
         h('p', { class: 'spec-cipher mono' }, h('span', { class: 'cell-prefix' }, cipher.slice(0, 8)), cipher.slice(8))),
-      h('figcaption', null, 'An example value in a locked column. The key that opens it stays on the owner’s devices.')));
+      h('figcaption', null, 'A locked value. Its key stays on the owner’s devices.')));
 }
 
 whenUnauthorized(() => { token.clear(); ctx.overview = null; signIn('Your session ended: the server no longer accepts this token.'); });

@@ -4,8 +4,8 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
-  <title>Haystash DB: Postgres with private columns locked to each user</title>
-  <meta name="description" content="Haystash DB is a Postgres database with a data API, sign-in and a JavaScript client. Mark the columns that hold personal data as locked: they are encrypted on the user's device, so the database, its backups and your servers see only ciphertext.">
+  <title>Haystash DB: Postgres with columns only the user can read</title>
+  <meta name="description" content="Postgres with a data API, sign-in and a JavaScript client. Lock the columns that hold personal data and the user's device encrypts them, so your database, backups and servers hold only ciphertext.">
   <link rel="stylesheet" href="/fonts/fonts.css">
   <link rel="stylesheet" href="/site.css">
 </head>
@@ -22,24 +22,24 @@
 <main>
   <section class="wrap hero">
     <div class="hero-text">
-      <h1>A Postgres database where the private columns are locked to each user.</h1>
-      <p class="lede">Mark the columns that hold personal data as locked. They’re encrypted on the user’s device, so the database, its backups, your servers and anyone who breaches them see only ciphertext. Everything else is ordinary Postgres.</p>
+      <h1>Postgres with columns only the user can read.</h1>
+      <p class="lede">Lock the columns that hold personal data. The user’s device encrypts them, so your database, backups and servers hold only ciphertext. Everything else is plain Postgres.</p>
       <div class="ctas">
         <a class="btn" href="/app/#/signup">Start a project <span class="btn-note">invite-only</span></a>
         <a class="btn ghost" href="/self-hosting.html">Self-host</a>
       </div>
-      <p class="note cta-note">The hosted service is invite-only and not open to everyone yet: signing up needs an invite code. Self-hosting works today. <a href="/hosted.html">How hosting works</a> · <a href="/docs.html#quickstart">Quickstart</a></p>
+      <p class="note cta-note">Hosting needs an invite code for now. Self-hosting works today. <a href="/docs.html#quickstart">Quickstart</a></p>
     </div>
     <figure class="shot hero-shot">
       <img src="/shots/10-held-locked-desktop-dark.png" width="1440" height="900" alt="The console's “What the database holds” tab for a notes table: id, owner, created_at and title are readable; the locked body and mood columns hold only ciphertext such as hs1.k.1.R57v7Y…">
-      <figcaption>What Postgres stores for a <code>notes</code> table. <code>title</code> is readable. <code>body</code> and <code>mood</code> are locked: only the row’s owner can read them.</figcaption>
+      <figcaption>A <code>notes</code> table as Postgres stores it. Only the row’s owner can read <code>body</code> and <code>mood</code>.</figcaption>
     </figure>
   </section>
 
   <section class="band" id="leaks">
     <div class="wrap">
       <h2>What a leak exposes</h2>
-      <p class="lede-sm">Row-level security decides who may ask for a row. It does nothing once someone has the data itself. Locked columns stay ciphertext wherever the data ends up.</p>
+      <p class="lede-sm">Row-level security controls who can query a row. Once someone has a copy of the data, it can’t help.</p>
       <div class="table-scroll"><table class="compare leak" aria-label="What a leak exposes: plain Postgres compared with Haystash DB">
         <thead><tr><th scope="col">If this leaks</th><th scope="col">Plain Postgres</th><th scope="col" class="locked-col">Haystash DB <span class="tag">locked</span></th></tr></thead>
         <tbody>
@@ -48,7 +48,6 @@
           <tr><th scope="row">The server, or whoever runs it</th><td class="bad" data-label="Plain Postgres">Reads everything</td><td class="locked-col" data-label="Haystash DB">Reads everything <span class="ok">but locked columns</span></td></tr>
         </tbody>
       </table></div>
-      <p class="note">Columns you don’t lock stay as readable as in any Postgres. That is the trade: locked columns can’t be searched or sorted by the server, so you lock only what needs it.</p>
     </div>
   </section>
 
@@ -57,16 +56,16 @@
       <h2>How it works</h2>
       <ol class="steps">
         <li>
-          <h3>Lock a column in the console</h3>
-          <p>Press Lock on a column. A dry run shows first what will happen to each existing row and what blocks the lock. Nothing changes until you type the column’s name to confirm.</p>
+          <h3>Lock a column</h3>
+          <p>Press Lock in the console. A dry run shows what happens to each row first, and nothing changes until you type the column’s name.</p>
         </li>
         <li>
-          <h3>Your app uses the JS client</h3>
-          <p>Reads and writes go through the client, as with any database API. It encrypts locked columns on the user’s device before anything is sent, and decrypts them when they come back. Your app sees plain values.</p>
+          <h3>Use the JS client</h3>
+          <p>The client encrypts locked values on the user’s device before sending them and decrypts them on the way back. Your app sees plain values.</p>
         </li>
         <li>
-          <h3>A key needs two parts</h3>
-          <p>A user’s key opens only with their device (or recovery code, or passkey) together with the server’s Key Gate. Neither opens it alone. And Postgres itself refuses plaintext in a locked column, even from the table’s owner.</p>
+          <h3>Two parts open a key</h3>
+          <p>The user’s device, passkey or recovery code, plus the server’s Key Gate. Neither opens it alone. Postgres rejects plaintext in a locked column, even from the table’s owner.</p>
         </li>
       </ol>
     </div>
@@ -75,10 +74,9 @@
   <section class="band" id="code">
     <div class="wrap grid2">
       <div>
-        <h2>It reads like any database client</h2>
-        <p class="lede-sm">Sign a user in, then insert and select rows. The client handles keys, devices and encryption. Locked columns come back as plain values, like any other column.</p>
-        <p class="note"><code>pinned</code> makes the client refuse to run if the server ever claims <code>notes.body</code> isn’t locked.</p>
-        <p><a href="/docs.html#quickstart">Try it in five minutes</a></p>
+        <h2>Code like any database client</h2>
+        <p class="lede-sm">The client handles keys and encryption. With <code>pinned</code>, it refuses to run if the server claims <code>notes.body</code> isn’t locked.</p>
+        <p><a href="/docs.html#quickstart">Quickstart (five minutes)</a></p>
       </div>
 <pre><code>import { createClient } from '@haystash/db'
 
@@ -100,26 +98,25 @@ const { data } = await db.from('notes')
 
   <section class="band" id="fit">
     <div class="wrap">
-      <h2>What fits, and what doesn’t</h2>
-      <p class="lede-sm">A column fits if only the row’s owner ever needs to read it, and your server never needs to filter, sort, search, join or process it.</p>
+      <h2>What to lock</h2>
+      <p class="lede-sm">Lock a column when only the row’s owner reads it and your server never filters, sorts, searches, joins or processes it.</p>
       <div class="fit grid2">
         <div class="fit-yes">
-          <h3>Lock these</h3>
+          <h3>Lock</h3>
           <ul>
-            <li>A user’s private notes or journal</li>
-            <li>A health log</li>
+            <li>Private notes or journals</li>
+            <li>Health logs</li>
             <li>Saved addresses</li>
             <li>Settings only that user sees</li>
           </ul>
         </div>
         <div class="fit-no">
-          <h3>Leave these readable, for now</h3>
+          <h3>Leave readable</h3>
           <ul>
-            <li>Email addresses used for sign-in or lookups</li>
-            <li>Anything a backend job, webhook, moderator or admin reads</li>
-            <li>Values two users share, such as messages</li>
-            <li>Balances or counts the server computes</li>
-            <li>Anything you search</li>
+            <li>Emails used for sign-in</li>
+            <li>Anything a backend job or admin reads</li>
+            <li>Messages between users</li>
+            <li>Anything the server searches or computes</li>
           </ul>
         </div>
       </div>
@@ -127,40 +124,32 @@ const { data } = await db.from('notes')
   </section>
 
   <section class="band" id="migrate">
-    <div class="wrap grid2">
-      <div>
-        <h2>Bring your existing app</h2>
-        <ul class="plain-list">
-          <li><b>Import your data</b> from Postgres or MongoDB with the <code>haystash</code> command-line tool. It only reads your old database.</li>
-          <li><b>Users keep their passwords.</b> Their bcrypt or Argon2 hashes come with them, and their first sign-in makes their keys.</li>
-          <li><b>Or keep your own sign-in.</b> After your login check, your backend asks for a one-time ticket, and the browser signs in with it.</li>
-          <li><b>Lock columns on live data.</b> Each value is sealed as soon as its owner has keys. Values of users who haven’t signed in yet wait, still readable, until they do or until you purge them.</li>
-        </ul>
-        <p><a href="/docs.html#migrating">Read the migration guide</a></p>
-      </div>
-      <figure class="shot">
-        <img src="/shots/06-columns-locking-desktop-dark.png" width="1440" height="900" loading="lazy" alt="The console's Columns tab: body is locking, with 3 values already ciphertext and 2 waiting for owners who have not signed in; mood is locked.">
-        <figcaption>A column locking on live data: three values sealed, two waiting for their owner.</figcaption>
-      </figure>
+    <div class="wrap">
+      <h2>Bring your existing app</h2>
+      <ul class="plain-list">
+        <li><b>Import</b> from Postgres or MongoDB with the <code>haystash</code> CLI. It only reads the old database.</li>
+        <li><b>Passwords carry over</b> as bcrypt or Argon2 hashes. Or keep your own sign-in and hand the browser a one-time ticket.</li>
+        <li><b>Lock live columns.</b> Each value gets sealed once its owner has keys. Until then it stays readable, or you purge it.</li>
+      </ul>
+      <p><a href="/docs.html#migrating">Migration guide</a></p>
     </div>
   </section>
 
   <section class="band" id="console">
     <div class="wrap">
       <h2>The console</h2>
-      <p class="lede-sm">Tables, locks, users and devices, in one place that comes with the server.</p>
       <ul class="strip">
         <li><figure class="shot">
           <img src="/shots/14-overview-desktop-light.png" width="1440" height="1097" loading="lazy" alt="The console overview: two locked columns, one dropped, and a getting-started checklist.">
-          <figcaption>The overview: which columns are locked, and since when.</figcaption>
+          <figcaption>Which columns are locked, and since when.</figcaption>
         </figure></li>
         <li><figure class="shot">
           <img src="/shots/04-lock-dry-run-desktop-light.png" width="1440" height="900" loading="lazy" alt="The lock dry run for notes.body: 3 values sealed now, 2 waiting, 0 empty, and what changes after locking.">
-          <figcaption>The dry run: what happens to each row before anything changes.</figcaption>
+          <figcaption>The dry run before a lock.</figcaption>
         </figure></li>
         <li><figure class="shot">
-          <img src="/shots/10-held-locked-desktop-dark.png" width="1440" height="900" loading="lazy" alt="What the database holds: the locked columns of a notes table as ciphertext.">
-          <figcaption>What the database holds: rows exactly as a backup would see them.</figcaption>
+          <img src="/shots/06-columns-locking-desktop-dark.png" width="1440" height="900" loading="lazy" alt="The console's Columns tab: body is locking, with 3 values already ciphertext and 2 waiting for owners who have not signed in; mood is locked.">
+          <figcaption>Locking live data: three values sealed, two waiting for their owners.</figcaption>
         </figure></li>
       </ul>
     </div>
@@ -169,15 +158,15 @@ const { data } = await db.from('notes')
   <section class="band" id="limits">
     <div class="wrap grid2">
       <div>
-        <h2>The limits, plainly</h2>
-        <p class="lede-sm">Read these before you trust it with anything. The <a href="/docs.html#security">security docs</a> list every known limit.</p>
+        <h2>Limits</h2>
+        <p class="lede-sm">The <a href="/docs.html#security">security docs</a> list all of them.</p>
       </div>
       <ul class="limits">
-        <li><b>It’s a prototype.</b> Nobody outside the project has reviewed the code. Don’t put production data in it yet.</li>
-        <li><b>The server can’t search locked columns.</b> No filtering, sorting, indexing or joining on them.</li>
-        <li><b>Your app’s code runs with the user’s keys.</b> A malicious app update can read what the user can. So can a server that serves altered client code, if your app loads the client from it: bundle the client with your app.</li>
-        <li><b>Locked means private, not tamper-proof.</b> A compromised server can’t read a locked value, but it can replace one.</li>
-        <li><b>Lost every way in means lost data.</b> If a user loses every device, every passkey and their recovery code, their locked values are gone. Nobody can get them back.</li>
+        <li><b>Prototype.</b> No outside review yet. Keep production data out.</li>
+        <li><b>No server-side search</b>, sorting, indexing or joins on locked columns.</li>
+        <li><b>Your app’s code holds the user’s keys.</b> A malicious app update can read what the user can. Bundle the client with your app so a server can’t swap it.</li>
+        <li><b>Private, not tamper-proof.</b> A compromised server can replace locked values.</li>
+        <li><b>Lose every way in, lose the data.</b> No devices, passkeys or recovery code means nobody can recover it.</li>
       </ul>
     </div>
   </section>
@@ -185,7 +174,7 @@ const { data } = await db.from('notes')
 
 <footer>
   <div class="wrap foot">
-    <p>Haystash DB is open source (Apache-2.0). Run it yourself today: one server process, beside your Postgres. A hosted service is coming, invite-only for now.</p>
+    <p>Haystash DB is open source (Apache-2.0). Self-host it as one server process beside your Postgres, or join the invite-only hosted service.</p>
     <p><a href="/docs.html">Docs</a> <a href="/hosted.html">Hosted</a> <a href="/self-hosting.html">Self-host</a> <a href="/terms.html">Terms</a> <a href="/privacy.html">Privacy</a></p>
   </div>
 </footer>
