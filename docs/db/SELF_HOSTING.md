@@ -239,6 +239,11 @@ server {
 
 Caddy (`reverse_proxy 127.0.0.1:7400`) or Traefik work the same way; they were not tried.
 
+Make the proxy offer the hybrid post-quantum key exchange X25519MLKEM768, so recorded traffic
+can't be decrypted later by a quantum computer. Caddy 2.10 or later does this by default. nginx
+needs OpenSSL 3.5 or later and `ssl_ecdh_curve X25519MLKEM768:X25519:prime256v1;`. Check with
+`python3 scripts/pq-tls-check.py db.example.com`.
+
 ## TLS to Postgres
 
 Set `sslmode` in `DATABASE_URL`. The server takes it out of the string and handles TLS itself

@@ -129,6 +129,30 @@ use libcrux_ml_dsa::ml_dsa_65::{
 use libcrux_ml_kem::mlkem768::{self, MlKem768Ciphertext, MlKem768PrivateKey, MlKem768PublicKey};
 use std::sync::Arc;
 
+/// An expanded ML-DSA-65 signing key that overwrites itself with zeros when dropped. It sits
+/// behind an `Arc`, so the wipe runs when the last clone of the `SigningKey` goes.
+struct PqSigningKey(MLDSA65SigningKey);
+
+impl Drop for PqSigningKey {
+    fn drop(&mut self) {
+        wipe(self.0.as_mut_slice());
+        #[cfg(test)]
+        tests::PQ_WIPES.with(|n| n.set(n.get() + 1));
+    }
+}
+
+/// An expanded ML-KEM-768 private key that overwrites itself with zeros when dropped. It sits
+/// behind an `Arc`, so the wipe runs when the last clone of the `BoxKey` goes.
+struct PqBoxKey(MlKem768PrivateKey);
+
+impl Drop for PqBoxKey {
+    fn drop(&mut self) {
+        wipe(&mut self.0[0..]);
+        #[cfg(test)]
+        tests::PQ_WIPES.with(|n| n.set(n.get() + 1));
+    }
+}
+
 pub const ED_PUB: usize = 32;
 pub const PQ_PUB: usize = 1952;
 pub const SIGN_PUB_LEN: usize = ED_PUB + PQ_PUB;
@@ -142,7 +166,7 @@ const MLDSA_CONTEXT: &[u8] = b"haystash:v3";
 pub struct SigningKey {
     seed: [u8; 32],
     ed: ed25519_dalek::SigningKey,
-    pq: Arc<MLDSA65SigningKey>,
+    pq: Arc<PqSigningKey>,
     public: Arc<Vec<u8>>,
 }
 
@@ -150,14 +174,24 @@ impl SigningKey {
     /// Both halves are derived from one 32-byte seed.
     pub fn from_seed(seed: &[u8; 32]) -> Self {
         let ed = ed25519_dalek::SigningKey::from_bytes(&hkdf32(seed, "sign/ed25519"));
-        let pq = ml_dsa_65::generate_key_pair(hkdf32(seed, "sign/ml-dsa-65"));
+        let mut pq_seed = hkdf32(seed, "sign/ml-dsa-65");
+        let mut kp = ml_dsa_65::generate_key_pair(pq_seed);
+        wipe(&mut pq_seed);
+        // Copy the private key straight into its heap home, then wipe the returned copy.
+        let mut pq = Arc::new(PqSigningKey(MLDSA65SigningKey::zero()));
+        Arc::get_mut(&mut pq)
+            .expect("just created")
+            .0
+            .as_mut_slice()
+            .copy_from_slice(kp.signing_key.as_slice());
+        wipe(kp.signing_key.as_mut_slice());
         let mut public = Vec::with_capacity(SIGN_PUB_LEN);
         public.extend_from_slice(&ed.verifying_key().to_bytes());
-        public.extend_from_slice(pq.verification_key.as_slice());
+        public.extend_from_slice(kp.verification_key.as_slice());
         SigningKey {
             seed: *seed,
             ed,
-            pq: Arc::new(pq.signing_key),
+            pq,
             public: Arc::new(public),
         }
     }
@@ -175,14 +209,15 @@ impl SigningKey {
         out.extend_from_slice(&self.ed.sign(msg).to_bytes());
         // Deterministic variant (zero randomness): one message, one signature.
         let pq =
-            ml_dsa_65::sign(&self.pq, msg, MLDSA_CONTEXT, [0u8; 32]).expect("context is short");
+            ml_dsa_65::sign(&self.pq.0, msg, MLDSA_CONTEXT, [0u8; 32]).expect("context is short");
         out.extend_from_slice(pq.as_slice());
         out
     }
 }
 
-/// The seed is wiped; the Ed25519 half wipes itself (ed25519-dalek's `zeroize` feature). The
-/// ML-DSA signing key is not wiped (libcrux offers no way to).
+/// The seed is wiped; the Ed25519 half wipes itself (ed25519-dalek's `zeroize` feature); the
+/// ML-DSA signing key is wiped by `PqSigningKey` when the last clone drops. Working copies that
+/// libcrux makes on the stack while signing are not reached.
 impl Drop for SigningKey {
     fn drop(&mut self) {
         wipe(&mut self.seed);
@@ -292,7 +327,7 @@ pub fn open_secret_with(me: &BoxKey, sealed: &[u8], context: &str) -> Result<(Se
 pub struct BoxKey {
     seed: [u8; 32],
     x: x25519_dalek::StaticSecret,
-    kem: Arc<MlKem768PrivateKey>,
+    kem: Arc<PqBoxKey>,
     public: Arc<Vec<u8>>,
 }
 
@@ -302,15 +337,19 @@ impl BoxKey {
         let mut kem_seed = [0u8; 64];
         kem_seed[..32].copy_from_slice(&hkdf32(seed, "box/ml-kem-768/d"));
         kem_seed[32..].copy_from_slice(&hkdf32(seed, "box/ml-kem-768/z"));
-        let kp = mlkem768::generate_key_pair(kem_seed);
+        let (mut sk, pk) = mlkem768::generate_key_pair(kem_seed).into_parts();
         wipe(&mut kem_seed);
+        // Copy the private key straight into its heap home, then wipe the returned copy.
+        let mut kem = Arc::new(PqBoxKey(MlKem768PrivateKey::default()));
+        Arc::get_mut(&mut kem).expect("just created").0[0..].copy_from_slice(sk.as_slice());
+        wipe(&mut sk[0..]);
         let mut public = Vec::with_capacity(BOX_PUB_LEN);
         public.extend_from_slice(x25519_dalek::PublicKey::from(&x).as_bytes());
-        public.extend_from_slice(kp.public_key().as_slice());
+        public.extend_from_slice(pk.as_slice());
         BoxKey {
             seed: *seed,
             x,
-            kem: Arc::new(kp.private_key().clone()),
+            kem,
             public: Arc::new(public),
         }
     }
@@ -325,8 +364,9 @@ impl BoxKey {
     }
 }
 
-/// The seed is wiped; the X25519 half wipes itself (x25519-dalek's `zeroize` feature). The
-/// ML-KEM private key is not wiped (libcrux offers no way to).
+/// The seed is wiped; the X25519 half wipes itself (x25519-dalek's `zeroize` feature); the
+/// ML-KEM private key is wiped by `PqBoxKey` when the last clone drops. Working copies that
+/// libcrux makes on the stack while opening are not reached.
 impl Drop for BoxKey {
     fn drop(&mut self) {
         wipe(&mut self.seed);
@@ -397,7 +437,7 @@ pub fn box_open(me: &BoxKey, sealed: &[u8], context: &str) -> Result<Vec<u8>> {
         return Err(Error::Crypto("degenerate key exchange"));
     }
     let ss_kem = mlkem768::decapsulate(
-        &me.kem,
+        &me.kem.0,
         &MlKem768Ciphertext::from(
             <[u8; KEM_CT]>::try_from(kem_ct).map_err(|_| Error::Crypto("bad KEM ciphertext"))?,
         ),
@@ -454,6 +494,55 @@ mod tests {
             std::ptr::drop_in_place(slot.as_mut_ptr());
             std::ptr::read(slot.as_ptr().cast::<u8>().add(offset).cast::<[u8; 32]>())
         }
+    }
+
+    /// Drop `value` in place and say whether every byte it leaves behind is zero. Only for
+    /// types made of plain bytes with no padding, so every byte is written by the drop.
+    fn all_zero_after_drop<T>(value: T) -> bool {
+        let mut slot = MaybeUninit::new(value);
+        // SAFETY: as in `left_after_drop`; the slot stays alive, and T has no padding.
+        unsafe {
+            std::ptr::drop_in_place(slot.as_mut_ptr());
+            let bytes =
+                std::slice::from_raw_parts(slot.as_ptr().cast::<u8>(), std::mem::size_of::<T>());
+            bytes.iter().all(|&b| b == 0)
+        }
+    }
+
+    thread_local! {
+        /// How many post-quantum private keys this thread has wiped.
+        pub(super) static PQ_WIPES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// The post-quantum private keys are overwritten too: all their bytes, and only when the
+    /// last clone of the key drops (earlier clones still sign and open).
+    #[test]
+    fn post_quantum_keys_are_wiped_when_the_last_clone_drops() {
+        let sk = SigningKey::from_seed(&[3; 32]);
+        let bk = BoxKey::from_seed(&[4; 32]);
+        assert!(sk.pq.0.as_slice().iter().any(|&b| b != 0));
+        assert!(bk.kem.0.as_slice().iter().any(|&b| b != 0));
+        // The wrappers zero every byte of the key they hold.
+        assert_eq!(
+            std::mem::size_of::<PqSigningKey>(),
+            MLDSA65SigningKey::len()
+        );
+        assert_eq!(std::mem::size_of::<PqBoxKey>(), MlKem768PrivateKey::len());
+        assert!(all_zero_after_drop(PqSigningKey(sk.pq.0.clone())));
+        assert!(all_zero_after_drop(PqBoxKey(bk.kem.0.clone())));
+
+        let wipes = || PQ_WIPES.with(|n| n.get());
+        let start = wipes();
+        let (sk2, bk2) = (sk.clone(), bk.clone());
+        drop((sk, bk));
+        assert_eq!(wipes(), start, "a clone is still alive");
+        verify(sk2.public(), b"m", &sk2.sign(b"m")).unwrap();
+        let sealed = box_seal(bk2.public(), b"x", "c").unwrap();
+        assert_eq!(box_open(&bk2, &sealed, "c").unwrap(), b"x");
+        drop(sk2);
+        assert_eq!(wipes(), start + 1);
+        drop(bk2);
+        assert_eq!(wipes(), start + 2);
     }
 
     /// Review L4: key material is overwritten when it is dropped.

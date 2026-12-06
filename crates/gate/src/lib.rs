@@ -33,6 +33,7 @@ pub mod store;
 #[cfg(feature = "test-util")]
 pub mod test_util;
 mod tickets;
+pub mod tls;
 mod wraps;
 use custody::DeviceRecord;
 use haystash_core::{crypto, hlc::now_ms};
@@ -619,7 +620,7 @@ impl Gate {
             kt_sth: Mutex::new(None),
             witnesses: cfg.witnesses,
             witness_lock: tokio::sync::Mutex::new(()),
-            http: reqwest::Client::builder()
+            http: tls::http_client_builder()
                 .timeout(std::time::Duration::from_secs(5))
                 .build()
                 .unwrap(),

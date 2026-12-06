@@ -244,7 +244,7 @@ pub async fn start_configured(db: TestDb, adjust: impl FnOnce(&mut Config)) -> S
             &run.base_url,
             Native::new(std::time::Duration::from_secs(30)),
         ),
-        http: reqwest::Client::new(),
+        http: haystash_db::tls::http_client(),
         run: Some(run),
         dir,
         service_key,

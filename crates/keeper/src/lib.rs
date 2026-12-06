@@ -21,6 +21,7 @@ mod config;
 mod jwks;
 mod jwt;
 mod limit;
+pub mod tls;
 
 pub use config::{
     apple, check_issuers, check_jwks_uri, google, load_or_create_master, parse_issuers,
@@ -154,7 +155,7 @@ pub fn router(mut cfg: KeeperConfig) -> Router {
             i.audiences.len()
         );
     }
-    let http = reqwest::Client::builder()
+    let http = tls::http_client_builder()
         .timeout(jwks::FETCH_TIMEOUT)
         .redirect(reqwest::redirect::Policy::none())
         .build()

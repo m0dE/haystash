@@ -54,7 +54,7 @@ async fn start(rate_per_sec: f64, trust_forwarded: bool) -> TestGate {
 
 /// How many of `n` back-to-back `/info` requests are served, each sent with `xff(i)`.
 async fn served(g: &TestGate, n: usize, xff: impl Fn(usize) -> Option<String>) -> usize {
-    let http = reqwest::Client::new();
+    let http = haystash_gate::tls::http_client();
     let mut ok = 0;
     for i in 0..n {
         let mut req = http.get(format!("{}/info", g.base));
