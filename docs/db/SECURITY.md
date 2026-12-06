@@ -534,6 +534,13 @@ What is planned next is listed in the [README](README.md#whats-next).
     before the anchor existed is not caught. Restoring a backup needs the `manifest.anchor` of
     the same backup, or the server will not start
     ([Self-hosting](SELF_HOSTING.md#restoring-a-backup)).
+33. **Only locked values are post-quantum.** Locked cells and keys use hybrid X25519 + ML-KEM-768
+    and Ed25519 + ML-DSA-65 end to end. Everything else (unlocked columns, passwords sent at
+    sign-in, the admin token and service key, Waiting cells) is protected only by TLS, and the
+    TLS in front of the server decides whether that is post-quantum. Haystash's own TLS (rustls
+    with `ring`) and the Caddy that the reference deployment installs are classical as of December 2026,
+    so someone who records that traffic now could read it with a future quantum computer. See
+    [Is Haystash quantum-proof?](../QUANTUM.md).
 
 ## When Haystash hosts your project
 
