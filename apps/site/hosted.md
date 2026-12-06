@@ -2,34 +2,28 @@
 
 # Hosted: getting started
 
-> Getting started with Haystash DB hosted by Haystash: sign up (invite-only for now), create a project, connect your app, settings, the command-line tool, plans and prices, pausing, billing, backups, deleting, and what Haystash as host can and cannot see.
+> Haystash DB hosted by Haystash (invite-only): sign up, create a project, connect your app, settings, CLI, prices, pausing, billing, backups, deleting, and what we can and cannot see.
 
-Haystash can run Haystash DB for you. You sign up, create a project, and copy its address and key into your app. Each project gets its own Postgres database. You don't run a server.
-
-**Status: not open yet.** The hosted service is invite-only and not yet running publicly. Like the rest of Haystash DB it is a prototype and has not been audited. Don't put production data in it yet. Prefer to run it yourself? See [Self-hosting](/self-hosting.html).
+Haystash runs the server; each project gets its own Postgres database. **Status: invite-only, not public yet.** It is an unaudited prototype, so keep production data out, or [self-host](/self-hosting.html).
 
 ## Sign up
 
-1. Open the [dashboard](/app/#/signup) and create an account with your email and a password.
-2. Sign-up is **invite-only for now**. Enter the invite code you were given. An invite link fills it in for you.
-3. We send you an email. Open the link in it to **confirm your address**. You can sign in before that, but you can't create a project until it is confirmed.
+1. Create an account in the [dashboard](/app/#/signup) with email, password and your invite code (**invite-only for now**; an invite link fills it in).
+2. **Confirm your address** from our email. Until then you can sign in but not create a project.
 
-Forgot your password? Use **Forgot your password?** on the sign-in page; we email a reset link.
+Lost your password? Use **Forgot your password?** on the sign-in page.
 
 ## Create a project
 
-Press **New project** and give it a name. It takes about a minute. You get:
+Press **New project** and name it. In about a minute you get an **address** like `https://<ref>.<domain>` (`<ref>` is the short project id) and a **backend key** (service key, `hsk_…`), **shown once**.
 
-- an **address** for your app, like `https://<ref>.<domain>`, where `<ref>` is the project's short id;
-- a **backend key** (service key, starts with `hsk_`), **shown once**.
+**Save the backend key now:** we keep only its hash. Keep it in backend secrets, never in a web page or app. It reaches every row; locked columns stay ciphertext. Lost it? Make a new one on **Connect**; the old one stops working at once.
 
-**Save the backend key now.** We keep only its hash, so we can't show it again. Put it in your backend's secret settings, never in a web page or an app. It reaches every row of every table, but sees locked columns only as ciphertext. Lost it? Make a new one on the project's **Connect** page; the old one stops working at once.
-
-Inside a project the dashboard has the same screens as the self-hosted console: Overview, Tables (create tables, lock a column with a dry run first), Users and Connect. The [concepts](/docs.html#concepts) are the same too. You never see or need the project's admin token.
+The screens (Overview, Tables, Users, Connect) and [concepts](/docs.html#concepts) match the self-hosted console, including a dry run before each lock. You never need the admin token.
 
 ## Connect your app
 
-Use the address from the dashboard's **Connect** page with the [JavaScript client](/docs.html#client):
+Pass the address from **Connect** to the [JavaScript client](/docs.html#client):
 
 ```
 import { createClient } from '@haystash/db'
@@ -47,42 +41,33 @@ import { createServiceClient } from '@haystash/db'
 const svc = createServiceClient(process.env.HAYSTASH_URL, process.env.HAYSTASH_SERVICE_KEY)
 ```
 
-A project's address answers only the data API (`/v1`), the Key Gate (`/gate`), the client (`/sdk`) and `/health`. There is no console or admin API on it: you manage the project in the dashboard.
-
-When the service runs on one local address (development and previews), projects are reached by path instead, for example `http://127.0.0.1:7600/p/<ref>`. Use whatever address the Connect page shows.
-
-The first request after the project has been idle for a while waits a few seconds while its database wakes up.
+The address serves only `/v1` (data API), `/gate` (Key Gate), `/sdk` (client) and `/health`; manage the project in the dashboard. Locally it may be a path like `http://127.0.0.1:7600/p/<ref>`: use what Connect shows. After idling, the first request waits a few seconds for the database to wake.
 
 ## Settings
 
-Each project's **Settings** page has:
+- **Allowed app addresses:** browser origins that may call the project, e.g. `https://myapp.com` or `http://localhost:5173`, no path. Leave empty if only your backend calls it. (Self-hosted: `HAYSTASH_ORIGINS`.)
+- **Password sign-in:** on, users sign in with email and password. Off, for apps with their [own sign-in](/docs.html#own-sign-in): your backend vouches for each user with a ticket and passwords are refused.
+- **Pause:** stops the project until you resume it. Nothing is deleted.
+- **Delete project:** see [Deleting a project](#deleting).
 
-- **Allowed app addresses.** The web addresses of your apps that call the project from a browser, like `https://myapp.com`, or `http://localhost:5173` while you build. Only the start of the address, no path. Leave it empty if only your backend calls the project. (Self-hosted, this is `HAYSTASH_ORIGINS`.)
-- **Password sign-in.** On: your users sign up and sign in with an email and password through Haystash. Off: for apps that have their [own sign-in](/docs.html#own-sign-in). Your backend vouches for each user with a ticket, and nobody can sign up or sign in with a password.
-- **Pause.** Stops the project until you resume it. Nothing is deleted.
-- **Delete project.** See [Deleting a project](#deleting).
-
-The **Usage** page shows the project's compute time and storage this month against your plan. The numbers are updated once a day.
+**Usage** shows this month's compute time and storage against your plan, updated daily.
 
 ## The command-line tool
 
-The `haystash` tool imports users and tables and locks columns (see [Migrating](/docs.html#migrating)). On a hosted project it uses a **CLI token** instead of an admin token:
-
-1. In the project, open **CLI tokens** and press **New token**. Name it after the computer it is for. The token is shown once.
-2. Set the two values the page shows:
+The `haystash` tool imports users and tables and locks columns (see [Migrating](/docs.html#migrating)). Hosted, it uses a **CLI token**: open **CLI tokens**, press **New token**, name it after the computer, and copy it (shown once). Then set:
 
 ```
 export HAYSTASH_URL=https://app.<domain>/api/cli/<ref>
 export HAYSTASH_CLI_TOKEN=<your token>
 ```
 
-A CLI token works only for its own project. It can change tables and users but can't read locked values. Revoke it on the same page if the computer is lost.
+It works for one project, can change tables and users, can't read locked values, and can be revoked there.
 
-**Not finished:** the `haystash` tool in the repository still sends only an admin token. Using it with a CLI token needs a small change to the tool that is not made yet.
+**Not finished:** the `haystash` tool still sends only an admin token; CLI tokens need a small change to it.
 
 ## Plans and prices
 
-Payments are not switched on yet, so every account is on Free for now. These are the planned prices, in US dollars:
+Payments are off for now, so every account is on Free. Planned prices, in US dollars:
 
 |  | Free | Pro: $25 a month per account |
 | --- | --- | --- |
@@ -92,60 +77,51 @@ Payments are not switched on yet, so every account is on Free for now. These are
 | Card needed | No | Yes |
 | Monthly spending maximum | None needed | $50 above the base fee by default; you can change it |
 
-**Compute time** is how long the database is awake, times its size. A project's database is a quarter of a unit and sleeps after 5 minutes without requests. Sleeping costs nothing. So 20 unit-hours is about 80 hours awake.
+**Compute time** is time awake multiplied by database size. A project's database is a quarter unit and sleeps, free, after 5 idle minutes. So 20 unit-hours is about 80 hours awake.
 
 ## Pausing
 
-A paused project keeps all its data, but your apps get an error (`project_paused`) until it runs again. A project pauses when:
+A paused project keeps its data; apps get `project_paused` until it resumes. It pauses when:
 
-- **you pause it** in Settings (resume it there at any time);
-- **a Free project uses up its month's allowance** (compute time or storage). It starts again next month, or as soon as you upgrade;
-- **a Pro account reaches its monthly spending maximum.** Raise the maximum on the Billing page to start again;
-- **a payment has failed for more than 14 days.** The account goes back to Free limits and projects beyond the first two pause. Update your card to get them back;
-- **Haystash pauses it**, for example for abuse. Contact support to find out why.
+- **you pause it** in Settings (resume any time);
+- **a Free project uses its month's compute or storage** (resumes next month or on upgrade);
+- **a Pro account hits its spending maximum** (raise it on Billing);
+- **a payment has failed for over 14 days** (Stripe retries meanwhile, and Billing warns you): the account drops to Free limits and projects beyond the first two pause until you update your card;
+- **Haystash pauses it**, e.g. for abuse (ask support why).
 
-We email you at 80% and at 100% of a limit or of the spending maximum, and the Usage and Billing pages show how close you are. Nothing is ever deleted because of a limit.
-
-Idle is not the same as paused: an idle project's database sleeps and wakes on the next request by itself.
+We email you at 80% and 100% of a limit or the spending maximum; Usage and Billing show it too. Limits never delete anything. An idle project is not paused; it wakes on the next request.
 
 ## Billing
 
-- **Upgrade to Pro** on the dashboard's Billing page. Payment is through Stripe Checkout. We never see your card number.
-- **Card, invoices and cancelling** are in Stripe's billing portal, linked from the same page.
-- **Usage above the included $10** and extra projects appear on the monthly invoice.
-- **Failed payment:** Stripe tries again, and the Billing page shows a warning. After 14 days unpaid, the account falls back to Free limits.
-- **Cancelling:** Pro lasts to the end of the paid month, then the account has Free limits. Projects beyond two are paused, never deleted.
-
-Until payments are switched on, the Billing page says so and every account stays on Free.
+- **Upgrade to Pro** on Billing, via Stripe Checkout. We never see your card number.
+- **Card, invoices and cancelling:** Stripe's billing portal, linked there.
+- **Usage above the included $10** and extra projects go on the monthly invoice.
+- **Cancelling:** Pro runs to the end of the paid month, then Free limits apply. Projects beyond two pause, never deleted.
 
 ## Backups
 
-Each project's database keeps 7 days of history. A project can be **restored to any moment within the last 7 days**.
+A project can be **restored to any moment in the last 7 days**. Data and key store (users, devices, wrapped keys, the signed list of locked columns) share one database, so **both return to the same moment**. Later accounts and changes are gone; later locks must be redone.
 
-A project's data and its key store (users, devices, wrapped keys, the signed list of locked columns) live in the same database, so a restore brings **both back to the same moment**. Accounts and changes made after that moment are gone.
-
-There is no restore button in the dashboard yet: ask support. After a restore, devices that saw a newer list of locked columns refuse the project until one more step is done on our side. We do it as part of the restore. Locks made after the restored moment have to be made again.
+No restore button yet: ask support. We also do the step that lets devices which saw a newer list of locked columns accept the restored project.
 
 ## Deleting a project
 
-On the Settings page, press **Delete project** and type the project's name. The project stops at once and its address stops answering.
-
-For **7 days** we keep its database and keys, in case it was a mistake: contact support and we can bring it back. After 7 days the database, the users and their keys are erased for good, and nobody can get them back.
+In Settings, press **Delete project** and type its name. It stops at once and its address stops answering. For **7 days** support can bring it back. Then the database, users and keys are erased for good.
 
 ## What we can and cannot see
 
-When Haystash hosts your project, Haystash is the server operator in the [threat model](/docs.html#security). Plainly:
+As host, Haystash is the server operator in the [threat model](/docs.html#security).
 
 | We hold | Why |
 | --- | --- |
-| Your project's Postgres database, with Neon as our database provider | Your tables and the project's key store live there |
-| The project's master key, admin token and database address, encrypted under our own control key | So our program can run the project's Key Gate and admin actions |
+| Your project's Postgres database, at Neon, our database provider | Your tables and the project's key store live there |
+| The project's master key, admin token and database address, encrypted under our control key | To run the project's Key Gate and admin actions |
 | Your account: email, password hash, plan, usage | To run the dashboard and bill you |
 
-**We can:** read and change every column you have not locked; see your users' emails, and the passwords they send when they sign in with a password; pause, delete and restore projects; replace a locked value with another one (locked means private, not tamper-proof); and, if your app loads the client from the project's `/sdk/`, serve changed client code. Bundle the client with your app to take that last one away.
+**We can:** read and change unlocked columns; see your users' emails, and their passwords when they use password sign-in; pause, delete and restore projects; swap a locked value for another (locked means private, not tamper-proof); and serve changed client code if your app loads it from the project's `/sdk/`. Bundle the client with your app to prevent that.
 
-**We cannot:** read a locked value. Each user's key needs a part that is only on their device (or in their recovery code or passkey). We hold the other part, and it is not enough on its own. A copy of the database, even together with our keys, opens no locked value.
+**We cannot:** read a locked value. Each user's key needs a part held only on their device, recovery code or passkey, so a database copy, even with our keys, opens nothing locked.
 
-**Neon**, our database provider, stores the database: locked values only as ciphertext, the key store encrypted under a master key Neon does not have, and your other columns readable. **Stripe** holds card details.
+**Neon** sees unlocked columns, locked values only as ciphertext, and the key store encrypted under a master key it lacks. **Stripe** holds card details.
 
-Every action on our admin page is written to an audit list (who, what, when). One program serves every project, each in its own compartment with its own database. A request for one project must never reach another, but a bug in that one program could affect every project at once. None of this has been reviewed from outside yet. The full details are in `docs/db/SECURITY.md` in the repository.
+Our admin page logs every action (who, what, when). One program serves all projects, each with its own compartment and database, so a bug in it could hit every project at once. None of this has had an outside review. Details: `docs/db/SECURITY.md` in the repository.
