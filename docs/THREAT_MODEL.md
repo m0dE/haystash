@@ -265,6 +265,9 @@ Records ciphertext and key exchanges today to break them with a quantum computer
   quantum adversary, but **not** content or keys: those are end-to-end hybrid regardless of TLS.
   To close this, offer X25519MLKEM768 on TLS (an ML-KEM-capable rustls provider, or Caddy built
   with Go 1.24 or later).
+  Checked live on 6 December 2026: `haystash.com` does not offer X25519MLKEM768. For the hosted
+  database, unlocked columns, sign-in passwords and API tokens rely on TLS alone; see
+  [`QUANTUM.md`](QUANTUM.md).
 
 **Review note (December 2026, "AI broke RSA" reports).** No RSA-2048 key has been publicly
 factored, and no new factoring algorithm has been published. The 2026 records (RSA-260, RSA-270,
