@@ -192,6 +192,8 @@ pub struct Compartments {
     dir: Arc<dyn ProjectDirectory>,
     idle_unload: Duration,
     load_timeout: Mutex<Duration>,
+    /// Compartments take the client's address from `X-Forwarded-For` ([`Self::set_trust_proxy`]).
+    trust_proxy: AtomicBool,
     entries: Mutex<HashMap<String, Entry>>,
 }
 
@@ -204,6 +206,7 @@ impl Compartments {
             dir,
             idle_unload,
             load_timeout: Mutex::new(LOAD_TIMEOUT),
+            trust_proxy: AtomicBool::new(false),
             entries: Mutex::new(HashMap::new()),
         });
         let weak = Arc::downgrade(&me);
@@ -221,6 +224,14 @@ impl Compartments {
     /// How long a load may take before its requests get 503 `project_unavailable` (20 s).
     pub fn set_load_timeout(&self, timeout: Duration) {
         *self.load_timeout.lock().unwrap() = timeout;
+    }
+
+    /// Behind a reverse proxy that sets `X-Forwarded-For` (and overwrites what the client sent):
+    /// the per-address limits of compartments loaded from now on (request rate, password checks,
+    /// sign-ups, change streams) count the address it names, not the proxy's, which would put
+    /// every client of a project in one bucket. Off by default (the peer address).
+    pub fn set_trust_proxy(&self, on: bool) {
+        self.trust_proxy.store(on, Ordering::SeqCst);
     }
 
     /// The router for project addresses, in `mode`. Serve it with
@@ -547,7 +558,8 @@ impl Compartments {
             Lookup::Paused => return Ok(None),
             Lookup::Unknown => return Ok(Some(Err(()))),
         };
-        Ok(Some(Ok(load_compartment(&spec, deadline).await?)))
+        let trust_proxy = self.trust_proxy.load(Ordering::SeqCst);
+        Ok(Some(Ok(load_compartment(&spec, deadline, trust_proxy).await?)))
     }
 
     /// Unload compartments idle for `idle_unload` (or whose server lock was lost); close pooled
@@ -582,10 +594,15 @@ impl Compartments {
 
 /// Load one project: pools (few connections), its database reachable, its server lock, its
 /// state ([`compartment::build`]) and tasks. Everything taken is given back on failure.
-async fn load_compartment(spec: &ProjectSpec, deadline: Instant) -> anyhow::Result<Loaded> {
+async fn load_compartment(
+    spec: &ProjectSpec,
+    deadline: Instant,
+    trust_proxy: bool,
+) -> anyhow::Result<Loaded> {
     let s = &spec.settings;
     let url = spec.database_url.as_str();
     let mut cfg = Config::new(url);
+    cfg.trust_proxy = trust_proxy;
     cfg.origins = s
         .origins
         .iter()

@@ -1,7 +1,7 @@
 // Set up Offline notes on a haystash-db server: the table `notes` (owner access, `title` text,
 // `body` text and locked), made offline. Safe to run again: it only adds what is missing.
 //
-//   HAYSTASH_URL=http://127.0.0.1:7460 HAYSTASH_ADMIN_TOKEN=… node apps/offline-notes/setup.mjs
+//   HAYSTASH_URL=http://127.0.0.1:7460 HAYSTASH_ADMIN_TOKEN=… node apps/site/offline-demo/setup.mjs
 //
 // Without HAYSTASH_ADMIN_TOKEN the token is read from $HAYSTASH_DATA_DIR/admin.token (default
 // .haystash-db/offline, as in the README). Node 18 or later; no dependencies.

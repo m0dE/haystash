@@ -15,10 +15,21 @@
 // IndexedDB records (sizes only; they are opaque), "What the server stores" the rows exactly as
 // the server sent them (`includeStored()`).
 //
-// No framework, no build step, no request to any other origin. sw.js keeps this page and the
-// client from /sdk/ so that the page opens with no network.
+// No framework, no build step, no request to any other origin. The project's address comes from
+// config.js, the client from that project's /sdk/; sw.js keeps this page and that client so that
+// the page opens with no network.
+//
+// The same files are the offline live demo at /offline-demo/ on the Haystash website (DEMO), on
+// its own hosted project: there one button makes a throwaway account (a random address on
+// demo.invalid and a random password, kept only in this browser), so a visitor types nothing
+// personal. The demo skips the recovery code: nobody needs a way back into an account that lives
+// in one browser and is deleted with the demo's data.
 
-const PROJECT = location.origin;
+import config from './config.js';
+
+const DEMO = location.pathname.startsWith('/offline-demo/');
+const ADDRESS = DEMO ? config.demoAddress : config.address;
+const PROJECT = ADDRESS ? new URL(ADDRESS, location.href).href.replace(/\/+$/, '') : location.origin;
 const TABLE = 'notes';
 const LOCAL_DB = 'haystash-db-local'; // the client's IndexedDB database (indexedDbLocalStore)
 const root = document.getElementById('app');
@@ -61,7 +72,10 @@ function icon(name, cls) {
     h('path', { d: PATHS[name] }));
 }
 function mark() { return h('span', { class: 'mark', 'aria-hidden': 'true' }, h('span'), h('span')); }
-function brand() { return h('div', { class: 'brand' }, mark(), h('span', null, 'Offline notes')); }
+function brand() {
+  return h('div', { class: 'brand' }, mark(), h('span', null, 'Offline notes'),
+    DEMO && h('a', { class: 'demo-tag', href: '/', title: 'Haystash' }, 'Live demo'));
+}
 
 let toastRegion;
 function toast(message, kind = 'ok') {
@@ -104,13 +118,23 @@ let search = '';
 let editing = null;    // id of the note being edited
 let shownUser = null;  // whose notes the screen shows
 
+/** The service worker, which keeps this page and the client so that the page opens with no
+ * network. It is told where the client is (`sdk`, a path on this origin) and serves nothing but
+ * this folder and that /sdk/: its scope is this folder, so no other page of the site is touched. */
+function registerWorker() {
+  const project = new URL(PROJECT);
+  if (!navigator.serviceWorker || project.origin !== location.origin) return;
+  const sdk = `${project.pathname.replace(/\/+$/, '')}/sdk/`;
+  navigator.serviceWorker.register(`sw.js?sdk=${encodeURIComponent(sdk)}`, { scope: './' }).catch(() => {});
+}
+
 async function start() {
-  // The page and the client must open with no network: sw.js keeps a copy of both.
-  navigator.serviceWorker?.register('sw.js').catch(() => {});
-  loading('Opening your notes');
+  if (DEMO && !ADDRESS) return demoNotReady();
+  registerWorker();
+  loading(DEMO ? 'Opening the demo' : 'Opening your notes');
   let createClient;
   try {
-    ({ createClient } = await import('/sdk/db.js'));
+    ({ createClient } = await import(`${PROJECT}/sdk/db.js`));
   } catch {
     return startError({ code: 'network' });
   }
@@ -118,16 +142,16 @@ async function start() {
     db = await createClient(PROJECT, { pinned: [`${TABLE}.body`], offline: { tables: [TABLE] } });
     db.local(TABLE); // not_offline: the table is not set up as an offline table
   } catch (e) {
-    if (e?.code === 'manifest_pin_missing' || e?.code === 'not_offline') return setupScreen();
+    if (e?.code === 'manifest_pin_missing' || e?.code === 'not_offline') return DEMO ? demoNotReady() : setupScreen();
     return startError(e);
   }
   db.auth.onChange(user => {
     // Signed out elsewhere (another tab, the server ended the session and the copy is gone).
-    if (!user && !signingOut && !db.sync.status.user && shownUser) authScreen({ mode: 'signin', notice: { kind: 'warn', text: 'You were signed out.' } });
+    if (!user && !signingOut && !db.sync.status.user && shownUser) signInScreen({ kind: 'warn', text: 'You were signed out.' });
   });
   db.sync.on('status', status => {
     if (shownUser && status.user && status.user !== shownUser) notesScreen();
-    else if (shownUser && !status.user && !signingOut) authScreen({ mode: 'signin', notice: { kind: 'warn', text: 'You were signed out, and this device’s copy of your notes was deleted.' } });
+    else if (shownUser && !status.user && !signingOut) signInScreen({ kind: 'warn', text: 'You were signed out, and this device’s copy of your notes was deleted.' });
     else renderStatus();
   });
   db.sync.on('error', e => {
@@ -140,7 +164,12 @@ async function start() {
   addEventListener('online', renderStatus);
   addEventListener('offline', renderStatus);
   if (db.sync.status.user) notesScreen();
-  else authScreen({ mode: 'signin' });
+  else signInScreen();
+}
+
+/** Sign-in, or in the demo its one button. */
+function signInScreen(notice = null) {
+  return DEMO ? demoScreen({ notice }) : authScreen({ mode: 'signin', notice });
 }
 
 function loading(what) {
@@ -177,8 +206,8 @@ function setupScreen() {
     body: [
       h('p', null, 'This app keeps notes in an offline table named ', h('code', null, 'notes'), ' (owner access) whose ', h('code', null, 'body'), ' column is locked. This server does not have it yet.'),
       h('p', null, 'From the repository, with the admin token that ', h('code', null, 'scripts/db-dev.sh'), ' printed:'),
-      h('pre', { class: 'cmd' }, `HAYSTASH_URL=${PROJECT} HAYSTASH_ADMIN_TOKEN=… node apps/offline-notes/setup.mjs`),
-      h('p', null, 'Then reload this page. apps/offline-notes/README.md has the details.'),
+      h('pre', { class: 'cmd' }, `HAYSTASH_URL=${PROJECT} HAYSTASH_ADMIN_TOKEN=… node apps/site/offline-demo/setup.mjs`),
+      h('p', null, 'Then reload this page. apps/site/offline-demo/README.md has the details.'),
     ],
   });
 }
@@ -242,6 +271,7 @@ function authMessage(e) {
 function codeScreen(code, signedIn, email) {
   const done = h('button', { class: 'btn primary', type: 'button', id: 'code-done', onclick: () => {
     if (signedIn && db.auth.user) notesScreen();
+    else if (DEMO) signInScreen();
     else authScreen({ mode: 'signin', email, notice: { kind: 'warn', text: 'Your account is ready. Sign in to finish.' } });
   } }, 'I saved it');
   mount(root, h('main', { class: 'problem' }, brand(),
@@ -269,7 +299,103 @@ function newDeviceScreen(data) {
         if (r.error) { err.textContent = authMessage(r.error); return; }
         notesScreen();
       } }, h('label', { class: 'label', for: 'recovery-input' }, 'Recovery code'), codeIn, err, go)),
-    h('div', { class: 'actions' }, h('button', { class: 'btn quiet', type: 'button', onclick: () => { db.auth.signOut(); authScreen({ mode: 'signin' }); } }, 'Cancel'))));
+    h('div', { class: 'actions' }, h('button', { class: 'btn quiet', type: 'button', onclick: () => { db.auth.signOut(); signInScreen(); } }, 'Cancel'))));
+}
+
+// ---- The live demo: throwaway accounts -------------------------------------------------------
+// The account's address and password are kept here, in this browser only, per project. The key
+// is the journal demo's (apps/site/demo/app.js): were both demos ever on one project, they would
+// share the account as the client shares its session there.
+const DEMO_KEY = `haystash.demo.account.${PROJECT}`;
+function demoAccount() {
+  try {
+    const a = JSON.parse(localStorage.getItem(DEMO_KEY));
+    return typeof a?.email === 'string' && typeof a?.password === 'string' ? a : null;
+  } catch { return null; }
+}
+const forgetDemoAccount = () => localStorage.removeItem(DEMO_KEY);
+function randomText(n) {
+  const b = crypto.getRandomValues(new Uint8Array(n));
+  return Array.from(b, x => x.toString(16).padStart(2, '0')).join('');
+}
+
+function demoWarning() {
+  return h('p', { class: 'notice warn demo-warning' }, icon('alert'),
+    h('span', null, h('strong', null, 'This is a demo. '), 'Its data is deleted regularly. Don’t type anything real.'));
+}
+
+function demoNotReady() {
+  problemScreen({ title: 'The demo is not set up yet',
+    body: [h('p', null, 'This page is ready, but the Haystash project it writes to has not been set up for it yet.'),
+      h('p', null, 'Try again later, or read how offline tables work in the ', h('a', { href: '/docs.html' }, 'docs'), '.')],
+    actions: h('a', { class: 'btn primary', href: '/' }, 'Back to Haystash') });
+}
+
+function demoScreen({ notice = null } = {}) {
+  stopNotes();
+  shownUser = null;
+  const saved = demoAccount();
+  const err = h('p', { class: 'form-error', role: 'alert' });
+  const go = h('button', { class: 'btn primary wide', type: 'button', id: 'try-it', autofocus: true, onclick: async () => {
+    err.textContent = '';
+    const problem = await busy(go, saved ? 'Opening your demo notes' : 'Making a throwaway account and its keys',
+      () => (saved ? demoContinue(saved) : demoStart()));
+    if (problem) err.textContent = problem;
+  } }, saved ? 'Continue the demo' : 'Try it');
+  const fresh = saved && h('button', { class: 'link', type: 'button', onclick: async () => {
+    forgetDemoAccount();
+    err.textContent = '';
+    const problem = await busy(go, 'Making a throwaway account and its keys', demoStart);
+    if (problem) err.textContent = problem;
+  } }, 'Start over with a new account');
+  mount(root, h('main', { class: 'auth' },
+    h('section', { class: 'auth-side' }, brand(),
+      h('h1', null, 'Try notes that work offline'),
+      h('p', { class: 'auth-lede' }, 'A small app on a real Haystash project. Write with or without a connection: bodies are encrypted in this browser before they are stored or sent, and beside your notes you see what this browser and the server each hold.'),
+      demoWarning(),
+      notice && h('p', { class: ['notice', notice.kind] }, icon(notice.kind === 'ok' ? 'check' : 'alert'), h('span', null, notice.text)),
+      go, err,
+      h('p', { class: 'help demo-how' }, saved
+        ? 'Your demo account is kept in this browser.'
+        : 'No email needed: this makes a throwaway account with a random address on demo.invalid and a random password that stays in this browser.'),
+      fresh && h('p', { class: 'switch' }, fresh),
+      h('p', { class: 'switch' }, h('a', { href: '/' }, 'What is Haystash?'))),
+    h('aside', { class: 'explain-side' },
+      h('h2', null, 'Try this'),
+      h('ul', { class: 'explain-list' },
+        h('li', null, h('strong', null, 'Write a note, then go offline. '), 'Turn the network off (your browser’s developer tools, or flight mode) and keep writing: changes wait on this device.'),
+        h('li', null, h('strong', null, 'Come back online. '), 'Waiting changes sync by themselves; the server panel shows the bodies as ciphertext.'),
+        h('li', null, h('strong', null, 'Search inside locked bodies. '), 'It runs on this device, where the bodies are open. The server could never do it.'),
+        h('li', null, h('strong', null, 'Reload while offline. '), 'The page still opens: titles read, bodies stay locked until you’re back online, because the key that opens them is only ever in memory.')))));
+}
+
+/** Make a throwaway account and open the notes; a message for the person if it fails. */
+async function demoStart() {
+  const creds = { email: `demo-${randomText(6)}@demo.invalid`, password: randomText(24) };
+  localStorage.setItem(DEMO_KEY, JSON.stringify(creds));
+  const r = await db.auth.signUp(creds);
+  if (r.error || !db.auth.user) {
+    forgetDemoAccount();
+    return r.error ? authMessage(r.error) : 'The demo account was not finished. Try again.';
+  }
+  notesScreen();
+  return null;
+}
+
+/** Sign in to this browser's demo account; if it is gone (demo data is deleted regularly), make
+ * a new one. */
+async function demoContinue(saved) {
+  const r = await db.auth.signIn(saved);
+  if (!r.error && r.data.status !== 'new_device') { notesScreen(); return null; }
+  if (r.error && ['network', 'too_many_attempts'].includes(r.error.code)) return authMessage(r.error);
+  // Gone from the server, or this browser lost its keys: nobody can get back in, so start over.
+  if (r.data?.status === 'new_device') {
+    signingOut = true;
+    try { await db.auth.signOut({ discardPending: true }); } catch { /* nothing to end */ } finally { signingOut = false; }
+  }
+  forgetDemoAccount();
+  toast('Your earlier demo account is gone (demo data is deleted regularly), so here is a new one.');
+  return demoStart();
 }
 
 // ---- The notes ----------------------------------------------------------------------------
@@ -309,7 +435,7 @@ function notesScreen() {
     h('p', { class: 'notice warn strict', id: 'strict', hidden: true }),
     h('div', { class: 'layout' },
       h('aside', { class: 'panel device-panel', id: 'device', 'aria-label': 'Stored on this device' }),
-      h('main', { class: 'notes-main' }, composer,
+      h('main', { class: 'notes-main' }, DEMO && demoWarning(), composer,
         h('div', { class: 'search' }, h('div', { class: 'search-box' }, icon('search'), searchIn),
           h('p', { class: 'search-why', id: 'search-why' })),
         h('ul', { class: 'notes', id: 'notes', 'aria-live': 'polite' })),
@@ -351,9 +477,11 @@ function renderStatus() {
     mount(strict, icon('lock'), h('span', null, s.stopped
       ? 'Your session ended, so the key that opens note bodies is gone from memory: titles still read, bodies stay locked and new ones are sealed to your public key until you sign in again. '
       : 'This page opened offline, and the key that opens bodies is never stored, only held in memory after an online sign-in: so titles read as usual, bodies stay locked, and new ones are sealed so only your keys open them, until you’re back online.'),
-    s.stopped && h('button', { class: 'link', type: 'button', onclick: () => authScreen({ mode: 'signin', notice: { kind: 'warn', text: 'Sign in again as the same account: nothing on this device is lost, and waiting changes sync.' } }) }, 'Sign in again'));
+    s.stopped && h('button', { class: 'link', type: 'button', onclick: () => signInScreen({ kind: 'warn', text: DEMO
+      ? 'Continue the demo: the same account signs in again, nothing on this device is lost, and waiting changes sync.'
+      : 'Sign in again as the same account: nothing on this device is lost, and waiting changes sync.' }) }, 'Sign in again'));
   }
-  root.querySelector('#who').textContent = db.auth.user?.email ?? (closed ? 'Offline session' : '');
+  root.querySelector('#who').textContent = DEMO ? 'Throwaway account' : db.auth.user?.email ?? (closed ? 'Offline session' : '');
   root.querySelector('#search-why').textContent = closed
     ? 'Bodies can’t be searched until your keys are open again; titles can.'
     : 'Search runs on this device over notes opened in memory, so it finds words inside bodies the server only ever holds as ciphertext.';
@@ -437,7 +565,9 @@ async function signOut(opts) {
     const r = await db.auth.signOut(opts);
     if (r.error?.code !== 'pending_writes') {
       stopNotes();
-      authScreen({ mode: 'signin', notice: { kind: 'ok', text: 'Signed out. This device’s copy of your notes was deleted.' } });
+      signInScreen({ kind: 'ok', text: DEMO
+        ? 'Signed out. This device’s copy of your notes was deleted; your demo account stays in this browser: continue it any time.'
+        : 'Signed out. This device’s copy of your notes was deleted.' });
     }
     return r;
   } finally { signingOut = false; }

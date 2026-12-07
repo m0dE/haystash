@@ -1342,11 +1342,11 @@ async fn static_files_are_served_safely() {
     std::fs::create_dir_all(web.join("packages/db/test")).unwrap();
     std::fs::create_dir_all(web.join("packages/db/node_modules/x")).unwrap();
     std::fs::create_dir_all(web.join("apps/site/demo")).unwrap();
-    std::fs::create_dir_all(web.join("apps/offline-notes")).unwrap();
+    std::fs::create_dir_all(web.join("apps/site/offline-demo")).unwrap();
     for (path, text) in [
         ("apps/site/demo/index.html", "<!doctype html>journal"),
-        ("apps/offline-notes/index.html", "<!doctype html>notes"),
-        ("apps/offline-notes/setup.mjs", "secret setup"),
+        ("apps/site/offline-demo/index.html", "<!doctype html>notes"),
+        ("apps/site/offline-demo/setup.mjs", "secret setup"),
         ("apps/console/index.html", "<!doctype html>console"),
         ("apps/console/app.js", "export {}"),
         ("apps/console/views/lock.js", "export {}"),

@@ -36,7 +36,7 @@ or set `CHROME=/path/to/chrome`).
 | `crates/db-wasm`, `packages/db` | The Haystash DB client (`@haystash/db`) and its WebAssembly build. |
 | `packages/cli` | The importer for Postgres and MongoDB. |
 | `apps/console` | The Haystash DB project console. |
-| `apps/site/demo` (the journal, also the website's live demo), `apps/offline-notes`, `apps/own-signin`, `apps/migrate-demo`, `apps/agent-demo`, `packages/create-haystash-app` | Example apps for Haystash DB; each has a README. |
+| `apps/site/demo` (the journal, also the website's live demo), `apps/site/offline-demo` (offline notes, also the website's offline live demo), `apps/own-signin`, `apps/migrate-demo`, `apps/agent-demo`, `packages/create-haystash-app` | Example apps for Haystash DB; each has a README. |
 | `deploy/digitalocean` | Scripts that deploy the earlier design's storage nodes on DigitalOcean. |
 | `scripts/` | `db-dev.sh` (run Haystash DB locally), `test-db.sh` (every Haystash DB test), `build-wasm.sh`, `build-db-wasm.sh`. |
 | `docs/` | Plan, threat model, operator guide, stress report. |
