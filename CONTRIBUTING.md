@@ -37,7 +37,7 @@ or set `CHROME=/path/to/chrome`).
 | `packages/cli` | The importer for Postgres and MongoDB. |
 | `apps/console` | The Haystash DB project console. |
 | `apps/journal`, `apps/own-signin` | Example apps for Haystash DB. |
-| `deploy/digitalocean` | Scripts for the earlier hosted storage network (4 nodes + app server). Its app server and load test used demo code that has since been removed. |
+| `deploy/digitalocean` | Scripts that deploy the earlier design's storage nodes on DigitalOcean. |
 | `scripts/` | `db-dev.sh` (run Haystash DB locally), `test-db.sh` (every Haystash DB test), `build-wasm.sh`, `build-db-wasm.sh`. |
 | `docs/` | Plan, threat model, operator guide, stress report. |
 
