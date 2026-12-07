@@ -4,14 +4,18 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
-  <title>Haystash DB: Quantum-Proof Database. Postgres with columns only the user can read</title>
-  <meta name="description" content="Postgres with a data API, sign-in and a JavaScript client. Locked columns are encrypted on the user's device with hybrid post-quantum cryptography, and each user's key needs two parts held in two places, so a breach of the database, the server or the host yields only ciphertext. Columns you don't lock are plain Postgres.">
+  <title>Haystash: A web stack for building secure apps in the AI era</title>
+  <meta property="og:title" content="Haystash: A web stack for building secure apps in the AI era">
+  <meta name="twitter:title" content="Haystash: A web stack for building secure apps in the AI era">
+  <meta property="og:description" content="Haystash uses post-quantum encryption and splits each user’s key between your platform and their device, eliminating a single point of failure common in cloud apps.">
+  <meta name="twitter:description" content="Haystash uses post-quantum encryption and splits each user’s key between your platform and their device, eliminating a single point of failure common in cloud apps.">
+  <meta name="description" content="Haystash uses post-quantum encryption and splits each user’s key between your platform and their device, eliminating a single point of failure common in cloud apps.">
   <link rel="stylesheet" href="/fonts/fonts.css">
   <link rel="stylesheet" href="/site.css">
 </head>
 <body>
 <header class="wrap nav">
-  <a class="logo" href="/index.html"><span class="logo-mark" aria-hidden="true"></span>Haystash DB</a>
+  <a class="logo" href="/index.html"><span class="logo-mark" aria-hidden="true"></span>Haystash</a>
   <nav aria-label="Main">
     <a href="/docs.html">Docs</a>
     <a href="/hosted.html">Hosted</a>
@@ -23,8 +27,9 @@
 <main>
   <section class="wrap hero">
     <div class="hero-text">
-      <h1><span class="nowrap">Quantum-Proof</span> Database</h1>
-      <p class="lede">Postgres with a data API, sign-in and a JavaScript client. The user’s device encrypts the columns you lock with post-quantum cryptography, and their keys open only with two parts kept in two places. Breach the database, the server, the host or Haystash itself, and locked columns are still ciphertext.</p>
+      <p class="kicker">Postgres · sign-in · data API · post-quantum</p>
+      <h1>A web stack for building secure apps in the AI era.</h1>
+      <p class="lede">Haystash uses post-quantum encryption and splits each user’s key between your platform and their device, eliminating a single point of failure common in cloud apps.</p>
       <p class="scope">Only locked columns get this. Columns you don’t lock are plain Postgres.</p>
       <div class="ctas">
         <a class="btn" href="/app/#/signup">Start a project <span class="btn-note">invite-only</span></a>
@@ -38,172 +43,102 @@
     </figure>
   </section>
 
-  <section class="band" id="spof">
+  <section class="band" id="problem">
     <div class="wrap">
-      <h2>No single point of failure</h2>
-      <p class="lede-sm">A user’s key is never stored whole. It opens only when two parts meet, so whoever breaks into one place holds half a key.</p>
-      <div class="split" role="img" aria-label="A user's key opens only with two parts: the user's device, recovery code or passkey, together with the server's Key Gate. Either part alone opens nothing.">
-        <div class="split-part split-user">
-          <p class="split-name">The user’s device</p>
-          <p class="split-alt">or their recovery code, or their passkey</p>
-          <p class="split-alone">Alone, opens nothing</p>
-        </div>
-        <div class="split-part split-gate">
-          <p class="split-name">The server’s Key Gate</p>
-          <p class="split-alt">kept on the server</p>
-          <p class="split-alone">Alone, opens nothing</p>
-        </div>
-        <div class="split-key">
-          <span class="split-key-mark" aria-hidden="true"></span>
-          <div><p class="split-name">The user’s key</p><p class="split-alt">opens only when both meet</p></div>
-        </div>
-      </div>
-      <div class="table-scroll"><table class="compare leak" aria-label="What a breach exposes: plain Postgres compared with Haystash DB">
-        <thead><tr><th scope="col">If an attacker gets</th><th scope="col">Plain Postgres</th><th scope="col" class="locked-col">Haystash DB <span class="tag">locked</span></th></tr></thead>
-        <tbody>
-          <tr><th scope="row">A copy of the database, or a backup</th><td class="bad" data-label="Plain Postgres">Everything is readable</td><td class="locked-col" data-label="Haystash DB"><span class="ok">Ciphertext</span> in locked columns</td></tr>
-          <tr><th scope="row">The server, or whoever runs it</th><td class="bad" data-label="Plain Postgres">Reads everything</td><td class="locked-col" data-label="Haystash DB">Reads everything <span class="ok">but locked columns</span></td></tr>
-          <tr><th scope="row">The hosting platform, or Haystash itself</th><td class="bad" data-label="Plain Postgres">Reads everything</td><td class="locked-col" data-label="Haystash DB">Reads everything <span class="ok">but locked columns</span></td></tr>
-          <tr><th scope="row">A mistake in your access rules</th><td class="bad" data-label="Plain Postgres">Other users’ rows leak</td><td class="locked-col" data-label="Haystash DB"><span class="ok">Ciphertext</span> in locked columns</td></tr>
-          <tr><th scope="row">SQL access as the table’s owner</th><td class="bad" data-label="Plain Postgres">Reads and writes everything</td><td class="locked-col" data-label="Haystash DB"><span class="ok">Ciphertext</span>, and Postgres refuses plaintext in a locked column</td></tr>
-        </tbody>
-      </table></div>
+      <h2>User data is a liability</h2>
+      <ul class="cards">
+        <li>
+          <h3>Breaches</h3>
+          <p>A stolen backup or server login exposes a plain database. Locked columns stay ciphertext.</p>
+        </li>
+        <li>
+          <h3>AI agents</h3>
+          <p>Agents with SQL or server access can leak what they read. They can’t read locked columns.</p>
+        </li>
+        <li>
+          <h3>Compliance</h3>
+          <p>Data you can’t read is data you can’t misuse, hand over or expose.</p>
+        </li>
+      </ul>
     </div>
   </section>
 
-  <section class="band" id="quantum">
-    <div class="wrap grid2">
-      <div>
-        <h2>Quantum-proof where it matters</h2>
-        <p class="lede-sm">An attacker can record encrypted data today and decrypt it once a quantum computer exists: “harvest now, decrypt later”. Locked columns already use post-quantum cryptography against it.</p>
-        <p class="lede-sm">Every scheme is hybrid: a classical algorithm and a post-quantum one, combined. An attacker has to break both.</p>
-        <p class="note">The post-quantum code comes from libcrux, by Cryspen, built with formal-verification tooling. It is not a FIPS-validated module, and Haystash has not been audited.</p>
-      </div>
-      <div>
-      <dl class="spec">
-        <div>
-          <dt>Locked values</dt>
-          <dd><span class="algo">AES-256-GCM</span>, encrypted on the user’s device before they leave it</dd>
-        </div>
-        <div>
-          <dt>Keys</dt>
-          <dd><span class="algo">X25519</span> <span class="plus">+</span> <span class="algo pq">ML-KEM-1024</span>, sealed with both (NIST FIPS 203)</dd>
-        </div>
-        <div>
-          <dt>Signatures</dt>
-          <dd><span class="algo">Ed25519</span> <span class="plus">+</span> <span class="algo pq">ML-DSA-87</span> on every record, receipt and key change (NIST FIPS 204)</dd>
-        </div>
-        <div>
-          <dt>Connections</dt>
-          <dd><span class="algo">X25519MLKEM768</span>, the hybrid post-quantum key exchange for TLS</dd>
-        </div>
-      </dl>
-      <p class="spec-key"><span class="algo pq">Shaded</span> is the post-quantum half of each pair.</p>
-      </div>
-    </div>
-  </section>
-
-  <section class="band" id="how">
+  <section class="band" id="split-key">
     <div class="wrap">
-      <h2>How it works</h2>
+      <h2>How the split key works</h2>
       <ol class="steps">
         <li>
           <h3>Lock a column</h3>
-          <p>Press Lock in the console. A dry run shows what happens to each row first, and nothing changes until you type the column’s name.</p>
+          <p>The user’s device encrypts the column’s values before sending them.</p>
         </li>
         <li>
-          <h3>Use the JS client</h3>
-          <p>The client encrypts locked values on the user’s device before sending them and decrypts them on the way back. Your app sees plain values.</p>
+          <h3>Split the key</h3>
+          <p>One half stays with the user (device, passkey or recovery code). The other stays with your server’s Key Gate.</p>
         </li>
         <li>
-          <h3>Users sign in as usual</h3>
-          <p>Signing in joins the user’s part of the key with the Key Gate’s. A new device is approved from an existing one, or opened with a passkey or the recovery code.</p>
+          <h3>Join to open</h3>
+          <p>Signing in joins the halves. Either half alone opens nothing.</p>
         </li>
       </ol>
+      <div class="table-scroll"><table class="compare leak" aria-label="What a breach exposes: plain Postgres compared with Haystash, locked">
+        <thead><tr><th scope="col">If an attacker gets</th><th scope="col">Plain Postgres</th><th scope="col" class="locked-col">Haystash, <span class="tag">locked</span></th></tr></thead>
+        <tbody>
+          <tr><th scope="row">A copy of the database or a backup</th><td class="bad" data-label="Plain Postgres">Everything is readable</td><td class="locked-col" data-label="Haystash, locked"><span class="ok">Ciphertext</span></td></tr>
+          <tr><th scope="row">The server, the host or Haystash itself</th><td class="bad" data-label="Plain Postgres">Reads everything</td><td class="locked-col" data-label="Haystash, locked">Reads everything <span class="ok">but locked columns</span></td></tr>
+          <tr><th scope="row">SQL access, for a person or an AI agent</th><td class="bad" data-label="Plain Postgres">Reads and writes everything</td><td class="locked-col" data-label="Haystash, locked"><span class="ok">Ciphertext</span>; plaintext writes are refused</td></tr>
+          <tr><th scope="row">A mistake in your access rules</th><td class="bad" data-label="Plain Postgres">Other users’ rows leak</td><td class="locked-col" data-label="Haystash, locked"><span class="ok">Ciphertext</span></td></tr>
+        </tbody>
+      </table></div>
     </div>
   </section>
 
   <section class="band" id="code">
     <div class="wrap grid2">
       <div>
-        <h2>Code like any database client</h2>
-        <p class="lede-sm">The client handles keys and encryption. With <code>pinned</code>, it refuses to run if the server claims <code>notes.body</code> isn’t locked.</p>
-        <p><a href="/docs.html#quickstart">Quickstart (five minutes)</a></p>
+        <h2>Your app is the client</h2>
+        <p class="lede-sm">Haystash stores the data, signs users in and serves the API. The client encrypts and decrypts locked values for you.</p>
+        <p class="lede-sm">Moving an existing app? Import from Postgres or MongoDB, and passwords carry over.</p>
+        <p class="links"><a href="/docs.html#quickstart">Quickstart</a> <a href="/docs.html#migrating">Migration guide</a></p>
       </div>
 <pre><code>import { createClient } from '@haystash/db'
 
 const db = await createClient('https://db.example.com',
   { pinned: ['notes.body'] })
 
-const up = await db.auth.signUp({
-  email: 'ada@example.com', password: '…' })
-showOnce(up.data.recoveryCode)
-
 await db.from('notes').insert({
   title: 'Monday', body: 'only I can read this' })
-const { data } = await db.from('notes')
-  .select('title, body')
-// the app sees: body: 'only I can read this'
-// Postgres has: body: 'hs1.k.1._qmrOe7KdCJc…'</code></pre>
+// Postgres stores: body = 'hs1.k.1._qmrOe7KdCJc…'</code></pre>
     </div>
   </section>
 
-  <section class="band" id="fit">
-    <div class="wrap">
-      <h2>What to lock</h2>
-      <p class="lede-sm">Lock a column when only the row’s owner reads it and your server never filters, sorts, searches, joins or processes it.</p>
-      <div class="fit grid2">
-        <div class="fit-yes">
-          <h3>Lock</h3>
-          <ul>
-            <li>Private notes or journals</li>
-            <li>Health logs</li>
-            <li>Saved addresses</li>
-            <li>Settings only that user sees</li>
-          </ul>
-        </div>
-        <div class="fit-no">
-          <h3>Leave readable</h3>
-          <ul>
-            <li>Emails used for sign-in</li>
-            <li>Anything a backend job or admin reads</li>
-            <li>Messages between users</li>
-            <li>Anything the server searches or computes</li>
-          </ul>
-        </div>
+  <section class="band" id="quantum">
+    <div class="wrap grid2">
+      <div>
+        <h2>Post-quantum, already</h2>
+        <p class="lede-sm">Data recorded today could be decrypted by a future quantum computer. Each scheme pairs a classical and a post-quantum algorithm, so an attacker must break both.</p>
+        <p class="note">Post-quantum code from libcrux (Cryspen). Not a FIPS-validated module. Haystash has not been independently audited.</p>
       </div>
-    </div>
-  </section>
-
-  <section class="band" id="migrate">
-    <div class="wrap">
-      <h2>Bring your existing app</h2>
-      <ul class="plain-list">
-        <li><b>Import</b> from Postgres or MongoDB with the <code>haystash</code> CLI. It only reads the old database.</li>
-        <li><b>Passwords carry over</b> as bcrypt or Argon2 hashes. Or keep your own sign-in and hand the browser a one-time ticket.</li>
-        <li><b>Lock live columns.</b> Each value gets sealed once its owner has keys. Until then it stays readable, or you purge it.</li>
-      </ul>
-      <p><a href="/docs.html#migrating">Migration guide</a></p>
-    </div>
-  </section>
-
-  <section class="band" id="console">
-    <div class="wrap">
-      <h2>The console</h2>
-      <ul class="strip">
-        <li><figure class="shot">
-          <img src="/shots/14-overview-desktop-light.png" width="1440" height="1097" loading="lazy" alt="The console overview: two locked columns, one dropped, and a getting-started checklist.">
-          <figcaption>Which columns are locked, and since when.</figcaption>
-        </figure></li>
-        <li><figure class="shot">
-          <img src="/shots/04-lock-dry-run-desktop-light.png" width="1440" height="900" loading="lazy" alt="The lock dry run for notes.body: 3 values sealed now, 2 waiting, 0 empty, and what changes after locking.">
-          <figcaption>The dry run before a lock.</figcaption>
-        </figure></li>
-        <li><figure class="shot">
-          <img src="/shots/06-columns-locking-desktop-dark.png" width="1440" height="900" loading="lazy" alt="The console's Columns tab: body is locking, with 3 values already ciphertext and 2 waiting for owners who have not signed in; mood is locked.">
-          <figcaption>Locking live data: three values sealed, two waiting for their owners.</figcaption>
-        </figure></li>
-      </ul>
+      <div>
+      <dl class="spec">
+        <div>
+          <dt>Locked values</dt>
+          <dd><span class="algo">AES-256-GCM</span>, on the user’s device</dd>
+        </div>
+        <div>
+          <dt>Keys</dt>
+          <dd><span class="algo">X25519</span> <span class="plus">+</span> <span class="algo pq">ML-KEM-1024</span> (FIPS 203)</dd>
+        </div>
+        <div>
+          <dt>Signatures</dt>
+          <dd><span class="algo">Ed25519</span> <span class="plus">+</span> <span class="algo pq">ML-DSA-87</span> (FIPS 204)</dd>
+        </div>
+        <div>
+          <dt>Connections</dt>
+          <dd><span class="algo">X25519MLKEM768</span> TLS</dd>
+        </div>
+      </dl>
+      <p class="spec-key"><span class="algo pq">Shaded</span> is the post-quantum half.</p>
+      </div>
     </div>
   </section>
 
@@ -211,15 +146,15 @@ const { data } = await db.from('notes')
     <div class="wrap grid2">
       <div>
         <h2>Limits</h2>
-        <p class="lede-sm">The <a href="/docs.html#security">security docs</a> list all of them.</p>
+        <p class="lede-sm">All of them are in the <a href="/docs.html#security">security docs</a>.</p>
       </div>
       <ul class="limits">
-        <li><b>Prototype.</b> No outside review and no certification yet. Keep production data out.</li>
-        <li><b>Quantum-proof covers locked columns only.</b> Columns you don’t lock are as readable as in any Postgres.</li>
-        <li><b>No server-side search</b>, sorting, indexing or joins on locked columns.</li>
-        <li><b>Your app’s code holds the user’s keys.</b> A malicious app update can read what the user can, and so can malware on the user’s device. Bundle the client with your app so a server can’t swap it.</li>
+        <li><b>Prototype.</b> No independent audit or certification yet. Keep production data out.</li>
+        <li><b>Only locked columns are protected.</b> Everything else is plain Postgres.</li>
+        <li><b>Lock only what just the owner reads.</b> No server-side search, sorting, indexing or joins on locked columns.</li>
+        <li><b>Your app’s code holds the keys.</b> A malicious app update or device malware can read what the user can.</li>
         <li><b>Private, not tamper-proof.</b> A compromised server can replace locked values.</li>
-        <li><b>Lose every way in, lose the data.</b> No devices, passkeys or recovery code means nobody can recover it.</li>
+        <li><b>Lose every way in, lose the data.</b> No device, passkey or recovery code means no recovery.</li>
       </ul>
     </div>
   </section>
@@ -227,7 +162,7 @@ const { data } = await db.from('notes')
 
 <footer>
   <div class="wrap foot">
-    <p>Haystash DB is open source (Apache-2.0). Self-host it as one server process beside your Postgres, or join the invite-only hosted service.</p>
+    <p>Haystash is open source (Apache-2.0). Self-host it as one server process beside your Postgres, or join the invite-only hosted service.</p>
     <p><a href="/docs.html">Docs</a> <a href="/hosted.html">Hosted</a> <a href="/self-hosting.html">Self-host</a> <a href="/terms.html">Terms</a> <a href="/privacy.html">Privacy</a></p>
   </div>
 </footer>
