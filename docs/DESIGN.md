@@ -9,8 +9,8 @@ If a property does not follow from these rules, it is not claimed.
 | # | Assumption |
 |---|---|
 | A1 | AES-256-GCM is a secure authenticated cipher: without the key, ciphertext reveals nothing beyond its length, and cannot be forged or altered undetectably. |
-| A2 | Ed25519 **or** ML-DSA-65 (FIPS 204) is unforgeable. A hybrid signature counts only if **both** halves verify, so forging one requires breaking both. |
-| A3 | X25519 **or** ML-KEM-768 (FIPS 203) is secure. The sealing key is derived from **both** shared secrets, so opening a sealed box requires breaking both. |
+| A2 | Ed25519 **or** ML-DSA-87 (FIPS 204) is unforgeable. A hybrid signature counts only if **both** halves verify, so forging one requires breaking both. |
+| A3 | X25519 **or** ML-KEM-1024 (FIPS 203) is secure. The sealing key is derived from **both** shared secrets, so opening a sealed box requires breaking both. |
 | A4 | SHA-256 is collision-resistant, and HKDF-SHA256 / Argon2id behave as pseudo-random functions. |
 | A5 | Secrets come from the OS random generator and stay on the device that made them, unless this document says they leave, and then only in the forms it lists. |
 | A6 | Of the nodes that hold a stream, or that witness a key log, a majority are honest. This assumption is used only for availability and anti-equivocation, never for confidentiality. |
@@ -24,7 +24,7 @@ X25519, but not ML-DSA and ML-KEM, and AES-256 and SHA-256 keep a 128-bit margin
 Nothing else touches key material. Implementations:
 - AES-256-GCM, HKDF and HMAC from RustCrypto
 - Ed25519 and X25519 from dalek
-- ML-DSA-65 and ML-KEM-768 from [libcrux](https://github.com/cryspen/libcrux) (Cryspen), a
+- ML-DSA-87 and ML-KEM-1024 from [libcrux](https://github.com/cryspen/libcrux) (Cryspen), a
   library developed with formal verification tooling. See its documentation for exactly which
   properties are verified for each algorithm.
 

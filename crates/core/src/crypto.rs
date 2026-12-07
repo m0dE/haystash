@@ -115,23 +115,25 @@ pub fn open(key: &[u8; 32], iv: &[u8; 12], ct: &[u8], aad: &[u8]) -> Result<Vec<
         .map_err(|_| Error::Crypto("decryption failed (wrong key or tampered data)"))
 }
 
-// ---- Hybrid signatures: Ed25519 + ML-DSA-65 (FIPS 204) ----------------------------
+// ---- Hybrid signatures: Ed25519 + ML-DSA-87 (FIPS 204) ----------------------------
 //
-// Public key = ed25519 (32) ‖ ML-DSA-65 verifying key (1952)
-// Signature  = ed25519 (64) ‖ ML-DSA-65 signature (3309)
+// Public key = ed25519 (32) ‖ ML-DSA-87 verifying key (2592)
+// Signature  = ed25519 (64) ‖ ML-DSA-87 signature (4627)
 // A signature is valid only if BOTH verify: an attacker must break the classical *and*
 // the post-quantum scheme. Both halves are deterministic, so identical inputs give
 // identical signatures (nodes rely on this to recognise exact replays cheaply).
 
-use libcrux_ml_dsa::ml_dsa_65::{
-    self, MLDSA65Signature, MLDSA65SigningKey, MLDSA65VerificationKey,
+use libcrux_ml_dsa::ml_dsa_87::{
+    self, MLDSA87Signature, MLDSA87SigningKey, MLDSA87VerificationKey,
 };
-use libcrux_ml_kem::mlkem768::{self, MlKem768Ciphertext, MlKem768PrivateKey, MlKem768PublicKey};
+use libcrux_ml_kem::mlkem1024::{
+    self, MlKem1024Ciphertext, MlKem1024PrivateKey, MlKem1024PublicKey,
+};
 use std::sync::Arc;
 
-/// An expanded ML-DSA-65 signing key that overwrites itself with zeros when dropped. It sits
+/// An expanded ML-DSA-87 signing key that overwrites itself with zeros when dropped. It sits
 /// behind an `Arc`, so the wipe runs when the last clone of the `SigningKey` goes.
-struct PqSigningKey(MLDSA65SigningKey);
+struct PqSigningKey(MLDSA87SigningKey);
 
 impl Drop for PqSigningKey {
     fn drop(&mut self) {
@@ -141,9 +143,9 @@ impl Drop for PqSigningKey {
     }
 }
 
-/// An expanded ML-KEM-768 private key that overwrites itself with zeros when dropped. It sits
+/// An expanded ML-KEM-1024 private key that overwrites itself with zeros when dropped. It sits
 /// behind an `Arc`, so the wipe runs when the last clone of the `BoxKey` goes.
-struct PqBoxKey(MlKem768PrivateKey);
+struct PqBoxKey(MlKem1024PrivateKey);
 
 impl Drop for PqBoxKey {
     fn drop(&mut self) {
@@ -154,11 +156,11 @@ impl Drop for PqBoxKey {
 }
 
 pub const ED_PUB: usize = 32;
-pub const PQ_PUB: usize = 1952;
+pub const PQ_PUB: usize = 2592;
 pub const SIGN_PUB_LEN: usize = ED_PUB + PQ_PUB;
-pub const SIG_LEN: usize = 64 + 3309;
-pub const KEM_PUB: usize = 1184;
-pub const KEM_CT: usize = 1088;
+pub const SIG_LEN: usize = 64 + 4627;
+pub const KEM_PUB: usize = 1568;
+pub const KEM_CT: usize = 1568;
 pub const BOX_PUB_LEN: usize = 32 + KEM_PUB;
 const MLDSA_CONTEXT: &[u8] = b"haystash:v3";
 
@@ -174,11 +176,11 @@ impl SigningKey {
     /// Both halves are derived from one 32-byte seed.
     pub fn from_seed(seed: &[u8; 32]) -> Self {
         let ed = ed25519_dalek::SigningKey::from_bytes(&hkdf32(seed, "sign/ed25519"));
-        let mut pq_seed = hkdf32(seed, "sign/ml-dsa-65");
-        let mut kp = ml_dsa_65::generate_key_pair(pq_seed);
+        let mut pq_seed = hkdf32(seed, "sign/ml-dsa-87");
+        let mut kp = ml_dsa_87::generate_key_pair(pq_seed);
         wipe(&mut pq_seed);
         // Copy the private key straight into its heap home, then wipe the returned copy.
-        let mut pq = Arc::new(PqSigningKey(MLDSA65SigningKey::zero()));
+        let mut pq = Arc::new(PqSigningKey(MLDSA87SigningKey::zero()));
         Arc::get_mut(&mut pq)
             .expect("just created")
             .0
@@ -209,7 +211,7 @@ impl SigningKey {
         out.extend_from_slice(&self.ed.sign(msg).to_bytes());
         // Deterministic variant (zero randomness): one message, one signature.
         let pq =
-            ml_dsa_65::sign(&self.pq.0, msg, MLDSA_CONTEXT, [0u8; 32]).expect("context is short");
+            ml_dsa_87::sign(&self.pq.0, msg, MLDSA_CONTEXT, [0u8; 32]).expect("context is short");
         out.extend_from_slice(pq.as_slice());
         out
     }
@@ -228,7 +230,7 @@ impl Drop for SigningKey {
 #[derive(Clone)]
 pub struct VerifyKey {
     ed: ed25519_dalek::VerifyingKey,
-    pq: Arc<MLDSA65VerificationKey>,
+    pq: Arc<MLDSA87VerificationKey>,
     id: String,
     public: Arc<Vec<u8>>,
 }
@@ -246,7 +248,7 @@ impl VerifyKey {
         }
         let ed = ed25519_dalek::VerifyingKey::from_bytes(public[..ED_PUB].try_into().unwrap())
             .map_err(|_| Error::Crypto("invalid public key"))?;
-        let pq = MLDSA65VerificationKey::new(
+        let pq = MLDSA87VerificationKey::new(
             public[ED_PUB..]
                 .try_into()
                 .map_err(|_| Error::Crypto("invalid public key"))?,
@@ -266,12 +268,12 @@ impl VerifyKey {
         self.ed
             .verify_strict(msg, &ed_sig)
             .map_err(|_| Error::Crypto("bad signature"))?;
-        let pq_sig = MLDSA65Signature::new(
+        let pq_sig = MLDSA87Signature::new(
             sig[64..]
                 .try_into()
                 .map_err(|_| Error::Crypto("bad signature"))?,
         );
-        ml_dsa_65::verify(&self.pq, msg, MLDSA_CONTEXT, &pq_sig)
+        ml_dsa_87::verify(&self.pq, msg, MLDSA_CONTEXT, &pq_sig)
             .map_err(|_| Error::Crypto("bad signature"))
     }
 }
@@ -315,10 +317,10 @@ pub fn open_secret_with(me: &BoxKey, sealed: &[u8], context: &str) -> Result<(Se
     Ok((Secret(pt[..32].try_into().unwrap()), pt[32..].to_vec()))
 }
 
-// ---- Hybrid sealed boxes: X25519 + ML-KEM-768 (FIPS 203) ----------------------------
+// ---- Hybrid sealed boxes: X25519 + ML-KEM-1024 (FIPS 203) ----------------------------
 //
-// Public key = x25519 (32) ‖ ML-KEM-768 encapsulation key (1184)
-// Sealed     = ephemeral x25519 (32) ‖ ML-KEM ciphertext (1088) ‖ iv (12) ‖ AES-256-GCM
+// Public key = x25519 (32) ‖ ML-KEM-1024 encapsulation key (1568)
+// Sealed     = ephemeral x25519 (32) ‖ ML-KEM ciphertext (1568) ‖ iv (12) ‖ AES-256-GCM
 // The content key is derived from BOTH shared secrets (plus the full transcript), so
 // recovering it requires breaking X25519 *and* ML-KEM. This is what defeats
 // "harvest now, decrypt later".
@@ -335,12 +337,12 @@ impl BoxKey {
     pub fn from_seed(seed: &[u8; 32]) -> Self {
         let x = x25519_dalek::StaticSecret::from(hkdf32(seed, "box/x25519"));
         let mut kem_seed = [0u8; 64];
-        kem_seed[..32].copy_from_slice(&hkdf32(seed, "box/ml-kem-768/d"));
-        kem_seed[32..].copy_from_slice(&hkdf32(seed, "box/ml-kem-768/z"));
-        let (mut sk, pk) = mlkem768::generate_key_pair(kem_seed).into_parts();
+        kem_seed[..32].copy_from_slice(&hkdf32(seed, "box/ml-kem-1024/d"));
+        kem_seed[32..].copy_from_slice(&hkdf32(seed, "box/ml-kem-1024/z"));
+        let (mut sk, pk) = mlkem1024::generate_key_pair(kem_seed).into_parts();
         wipe(&mut kem_seed);
         // Copy the private key straight into its heap home, then wipe the returned copy.
-        let mut kem = Arc::new(PqBoxKey(MlKem768PrivateKey::default()));
+        let mut kem = Arc::new(PqBoxKey(MlKem1024PrivateKey::default()));
         Arc::get_mut(&mut kem).expect("just created").0[0..].copy_from_slice(sk.as_slice());
         wipe(&mut sk[0..]);
         let mut public = Vec::with_capacity(BOX_PUB_LEN);
@@ -381,7 +383,7 @@ fn box_key(
     recipient: &[u8],
     context: &str,
 ) -> [u8; 32] {
-    let mut t = crate::encoding::Transcript::new("haystash-box:v2");
+    let mut t = crate::encoding::Transcript::new("haystash-box:v3");
     t.field(ss_kem)
         .field(ss_x)
         .field(eph)
@@ -396,17 +398,17 @@ pub fn box_seal(recipient: &[u8], plaintext: &[u8], context: &str) -> Result<Vec
         return Err(Error::Crypto("invalid box public key"));
     }
     let rx: [u8; 32] = recipient[..32].try_into().unwrap();
-    let ek = MlKem768PublicKey::from(
+    let ek = MlKem1024PublicKey::from(
         <[u8; KEM_PUB]>::try_from(&recipient[32..])
             .map_err(|_| Error::Crypto("invalid box public key"))?,
     );
-    if !mlkem768::validate_public_key(&ek) {
+    if !mlkem1024::validate_public_key(&ek) {
         return Err(Error::Crypto("invalid box public key"));
     }
     let eph = x25519_dalek::StaticSecret::from(random::<32>());
     let eph_pub = x25519_dalek::PublicKey::from(&eph).to_bytes();
     let ss_x = eph.diffie_hellman(&x25519_dalek::PublicKey::from(rx));
-    let (ct, ss_kem) = mlkem768::encapsulate(&ek, random::<32>());
+    let (ct, ss_kem) = mlkem1024::encapsulate(&ek, random::<32>());
     let kem_ct = ct.as_slice();
     let key = box_key(
         &ss_kem,
@@ -436,9 +438,9 @@ pub fn box_open(me: &BoxKey, sealed: &[u8], context: &str) -> Result<Vec<u8>> {
     if ss_x.as_bytes().iter().all(|&b| b == 0) {
         return Err(Error::Crypto("degenerate key exchange"));
     }
-    let ss_kem = mlkem768::decapsulate(
+    let ss_kem = mlkem1024::decapsulate(
         &me.kem.0,
-        &MlKem768Ciphertext::from(
+        &MlKem1024Ciphertext::from(
             <[u8; KEM_CT]>::try_from(kem_ct).map_err(|_| Error::Crypto("bad KEM ciphertext"))?,
         ),
     );
@@ -514,6 +516,24 @@ mod tests {
         pub(super) static PQ_WIPES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
+    /// The wire sizes match the library's own ML-DSA-87 / ML-KEM-1024 (NIST level 5) sizes.
+    #[test]
+    fn wire_sizes_match_the_level_5_parameter_sets() {
+        assert_eq!(PQ_PUB, MLDSA87VerificationKey::len());
+        assert_eq!(SIG_LEN, 64 + MLDSA87Signature::len());
+        assert_eq!(KEM_PUB, MlKem1024PublicKey::len());
+        assert_eq!(KEM_CT, MlKem1024Ciphertext::len());
+        let sk = SigningKey::from_seed(&[5; 32]);
+        assert_eq!(sk.public().len(), SIGN_PUB_LEN);
+        assert_eq!(sk.sign(b"m").len(), SIG_LEN);
+        let bk = BoxKey::from_seed(&[6; 32]);
+        assert_eq!(bk.public().len(), BOX_PUB_LEN);
+        assert_eq!(
+            box_seal(bk.public(), b"", "c").unwrap().len(),
+            32 + KEM_CT + 12 + 16
+        );
+    }
+
     /// The post-quantum private keys are overwritten too: all their bytes, and only when the
     /// last clone of the key drops (earlier clones still sign and open).
     #[test]
@@ -525,9 +545,9 @@ mod tests {
         // The wrappers zero every byte of the key they hold.
         assert_eq!(
             std::mem::size_of::<PqSigningKey>(),
-            MLDSA65SigningKey::len()
+            MLDSA87SigningKey::len()
         );
-        assert_eq!(std::mem::size_of::<PqBoxKey>(), MlKem768PrivateKey::len());
+        assert_eq!(std::mem::size_of::<PqBoxKey>(), MlKem1024PrivateKey::len());
         assert!(all_zero_after_drop(PqSigningKey(sk.pq.0.clone())));
         assert!(all_zero_after_drop(PqBoxKey(bk.kem.0.clone())));
 

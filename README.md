@@ -34,7 +34,7 @@ ciphertext for locked columns. Columns you don't lock are plain Postgres.
   nothing. The Key Gate can refuse its part (to block a lost device or a suspended user) but
   can't read anything with it.
 - **Post-quantum, already.** Every scheme pairs a classical algorithm with a post-quantum one:
-  X25519 + ML-KEM-768 (FIPS 203) for keys, Ed25519 + ML-DSA-65 (FIPS 204) for signatures,
+  X25519 + ML-KEM-1024 (FIPS 203) for keys, Ed25519 + ML-DSA-87 (FIPS 204) for signatures,
   AES-256-GCM for the values, and X25519MLKEM768 for TLS. An attacker has to break both halves.
 - **Audited libraries only:** RustCrypto, dalek, and libcrux (Cryspen) for the post-quantum
   algorithms. No hand-written primitives, and no cryptography in JavaScript: the browser runs
