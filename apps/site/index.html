@@ -27,15 +27,12 @@
 <main>
   <section class="wrap hero">
     <div class="hero-text">
-      <p class="kicker">Postgres · sign-in · data API · post-quantum</p>
       <h1>A web stack for building secure apps in the AI era.</h1>
       <p class="lede">Haystash uses post-quantum encryption and splits each user’s key between your platform and their device, eliminating a single point of failure common in cloud apps.</p>
-      <p class="scope">Only locked columns get this. Columns you don’t lock are plain Postgres.</p>
       <div class="ctas">
-        <a class="btn" href="/app/#/signup">Start a project <span class="btn-note">invite-only</span></a>
+        <a class="btn" href="/app/#/signup">Start a project</a>
         <a class="btn ghost" href="/self-hosting.html">Self-host</a>
       </div>
-      <p class="note cta-note">Hosting needs an invite code for now. Self-hosting works today. <a href="/docs.html#quickstart">Quickstart</a></p>
     </div>
     <figure class="shot hero-shot">
       <img src="/shots/10-held-locked-desktop-dark.png" width="1440" height="900" alt="The console's “What the database holds” tab for a notes table: id, owner, created_at and title are readable; the locked body and mood columns hold only ciphertext such as hs1.k.1.R57v7Y…">
@@ -162,7 +159,7 @@ await db.from('notes').insert({
 
 <footer>
   <div class="wrap foot">
-    <p>Haystash is open source (Apache-2.0). Self-host it as one server process beside your Postgres, or join the invite-only hosted service.</p>
+    <p>Haystash is open source (Apache-2.0). Self-host it as one server process beside your Postgres, or use the hosted service.</p>
     <p><a href="/docs.html">Docs</a> <a href="/hosted.html">Hosted</a> <a href="/self-hosting.html">Self-host</a> <a href="/terms.html">Terms</a> <a href="/privacy.html">Privacy</a></p>
   </div>
 </footer>

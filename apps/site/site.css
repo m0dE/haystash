@@ -88,8 +88,6 @@ pre { background: var(--code-bg); color: var(--code-ink); padding: 20px 22px; bo
 .btn.ghost { background: transparent; color: var(--ink); }
 .btn.ghost:hover { background: var(--paper-2); color: var(--ink); border-color: var(--ink); }
 .btn.small { padding: 5px 10px; font-size: 13px; }
-.btn-note { font-size: 12.5px; font-weight: 500; opacity: 0.75; border-left: 1px solid currentColor; padding-left: 8px; }
-.cta-note { margin-top: 14px; }
 input[type=text] { font: inherit; padding: 10px 12px; border: 1.5px solid var(--line); border-radius: var(--r); background: var(--surface); color: var(--ink); width: 100%; }
 input[type=text]:focus { outline: none; border-color: var(--locked); }
 
@@ -167,7 +165,6 @@ footer { padding: 40px 0 64px; border-top: 1px solid var(--line); color: var(--i
 .docs article table { font-size: 14.5px; margin-bottom: 1.2em; }
 .docs article img { border: 1px solid var(--line); border-radius: 8px; margin: 8px 0 18px; }
 .agent-note { border-left: 3px solid var(--locked); background: var(--locked-tint); padding: 12px 16px; border-radius: 0 var(--r) var(--r) 0; font-size: 15px; }
-.kicker { font-size: 14px; font-weight: 600; color: var(--locked); margin-bottom: 6px; }
 .docs-plain { max-width: 76ch; padding-top: 48px; padding-bottom: 80px; }
 .docs-plain h1 { font-size: clamp(32px, 4vw, 42px); }
 .ctas-row { display: flex; gap: 12px; flex-wrap: wrap; margin: 22px 0 0; }
@@ -200,10 +197,6 @@ footer { padding: 40px 0 64px; border-top: 1px solid var(--line); color: var(--i
 /* Home: the headline is the claim, set as large as the page allows. */
 .nowrap { white-space: nowrap; }
 .hero h1 { max-width: 15ch; font-size: clamp(36px, 7.5vw, 96px); line-height: 0.94; letter-spacing: -0.045em; }
-.hero .kicker { margin-bottom: 18px; }
-.hero .scope { position: relative; margin: 18px 0 0; padding-left: 18px; max-width: 58ch; font-size: 16px; color: var(--ink); font-weight: 500; }
-/* Hatched like the console's "waiting" values: the same mark as the limits below. */
-.hero .scope::before { content: ""; position: absolute; left: 0; top: 3px; bottom: 3px; width: 6px; border-radius: 3px; background: repeating-linear-gradient(135deg, var(--amber) 0 2px, var(--amber-hatch) 2px 6px); }
 
 #split-key .table-scroll { margin-top: 44px; }
 .links a { margin-right: 18px; }

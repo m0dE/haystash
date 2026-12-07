@@ -4,7 +4,7 @@
 
 > Run Haystash DB yourself, one server beside your Postgres: local setup, Docker Compose, settings, TLS, backups, restoring and upgrades.
 
-Run one server process beside your own Postgres. To skip running a server, see [Hosted](/hosted.html) (invite-only, not open yet). `docs/db/SELF_HOSTING.md` in the repository has every setting, rate limits, timeouts, TLS to Postgres and how to run the tests.
+Run one server process beside your own Postgres. To skip running a server, see [Hosted](/hosted.html). `docs/db/SELF_HOSTING.md` in the repository has every setting, rate limits, timeouts, TLS to Postgres and how to run the tests.
 
 ## What runs
 

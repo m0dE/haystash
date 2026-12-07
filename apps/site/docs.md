@@ -6,7 +6,7 @@
 
 Haystash DB is Postgres with a data API, sign-in and a JavaScript client, like Supabase or Neon. Columns you mark **locked** are encrypted on the user's device with a key the server never holds, so the database, backups, server and anyone who copies them see only ciphertext. Everything else is ordinary, searchable Postgres you can reach with `psql`. Row-level security, written by the server, decides who reaches which rows.
 
-**Status: a prototype, not audited.** Don't store production data yet. Hosted is invite-only. Full docs: `docs/db/` in the repository.
+**Status: a prototype, not audited.** Don't store production data yet. Full docs: `docs/db/` in the repository.
 
 **AI agents:** use [/llms.txt](/llms.txt), or this page as Markdown at [/docs.md](/docs.md).
 
