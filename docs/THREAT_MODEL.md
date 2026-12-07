@@ -28,7 +28,6 @@ how far that holds, and where it stops.
 | Client SDK (native or WASM) | `crates/core`, `crates/sdk`, `crates/wasm` | All encryption, signing, merge and verification. The only place plaintext exists. |
 | Haystash node | `crates/node` | Stores and relays signed ciphertext. Never holds key material. |
 | Key Gate | `crates/gate` | The platform's share of every split key, plus policy, devices, recovery, mailbox, consent grants, access log and key transparency log. |
-| Casefile | `apps/casefile` | Demo SaaS showing how a platform embeds the gate and SDK. |
 
 ## 2. Assets
 
@@ -324,7 +323,7 @@ never synced (its outbox). Keys are what matter. What a user needs to get everyt
 | The password only | Nothing. The platform can't help: it never holds a factor that opens the root on its own. |
 
 A user who loses the recovery code while still holding a device should **replace it at once**
-(`Session::replace_recovery_code`, "Create a new recovery code" in Casefile). Otherwise
+(`Session::replace_recovery_code`). Otherwise
 losing that device later loses everything. Replacing needs a signed-in device and the password:
 
 - The device signs a `recovery` claim with the user key, carrying the new recovery wrap and the

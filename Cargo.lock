@@ -1163,16 +1163,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "haystash-todo"
-version = "0.1.0"
-dependencies = [
- "haystash-core",
- "haystash-sdk",
- "serde_json",
- "tokio",
-]
-
-[[package]]
 name = "haystash-wasm"
 version = "0.1.0"
 dependencies = [

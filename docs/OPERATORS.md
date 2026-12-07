@@ -163,8 +163,8 @@ The node is a single binary with one SQLite database. Rough guidance:
 - **Network:** each write arrives once from the client and is replicated to and from peers;
   every read and realtime notification is egress.
 
-Measure on your own hardware: `cargo run --release -p haystash-stress` runs a load and chaos suite
-against a local cluster and writes a report.
+The measurements in `docs/STRESS_REPORT.md` came from a load and chaos suite that has since been
+removed with the demo apps; it remains in the repository's history.
 
 ## Regions and latency
 

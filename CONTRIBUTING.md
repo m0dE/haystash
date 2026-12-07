@@ -17,8 +17,9 @@ rustup target add wasm32-unknown-unknown
 cargo install wasm-bindgen-cli --version 0.2.100
 ```
 
-Optional, for the browser end-to-end test: Node.js 18+ and Chromium (the test looks for
-`/usr/bin/chromium`, or set `CHROME=/path/to/chrome`).
+For Haystash DB: Node.js 22 and Postgres 15 or later (the helper scripts use its `initdb`,
+`pg_ctl` and `psql`). For the browser suites: Chromium (the tests look for `/usr/bin/chromium`,
+or set `CHROME=/path/to/chrome`).
 
 ## Repository layout
 
@@ -29,36 +30,34 @@ Optional, for the browser end-to-end test: Node.js 18+ and Chromium (the test lo
 | `crates/gate` (`haystash-gate`) | Key Gate: the platform's key share, policy, devices, recovery, grants, access log. |
 | `crates/sdk` (`haystash-sdk`) | The one client-protocol implementation (native, and compiled to WASM for browsers). |
 | `crates/wasm` (`haystash-wasm`) | Browser bindings for `haystash-sdk`. |
-| `crates/stress` (`haystash-stress`) | Load, chaos and adversarial test suite. |
 | `packages/haystash-js` | The browser SDK (`haystash.js`) and its **committed** wasm-bindgen output in `pkg/`. Rebuild `pkg/` with `./scripts/build-wasm.sh` whenever `crates/core`, `crates/sdk` or `crates/wasm` changes; CI checks that it is up to date. |
 | `apps/site` | Homepage and docs for Haystash DB. After editing `docs.html`, run `node scripts/agent-docs.mjs` to refresh its Markdown copy (`docs.md`) for AI agents (CI checks this). |
-| `apps/todo` | Local-first todo example (vault mode). |
-| `apps/todo-cli` | The same todo app as a native command-line program (`haystash-todo`), sharing vaults with the browser. |
-| `deploy/digitalocean` | Scripts that create, update, load-test and delete the hosted network (4 nodes + app server). |
-| `apps/casefile` | Demo SaaS (user app plus platform console). Its server runs the local 5-node devnet and serves every web surface. System tests live in `apps/casefile/tests/`. |
-| `scripts/` | `dev.sh`, `build-wasm.sh`, `test-all.sh`, `e2e-browser.mjs`. |
+| `crates/db` (`haystash-db`) | The Haystash DB server: data API, admin API, Key Gate, console. |
+| `crates/db-wasm`, `packages/db` | The Haystash DB client (`@haystash/db`) and its WebAssembly build. |
+| `packages/cli` | The importer for Postgres and MongoDB. |
+| `apps/console` | The Haystash DB project console. |
+| `apps/journal`, `apps/own-signin` | Example apps for Haystash DB. |
+| `deploy/digitalocean` | Scripts for the earlier hosted storage network (4 nodes + app server). Its app server and load test used demo code that has since been removed. |
+| `scripts/` | `db-dev.sh` (run Haystash DB locally), `test-db.sh` (every Haystash DB test), `build-wasm.sh`, `build-db-wasm.sh`. |
 | `docs/` | Plan, threat model, operator guide, stress report. |
 
 ## Running
 
 ```bash
-./scripts/dev.sh
+scripts/db-dev.sh
 ```
 
-This starts a 5-node devnet, the Key Gate and one web server: the homepage at
-<http://localhost:7300/>, docs at `/docs`, the todo example at `/todo/`, Casefile at
-`/casefile/` and its platform console at `/casefile/admin`. State is kept in `.haystash/`
-(override with `HAYSTASH_DEV_DIR`); delete it to start over.
+This starts a private Postgres on port 54329 and the Haystash DB server: the console at
+<http://127.0.0.1:7400/console/> and the example journal at `/journal/`. Secrets are kept in
+`.haystash-db/dev`. See [`docs/db/README.md`](docs/db/README.md#try-it-in-five-minutes).
 
 ## Tests
 
 ```bash
-cargo test --workspace                 # unit, property and system tests
-cargo run --release -p haystash-stress     # stress/chaos suite, writes docs/STRESS_REPORT.md
-./scripts/test-all.sh                  # all of the above plus the browser end-to-end test
+cargo test -p haystash-core            # one crate's unit and property tests
+scripts/test-db.sh --only core,gate    # chosen Haystash DB suites
+scripts/test-db.sh                     # every Haystash DB suite: Rust, Node and browser
 ```
-
-For a fast local check of the stress suite: `cargo run --release -p haystash-stress -- --quick --out /tmp/report.md`.
 
 Every behavior change needs a test. Security fixes need a test that fails without the fix.
 

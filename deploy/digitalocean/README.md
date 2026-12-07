@@ -1,5 +1,10 @@
 # Hosted network on DigitalOcean
 
+> **The earlier design.** This deploys the local-first storage network, not Haystash DB. The app
+> server (Casefile) and the load test (`haystash-stress`) it builds were removed in December
+> 2026, so `up.sh` and `loadtest.sh` no longer work as written. The node scripts are kept until
+> the network's future is decided.
+
 Four storage nodes and one app server, created and updated by scripts. Everything is named
 `data-*` and tagged `haystash-network`, so nothing else in the account is touched.
 

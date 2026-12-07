@@ -204,8 +204,9 @@ relaying platform could generate keypairs until one matched. It is now **80 bits
 reasoning about the length, not by ProVerif.
 
 P6 (key-log non-equivocation) is a quorum-intersection argument and P7 is a counting argument,
-so they are exercised by tests rather than by ProVerif. Every property P1–P9 has a test of the
-same name in `apps/casefile/tests/properties.rs`, run against the real system.
+so they are exercised by tests rather than by ProVerif. Every property P1–P9 had a test of the
+same name in `apps/casefile/tests/properties.rs`, run against the real system; that demo app and
+its tests were removed in December 2026 and remain in the repository's history.
 
 ## 7. Where each rule lives
 
