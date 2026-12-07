@@ -301,9 +301,108 @@ impl DbClient {
         let settle: Vec<Value> = o
             .settle
             .into_iter()
-            .map(|(pk, set)| json!({ "pk": pk, "set": set }))
+            .map(|(pk, set)| crate::settle_entry(pk, set))
             .collect();
         Ok(json!({ "rows": o.rows, "settle": settle, "hidden": o.hidden }).to_string())
+    }
+
+    // ---- Offline tables (SPEC §8, "Offline tables"; see offline.rs) ----
+
+    /// Open `user`'s local copy with its stored storage key, or a fresh one (`stored`
+    /// undefined). Returns the key to store.
+    #[wasm_bindgen(js_name = localOpen)]
+    pub fn local_open(&self, user: &str, stored: Option<String>) -> Result<String, JsValue> {
+        self.c.local_open(user, stored.as_deref()).map_err(err)
+    }
+
+    #[wasm_bindgen(js_name = localClose)]
+    pub fn local_close(&self) {
+        self.c.local_close()
+    }
+
+    #[wasm_bindgen(js_name = localUser)]
+    pub fn local_user(&self) -> Option<String> {
+        self.c.local_user()
+    }
+
+    #[wasm_bindgen(js_name = localKeysOpen)]
+    pub fn local_keys_open(&self) -> bool {
+        self.c.local_keys_open()
+    }
+
+    /// A record (`json`) sealed for `store` and `key`, as bytes to store.
+    #[wasm_bindgen(js_name = localSeal)]
+    pub fn local_seal(&self, store: &str, key: &str, json: &str) -> Result<Uint8Array, JsValue> {
+        let sealed = self
+            .c
+            .local_seal(store, key, json.as_bytes())
+            .map_err(err)?;
+        Ok(Uint8Array::from(&sealed[..]))
+    }
+
+    /// The record a stored `sealed` holds; `storage_unreadable` if it does not open.
+    #[wasm_bindgen(js_name = localUnseal)]
+    pub fn local_unseal(
+        &self,
+        store: &str,
+        key: &str,
+        sealed: &Uint8Array,
+    ) -> Result<String, JsValue> {
+        let bytes = self
+            .c
+            .local_unseal(store, key, &sealed.to_vec())
+            .map_err(err)?;
+        String::from_utf8(bytes).map_err(|_| bad_input("a local record"))
+    }
+
+    /// While the keys are open, the `meta` record `box` to store; otherwise undefined.
+    #[wasm_bindgen(js_name = localBoxRecord)]
+    pub fn local_box_record(&self) -> Result<Option<Uint8Array>, JsValue> {
+        let r = self.c.local_box_record().map_err(err)?;
+        Ok(r.map(|b| Uint8Array::from(&b[..])))
+    }
+
+    #[wasm_bindgen(js_name = localUseBoxRecord)]
+    pub fn local_use_box_record(&self, sealed: &Uint8Array) -> Result<(), JsValue> {
+        self.c.local_use_box_record(&sealed.to_vec()).map_err(err)
+    }
+
+    /// JSON array of `table`'s manifest columns, in any state.
+    #[wasm_bindgen(js_name = manifestColumns)]
+    pub fn manifest_columns(&self, table: &str) -> String {
+        json!(self.c.manifest_columns(table)).to_string()
+    }
+
+    /// JSON `[[column, state], …]` of `table`'s manifest columns.
+    #[wasm_bindgen(js_name = manifestStates)]
+    pub fn manifest_states(&self, table: &str) -> String {
+        json!(self.c.manifest_states(table)).to_string()
+    }
+
+    /// JSON array of the indexes of `rows` (as the server sent them) that may not be stored
+    /// (see `Client::local_check`).
+    #[wasm_bindgen(js_name = localCheck)]
+    pub fn local_check(&self, table: &str, rows: &str) -> Result<String, JsValue> {
+        let rows = parse(rows, "rows")?;
+        Ok(json!(self.c.local_check(table, &rows).map_err(err)?).to_string())
+    }
+
+    /// Rows written to the local copy, every locked value a cell (`k` or `o`).
+    #[wasm_bindgen(js_name = lockLocal)]
+    pub fn lock_local(&self, table: &str, rows: &str) -> Result<String, JsValue> {
+        let rows = parse(rows, "rows")?;
+        Ok(self.c.lock_local(table, &rows).map_err(err)?.to_string())
+    }
+
+    /// `{rows, settle}` for rows of the local copy (see `Client::open_local`).
+    #[wasm_bindgen(js_name = openLocal)]
+    pub fn open_local(&self, table: &str, rows: &str, settle: bool) -> Result<String, JsValue> {
+        let rows = parse(rows, "rows")?;
+        Ok(self
+            .c
+            .open_local(table, &rows, settle)
+            .map_err(err)?
+            .to_string())
     }
 
     /// Does a request on `table` need `GET /v1/schema` first (for its primary key)?

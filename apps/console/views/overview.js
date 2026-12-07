@@ -49,6 +49,7 @@ export async function overview(main, _r, ctx) {
   mount(main, h('div', { class: 'page' },
     h('header', { class: 'page-head' }, h('h1', null, 'Overview')),
     h('p', { class: 'lede' }, lede),
+    syncLag(o),
     h('dl', { class: 'facts' }, facts.map(([k, v]) => h('div', null, h('dt', null, k), h('dd', null, v)))),
     h('div', { class: 'split' },
       h('section', { class: 'block', 'aria-labelledby': 'ledger-h' },
@@ -72,6 +73,20 @@ export async function overview(main, _r, ctx) {
         h('li', null, 'The Key Gate database holds every user’s key material and email. If it is wiped, every user is locked out. Back it up.'),
         h('li', null, 'Apps should pin their locked columns in code, so a device refuses a manifest that leaves one out.')))));
 }
+
+/**
+ * `sync_lag` (SPEC §6.4.2): a transaction still open in Postgres holds back what devices of
+ * offline tables receive. Shown only when there is lag and a table is offline.
+ */
+function syncLag(o) {
+  const lag = o.sync_lag;
+  if (!o.offline_tables || !(lag?.xids > 0)) return null;
+  const s = lag.oldest_transaction_seconds;
+  const open = s >= 5 ? `A database transaction has been open for ${duration(s)}` : 'A database transaction is still open';
+  return h('p', { class: 'notice sync-lag', role: 'status' }, icon('alert'),
+    h('span', null, `${open}, so changes are reaching users’ devices late. Nothing is lost: devices catch up once it ends. If this stays, look for a long-running or idle transaction in Postgres.`));
+}
+const duration = s => s < 90 ? plural(Math.round(s), 'second') : s < 90 * 60 ? plural(Math.round(s / 60), 'minute') : plural(Math.round(s / 3600), 'hour');
 
 /** The claim exactly as devices receive it, for anyone who wants to check it themselves. */
 function signedForm(claim) {

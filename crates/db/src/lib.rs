@@ -21,6 +21,8 @@ pub mod pg;
 pub mod query;
 pub mod schema;
 pub mod sealer;
+pub mod stream;
+pub mod sync;
 pub mod tls;
 pub mod web;
 
@@ -86,6 +88,8 @@ pub struct AppState {
     pub(crate) policy_warned: std::sync::Mutex<std::collections::HashSet<String>>,
     /// Wakes the background builder of owner indexes (§6) when one could not be built inline.
     pub(crate) owner_index_wanted: tokio::sync::Notify,
+    /// Offline tables: the cursor key and the open ping streams (§6.4).
+    pub sync: sync::SyncState,
 }
 
 /// A started server.
@@ -379,6 +383,11 @@ async fn rate_limit(State(st): State<Arc<AppState>>, req: Request, next: Next) -
     if !st.v1_limiter.allow(ip) {
         return rate_limited("too many requests from this address; slow down");
     }
+    // A change stream stays open for a long time and holds no database connection: counted
+    // by the stream limits instead of the in-flight places (§6.4.5).
+    if is_stream_path(req.uri().path()) {
+        return next.run(req).await;
+    }
     let Some(slot) = InFlight::enter(&st, ratelimit::client_key(ip)) else {
         return rate_limited(
             "too many requests from this address at once; wait for some to finish",
@@ -387,6 +396,11 @@ async fn rate_limit(State(st): State<Arc<AppState>>, req: Request, next: Next) -
     // Shared with a request's connection guard (`data::RequestConn`): if the client goes away
     // mid-query, the place is held until Postgres has finished with the connection (H1).
     PLACE.scope(Arc::new(slot), next.run(req)).await
+}
+
+/// `/v1/changes/stream`, as the `/v1` layers see it (with or without the prefix).
+fn is_stream_path(path: &str) -> bool {
+    path == "/changes/stream" || path == "/v1/changes/stream"
 }
 
 /// Freshness (§3.2): every `/v1` response carries the current manifest version.
@@ -445,7 +459,9 @@ async fn cors(State(st): State<Arc<AppState>>, req: Request, next: Next) -> Resp
         );
         h.insert(
             header::ACCESS_CONTROL_ALLOW_HEADERS,
-            HeaderValue::from_static("authorization, apikey, content-type, x-haystash-manifest"),
+            HeaderValue::from_static(
+                "authorization, apikey, content-type, x-haystash-manifest, x-haystash-op",
+            ),
         );
         h.insert(
             header::ACCESS_CONTROL_MAX_AGE,
@@ -459,7 +475,7 @@ async fn cors(State(st): State<Arc<AppState>>, req: Request, next: Next) -> Resp
     h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin);
     h.insert(
         header::ACCESS_CONTROL_EXPOSE_HEADERS,
-        HeaderValue::from_static(data::MANIFEST_HEADER),
+        HeaderValue::from_static("x-haystash-manifest, x-haystash-replayed"),
     );
     h.append(header::VARY, HeaderValue::from_static("origin"));
     res

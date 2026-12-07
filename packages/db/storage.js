@@ -21,6 +21,8 @@ const VALUE = 'value:';
 export function memoryStorage() {
   const m = new Map();
   return {
+    /** Nothing survives a reload: offline tables keep no local copy beyond it either. */
+    ephemeral: true,
     async get(key) { return m.has(key) ? m.get(key) : null; },
     async set(key, value) { m.set(key, String(value)); },
     async delete(key) { m.delete(key); },
@@ -200,4 +202,143 @@ export function deviceNameFor(userAgent) {
   const system = systems.find(([re]) => re.test(ua))?.[1];
   if (!browser) return 'Web browser';
   return system ? `${browser} on ${system}` : browser;
+}
+
+// ---- Local stores for offline tables (SPEC §8, "Offline tables") ----
+//
+// The local copy of offline tables is kept in a local store. Every value in it is a record the
+// WebAssembly client sealed under the device storage key: opaque bytes here. An adapter is
+// `{ open(ns) }`, and `open(ns)` gives the records of one namespace (one server and user):
+//
+//   get(store, key)  → Uint8Array, or null
+//   list(store)      → [[key, Uint8Array], …] in key order
+//   write(ops)       → all of `ops` or none of them: `{ store, key, value }` puts,
+//                      `{ store, key, delete: true }` deletes one record,
+//                      `{ store, clear: true }` deletes every record of a store
+//   wipe()           → deletes every record of the namespace
+//
+// `store` is `row:<table>`, `outbox` or `meta`; keys are strings.
+
+const LOCAL_OP = op => {
+  if (op === null || typeof op !== 'object' || typeof op.store !== 'string') throw new TypeError('a local write names a store');
+  if (!op.clear && typeof op.key !== 'string') throw new TypeError('a local write names a key');
+  if (!op.clear && !op.delete && !(op.value instanceof Uint8Array)) throw new TypeError('a local record is bytes');
+};
+
+/**
+ * Keeps the local copy in memory: nothing survives the process. The default in Node. The same
+ * adapter given to two clients is one store, as a browser's IndexedDB would be.
+ */
+export function memoryLocalStore() {
+  const spaces = new Map(); // ns → Map(store → Map(key → bytes))
+  return {
+    open(ns) {
+      const store = name => {
+        if (!spaces.has(ns)) spaces.set(ns, new Map());
+        const s = spaces.get(ns);
+        if (!s.has(name)) s.set(name, new Map());
+        return s.get(name);
+      };
+      return {
+        async get(name, key) {
+          const v = spaces.get(ns)?.get(name)?.get(key);
+          return v ? v.slice() : null;
+        },
+        async list(name) {
+          const m = spaces.get(ns)?.get(name);
+          if (!m) return [];
+          return [...m.keys()].sort().map(k => [k, m.get(k).slice()]);
+        },
+        async write(ops) {
+          ops.forEach(LOCAL_OP); // checked first: all or nothing
+          for (const op of ops) {
+            if (op.clear) store(op.store).clear();
+            else if (op.delete) store(op.store).delete(op.key);
+            else store(op.store).set(op.key, op.value.slice());
+          }
+        },
+        async wipe() { spaces.delete(ns); },
+      };
+    },
+    /** Every record held, as `[ns, store, key, bytes]`: what is at rest, for tests. */
+    records() {
+      const out = [];
+      for (const [ns, s] of spaces) for (const [name, m] of s) for (const [k, v] of m) out.push([ns, name, k, v.slice()]);
+      return out;
+    },
+  };
+}
+
+/**
+ * Keeps the local copy in IndexedDB (database `dbName`, one object store `records` keyed by
+ * `[ns, store, key]`): the default in browsers. Each `write` is one transaction.
+ */
+export function indexedDbLocalStore(dbName = 'haystash-db-local') {
+  let db = null;
+  const open = () => {
+    db ??= new Promise((resolve, reject) => {
+      const q = indexedDB.open(dbName, 1);
+      q.onupgradeneeded = () => q.result.createObjectStore('records');
+      q.onsuccess = () => {
+        const d = q.result;
+        d.onversionchange = () => { d.close(); db = null; };
+        resolve(d);
+      };
+      q.onerror = () => reject(q.error);
+      q.onblocked = () => reject(new Error('IndexedDB is blocked by another tab'));
+    }).catch(e => { db = null; throw e; });
+    return db;
+  };
+  const run = async (mode, fn) => {
+    const d = await open();
+    return new Promise((resolve, reject) => {
+      const t = mode === 'readwrite' ? d.transaction('records', mode, { durability: 'strict' }) : d.transaction('records', mode);
+      let out;
+      fn(t.objectStore('records'), v => { out = v; });
+      t.oncomplete = () => resolve(out);
+      t.onerror = () => reject(t.error);
+      t.onabort = () => reject(t.error ?? new Error('IndexedDB transaction aborted'));
+    });
+  };
+  // `[ns, store, …]` sorts below `[ns, store, []]`: an array sorts after every string.
+  const range = (ns, name) => (name === undefined
+    ? IDBKeyRange.bound([ns], [ns, []])
+    : IDBKeyRange.bound([ns, name], [ns, name, []]));
+  return {
+    /** Survives a reload: its key must too (see `offlineOptions`). */
+    persistent: true,
+    open(ns) {
+      return {
+        get: (name, key) => run('readonly', (s, done) => {
+          s.get([ns, name, key]).onsuccess = e => done(e.target.result ? new Uint8Array(e.target.result) : null);
+        }),
+        list: name => run('readonly', (s, done) => {
+          const out = [];
+          done(out);
+          s.openCursor(range(ns, name)).onsuccess = e => {
+            const c = e.target.result;
+            if (!c) return;
+            out.push([c.key[2], new Uint8Array(c.value)]);
+            c.continue();
+          };
+        }),
+        write: ops => {
+          ops.forEach(LOCAL_OP);
+          return run('readwrite', s => {
+            for (const op of ops) {
+              if (op.clear) s.delete(range(ns, op.store));
+              else if (op.delete) s.delete([ns, op.store, op.key]);
+              else s.put(op.value, [ns, op.store, op.key]);
+            }
+          });
+        },
+        wipe: () => run('readwrite', s => { s.delete(range(ns)); }),
+      };
+    },
+  };
+}
+
+/** `indexedDbLocalStore()` where IndexedDB exists, otherwise `memoryLocalStore()`. */
+export function defaultLocalStore() {
+  return typeof indexedDB === 'undefined' ? memoryLocalStore() : indexedDbLocalStore();
 }

@@ -9,7 +9,7 @@ const PORT = +(process.env.PORT || 7499);
 const BASE = `http://127.0.0.1:${PORT}`;
 const TOKEN = 'dev-admin-token';
 
-const mock = spawn(process.execPath, [DIR + 'dev-mock.mjs'], { env: { ...process.env, PORT: String(PORT), ADMIN_TOKEN: TOKEN, SEAL_TICK_MS: '150' }, stdio: ['ignore', 'pipe', 'inherit'] });
+const mock = spawn(process.execPath, [DIR + 'dev-mock.mjs'], { env: { ...process.env, PORT: String(PORT), ADMIN_TOKEN: TOKEN, SEAL_TICK_MS: '150', OFFLINE_BUILD_MS: '1500' }, stdio: ['ignore', 'pipe', 'inherit'] });
 await new Promise((res, rej) => { mock.stdout.once('data', res); mock.once('exit', c => rej(new Error('mock exited ' + c))); });
 const browser = await chromium.launch({ executablePath: process.env.CHROME || '/usr/bin/chromium', args: ['--no-sandbox'] });
 const finish = code => { browser.close().catch(() => {}).finally(() => { mock.kill(); process.exit(code); }); };
@@ -21,7 +21,7 @@ let allow401 = false, passed = 0;
 const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 } });
 const page = await ctx.newPage();
 page.on('pageerror', e => errors.push('pageerror: ' + e.message));
-page.on('console', m => { if (m.type() === 'error' && !(allow401 && /\b(401|409|503)\b/.test(m.text()))) errors.push('console: ' + m.text()); });
+page.on('console', m => { if (m.type() === 'error' && !(allow401 && /\b(400|401|409|503)\b/.test(m.text()))) errors.push('console: ' + m.text()); });
 page.on('request', r => { const u = new URL(r.url()); if (!['http:', 'https:'].includes(u.protocol) ? u.protocol !== 'data:' : u.origin !== BASE) offOrigin.push(r.url()); });
 const requested = [];
 page.on('request', r => requested.push(new URL(r.url()).pathname));
@@ -143,6 +143,74 @@ await step('Purge needs the column name typed', async () => {
   await btn.click();
   await dialog().waitFor({ state: 'detached' });
   await page.locator('tr', { hasText: 'phone' }).locator('.tag.locked').waitFor();
+});
+
+await step('Available offline: only on owner tables; a refusal in plain words; Preparing… until ready; access then stays Owner', async () => {
+  await go('#/tables/orders');
+  assert(await page.locator('.offline-switch').count() === 0, 'a private table offers Available offline');
+  await go('#/tables/profiles');
+  const sw = page.getByRole('switch', { name: 'Available offline' });
+  assert(!(await sw.isChecked()), 'profiles starts offline');
+  assert(/keep a copy of their own rows and can work offline; locked columns stay encrypted on the device/.test(await page.locator('.offline-switch').innerText()), 'the switch does not say what it means');
+
+  allow401 = true;
+  await page.route('**/admin/tables/profiles', r => r.request().method() === 'PATCH' ? r.fulfill({ status: 400, contentType: 'application/json', body: JSON.stringify({ error: 'offline_needs_pk', message: 'table "profiles" needs a single uuid primary key' }) }) : r.fallback(), { times: 1 });
+  await sw.click();
+  await page.locator('.offline-switch .form-error', { hasText: 'primary key must be a single uuid column' }).waitFor();
+  assert(!(await sw.isChecked()), 'the switch stays on after a refusal');
+  allow401 = false;
+
+  await sw.click();
+  await page.locator('.offline-switch .tag.preparing', { hasText: 'Preparing…' }).waitFor();
+  assert(await page.getByRole('switch', { name: 'Available offline' }).isChecked(), 'the switch is off while preparing');
+  await page.locator('.offline-switch .tag.preparing').waitFor({ state: 'detached', timeout: 10000 });
+  assert(await page.getByRole('switch', { name: 'Available offline' }).isChecked(), 'the switch is off once ready');
+
+  await go('#/tables/profiles/access');
+  assert(await page.locator('input[name=access][value=private]').isDisabled(), 'Private can be chosen while offline');
+  await page.getByText('Not available while the table is available offline.').first().waitFor();
+});
+
+await step('Turning offline off needs the table name typed; unsettled Offline cells refuse it in plain words', async () => {
+  await go('#/tables/notes/data');
+  await page.locator('.legend', { hasText: 'Offline cell' }).waitFor();
+  assert(/^hs1\.o\.1\./.test(await page.locator('.held-grid .cell.offline').first().textContent()), 'an Offline cell is not shown as one');
+
+  await go('#/tables/notes');
+  await page.locator('.cell-counts', { hasText: '3 offline cells' }).waitFor();
+  await page.getByRole('switch', { name: 'Available offline' }).click();
+  const off = dialog().getByRole('button', { name: 'Turn off' });
+  assert(await off.isDisabled(), 'Turn off enabled before typing');
+  await dialog().locator('#confirm-phrase').fill('notes');
+  allow401 = true;
+  await off.click();
+  await dialog().locator('.form-error', { hasText: '3 values were written on a device while it was offline and are not settled yet' }).waitFor();
+  allow401 = false;
+  await page.keyboard.press('Escape');
+  await dialog().waitFor({ state: 'detached' });
+  assert(await page.getByRole('switch', { name: 'Available offline' }).isChecked(), 'the switch shows off after a refused or cancelled turn-off');
+
+  await go('#/tables/profiles');
+  await page.getByRole('switch', { name: 'Available offline' }).click();
+  await dialog().locator('#confirm-phrase').fill('profiles');
+  await dialog().getByRole('button', { name: 'Turn off' }).click();
+  await page.locator('.toast', { hasText: 'profiles is no longer available offline' }).waitFor();
+  await page.waitForFunction(() => document.querySelector('#offline-switch') && !document.querySelector('#offline-switch').checked);
+});
+
+await step('The overview mentions sync lag only when there is some', async () => {
+  await go('#/');
+  assert(await page.locator('.sync-lag').count() === 0, 'sync lag shown with none');
+  await page.route('**/admin/overview', async r => {
+    const res = await r.fetch();
+    const body = await res.json();
+    body.sync_lag = { xids: 4, oldest_transaction_seconds: 754 };
+    await r.fulfill({ response: res, json: body });
+  }, { times: 1 });
+  await go('#/tables');
+  await go('#/');
+  const said = await page.locator('.sync-lag').innerText();
+  assert(/open for 13 minutes/.test(said) && /Nothing is lost/.test(said), 'sync lag not said plainly: ' + said);
 });
 
 await step('A table whose access rules were changed outside the server says so, and one click reapplies them', async () => {

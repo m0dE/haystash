@@ -109,8 +109,12 @@ pub(crate) async fn build(
         .await
         .context("cannot read or store the service key record")?;
 
-    let (project, roles) =
-        pg::bootstrap(&pools.pool, &pg::target(&cfg.database_url), cfg.startup_wait).await?;
+    let (project, roles) = pg::bootstrap(
+        &pools.pool,
+        &pg::target(&cfg.database_url),
+        cfg.startup_wait,
+    )
+    .await?;
     let current = manifest::load(&gate, &project).await?;
     let state = Arc::new(AppState {
         cfg: cfg.clone(),
@@ -134,6 +138,7 @@ pub(crate) async fn build(
         admin_guard: admin::AdminGuard::default(),
         policy_warned: Default::default(),
         owner_index_wanted: tokio::sync::Notify::new(),
+        sync: crate::sync::SyncState::new(&secrets.master_key),
     });
     manifest::reconcile(&state)
         .await
@@ -154,6 +159,8 @@ pub(crate) struct Tasks {
     lost: Arc<AtomicBool>,
     sealer: Option<JoinHandle<()>>,
     indexes: Option<JoinHandle<()>>,
+    /// Offline tables' maintenance (§6.4.3).
+    maintenance: Option<JoinHandle<()>>,
     lock: Option<JoinHandle<()>>,
 }
 
@@ -168,6 +175,7 @@ impl Tasks {
         let lost = Arc::new(AtomicBool::new(false));
         let sealer = tokio::spawn(sealer::run(st.clone()));
         let indexes = tokio::spawn(schema::owner_indexes(st.clone(), stop.subscribe()));
+        let maintenance = tokio::spawn(crate::sync::maintenance(st.clone(), stop.subscribe()));
         let lock = lock.map(|lock| {
             let (st, stop, lost) = (st.clone(), stop.clone(), lost.clone());
             let release = release.subscribe();
@@ -185,6 +193,7 @@ impl Tasks {
             lost,
             sealer: Some(sealer),
             indexes: Some(indexes),
+            maintenance: Some(maintenance),
             lock,
         }
     }
@@ -208,6 +217,8 @@ impl Tasks {
     pub(crate) fn stop_serving(&self, st: &AppState) {
         self.stop.send_replace(true);
         st.sealer.shutdown();
+        // Open change streams end, so serving can stop.
+        st.sync.hub.shutdown();
     }
 
     /// Once nothing is served any more: let `/v1` work whose client went away end in Postgres,
@@ -220,9 +231,13 @@ impl Tasks {
         if drained.is_err() {
             tracing::warn!("stopping with /v1 work still running in Postgres");
         }
-        for task in [self.sealer.take(), self.indexes.take()]
-            .into_iter()
-            .flatten()
+        for task in [
+            self.sealer.take(),
+            self.indexes.take(),
+            self.maintenance.take(),
+        ]
+        .into_iter()
+        .flatten()
         {
             let _ = task.await;
         }
@@ -238,9 +253,14 @@ impl Tasks {
 
 impl Drop for Tasks {
     fn drop(&mut self) {
-        for task in [self.sealer.take(), self.indexes.take(), self.lock.take()]
-            .into_iter()
-            .flatten()
+        for task in [
+            self.sealer.take(),
+            self.indexes.take(),
+            self.maintenance.take(),
+            self.lock.take(),
+        ]
+        .into_iter()
+        .flatten()
         {
             task.abort();
         }

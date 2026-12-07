@@ -17,7 +17,7 @@ real server.*
 | `/gate/admin/…` | Key Gate admin: users, devices, imports, policy | Admin token |
 | `/console/` | Console | Admin token, pasted in |
 | `/sdk/` | The JavaScript client, importable by a browser with no build step | None |
-| `/journal/` | Example app, only with `HAYSTASH_EXAMPLES=1` | — |
+| `/journal/`, `/offline-notes/` | Example apps, only with `HAYSTASH_EXAMPLES=1` | — |
 | `/health` | `{"ok":true}` | None |
 
 | Credential | Header | Who |
@@ -600,6 +600,70 @@ runs a script like this twice.
 
 Settling happens in the background after a read; a script that exits at once may leave it
 unfinished (it is retried on the next read).
+
+### Offline tables
+
+A table made offline on the server (`PATCH /admin/tables/{t}` with `{"offline": true}`, owner
+tables only) can be kept on the device. Ask for it when connecting:
+
+```js
+const db = await createClient(url, { pinned: ['notes.body'], offline: { tables: ['notes'] } })
+const notes = db.local('notes')                 // throws not_offline for any other table
+
+const row = await notes.insert({ title: 'Monday', body: 'only I can read this' })  // at once, no network
+await notes.update(row.id, { body: 'changed on the train' })
+await notes.delete(row.id)
+
+const rows = await notes.select({
+  where: { title: 'Monday' },                   // or { created_at: { gte: '2026-12-01' } }, or a function
+  search: { body: 'read' },                     // or 'read' for any column but the key and owner;
+                                                // case-insensitive, locked columns too
+  order: ['created_at', 'desc'],
+  limit: 50,
+})
+const stop = notes.subscribe(rows => render(rows), { order: 'title' })   // now, and on every change
+
+db.sync.status   // { online, syncing, pending, lastSynced, keysOpen, stopped, user }
+db.sync.on('error', e => console.warn(e.op, e.code))   // a write the server refused, dropped
+db.sync.on('status', s => showPill(s))
+await db.sync.now()                              // { data: status, error }
+await db.auth.signOut()                          // error.code 'pending_writes' while writes wait
+await db.auth.signOut({ discardPending: true })  // signs out and deletes the local copy
+await db.close()                                 // stop syncing (scripts, tests)
+```
+
+- A subscription lasts until `stop()`: made before sign-in it is told the rows once the local
+  copy opens; at sign-out or a switch of user it is told `[]`, then the new user's rows.
+- Local calls do not reach the network: they resolve to rows, and a local mistake throws a
+  `HaystashError` (`not_found`, `conflict`, `immutable_column`, `invalid_value`,
+  `keys_closed`, `not_signed_in`). Primary keys are uuids made on the device unless given.
+- What the app reads is the server's rows with the pending writes on top. A write the server
+  refuses is dropped, `error` fires with `{ op: { id, table, kind, pk }, code, message,
+  status }`, and the view is recomputed without it (and without later writes to a row whose
+  insert was refused, code `depends_on_refused`). `row_gone`: the row was deleted elsewhere.
+  Other `error` codes, with `op: null` or the write: `bad_cell` (a row from the server holds a
+  value that is not a cell, or does not open: skipped, `table` and `pk` say which),
+  `column_dropped` (a value for a column dropped meanwhile was taken out; the write still
+  went), `op_expired` (a write sent over 29 days ago with no known outcome; not sent again),
+  `storage_key_lost` (this device lost the key of its local copy; pending writes were deleted).
+  Errors from before the first `error` listener are told to it.
+- `{ locked: true }` is what a locked value reads as while the keys are closed; writing it back
+  into a locked column throws `invalid_value`.
+- Sync runs on start, after each local write, on `online` and focus, when the server pings a
+  change (`GET /v1/changes/stream`), and every 45 s. One round: check the manifest (rewriting
+  pending values of a column locked meanwhile into cells), push the outbox in order, pull each
+  table. Writes are retried after network errors, `5xx`, `429` and `busy`; after `401` (the
+  session ended) or `account_not_active` syncing stops (`status.stopped`) and everything is
+  kept until the same user signs in again.
+- With no network, `createClient` still starts (with the manifest it last accepted) and opens
+  the stored session's local copy with the keys closed: ordinary columns read as usual, locked
+  ones as `{ locked: true }` (`status.keysOpen === false`), and new locked values are written
+  as Offline cells that only this user's keys open. When the server is back, the stored
+  session resumes, the writes are pushed, and the Offline cells are settled into Device cells.
+- Browsers keep the local copy in IndexedDB (and ask for persistent storage); Node keeps it in
+  memory (`memoryLocalStore()`, one adapter can be given to two clients). One tab syncs, the
+  others follow it. Sign-out deletes the user's local copy and outbox; so does an answer that
+  this device is revoked.
 
 ### Backends
 

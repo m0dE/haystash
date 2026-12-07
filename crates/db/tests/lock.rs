@@ -537,7 +537,8 @@ async fn a_read_whose_hook_completes_a_lock_carries_the_new_manifest_version() {
         .iter()
         .map(|row| {
             let cell = encrypt(bob.keys(), &ctx, &json!("settled")).unwrap();
-            json!({ "pk": row["id"], "set": { "entry": cell } })
+            let was = haystash_core::locked::cell_digest(row["entry"].as_str().unwrap());
+            json!({ "pk": row["id"], "set": { "entry": { "cell": cell, "was": was } } })
         })
         .collect();
     let r = send(
@@ -608,7 +609,10 @@ async fn break_box_key(s: &Server, user: &str) {
     let n = s
         .pg()
         .await
-        .execute("UPDATE hs_gate.users SET box_pub = '!' WHERE id = $1", &[&user])
+        .execute(
+            "UPDATE hs_gate.users SET box_pub = '!' WHERE id = $1",
+            &[&user],
+        )
         .await
         .unwrap();
     assert_eq!(n, 1);
@@ -1151,11 +1155,13 @@ async fn rename_and_unlock_are_refused() {
         ),
     ] {
         let r = s.admin(method, path, Some(body)).await;
-        assert!(
-            r.status == 404 || r.status == 405,
-            "{method} {path}: {}",
-            r.status
-        );
+        // PATCH on a table exists (it turns offline on and off) and refuses any other field.
+        let refused = if (method, path) == ("PATCH", "/admin/tables/notes") {
+            r.status == 400
+        } else {
+            r.status == 404 || r.status == 405
+        };
+        assert!(refused, "{method} {path}: {}", r.status);
     }
     // Locking it again is a blocker, not a second conversion; public_read is refused.
     let r = lock(&s, "notes", "body").await;

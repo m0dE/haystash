@@ -17,6 +17,7 @@ security rule that has a named test in §11.*
 | `packages/cli` | `haystash` command-line tool: import and lock (§9). |
 | `apps/console` | The console, static files (§10). |
 | `apps/site/demo` | Example app: a private journal (served at `/journal/`; also the website's live demo). |
+| `apps/offline-notes` | Example app: notes on an offline table (served at `/offline-notes/`). |
 | `scripts/pg-dev.sh`, `scripts/db-dev.sh`, `scripts/build-db-wasm.sh`, `scripts/test-db.sh` | Local Postgres, run everything, build bindings, run every test. |
 
 One running `haystash-db` process is one project. It serves:
@@ -27,8 +28,8 @@ One running `haystash-db` process is one project. It serves:
 | `/v1/*` | Data API (§6.2) |
 | `/admin/*` | Admin API (§6.3) |
 | `/console/` | Console |
-| `/sdk/` | The contents of `packages/db` (`db.js`, `server.js`, `storage.js`, `index.d.ts`, `pkg/`), so a page can `import` it with no build step. Sent with `access-control-allow-origin: *` (public files, no credentials), so an app on another origin can import it too. |
-| `/journal/` | Example app, served only when `HAYSTASH_EXAMPLES=1` (it shares the console's origin, so it is off unless asked for). Sent with the same content security policy headers as the console. |
+| `/sdk/` | The contents of `packages/db` (`db.js`, `server.js`, `storage.js`, `offline.js`, `index.d.ts`, `pkg/`), so a page can `import` it with no build step. Sent with `access-control-allow-origin: *` (public files, no credentials), so an app on another origin can import it too. |
+| `/journal/`, `/offline-notes/` | Example apps, served only when `HAYSTASH_EXAMPLES=1` (they share the console's origin, so they are off unless asked for). Sent with the same content security policy headers as the console. |
 | `/health` | `{"ok":true}` |
 | `/` | Redirects to `/console/` |
 
@@ -42,12 +43,13 @@ Configuration, by flag or environment variable:
 | `HAYSTASH_BIND` | `127.0.0.1` | Listen address. |
 | `HAYSTASH_ORIGINS` | none | Comma-separated browser origins allowed to call `/v1` and `/gate` (CORS). `*` allows any. `/admin` never sends CORS headers. |
 | `HAYSTASH_WEB_DIR` | repo root | Where `apps/` and `packages/` are found for static files. |
-| `HAYSTASH_EXAMPLES` | off | `1` serves the example app at `/journal/`. For trying the product, not for production. |
+| `HAYSTASH_EXAMPLES` | off | `1` serves the example apps at `/journal/` and `/offline-notes/`. For trying the product, not for production. |
 | `HAYSTASH_TRUST_PROXY` | off | Set to `1` only behind a reverse proxy that sets `x-forwarded-for`: the per-address request limits then use the last address in that header (the one the proxy added; earlier entries are chosen by the client). IPv6 clients are counted per /64. |
 | `HAYSTASH_RATE_PER_SEC` | unset | Requests per second allowed from one client address, for `/v1` and for the Key Gate alike, with a burst of twice that. Unset: 50 for `/v1` (burst 100) and the Key Gate's own default of 20. Must be above 0: the limit can be raised, not switched off. |
 | `HAYSTASH_SIGNUPS_PER_HOUR` | 100 | Sign-ups one client address may start per hour (1 to 100000). |
 | `HAYSTASH_PASSWORD_SIGNIN` | on | `off` when the app has its own sign-in and uses tickets (§7 item 17): `/gate/v1/signup` and `/gate/v1/login` then answer `403` with code `password_signin_off`. |
 | `HAYSTASH_KEEPER` | off | `on` lets accounts keep a way into their keys with a Keeper (§7 item 19, §13). Off: the Key Gate's `/keeper` routes answer `403 keeper_off`. |
+| `HAYSTASH_TOMBSTONE_DAYS` | 30 | How long deletions in offline tables are kept for devices to sync (1 to 3650 days, §6.4.3). |
 
 ## 2. Cells
 
@@ -59,6 +61,7 @@ A **cell** is the text stored in a locked column for one row.
 |---|---|---|
 | Device | `hs1.k.<epoch>.<b64>` | Encrypted on the owner's device under the column key. `b64` = base64url(iv ‖ ciphertext). |
 | Sealed | `hs1.s.<epoch>.<b64>` | Sealed by the server to the owner's box public key during migration. `b64` = base64url(`box_seal` output). |
+| Offline | `hs1.o.<epoch>.<b64>` | Sealed by the owner's own device to the owner's own box public key, when it writes without the root key open (offline tables only, §6.4). `b64` = base64url(`box_seal` output). |
 | Waiting | `hs0.<json>` | Plaintext that could not be sealed yet because its owner has no keys. Exists only while a column is `locking`. |
 | Null | SQL `NULL` | No value. Never encrypted. |
 
@@ -89,7 +92,7 @@ made. The server cannot check this, because it cannot read the value.
 ```
 ctx(kind) = Transcript::new("haystash-cell:v1")
               .str(project).str(table).str(column).str(owner)
-              .field(epoch as u32 big-endian).str(kind)        // kind is "k" or "s"
+              .field(epoch as u32 big-endian).str(kind)        // kind is "k", "s" or "o"
 ```
 
 `project` is the instance's project id (§4.2). `table` and `column` are the SQL names. `owner`
@@ -102,8 +105,12 @@ is the row's `owner` value.
   leaves the device.
 - **Device cell:** `crypto::seal(column_key, plaintext, aad = ctx("k"))`.
 - **Sealed cell:** `crypto::box_seal(owner_box_public, plaintext, context = "cell|" + b64(ctx("s")))`.
-- **Open:** a device opens a Device cell with the column key and a Sealed cell with the user's
-  box key. Opening checks the form, the epoch field and the context. A cell MUST NOT open
+- **Offline cell:** `crypto::box_seal(own_box_public, plaintext, context = "cell|" + b64(ctx("o")))`.
+  The device takes `own_box_public` from its own root key (stored at its last unlock), never
+  from a server response, and `owner` from its stored session. A Sealed cell never opens as an
+  Offline cell or the other way round (different context).
+- **Open:** a device opens a Device cell with the column key and a Sealed or Offline cell with
+  the user's box key. Opening checks the form, the epoch field and the context. A cell MUST NOT open
   under another project, table, column or owner (L6).
 - **Waiting cells** are opened by parsing the JSON after `hs0.`.
 
@@ -111,23 +118,29 @@ is the row's `owner` value.
 
 ```rust
 pub struct CellCtx<'a> { pub project: &'a str, pub table: &'a str, pub column: &'a str, pub owner: &'a str }
-pub enum Origin { Device, Sealed, Waiting }
+pub enum Origin { Device, Sealed, Waiting, Offline }
 pub fn encrypt(keys: &UserKeys, ctx: &CellCtx, value: &serde_json::Value) -> Result<String>;
 pub fn seal_for(owner_box_public: &[u8], ctx: &CellCtx, value: &serde_json::Value) -> Result<String>;
+pub fn seal_for_self(own_box_public: &[u8], ctx: &CellCtx, value: &serde_json::Value) -> Result<String>; // "hs1.o."
+pub fn cell_digest(cell: &str) -> String;                       // lowercase hex SHA-256 of the cell text (§2.5)
 pub fn open(keys: &UserKeys, ctx: &CellCtx, cell: &str) -> Result<(serde_json::Value, Origin)>;
 pub fn waiting(value: &serde_json::Value) -> Result<String>;   // "hs0.<json>"
 pub fn form(cell: &str) -> Option<Origin>;                      // by prefix only
 pub const CHECK_LOCKED: &str;   // Postgres regex for Device or Sealed
 pub const CHECK_LOCKING: &str;  // Postgres regex for Device, Sealed or Waiting
+pub const CHECK_LOCKED_OFFLINE: &str;   // Device, Sealed or Offline (offline tables)
+pub const CHECK_LOCKING_OFFLINE: &str;  // Device, Sealed, Offline or Waiting
 ```
 
 `CHECK_LOCKED` is `^hs1\.[ks]\.[0-9]{1,10}\.[A-Za-z0-9_-]+$`. `CHECK_LOCKING` also accepts
-`^hs0\.`.
+`^hs0\.`. The `_OFFLINE` forms read `[kso]` for `[ks]`; a locked column of an offline table
+has its constraint and policies in that form, every other locked column in the strict one (a
+constraint in the wrong form for its table counts as altered, §4.4).
 
 ### 2.5 Settling
 
-When a device reads a Sealed or Waiting cell it re-encrypts the value as a Device cell and
-writes it back through `POST /v1/settle/{table}` (§6.2). Settling is how migrated data ends up
+When a device reads a Sealed, Offline or Waiting cell it re-encrypts the value as a Device cell
+and writes it back through `POST /v1/settle/{table}` (§6.2). Settling is how migrated data ends up
 under the column key. It is best-effort: a failed settle never fails the read.
 
 The row to settle is named by its primary key **as the server sent it**, taken from the row
@@ -137,6 +150,10 @@ is a manifest column: otherwise a server could name a locked column as the key a
 opened value back. The server for its part never reports a manifest column as a primary key
 (such a table has `pk: null` and cannot be settled) and refuses a settle whose key column is
 one.
+
+Settling is **compare-and-swap**: each settled column carries `cell_digest` of the exact cell
+the device opened, and the server replaces the stored cell only while it still has that digest.
+A cell changed since the device read it (a newer write, another device's settle) is left alone.
 
 ### 2.6 What a cell does not protect
 
@@ -244,7 +261,8 @@ not in JavaScript.
   plaintext for a column in its manifest, and never sends any value for a `dropped` one.
 - **Precondition:** every write carries `x-haystash-manifest: <the client's version>`. The
   server compares it with the current version before it reads the body and answers
-  `409 manifest_stale` if it is lower.
+  `409 manifest_stale` if it is lower. Exception: a write carrying an operation id (§6.4.4) is
+  first looked up as a possible replay, and refused only if it is not one.
 - **Read:** for every manifest column, a non-null value is opened. A value that is not a cell
   is an error for that row, never returned as data.
 - **Nothing opened is ever sent.** No value the device has opened may appear in a request the
@@ -305,7 +323,7 @@ tables(name text primary key, access text not null)         -- 'private' | 'owne
 ```
 
 Which columns are locked is not stored here: the manifest in the Key Gate is the only list
-(§3).
+(§3). Offline tables keep their own state in schema `haystash_sync` (§6.4.2).
 
 A table in `public` with no row in `haystash.tables` is `private`.
 
@@ -478,7 +496,8 @@ the Key Gate. No credentials needed. `claim` is `null` until the first column is
 
 `GET /v1/schema` → the tables the caller can reach:
 `{"tables": {"notes": {"access": "owner", "pk": "id", "columns": [{"name": "body", "type": "text", "nullable": true, "locked": "locked"}]}}}`
-(`locked` is `null`, `"locking"` or `"locked"`; `type` is the logical type).
+(`locked` is `null`, `"locking"` or `"locked"`; `type` is the logical type). Each table also has
+`"offline": true|false` (§6.4); columns starting `_hs_` are never listed.
 
 `GET /v1/rows/{table}`. Query parameters:
 
@@ -498,14 +517,18 @@ Returns `{"rows": [...]}`. Filtering or ordering on a locked column is `400 lock
 at least one filter and return `{"rows": [...]}` (the rows affected).
 
 Writes to locked columns: a value MUST be `null` or a Device cell from a session caller; the
-server answers `409 manifest_stale` otherwise, before running any SQL. A service-key caller may write only `null` to a
+server answers `409 manifest_stale` otherwise, before running the write (after only the replay
+lookup of a write carrying an operation id, §6.4.4). A service-key caller may write only `null` to a
 locked column (`403 locked_column`). The `owner` column cannot be changed by a session caller.
 
 `POST /v1/auth/ticket` (service key only): §7 item 17.
 
-`POST /v1/settle/{table}`: `[{"pk": <value>, "set": {"<column>": "<Device cell>"}}]`, session
-callers only. For each entry the server updates the row only if it belongs to the caller and
-the stored cell is Sealed or Waiting. Returns `{"settled": <count>}`.
+`POST /v1/settle/{table}`: `[{"pk": <value>, "set": {"<column>": {"cell": "<Device cell>", "was": "<cell_digest of the cell opened>"}}}]`,
+session callers only. For each entry the server updates the row only if it belongs to the
+caller, and each column only if its stored cell is Sealed, Offline or Waiting and its
+`cell_digest` equals `was` (§2.5). Returns `{"settled": <rows changed>}`. A column given as a
+bare string (the shape before compare-and-swap) is `400 invalid_cell`. `core::locked::open_row`
+returns the `set` objects in this shape, so the client posts them as they are.
 
 ### 6.3 Admin API
 
@@ -521,6 +544,7 @@ timestamptz date jsonb uuid double precision`.
 | `DELETE /admin/tables/{t}` | body `{"confirm": "<name>"}`. Locked columns become `dropped` in the manifest and the table name is retired. |
 | `POST /admin/tables/{t}/columns`, `DELETE /admin/tables/{t}/columns/{c}` | add or drop a column. Dropping a locked column needs `{"confirm": "<table>.<column>"}` and retires the name. A retired name is refused with `409 name_retired`. |
 | `PUT /admin/tables/{t}/access` | `{"access": …}` |
+| `PATCH /admin/tables/{t}` | `{"offline": true \| false}`: offline tables (§6.4.1) |
 | `POST /admin/tables/{t}/columns/{c}/lock`, `…/purge`, `POST /admin/tables/{t}/scrub` | §5 |
 | `GET /admin/tables/{t}/rows?limit&offset` | rows exactly as stored (`limit` ≤ 200), plus `total` |
 | `POST /admin/tables/{t}/rows` | bulk insert (array, up to 5000) as the owner role, for imports. Locked columns accept only `null`. Query options: `on_conflict=skip` leaves rows whose primary key already exists. On a table with an `owner` column, a row whose `owner` is not a user or imported user in the Key Gate is refused by default (`400 unknown_owner` with `{count, examples}` (up to five owner values), nothing inserted), because such a row later blocks every lock on the table; `unknown_owners=skip` leaves those rows out and `unknown_owners=allow` inserts them anyway. Returns `201 {inserted, existing, unknown_owner}`. A JSON `null` is always stored as SQL `NULL`, also in a `jsonb` column. |
@@ -533,9 +557,10 @@ timestamptz date jsonb uuid double precision`.
 
 Response shapes (the console relies on these names):
 
-- `GET /admin/overview` → `{project, postgres, tables, locked_columns, locking_columns, waiting_cells, users, imported_unclaimed, manifest_version}`
+- `GET /admin/overview` → `{project, postgres, tables, locked_columns, locking_columns, waiting_cells, users, imported_unclaimed, manifest_version, offline_tables, sync_lag}` (§6.4.2)
 - `GET /admin/tables` → `{tables: [Table]}`; `GET /admin/tables/{t}` → `Table`, where
-  `Table = {name, access, pk, row_count, policies_intact, columns: [{name, type, nullable, default, lock}]}`.
+  `Table = {name, access, pk, row_count, policies_intact, offline, offline_building, columns: [{name, type, nullable, default, lock}]}`
+  (`lock` also counts `offline_rows`, the Offline cells).
   `policies_intact` is `false` when the table's access policies no longer match what the server
   installed, when a locked column's constraint is missing (`constraint_ok: false`), or when a
   locked column has been made the primary key; `POST …/policies/repair` is the way back.
@@ -570,6 +595,254 @@ Response shapes (the console relies on these names):
   not this limit, is what protects it.
 
 The Key Gate's own admin routes stay under `/gate/admin/*`.
+
+### 6.4 Offline tables
+
+An `owner` table can be made **offline**: a device keeps the user's rows locally, writes while
+offline, and syncs later. Row-level security stays the only access rule: the change feed runs
+as `hs_user` with `hs.uid` set, exactly like `GET /v1/rows`. Design and reasons:
+the design notes (its last section wins).
+
+#### 6.4.1 Turning it on and off
+
+`PATCH /admin/tables/{t}` with `{"offline": true}` or `{"offline": false}` → the `Table`
+(§6.3). `Table` gains `offline` (`true` only once everything below is in place, the index
+included) and `offline_building` (`true` while the index is still being built). `GET
+/v1/schema` gives each table `"offline": true|false`, with the same meaning.
+
+Turning it on is refused when:
+
+| Status and code | When |
+|---|---|
+| `400 offline_needs_owner` | the access mode is not `owner` |
+| `400 offline_needs_pk` | the primary key is not one column of type `uuid`, or is a manifest column |
+| `400 offline_reserved_name` | the table is named `stream` (taken by `/v1/changes/stream`) |
+| `400 offline_partitioned` | the table is partitioned or is a partition (`CREATE INDEX CONCURRENTLY` cannot build the sync index on it) |
+| `409 offline_reserved_columns` | the table already has a column whose name starts with `_hs_` (and is not an offline table being switched on again) |
+| `409 manifest_mismatch` | a lock constraint is missing or altered (§4.4) |
+
+In one transaction holding `ACCESS EXCLUSIVE` on the table, turning it on:
+
+1. adds `_hs_xid xid8 NOT NULL DEFAULT '0'` (a constant default: no table rewrite);
+2. creates the triggers below;
+3. records the table in `haystash_sync.state` with a new **generation** and the cluster's
+   `system_identifier`;
+4. widens each locked column's constraint to also accept Offline cells (`CHECK_LOCKED_OFFLINE`
+   or `CHECK_LOCKING_OFFLINE`, §2.4), added `NOT VALID` (a wider check cannot fail a row that
+   passed the narrower one, so the rows are not all checked while `ACCESS EXCLUSIVE` is held;
+   Postgres checks new writes at once), and rebuilds the policies the same way.
+
+Then, outside the transaction, each `NOT VALID` lock constraint is validated (`ALTER TABLE …
+VALIDATE CONSTRAINT`, which takes `SHARE UPDATE EXCLUSIVE` and lets reads and writes go on), and
+the index `hs_sync_<table>` on `(owner, _hs_xid, <pk>)` is built `CONCURRENTLY` (named like
+`hs_owner_`, §6), both bounded to 5 s of waiting and otherwise left to the background builder.
+The wider form `NOT VALID` on an offline table counts as the server's constraint (§4.4); any other
+`NOT VALID` lock constraint does not. `offline` is reported `true` only once the constraints are
+validated, that index is valid and the column and the four triggers are present. Sending `{"offline": true}` to a table that is already offline
+installs the triggers, constraints, policies and index again (a repair).
+
+Triggers (functions in schema `haystash_sync`, each with `SET search_path = pg_catalog,
+pg_temp`):
+
+| Trigger | When | Does |
+|---|---|---|
+| `hs_sync_stamp` | `BEFORE INSERT OR UPDATE`, each row | `NEW._hs_xid := pg_current_xact_id()` |
+| `hs_sync_deleted` | `AFTER DELETE`, each row | tombstone for `(OLD.owner, OLD.<pk>)` |
+| `hs_sync_moved` | `AFTER UPDATE`, each row, when `owner` or the key changed | tombstone for `(OLD.owner, OLD.<pk>)` (the service key moved the row away from its owner) |
+| `hs_sync_truncate` | `BEFORE TRUNCATE`, each statement | new generation for the table; its tombstones deleted |
+
+The tombstone and truncate functions are `SECURITY DEFINER` (owned by the server's role), so
+`hs_user` needs no write access to `haystash_sync`. A tombstone is upserted on `(tbl, owner, pk)`
+with `xid = pg_current_xact_id()` and `deleted_at = now()`.
+
+Turning it off drops the triggers, the index, `_hs_xid`, the table's tombstones and its
+`haystash_sync.state` row, narrows the constraints (checking every row) and policies back, all in
+one transaction. It is refused with `409 offline_cells_remain` (`{count, columns}`: the rows, and
+the locked columns holding one) while any locked column of the table holds an Offline cell. Each
+settles when a device of the row's owner next unlocks and syncs. To give those values up instead,
+write `null` to them: the service key may (`PATCH /v1/rows/{t}?<pk>=eq.<key>` with `{"<column>":
+null}`), or SQL (`UPDATE … SET <column> = NULL WHERE left(<column>, 6) = 'hs1.o.'`); the message
+says both.
+
+While a table is offline: `PUT /admin/tables/{t}/access` to anything but `owner` is `409
+offline_on`. The generation changes (so every cursor on the table answers `410`) on turning it
+on, on adding or dropping a column, on starting a lock on one of its columns, and on `TRUNCATE`.
+
+**Reserved names.** A column whose name starts with `_hs_` is never returned by `select=*` or by
+any write, never accepted in a query, a filter or a write (`400 unknown_column`), never shown in
+`GET /v1/schema` or the admin `Table`, and refused as a new table or column name (`400
+invalid_name`).
+
+#### 6.4.2 Postgres objects (schema `haystash_sync`)
+
+```sql
+tombstones(tbl text, owner text, pk text, xid xid8, deleted_at timestamptz,
+           PRIMARY KEY (tbl, owner, pk))          -- index (tbl, owner, xid, pk)
+state(tbl text PRIMARY KEY, generation bigint, watermark xid8 DEFAULT '0',
+      sid text)                                     -- server only; sid: system_identifier
+applied(owner text, op text, fingerprint text, status int2, body text, at timestamptz,
+        PRIMARY KEY (owner, op))
+generation                                          -- sequence: generations never repeat
+```
+
+`hs_user` has `USAGE` on the schema, `SELECT` on `tombstones` and `SELECT, INSERT` on
+`applied`; row-level security is on for both, with a permissive and a restrictive policy
+`owner = nullif(current_setting('hs.uid', true), '')`. `hs_anon` has nothing; `state` and the
+sequence are the server's alone.
+
+Every server connection runs with `idle_in_transaction_session_timeout = 60s`, set with `SET`
+once connected and again after each pool reset (not as a startup option, which PgBouncer
+refuses). `GET
+/admin/overview` adds `sync_lag: {xids, oldest_transaction_seconds}`: how far the oldest running
+transaction holds the change feed back (`xids` = `xmax - xmin` of a fresh snapshot;
+`oldest_transaction_seconds` = the oldest open transaction this role can see in
+`pg_stat_activity`, or `null`). A long or idle transaction anywhere in the cluster delays sync
+(it never loses rows).
+
+#### 6.4.3 `GET /v1/changes/{table}?since=<cursor>&limit=<n>`
+
+Session callers only (`401` without credentials, `403 session_required` for the service key).
+A table that is not offline, or not reachable, is `404 not_found`. `limit` is the number of
+items (rows plus deleted keys) per page: default 500, at most 1000 (a larger value is lowered),
+`0` or not a number is `400 invalid_query`, as is any other parameter. A page also stops after
+about 4 MiB of rows (it always holds at least one item when there is one).
+
+```jsonc
+{ "rows": [ { "id": "…", "owner": "…", "title": "…", "body": "hs1.k.1.…" } ],
+  "deleted": [ "<pk>", … ],      // keys as text
+  "cursor": "<opaque>",           // pass as since= next time
+  "more": false,                  // true: call again at once with the new cursor
+  "full": false }                 // true: these pages are a full sync (see below)
+```
+
+Rows are shaped like `GET /v1/rows` (`select=*`): locked columns as cells, `_hs_*` columns
+removed. Apply `rows` first, then `deleted`.
+
+How the server finds changes, in one `REPEATABLE READ` transaction as `hs_user` with `hs.uid`
+set (row-level security filters both rows and tombstones):
+
+1. `h = pg_snapshot_xmin(pg_current_snapshot())`: every transaction with an xid below `h` has
+   finished, so no row can later appear with an `_hs_xid` below `h`.
+2. A **range** `[lo, h)`: rows with `lo <= _hs_xid < h` in `(_hs_xid, pk)` order, then
+   tombstones of this table with `lo <= xid < h` in `(xid, pk)` order, leaving out a tombstone
+   whose key exists again as this user's row (`owner` tested explicitly, not only by row-level
+   security) in the same snapshot.
+3. A range is finished across as many pages as it takes (`more: true`), with the same `h`,
+   before the next one starts at `lo = h`.
+
+**Full sync.** Without `since` every row the user has is sent, in `(_hs_xid, pk)` order, and no
+tombstones; every page says `full: true`. The range after it starts at the first page's `h`, so
+anything written during the full sync arrives again (devices upsert). When the last page arrives (`more: false`) the device drops every
+local row of the table it did not receive in this full sync, except rows with pending outbox
+operations. A full sync interrupted part-way is started again without `since`.
+
+**Cursor.** Opaque: base64url of an AEAD box sealed under a key derived from the server's own
+secret (`gate.master.key`), with associated data binding it to the project, the user and the
+table. It carries: the cluster's `system_identifier`, its timeline (on the primary, from the
+name of the WAL file being written, which changes at promotion, not at the next checkpoint;
+on a standby, `pg_control_checkpoint()`), the table's generation,
+the phase (rows, tombstones or idle), the range `lo` and `h`, the position `(xid, pk)` inside
+the phase, and whether it is a full sync. The server answers `410 resync_required` (and the
+device starts a full sync) when:
+
+- the cursor does not open (another user, another table, another server key, altered or
+  garbage);
+- the `system_identifier`, timeline or generation differ from the current ones (a restored or
+  different database, a schema change, `TRUNCATE`, offline turned off and on);
+- its `h` is above the current `pg_snapshot_xmax` (the database went back in time);
+- its `lo` is below the table's **watermark** (tombstones it may still need were purged), except
+  during a full sync, which needs no tombstones.
+
+**Restores.** `haystash_sync.state` is ordinary data, so a logical dump restored into another
+cluster brings back a generation and a watermark from that cluster's transaction counter. Before
+each page, when the table's stored `sid` is not the current cluster's `system_identifier`, or its
+watermark is above the current `pg_snapshot_xmax` (impossible in this cluster), the server gives
+the table a new generation, sets its watermark to 0 and `sid` to the current cluster, and deletes
+its tombstones: every device's next call answers `410` once and its full sync then goes on
+normally. A state with no `sid` (written before it was recorded) only gets it recorded.
+
+**Retention.** Tombstones are kept 30 days (`HAYSTASH_TOMBSTONE_DAYS`); the hourly maintenance
+pass deletes older ones and raises the table's watermark above the newest xid it deleted. It
+also deletes `applied` entries older than 30 days, tombstones and `applied` entries of deleted
+accounts, and tombstones of tables that are no longer offline. Dropping a table or turning
+offline off deletes its tombstones and state.
+
+#### 6.4.4 Writes from an outbox
+
+The data API (`POST`, `PATCH`, `DELETE /v1/rows/{table}`) is the only write path; every rule of
+§6.2 applies. Additions:
+
+- **Operation id.** A session caller may send `x-haystash-op: <id>` (1 to 64 characters from
+  `A-Z a-z 0-9 _ -`; anything else is `400 invalid_op`; the service key may not send one, `400
+  invalid_op`). In the same transaction as the write, the server records `(owner, op)` in
+  `haystash_sync.applied` with a fingerprint of the request (method, table, query string, body)
+  and its outcome. A request with an op id already recorded is not run again: it gets the
+  recorded status with header `x-haystash-replayed: 1`, and the body `{"rows": []}` for a
+  success (no copy of row data is kept) or the recorded error body (`row_gone`); if its
+  fingerprint differs it is `409 op_reused`. Only successful outcomes and `row_gone` are
+  recorded; a refused write rolls back, so its retry runs again and is refused again.
+  Concurrent requests with one op id take turns. The recorded outcome is looked up before the
+  manifest precondition (§3.2) and the value checks: a retry of an applied operation made
+  against an older manifest gets its recorded answer, not `409 manifest_stale` (after which the
+  device would rewrite it and get `409 op_reused`); one not recorded is then refused as usual.
+- **`404 row_gone`.** On an offline table, a `PATCH` or `DELETE` carrying an op id that matches
+  no row answers `404 row_gone` (recorded like any outcome). Without an op id, or on another
+  table, it is `200 {"rows": []}` as before.
+- **Offline cells.** A session caller may write an Offline cell (`hs1.o.…`) to a locked column
+  of an offline table; the row is always the caller's own (the owner rule). On a table that is
+  not offline it is `400 not_offline`; from the service key, `403 locked_column` as for any
+  value but `null`.
+
+What a device does with each answer:
+
+| Answer | Device |
+|---|---|
+| 2xx | applied: apply the returned rows to the local base (none on a replay; the pull brings them), drop from the outbox |
+| `404 row_gone` | drop, report, remove the row locally |
+| network error, 5xx, `429`, `503 busy`, `409 busy`, `503 gate_unavailable` | keep, retry later |
+| `409 manifest_stale` | refresh the manifest (§3.2, rewriting pending values of newly locked columns into cells), retry once |
+| `401 unauthorized` (session ended), `403 account_not_active` | stop syncing, keep everything |
+| any other 4xx (`400`, `403`, `409 conflict`, `409 op_reused`, …) | drop and report; drop the operations that depend on a refused insert |
+
+After a write commits on an offline table, the server pings (§6.4.5) the open streams of the
+owners of the rows written (a session caller: itself; the service key: each returned row's
+`owner`) that follow that table. Writes not made through `/v1` (SQL, the sealer, the admin bulk
+insert) send no ping; devices also poll.
+
+#### 6.4.5 `GET /v1/changes/stream?tables=a,b`
+
+Server-sent events over an ordinary `fetch` with the `Authorization` header (never a token in
+the URL). Session callers only (`401`, `403 session_required`). `tables` lists 1 to 20 offline
+tables the caller can reach; any other is `404 not_found`, an empty or missing list `400
+invalid_query`. Answer `200`, `content-type: text/event-stream`, `cache-control: no-cache`.
+
+```
+event: ready
+data: {}
+
+event: changed
+data: {"table":"notes"}
+
+: keep-alive
+
+event: closed
+data: {"code":"account_not_active"}
+```
+
+- `ready` once, when the stream is registered: a write that commits after it is pinged.
+- `changed` names a table only: no row, key or owner. On it, the device pulls that table.
+- A comment line every 25 s keeps proxies from closing the connection.
+- Every 60 s the server checks the session again as `/v1` does (§6.1); when it is no longer
+  valid it sends `closed` with the code `/v1` would answer (`unauthorized`,
+  `account_not_active`, …) and ends the stream. A stopping server sends `closed` with
+  `server_stopping`.
+- Limits: 2 open streams per session, 4 per client address, 1000 per server; beyond them
+  `429 rate_limited`. Streams count against the per-address request rate but not against the
+  8 `/v1` requests in flight, and hold no database connection while open.
+
+Pings are in-process: one server per database (§4.1) makes every `/v1` write go through it.
+A missed ping costs only latency: devices also pull every 45 s (with jitter), on focus and on
+`online`.
 
 ## 7. Key Gate changes
 
@@ -1012,6 +1285,146 @@ await db.from('notes').delete().eq('id', id)
   back as cell strings; `isLocked(value)` tests for one.
 - Ships `index.d.ts`.
 
+### 8.1 Offline tables (client)
+
+The device half of §6.4. Design and reasons:
+the design notes (its last section wins). Strict
+mode only: locked values open only with the root key from a normal unlock, held in memory
+only; the Key Gate's `offline_grace_minutes` is ignored.
+
+```js
+const db = await createClient(url, { offline: { tables: ['notes'], store?, pollMs?, stream? } })
+const notes = db.local('notes')        // not_offline unless listed and offline in GET /v1/schema
+await notes.insert(row | rows)         // resolves at once to the row(s) as they now read
+await notes.update(id, values)
+await notes.delete(id)
+await notes.select({ where, search, order, limit, offset })
+const stop = notes.subscribe(rows => …, query)
+db.sync.status                         // { online, syncing, pending, lastSynced, keysOpen, stopped, user }
+db.sync.on('status' | 'change' | 'error', fn)
+await db.sync.now()                    // { data: status, error }
+await db.auth.signOut({ discardPending })
+await db.close()
+```
+
+**Local copy.** A `LocalStore` adapter (`open(ns)` → `get`, `list` in key order, `write(ops)`
+all or nothing, `wipe`): IndexedDB in browsers (`indexedDbLocalStore`, one object store keyed
+`[ns, store, key]`), memory in Node (`memoryLocalStore`). `ns` is `<server URL>|<user id>`;
+stores are `row:<table>` (key: the primary key as text), `outbox` (key: time, counter, tab) and
+`meta` (`schema`, `box`, `cursor:<table>`, `locked:<table>`). Every value is a record sealed in
+Rust by `core::local::local_seal` under the **device storage key**: a random 32-byte key per
+server and user, made in Rust and kept in the client's `storage` (encrypted under the
+non-extractable WebCrypto key in browsers) as `haystash-db/v1/<server>/local/<user>`. A record
+is `0x01 ‖ iv ‖ AES-256-GCM(pad(json))` with additional data
+`Transcript("haystash-local-rec:v1").str(project).str(user).str(store).str(key)`; `project` is
+the server's URL (a project with nothing locked has no signed project id). A record that does
+not open is dropped (a row: its table is pulled again; an outbox entry: reported with
+`storage_unreadable`). A store whose key is missing is wiped before a new key is made, under the
+Web Lock `haystash-db/local-key|<server>|<user>` with the key read again inside it (so two tabs
+end with one key); pending writes it held are reported first as one `storage_key_lost` error. A
+`storage` that keeps nothing across reloads (`memoryStorage`) with a store that does
+(`store.persistent`, IndexedDB) is refused with a `TypeError`; with no `store` given such a
+storage gets `memoryLocalStore`. One
+transaction holds a local write and its outbox entry, and a pulled page and its cursor.
+`navigator.storage.persist()` is asked for; a browser may still evict the copy (then it is
+pulled again; pending writes are lost).
+
+**What a record holds.** Rows as the server sent them (locked columns as cells). Outbox entries
+`{ id, table, kind, pk, values, locked, tried }`: `values` has every locked value already a cell,
+made when the write was: a Device cell while the keys are open, an Offline cell (§2.4) when they
+are not, sealed to the box public key that Rust took from the user's own root at the last
+unlock and stored as the `meta` record `box` (never a key from a server); `owner` in the cell
+context is the local copy's user. No plaintext of a locked column is ever stored or queued.
+Ordinary columns are stored as values, inside the sealed records.
+
+**What the app reads.** The base (the server's rows) with the pending outbox applied in order on
+top, every locked value opened in Rust (`openLocal`): while the keys are closed (an offline
+start, signed out) a non-null locked value reads as `{ "locked": true }` and a value that is
+not a cell is `bad_cell`. Opened values live in memory only and are opened again after each
+unlock or lock. `where`, `search` and `order` run over that view, locked columns included once
+open; strings compare by code unit, which may differ from Postgres collation.
+
+**Writes.** `insert` makes a uuid primary key unless given; `update` and `delete` need a row the
+view has (`not_found`); the key and `owner` cannot change (`immutable_column`); `_hs_` columns
+are refused. Each write is one outbox entry with an operation id (`crypto.randomUUID()`).
+
+**A round** (one at a time; push and pull never run together; only when signed in as the copy's
+user, resuming the stored session first if there is one):
+
+1. Fetch and check the manifest (§3.1). Every pending value of a column the manifest lists
+   that is not a cell in its entry (`locked`) is rewritten into one (k, or o with the keys
+   closed), whatever the device knew before; a value of a column listed `dropped` is taken out
+   and reported (`column_dropped`), and the entry is still sent. For a column listed now but not
+   at the last round (`locked:<table>`) the table's base and cursor are dropped so it is pulled
+   again.
+2. Fetch `GET /v1/schema` once per sign-in (primary keys, `offline`).
+3. Push. Entries not yet sent that touch one row are coalesced first (an update into the insert
+   or update before it, an insert and its delete into nothing); an entry is marked `tried` and
+   stored before it is sent, and a tried entry is never merged. Each goes out with
+   `x-haystash-op: <id>` and the answer is handled as in §6.4.4: applied (its rows become the
+   base, after the same check as a pulled page; a replay, answered with no rows, reads the row
+   by key from `GET /v1/rows` as it is now and stores that, never the write as sent, so it
+   cannot roll back a newer row; if that read fails the entry stays and is replayed again),
+   `row_gone` and other 4xx dropped and reported (with the
+   entries that depend on a
+   refused insert, code `depends_on_refused`), `manifest_stale` → step 1 and one retry, retry
+   later on network errors, `5xx`, `429`, `busy`, `gate_unavailable` (the pull still runs),
+   stop on `401` and `account_not_active`. A tried entry first sent more than 29 days ago (the
+   server keeps operation ids 30) is dropped and reported as `op_expired`.
+4. Pull each table from its cursor (§6.4.3), page by page; Rust checks every locked value of a
+   page is a cell form (no `hs0.` waiting cell unless the column is `locking`) before the page
+   is stored. A row that fails is not stored and is reported (`bad_cell`, with `table` and
+   `pk`); the rest of the page and the cursor are. Settling opens rows one at a time: a row
+   whose cells do not open is reported the same way and skipped.
+   `410` starts a full sync; a full sync drops, after its last page only, base rows not
+   received and with no pending entry, except rows a write of the same round returned: those
+   may be above the sync's range (a pull lags writes by the oldest running transaction) and
+   are read again by key instead. A full sync interrupted part-way starts again.
+
+Rounds run at start, after a local write (50 ms later), on `online`, `focus` and a visible tab,
+on a stream `ready` or `changed` event, after a failure (backoff from 2 s to 5 min), and every
+`pollMs` (45 s by default) with ±20 % jitter. After each unlock every base row is opened again
+and its Offline and Sealed cells settled (compare-and-swap, §2.5).
+
+**Stream.** `GET /v1/changes/stream` with `fetch` and the `Authorization` header, read as
+server-sent events by the tab that syncs, while signed in; reconnects with backoff (1 s to
+5 min; 1 min after `429`). `closed` with `unauthorized` ends the session as a `401` does.
+
+**Starting offline.** With the `offline` option the last manifest response accepted is kept in
+`storage` (`haystash-db/v1/<server>/offline/manifest`). When `GET /v1/manifest` cannot be
+reached, `createClient` applies the kept one (checked against the stored state as any other)
+instead of rejecting, resumes nothing, and opens the local copy of the stored session's user
+(`persistSession`) with the keys closed.
+
+**Keep and wipe.** `signOut()` is refused with `pending_writes` while the outbox is not empty,
+unless `{ discardPending: true }`; it then signs out at once and deletes the user's records, the
+storage key and the outbox, and tells other tabs, which drop their keys and rows. A device the
+Key Gate calls revoked (`device_revoked` at a resume, or a sign-in answered `new_device` with
+the stored factors refused) has that user's local copy deleted. A `401` from `/v1` or the
+stream, `account_not_active`, or signing in as another user keeps everything; syncing resumes
+when the same user signs in again. A deleted account answers `account_not_active` and is kept
+too (the device cannot tell it from a suspension).
+
+**Tabs.** In browsers with Web Locks one tab per server and user holds the lock
+`haystash-db/sync|<server>|<user>` and syncs; the others write to the shared store and hear
+`BroadcastChannel` messages (`outbox`, `changed`, `synced`, `signout`, and `beat` after each
+poll) to reload. A tab that becomes visible takes the lock over (`steal`) when it has heard
+nothing for three poll intervals; the tab it was taken from stops syncing and streaming at once
+and asks for the lock again. Without Web Locks (Node) every client syncs on its own.
+
+**Subscriptions and errors.** Subscriptions are kept by table name: one made before a local copy
+opens is told its rows once it does; a sign-out or a switch of user tells every subscriber `[]`,
+then the new user's rows. `error` events fired before the app's first `error` listener (at
+start) are kept (up to 100) and told to it. `{ "locked": true }` in a locked column is refused
+on write (`invalid_value`); in an ordinary jsonb column it is data.
+
+**Rust** (`crates/db-wasm`, `offline.rs`): `localOpen(user, storedKey?)`, `localClose`,
+`localSeal(store, key, json)`, `localUnseal(store, key, bytes)`, `localBoxRecord()`,
+`localUseBoxRecord(bytes)`, `localKeysOpen()`, `lockLocal(table, rows)`, `openLocal(table,
+rows, settle)`, `manifestColumns(table)`, `manifestStates(table)`, `localCheck(table, rows)`
+(the indexes of rows holding a value that is not a cell). `resume` answers `device_revoked` (in place of
+`session_refused`) when the gate says the device is revoked.
+
 ## 9. Command-line tool (`haystash`)
 
 Reads `HAYSTASH_URL` and `HAYSTASH_ADMIN_TOKEN`, or `--url` and `--admin-token`.
@@ -1088,6 +1501,14 @@ Destructive actions need a typed confirmation. The console never offers "unlock"
 | L7 | An imported account cannot be claimed without its password; guesses are locked out; without the password it looks like an unknown email at sign-in and like an existing account at sign-up | `crates/gate` tests |
 | L8 | A revoked device can no longer unlock; a suspended user is refused by `/v1` | `crates/db/tests/properties.rs` |
 | L9 | The Key Gate never signs a manifest that drops a column, moves a state backwards or reuses a version, whatever Postgres contains | `crates/core` and `crates/gate` tests |
+| O1 | A user's change feed never contains another user's rows or tombstones, also as `hs_user` directly | `crates/db/tests/offline.rs` |
+| O2 | The cursor never misses a row, including one written by a transaction that commits after a later one | same |
+| O3 | Deleted rows reach the device; a purged range answers `410` and a full sync converges | same (server half) |
+| O9 | Pings carry no row data and reach only the rows' owners' streams | same |
+| O10 | The server accepts an Offline cell only on an offline table, only from a session (the row's owner); it opens only with that owner's box key | same, and `crates/core` |
+| O11 | Settling is compare-and-swap: a cell changed since it was read is not replaced | same |
+| O12 | A cursor survives nothing it should not: tampering, another user or table, a generation change, a restore (another `system_identifier`) all answer `410` | same |
+| O13 | A replayed operation is applied once and answered with its first outcome | same |
 
 ## 12. Conventions for builders
 

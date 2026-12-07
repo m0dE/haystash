@@ -397,7 +397,25 @@ users.
 | `bad_query`, `bad_filter`, `bad_table`, `filter_required`, `not_one_row` | A builder mistake, or `single()` got another number of rows. | Fix the code. |
 | `manifest_refresh_failed` | The newer list of locked columns (the server's, or one another tab of this browser has seen) could not be fetched; nothing was read or sent. | Retry; a write with `stored: true` was saved. |
 | `manifest_bad_signature`, `manifest_gate_key_changed`, `manifest_wrong_project`, `manifest_rollback`, `manifest_downgrade`, `manifest_pin_missing`, `manifest_malformed`, `manifest_state_backwards`, `manifest_equivocation`, `bad_pin` | The list of locked columns breaks a rule (above): the client has stopped. | Stop and tell the operator. A development server reset at the same address also causes this: clear the site's data. |
+| `not_offline` | `db.local(table)` for a table not in `offline.tables`, or not offline on the server. | Make the table offline (console), or list it. |
+| `pending_writes` | `signOut()` while local writes have not reached the server. | Sync first (`db.sync.now()`), or ask the person and call `signOut({ discardPending: true })`. |
+| `keys_closed` | A locked value written offline on a device that was never unlocked since it was set up. | Sign in once online. |
+| `row_gone`, `depends_on_refused` | In `db.sync.on('error')`: an offline update or delete whose row was deleted elsewhere (404); a write dropped with the refused insert of its row. | Tell the person the change was not kept. |
+| `resync_required` | The server will not continue from this device's cursor (410); the client pulls everything again by itself. | Nothing. |
+| `column_dropped`, `op_expired` | In `db.sync.on('error')`: a pending value for a column dropped on the server was taken out (the write still went); a write sent over 29 days ago with no known outcome was dropped. | Tell the person what was not kept. |
+| `storage_key_lost` | In `db.sync.on('error')`: this device lost the key of its local copy, so the copy and its pending writes were deleted. | Tell the person; the rows are pulled again. |
+| `bad_cell` (sync) | In `db.sync.on('error')` with `table` and `pk`: a row from the server holds a value that is not a cell, or does not open; it was skipped. | Report it; the rest syncs. |
 | `conflict`, `not_found`, `gate_error`, `bad_response`, `unexpected`, `http_<status>`, others | Anything else, with the server's own code when it sent one. | Show a generic failure; log the message. |
+
+## Offline tables
+
+Optional, per table: `createClient(url, { offline: { tables: ['notes'] } })` keeps the user's
+rows of those tables on the device. `db.local('notes')` reads and writes them with no network
+(`insert`, `update`, `delete`, `select({ where, search, order, limit })`, `subscribe`), and
+`db.sync` (`status`, `on('error' | 'status' | 'change')`, `now()`) syncs them. Locked columns
+stay encrypted on the device as on the server, and every record is encrypted again under a key
+of this device. See [API.md](../../docs/db/API.md#offline-tables) and
+[SPEC §8.1](../../docs/db/SPEC.md#81-offline-tables-client).
 
 ## Limits
 

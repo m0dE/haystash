@@ -4,7 +4,9 @@
 
 use crate::access::Access;
 use crate::error::ApiError;
-use haystash_core::locked::{ManifestBody, CHECK_LOCKED, CHECK_LOCKING};
+use haystash_core::locked::{
+    ManifestBody, CHECK_LOCKED, CHECK_LOCKED_OFFLINE, CHECK_LOCKING, CHECK_LOCKING_OFFLINE,
+};
 use serde::Deserialize;
 use tokio_postgres::types::Json;
 use tokio_postgres::GenericClient;
@@ -44,6 +46,9 @@ pub struct Column {
     pub constraint_malformed: bool,
     /// The logical type recorded with that constraint (its comment), if any.
     pub constraint_type: Option<String>,
+    /// The constraint is in the form that also accepts Offline cells (`CHECK_LOCKED_OFFLINE`,
+    /// §6.4). A form that does not match the table's offline state counts as malformed.
+    pub constraint_offline: bool,
     /// The column's lock state: the manifest's, or else the constraint's (§3: a column is
     /// locked if the manifest says so **or** it carries the constraint). Set by
     /// `Table::apply_manifest`.
@@ -87,9 +92,51 @@ pub struct Table {
     /// The restrictive `hs_` policies (command, roles, expressions) are exactly the ones the
     /// server last made, as recorded by `rebuild_policies` in `haystash.tables.policies`.
     pub restrictive_intact: bool,
+    /// Columns whose names start with `_hs_` (§6.4.1): never in `columns`, never reachable
+    /// through the API.
+    pub hidden: Vec<String>,
+    /// The table has `_hs_xid` of type `xid8`.
+    pub xid_column: bool,
+    /// Offline is on: the table has a row in `haystash_sync.state` (§6.4).
+    pub offline: bool,
+    /// A valid index leads with `(owner, _hs_xid)`.
+    pub offline_index: bool,
+    /// The four `hs_sync_` triggers are present and enabled.
+    pub offline_triggers: bool,
+    /// On an offline table, a lock constraint in the wider form is still `NOT VALID`: turning
+    /// offline on adds it so (widening cannot fail a row, and checking every row would hold
+    /// `ACCESS EXCLUSIVE` for the whole scan), and it is validated right after, without blocking
+    /// writes (§6.4.1). Not offline for devices until then.
+    pub offline_unvalidated: bool,
 }
 
 impl Table {
+    /// Offline as devices see it (§6.4.1): on, and its column, triggers and index in place.
+    pub fn offline_ready(&self) -> bool {
+        self.offline
+            && self.xid_column
+            && self.offline_triggers
+            && self.offline_index
+            && !self.offline_unvalidated
+    }
+
+    /// Every visible column of alias `alias`: `alias.*` when the table has no reserved column,
+    /// else the visible columns one by one, so `_hs_*` never leaves the server (§6.4.1).
+    pub fn star(&self, alias: &str) -> String {
+        if self.hidden.is_empty() {
+            return format!("{alias}.*");
+        }
+        if self.columns.is_empty() {
+            // A row of no visible columns.
+            return "NULL::int AS hs_none".into();
+        }
+        self.columns
+            .iter()
+            .map(|c| format!("{alias}.{}", quote_ident(&c.name)))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
     pub fn column(&self, name: &str) -> Option<&Column> {
         self.columns.iter().find(|c| c.name == name)
     }
@@ -267,6 +314,29 @@ pub(crate) const RECORD_POLICIES_SQL: &str = concat!(
     " FROM pg_class c WHERE c.oid = to_regclass($2)) WHERE t.name = $1"
 );
 
+/// Whether a column name is reserved for the server (§6.4.1): starts with `_hs_`.
+pub fn reserved(name: &str) -> bool {
+    name.starts_with("_hs_")
+}
+
+/// The regex of a lock constraint in `state`, on a table that is (or is not) offline (§2.4).
+pub fn check_regex(state: LockState, offline: bool) -> &'static str {
+    match (state, offline) {
+        (LockState::Locked, false) => CHECK_LOCKED,
+        (LockState::Locking, false) => CHECK_LOCKING,
+        (LockState::Locked, true) => CHECK_LOCKED_OFFLINE,
+        (LockState::Locking, true) => CHECK_LOCKING_OFFLINE,
+    }
+}
+
+/// The names of the triggers an offline table carries (§6.4.1).
+pub const SYNC_TRIGGERS: [&str; 4] = [
+    "hs_sync_stamp",
+    "hs_sync_deleted",
+    "hs_sync_moved",
+    "hs_sync_truncate",
+];
+
 /// One query for one table (`Some(name)`) or every table in `public` (`None`).
 const CATALOG_SQL: &str = concat!(
     r#"
@@ -294,7 +364,16 @@ SELECT c.relname::text,
     '{}'::text[]),
   coalesce("#,
     restrictive_json!(),
-    r#" = (SELECT t.policies FROM haystash.tables t WHERE t.name = c.relname), false)
+    r#" = (SELECT t.policies FROM haystash.tables t WHERE t.name = c.relname), false),
+  EXISTS (SELECT 1 FROM haystash_sync.state s WHERE s.tbl = c.relname),
+  EXISTS (SELECT 1 FROM pg_index i
+    JOIN pg_attribute a1 ON a1.attrelid = i.indrelid AND a1.attnum = i.indkey[0]
+    JOIN pg_attribute a2 ON a2.attrelid = i.indrelid AND a2.attnum = i.indkey[1]
+    WHERE i.indrelid = c.oid AND i.indisvalid AND i.indpred IS NULL
+      AND a1.attname = 'owner' AND a2.attname = '_hs_xid'),
+  (SELECT count(*) FROM pg_trigger g WHERE g.tgrelid = c.oid AND NOT g.tgisinternal
+    AND g.tgenabled <> 'D'
+    AND g.tgname IN ('hs_sync_stamp', 'hs_sync_deleted', 'hs_sync_moved', 'hs_sync_truncate')) = 4
 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
 WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p') AND NOT c.relispartition
   AND ($1::text IS NULL OR c.relname = $1)
@@ -303,21 +382,30 @@ ORDER BY c.relname
 );
 
 /// The state of an `hs_lock_` constraint whose definition, as Postgres prints it, is exactly one
-/// of the two the server makes (§4.4), or `None` for anything else. `quoted` is the column name
-/// as Postgres quotes it. Postgres doubles backslashes in the printed regex when
-/// `standard_conforming_strings` is off, so both spellings are accepted.
-pub fn constraint_state(quoted: &str, def: &str) -> Option<LockState> {
-    for (state, regex) in [
-        (LockState::Locked, CHECK_LOCKED),
-        (LockState::Locking, CHECK_LOCKING),
+/// of the four the server makes (§4.4, §6.4), or `None` for anything else, with whether it is
+/// in the form that accepts Offline cells. `quoted` is the column name as Postgres quotes it.
+/// Postgres doubles backslashes in the printed regex when `standard_conforming_strings` is off,
+/// so both spellings are accepted.
+pub fn constraint_form(quoted: &str, def: &str) -> Option<(LockState, bool)> {
+    for (state, offline) in [
+        (LockState::Locked, false),
+        (LockState::Locking, false),
+        (LockState::Locked, true),
+        (LockState::Locking, true),
     ] {
+        let regex = check_regex(state, offline);
         for literal in [regex.to_string(), regex.replace('\\', "\\\\")] {
             if def == format!("CHECK ((({quoted} IS NULL) OR ({quoted} ~ '{literal}'::text)))") {
-                return Some(state);
+                return Some((state, offline));
             }
         }
     }
     None
+}
+
+/// [`constraint_form`]'s state alone.
+pub fn constraint_state(quoted: &str, def: &str) -> Option<LockState> {
+    constraint_form(quoted, def).map(|(s, _)| s)
 }
 
 async fn load<C: GenericClient>(client: &C, name: Option<&str>) -> Result<Vec<Table>, ApiError> {
@@ -335,17 +423,49 @@ async fn load<C: GenericClient>(client: &C, name: Option<&str>) -> Result<Vec<Ta
         let access: String = row.get(1);
         let registered = !access.is_empty();
         let access = if registered { access } else { "private".into() };
+        let offline: bool = row.get(8);
+        // Only the wider form, only on an offline table, may be `NOT VALID` (see
+        // `offline_unvalidated`); anything else stays "not the server's".
+        let mut offline_unvalidated = false;
+        let locks: Vec<RawLock> = locks
+            .into_iter()
+            .map(|mut l| {
+                if let Some(def) = l.def.strip_suffix(" NOT VALID") {
+                    if offline && constraint_form(&l.quoted, def).is_some_and(|(_, o)| o) {
+                        l.def = def.to_string();
+                        offline_unvalidated = true;
+                    }
+                }
+                l
+            })
+            .collect();
+        let (mut hidden, mut xid_column) = (Vec::new(), false);
         let columns = raw
             .into_iter()
+            .filter(|c| {
+                if reserved(&c.name) {
+                    xid_column |= c.name == "_hs_xid" && c.pg_type == "xid8";
+                    hidden.push(c.name.clone());
+                    false
+                } else {
+                    true
+                }
+            })
             .map(|c| {
                 let mut mine = locks.iter().filter(|l| l.column == c.name);
                 let lock = mine.next();
                 // A second one could allow what the first forbids: not the server's.
                 let more = mine.next().is_some();
-                let state = lock.map(|l| constraint_state(&l.quoted, &l.def).filter(|_| !more));
+                // A form wider than the table allows (Offline cells on a table that is not
+                // offline) is not the server's either; a narrower one on an offline table is
+                // repaired the same way.
+                let state = lock.map(|l| {
+                    constraint_form(&l.quoted, &l.def).filter(|(_, o)| !more && *o == offline)
+                });
                 Column {
-                    constraint: state.map(|s| s.unwrap_or(LockState::Locked)),
+                    constraint: state.map(|s| s.map_or(LockState::Locked, |(s, _)| s)),
                     constraint_malformed: state.is_some_and(|s| s.is_none()),
+                    constraint_offline: offline,
                     constraint_type: lock.and_then(|l| l.logical_type.clone()),
                     lock: None,
                     logical_type: None,
@@ -371,6 +491,12 @@ async fn load<C: GenericClient>(client: &C, name: Option<&str>) -> Result<Vec<Ta
             registered,
             restrictive: row.get(6),
             restrictive_intact: row.get(7),
+            hidden,
+            xid_column,
+            offline,
+            offline_index: row.get(9),
+            offline_triggers: row.get(10),
+            offline_unvalidated,
         });
     }
     Ok(out)

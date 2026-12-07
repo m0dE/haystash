@@ -7,7 +7,7 @@ use haystash_core::claim::Claim;
 use haystash_core::crypto;
 use haystash_core::custody::{DirectoryEntry, UserKeys, KIND_DIRECTORY};
 use haystash_core::encoding::{b64, base32};
-use haystash_core::locked::{seal_for, CellCtx};
+use haystash_core::locked::{cell_digest, seal_for, CellCtx};
 use haystash_db::{create_table, Access};
 use serde_json::{json, Value};
 use tokio_postgres::error::SqlState;
@@ -142,7 +142,8 @@ async fn l3_users_are_isolated_after_moving_from_the_shared_roles() {
     let roles = s.st().roles.clone();
     let cfg = s.stop().await;
     // Put the database back the way the earlier server left it: policies and grants for the
-    // shared roles, CONNECT for everyone, and no project roles at all.
+    // shared roles, CONNECT for everyone, no project roles at all and no
+    // `haystash_sync` schema (it came later).
     let shared = "DO $$ BEGIN
            CREATE ROLE hs_user NOLOGIN;
          EXCEPTION WHEN duplicate_object OR unique_violation THEN NULL; END $$;
@@ -167,6 +168,7 @@ async fn l3_users_are_isolated_after_moving_from_the_shared_roles() {
          GRANT INSERT, UPDATE, DELETE ON posts TO hs_user;
          GRANT USAGE ON SCHEMA public TO hs_user, hs_anon;
          GRANT CONNECT, TEMPORARY ON DATABASE {db} TO PUBLIC;
+         DROP SCHEMA haystash_sync CASCADE;
          DROP ROLE {user}, {anon};",
         user = roles.user,
         anon = roles.anon,
@@ -229,6 +231,7 @@ async fn users_are_isolated(s: &Server) {
         .await;
     assert_eq!(r.status, 201, "{}", r.body);
     let a_id = r.rows()[0]["id"].as_str().unwrap().to_string();
+    let a_cell = r.rows()[0]["body"].as_str().unwrap().to_string();
     let r = s
         .write(
             "POST",
@@ -262,7 +265,7 @@ async fn users_are_isolated(s: &Server) {
             "POST",
             "/v1/settle/notes",
             As::User(&b),
-            Some(json!([{ "pk": a_id, "set": { "body": cell } }])),
+            Some(json!([{ "pk": a_id, "set": { "body": { "cell": cell, "was": cell_digest(&a_cell) } } }])),
         )
         .await;
     assert_eq!(r.body, json!({ "settled": 0 }));

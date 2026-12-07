@@ -140,6 +140,27 @@ export type ErrorCode =
   | 'user_deleted'
   /** A `pinned` entry is not `"table.column"`. */
   | 'bad_pin'
+  // Offline tables (db.local, db.sync)
+  /** `db.local(table)`: the table is not in `offline.tables`, or the server says it is not offline. */
+  | 'not_offline'
+  /** `signOut()` while local writes are pending: sync first, or pass `{ discardPending: true }`. */
+  | 'pending_writes'
+  /** A locked value written with the keys closed, on a device never unlocked since it was set up. */
+  | 'keys_closed'
+  /** No local copy is open on this device (Rust side). */
+  | 'local_closed'
+  /** An offline update or delete whose row the server no longer has (404). Dropped and removed locally. */
+  | 'row_gone'
+  /** A write dropped because the insert of its row was refused. */
+  | 'depends_on_refused'
+  /** The server will not continue from this device's cursor: a full sync follows (410). */
+  | 'resync_required'
+  /** A pending value for a column dropped on the server was taken out; the write still went. */
+  | 'column_dropped'
+  /** A write first sent more than 29 days ago whose outcome is unknown: dropped, not sent again. */
+  | 'op_expired'
+  /** The device storage key was missing: the local copy, with its pending writes, was deleted. */
+  | 'storage_key_lost'
   /** Something failed on this device that has no code of its own. */
   | 'unexpected'
   /** `http_<status>`, or a code from the server not listed here. */
@@ -248,6 +269,103 @@ export interface ClientOptions {
    * anything else throws. Without it every Keeper call is `keeper_unconfigured`.
    */
   keeper?: { url: string };
+  /**
+   * Offline tables (opt-in): keep this user's rows of these tables on the device, readable and
+   * writable with no network, synced when it is back. Each must be an `owner` table made
+   * offline on the server. Adds `db.local(table)`, `db.sync` and `db.close()`.
+   */
+  offline?: OfflineOptions;
+}
+
+export interface OfflineOptions {
+  tables: string[];
+  /** Where the local copy is kept: IndexedDB in browsers, memory in Node (the default). */
+  store?: LocalStoreAdapter;
+  /** How often to pull when nothing pings, in ms (default 45000, with jitter). */
+  pollMs?: number;
+  /** Listen for change pings (default true). */
+  stream?: boolean;
+}
+
+/** Records of the local copy, each sealed on the device (opaque bytes). See `memoryLocalStore`. */
+export interface LocalStoreAdapter {
+  open(ns: string): {
+    get(store: string, key: string): Promise<Uint8Array | null>;
+    list(store: string): Promise<[string, Uint8Array][]>;
+    /** All or nothing. */
+    write(ops: ({ store: string; key: string; value: Uint8Array } | { store: string; key: string; delete: true } | { store: string; clear: true })[]): Promise<void>;
+    wipe(): Promise<void>;
+  };
+}
+
+/** What a locked value reads as while the keys are closed (an offline start, signed out). */
+export interface LockedValue { locked: true }
+
+export type LocalCondition =
+  | unknown
+  | { eq?: unknown; neq?: unknown; gt?: unknown; gte?: unknown; lt?: unknown; lte?: unknown; in?: unknown[] };
+
+export interface LocalQuery {
+  /** `{ column: value }` (equal) or `{ column: { gt, gte, lt, lte, eq, neq, in } }`, or a function of the row. */
+  where?: Record<string, LocalCondition> | ((row: Row) => boolean);
+  /** Case-insensitive text search: `'text'` in any column except the key and `owner`, or `{ column: 'text' }`. Locked columns too, once the keys are open. */
+  search?: string | Record<string, string>;
+  /** `'column'`, `['column', 'asc' | 'desc']` or a list of those. Strings compare by code unit (not Postgres collation). */
+  order?: string | [string, ('asc' | 'desc')?] | (string | [string, ('asc' | 'desc')?])[];
+  limit?: number;
+  offset?: number;
+}
+
+/**
+ * The local copy of one offline table. Writes apply at once (no network) and go into the
+ * outbox; locked values become cells when the write is made. Local errors throw a
+ * `HaystashError` (`not_signed_in`, `not_found`, `conflict`, `immutable_column`,
+ * `invalid_value`, `keys_closed`, `manifest_*`).
+ */
+export interface LocalTable {
+  /** One row or several; the primary key (a uuid) is made here unless given. Resolves to the row(s) as they now read. */
+  insert<R extends Row | Row[]>(rows: R): Promise<R extends Row[] ? Row[] : Row>;
+  update(id: string, values: Row): Promise<Row>;
+  delete(id: string): Promise<null>;
+  select(query?: LocalQuery): Promise<Row[]>;
+  /** `fn(rows)` now and after every change; returns a function that stops it. */
+  subscribe(fn: (rows: Row[]) => void, query?: LocalQuery): () => void;
+}
+
+export interface SyncStatus {
+  online: boolean;
+  syncing: boolean;
+  /** Writes not yet accepted by the server. */
+  pending: number;
+  /** ms since epoch of the last complete round, or null. */
+  lastSynced: number | null;
+  /** Locked values can be read and written as Device cells (signed in as the copy's user). */
+  keysOpen: boolean;
+  /** Why syncing stopped until the user signs in again: `'session_expired'`, `'account_not_active'`, or null. */
+  stopped: string | null;
+  /** Whose local copy is open, or null. */
+  user: string | null;
+}
+
+/** A write the server refused (or whose row is gone, or that expired): it was dropped from the
+ * outbox. With `op: null`, something found on this device or in a pulled row (`bad_cell` names
+ * the row with `table` and `pk`). Errors from before the first listener are told to it. */
+export interface SyncError {
+  op: { id: string; table: string; kind: 'insert' | 'update' | 'delete'; pk: string } | null;
+  table?: string;
+  pk?: string;
+  code: ErrorCode;
+  message: string;
+  status: number;
+}
+
+export interface Sync {
+  readonly status: SyncStatus;
+  on(event: 'status', fn: (status: SyncStatus) => void): () => void;
+  on(event: 'change', fn: (e: { table: string }) => void): () => void;
+  on(event: 'error', fn: (e: SyncError) => void): () => void;
+  /** Push the outbox and pull every table now. */
+  now(): Promise<Result<SyncStatus>>;
 }
 
 export interface Passkey {
@@ -457,6 +575,19 @@ export interface Client {
   from(table: string): Query;
 }
 
+/** A client made with the `offline` option. */
+export interface OfflineClient extends Client {
+  auth: Auth & {
+    /** Also deletes this user's local copy and outbox; refused (`pending_writes`) while writes are pending unless `discardPending`. */
+    signOut(options?: { discardPending?: boolean }): Promise<Result<null>>;
+  };
+  /** The local copy of an offline table; throws `not_offline` otherwise. */
+  local(table: string): LocalTable;
+  sync: Sync;
+  /** Stop syncing and close the local copy (kept on the device). */
+  close(): Promise<void>;
+}
+
 /**
  * Connect to a Haystash DB server. Rejects with `storage_unreadable` if this device's stored
  * state is there but cannot be read, with `bad_pin` for a `pinned` entry that is not
@@ -465,6 +596,7 @@ export interface Client {
  * `manifest_state_backwards`, `manifest_equivocation`).
  * A client that refuses a list later returns that same error for every call until reloaded.
  */
+export function createClient(url: string, options: ClientOptions & { offline: OfflineOptions }): Promise<OfflineClient>;
 export function createClient(url: string, options?: ClientOptions): Promise<Client>;
 
 /** What the service key does for an app's own sign-in (SPEC §7 item 17). */
@@ -496,3 +628,9 @@ export function browserStorage(dbName?: string): Storage;
  * stored values is `storage_unreadable`.
  */
 export function fileStorage(path: string): Storage;
+
+/** Offline tables: the local copy in memory (the default in Node). Give one adapter to two clients to share it. */
+export function memoryLocalStore(): LocalStoreAdapter & { records(): [string, string, string, Uint8Array][] };
+
+/** Offline tables: the local copy in IndexedDB (the default in browsers). */
+export function indexedDbLocalStore(dbName?: string): LocalStoreAdapter;

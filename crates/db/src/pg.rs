@@ -73,10 +73,26 @@ fn parsed(database_url: &str) -> anyhow::Result<(crate::tls::Mode, tokio_postgre
     Ok((mode, cfg))
 }
 
+/// Every server connection ends a transaction left idle for this long, so a stuck transaction
+/// of the server's own cannot hold back the offline tables' change feed (§6.4.2). Set with `SET`
+/// once connected (and again after each reset), not as a startup option, which PgBouncer refuses.
+pub const IDLE_IN_TRANSACTION: &str = "SET idle_in_transaction_session_timeout = 60000";
+
+/// The reset of a pooled connection: deadpool's `Clean` (`RESET ALL` and the rest), then the
+/// server's own session settings again.
+fn reset_sql() -> String {
+    let clean = RecyclingMethod::Clean
+        .query()
+        .expect("Clean has a query")
+        .trim_end()
+        .trim_end_matches(';');
+    format!("{clean}; {IDLE_IN_TRANSACTION};")
+}
+
 fn build_pool(database_url: &str, size: usize, announce: bool) -> anyhow::Result<Pool> {
     let (mode, mut cfg) = parsed(database_url)?;
     let manager = ManagerConfig {
-        recycling_method: RecyclingMethod::Clean,
+        recycling_method: RecyclingMethod::Custom(reset_sql()),
     };
     let mgr = match mode {
         crate::tls::Mode::Plain => Manager::from_config(cfg, NoTls, manager),
@@ -97,6 +113,14 @@ fn build_pool(database_url: &str, size: usize, announce: bool) -> anyhow::Result
         .wait_timeout(Some(POOL_WAIT))
         .create_timeout(Some(Duration::from_secs(10)))
         .recycle_timeout(Some(RECYCLE_TIMEOUT))
+        .post_create(deadpool_postgres::Hook::async_fn(|client, _| {
+            Box::pin(async move {
+                client
+                    .batch_execute(IDLE_IN_TRANSACTION)
+                    .await
+                    .map_err(deadpool_postgres::HookError::Backend)
+            })
+        }))
         .build()
         .context("cannot build the connection pool")
 }
@@ -602,6 +626,8 @@ pub async fn bootstrap(
     }
     forget_shared_roles(&tx).await?;
     tx.commit().await?;
+    // Offline tables (§6.4.2).
+    crate::sync::bootstrap(&mut client, &roles).await?;
     Ok((project, roles))
 }
 
@@ -790,14 +816,22 @@ pub async fn act_as(
     };
     match caller {
         Caller::User(uid) => {
-            tx.batch_execute(&format!("SET LOCAL ROLE {}; {}", roles.user, timeout(10_000)))
-                .await?;
+            tx.batch_execute(&format!(
+                "SET LOCAL ROLE {}; {}",
+                roles.user,
+                timeout(10_000)
+            ))
+            .await?;
             tx.execute("SELECT set_config('hs.uid', $1, true)", &[uid])
                 .await?;
         }
         Caller::Anon => {
-            tx.batch_execute(&format!("SET LOCAL ROLE {}; {}", roles.anon, timeout(3_000)))
-                .await?;
+            tx.batch_execute(&format!(
+                "SET LOCAL ROLE {}; {}",
+                roles.anon,
+                timeout(3_000)
+            ))
+            .await?;
         }
         Caller::Service => {
             tx.batch_execute(&timeout(60_000)).await?;

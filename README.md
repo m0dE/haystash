@@ -36,6 +36,9 @@ ciphertext for locked columns. Columns you don't lock are plain Postgres.
 - **Post-quantum, already.** Every scheme pairs a classical algorithm with a post-quantum one:
   X25519 + ML-KEM-1024 (FIPS 203) for keys, Ed25519 + ML-DSA-87 (FIPS 204) for signatures,
   AES-256-GCM for the values, and X25519MLKEM768 for TLS. An attacker has to break both halves.
+- **Offline, if you want it.** Mark a table *available offline* and each user's device keeps an
+  encrypted copy, works with no connection and syncs when it is back. Writing offline needs no
+  key from the server: locked values are sealed on the device and settled after sign-in.
 - **Audited libraries only:** RustCrypto, dalek, and libcrux (Cryspen) for the post-quantum
   algorithms. No hand-written primitives, and no cryptography in JavaScript: the browser runs
   the same Rust code compiled to WebAssembly.
@@ -56,6 +59,7 @@ is in [`docs/db/README.md`](docs/db/README.md#try-it-in-five-minutes).
 scripts/db-dev.sh
 #   http://127.0.0.1:7400/console/   the console: tables, locking, users, connection details
 #   http://127.0.0.1:7400/journal/   the example app
+#   http://127.0.0.1:7400/offline-notes/   the offline example (after apps/offline-notes/setup.mjs)
 ```
 
 ### Example apps
@@ -67,6 +71,7 @@ below, on a real hosted project, with a throwaway account.
 |---|---|---|
 | [`apps/site/demo`](apps/site/demo) | **The journal: a new app with no backend.** Haystash handles sign-up, sign-in and data. Each entry's title is an ordinary column and its body is locked; a side panel shows exactly what the server stores. Also the website's live demo. | `scripts/db-dev.sh`, then `/journal/` |
 | [`packages/create-haystash-app`](packages/create-haystash-app) | **A full-stack starter:** a React frontend, your own Express backend using the backend key, and Haystash. One command makes a working app, with a deploy guide for DigitalOcean. | `node packages/create-haystash-app/index.js my-app` |
+| [`apps/offline-notes`](apps/offline-notes) | **Offline tables.** A notes app that keeps working with no connection: edits made offline sync later, locked text stays searchable on the device, and a panel shows what the device and the server each hold. | `scripts/db-dev.sh`, then `node apps/offline-notes/setup.mjs` and `/offline-notes/` |
 | [`apps/own-signin`](apps/own-signin) | **An existing app keeping its own sign-in.** A small backend signs people in its own way, then asks Haystash for a one-time ticket so the user's device can unlock. | `scripts/db-dev.sh`, then `scripts/own-signin-demo.sh` |
 | [`apps/migrate-demo`](apps/migrate-demo) | **Moving an existing MongoDB app.** Imports users with their password hashes, locks the private columns, and shows the old passwords still work and Postgres now holds ciphertext. | see its README |
 | [`apps/agent-demo`](apps/agent-demo) | **An AI agent with full SQL access.** Claude answers questions over the database; ordinary columns read normally, locked columns are ciphertext it cannot read. Runs without an API key in `--scripted` mode. | see its README |
@@ -98,7 +103,7 @@ below, on a real hosted project, with a throwaway account.
 | `packages/cli` | The importer for Postgres and MongoDB. |
 | `apps/console` | The project console. |
 | `apps/site` | The website and docs (haystash.com). After editing `docs.html`, run `node scripts/agent-docs.mjs` to refresh its Markdown copy for AI agents. |
-| `apps/site/demo`, `apps/own-signin`, `apps/migrate-demo`, `apps/agent-demo`, `packages/create-haystash-app` | The examples above. |
+| `apps/site/demo`, `apps/offline-notes`, `apps/own-signin`, `apps/migrate-demo`, `apps/agent-demo`, `packages/create-haystash-app` | The examples above. |
 | `docs/` | Design, threat model, protocol proofs (`docs/proofs/`, ProVerif) and the Haystash DB docs (`docs/db/`). |
 
 ## Tests
@@ -121,6 +126,9 @@ proverif docs/proofs/haystash.pv         # machine-checked protocol properties (
   can't swap it.
 - **No integrity against a compromised server.** It can't read a locked value, but it can
   replace one, as with any column.
+- **Offline copies live on the device.** A table you mark available offline is stored on each
+  user's device, encrypted under a key kept on that device. Malware on the device can
+  read it, as it can read the app.
 - **Lose every way in, lose the data.** With no device, passkey or recovery code left, nobody
   can recover it.
 - **Not audited.** Get an outside review before production use.

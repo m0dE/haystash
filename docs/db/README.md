@@ -67,6 +67,7 @@ Service key: hsk_<43 characters>
 Haystash DB is running
   Console:     http://127.0.0.1:7400/console/
   Example app: http://127.0.0.1:7400/journal/
+  Offline notes: http://127.0.0.1:7400/offline-notes/  (set up with apps/offline-notes/setup.mjs)
   API:         http://127.0.0.1:7400  (data API /v1, Key Gate /gate)
   Admin token: <32 characters>
   Data:        .haystash-db/dev

@@ -41,10 +41,16 @@ export class ApiError extends Error {
 const SAY = {
   busy: 'Something else is changing the schema or using this table right now. Try again in a moment.',
   manifest_pending: 'The change was made and Postgres enforces it. The list of locked columns has not caught up yet; the server adds it on its next attempt. Reload in a moment to see it.',
+  // Available offline (SPEC §6.4.1)
+  offline_needs_owner: 'Only a table with Owner access can be available offline. Change its access to Owner first.',
+  offline_needs_pk: 'This table cannot be available offline: its primary key must be a single uuid column that is not locked, like the id column of a table made here.',
+  offline_reserved_name: 'A table named stream cannot be available offline: the name is taken by the sync stream.',
   rate_limited: 'Too many wrong admin tokens were tried from this address. Wait a few seconds, then try again.',
 };
 // Codes whose sentence depends on the status (the same code can mean something else elsewhere).
 const SAY_409 = {
+  offline_reserved_columns: 'This table has a column whose name starts with _hs_, which is kept for the server’s own use. Rename or drop that column first.',
+  offline_on: 'This table is available offline, which needs Owner access. Turn off Available offline first.',
   manifest_mismatch: 'The database’s own check on a locked column of this table is missing, so the server refuses schema changes here. Repair this table first, with the Repair button at the top of the table, then try again.',
 };
 
@@ -104,6 +110,7 @@ export const api = {
   deleteTable: (t, confirm) => made(call('DELETE', `/admin/tables/${seg(t)}`, { confirm })),
   addColumn: (t, spec) => made(call('POST', `/admin/tables/${seg(t)}/columns`, spec)),
   dropColumn: (t, c, confirm) => made(call('DELETE', `/admin/tables/${seg(t)}/columns/${seg(c)}`, confirm ? { confirm } : {})),
+  setOffline: (t, offline) => call('PATCH', `/admin/tables/${seg(t)}`, { offline }),
   setAccess: (t, access) => call('PUT', `/admin/tables/${seg(t)}/access`, { access }),
   lockDryRun: (t, c) => call('POST', `/admin/tables/${seg(t)}/columns/${seg(c)}/lock`, { dry_run: true }),
   lock: (t, c) => made(call('POST', `/admin/tables/${seg(t)}/columns/${seg(c)}/lock`, {})),

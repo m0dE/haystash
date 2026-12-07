@@ -3,7 +3,7 @@
 mod common;
 
 use common::*;
-use haystash_core::locked::{seal_for, waiting, CellCtx};
+use haystash_core::locked::{cell_digest, seal_for, waiting, CellCtx};
 use haystash_db::{
     create_table, create_table_locked, reconcile, reconcile_locked, schema_guard, set_access,
     set_access_locked, Access, ColumnSpec,
@@ -603,7 +603,7 @@ async fn cors_only_for_configured_origins() {
     );
     assert_eq!(
         r.header("access-control-expose-headers"),
-        Some("x-haystash-manifest")
+        Some("x-haystash-manifest, x-haystash-replayed")
     );
     let r = send(origin("/v1/schema", "https://evil.example")).await;
     assert_eq!(r.status, 200);
@@ -749,12 +749,14 @@ async fn settle_upgrades_only_sealed_or_waiting_cells_of_callers_rows() {
     let pg = s.pg().await;
     let insert = "INSERT INTO letters(owner, body) VALUES ($1, $2) RETURNING id::text";
     let id = |row: tokio_postgres::Row| row.get::<_, String>(0);
+    let a_sealed_cell = sealed_for(&a);
     let a_sealed = id(pg
-        .query_one(insert, &[&a.user_id, &sealed_for(&a)])
+        .query_one(insert, &[&a.user_id, &a_sealed_cell])
         .await
         .unwrap());
+    let a_waiting_cell = waiting(&json!("w")).unwrap();
     let a_waiting = id(pg
-        .query_one(insert, &[&a.user_id, &waiting(&json!("w")).unwrap()])
+        .query_one(insert, &[&a.user_id, &a_waiting_cell])
         .await
         .unwrap());
     let a_device_cell = device(&a);
@@ -769,10 +771,19 @@ async fn settle_upgrades_only_sealed_or_waiting_cells_of_callers_rows() {
         .unwrap());
 
     let new = [device(&a), device(&a), device(&a), device(&a)];
+    // Each names the cell it replaces (compare-and-swap, §2.5).
+    let was = [
+        &a_sealed_cell,
+        &a_waiting_cell,
+        &a_device_cell,
+        &b_sealed_cell,
+    ];
     let entries: Vec<Value> = [&a_sealed, &a_waiting, &a_device, &b_sealed]
         .iter()
-        .zip(&new)
-        .map(|(pk, cell)| json!({ "pk": pk, "set": { "body": cell } }))
+        .zip(new.iter().zip(was))
+        .map(|(pk, (cell, was))| {
+            json!({ "pk": pk, "set": { "body": { "cell": cell, "was": cell_digest(was) } } })
+        })
         .collect();
     let r = s
         .write(
@@ -814,7 +825,7 @@ async fn settle_upgrades_only_sealed_or_waiting_cells_of_callers_rows() {
         "another user's cell is untouched"
     );
 
-    let one = |cell: Value, column: &str| json!([{ "pk": b_sealed, "set": { column: cell } }]);
+    let one = |cell: Value, column: &str| json!([{ "pk": b_sealed, "set": { column: { "cell": cell, "was": cell_digest(&b_sealed_cell) } } }]);
     let r = s
         .write(
             "POST",
@@ -1167,11 +1178,7 @@ async fn startup_reconciles_constraints_with_the_manifest() {
             std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap()
         };
         widen(s.dir.clone(), 0o755);
-        for f in [
-            "gate.master.key",
-            "admin.token",
-            "service.key.hash",
-        ] {
+        for f in ["gate.master.key", "admin.token", "service.key.hash"] {
             widen(s.dir.join(f), 0o644);
         }
     }
@@ -1212,11 +1219,7 @@ async fn startup_reconciles_constraints_with_the_manifest() {
         let mode =
             |p: std::path::PathBuf| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(s.dir.clone()), 0o700);
-        for f in [
-            "gate.master.key",
-            "admin.token",
-            "service.key.hash",
-        ] {
+        for f in ["gate.master.key", "admin.token", "service.key.hash"] {
             assert_eq!(mode(s.dir.join(f)), 0o600, "{f}");
         }
     }
@@ -2262,7 +2265,10 @@ async fn a_dropped_column_back_with_its_constraint_stops_reconcile_with_advice()
     // as the deadlock victim: an operator runs it again, and so does the test.
     let mut tries = 0;
     loop {
-        match pg.batch_execute("ALTER TABLE diary DROP COLUMN entry").await {
+        match pg
+            .batch_execute("ALTER TABLE diary DROP COLUMN entry")
+            .await
+        {
             Ok(()) => break,
             Err(e)
                 if e.code() == Some(&tokio_postgres::error::SqlState::T_R_DEADLOCK_DETECTED)
@@ -2865,13 +2871,17 @@ async fn settle_conflicts_are_generic_for_users() {
     let (b, _) = s.sign_up("b@example.com").await;
     let pg = s.pg().await;
     let insert = "INSERT INTO letters(owner, body) VALUES ($1, $2) RETURNING id::text";
+    let (wa, wb) = (
+        waiting(&json!("wa")).unwrap(),
+        waiting(&json!("wb")).unwrap(),
+    );
     let a_row: String = pg
-        .query_one(insert, &[&a.user_id, &waiting(&json!("wa")).unwrap()])
+        .query_one(insert, &[&a.user_id, &wa])
         .await
         .unwrap()
         .get(0);
     let b_row: String = pg
-        .query_one(insert, &[&b.user_id, &waiting(&json!("wb")).unwrap()])
+        .query_one(insert, &[&b.user_id, &wb])
         .await
         .unwrap()
         .get(0);
@@ -2884,17 +2894,19 @@ async fn settle_conflicts_are_generic_for_users() {
         .as_str()
         .unwrap()
         .to_string();
-    let settle = |who, pk: &str| {
+    let settle = |who, pk: &str, was: &str| {
         s.write(
             "POST",
             "/v1/settle/letters",
             As::User(who),
-            Some(json!([{ "pk": pk, "set": { "body": cell } }])),
+            Some(
+                json!([{ "pk": pk, "set": { "body": { "cell": cell, "was": cell_digest(was) } } }]),
+            ),
         )
     };
-    let r = settle(&a, &a_row).await;
+    let r = settle(&a, &a_row, &wa).await;
     assert_eq!(r.body, json!({ "settled": 1 }));
-    let deferred = settle(&b, &b_row).await;
+    let deferred = settle(&b, &b_row, &wb).await;
     assert_eq!(
         (deferred.status, deferred.code()),
         (409, "conflict"),
@@ -2908,7 +2920,7 @@ async fn settle_conflicts_are_generic_for_users() {
     )
     .await
     .unwrap();
-    let at_once = settle(&b, &b_row).await;
+    let at_once = settle(&b, &b_row, &wb).await;
     assert_eq!(at_once.body, deferred.body, "the same answer either way");
 }
 

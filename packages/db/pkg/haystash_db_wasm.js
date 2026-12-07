@@ -143,11 +143,11 @@ function takeFromExternrefTable0(idx) {
     return value;
 }
 function __wbg_adapter_28(arg0, arg1, arg2) {
-    wasm.closure134_externref_shim(arg0, arg1, arg2);
+    wasm.closure139_externref_shim(arg0, arg1, arg2);
 }
 
-function __wbg_adapter_106(arg0, arg1, arg2, arg3) {
-    wasm.closure225_externref_shim(arg0, arg1, arg2, arg3);
+function __wbg_adapter_119(arg0, arg1, arg2, arg3) {
+    wasm.closure232_externref_shim(arg0, arg1, arg2, arg3);
 }
 
 const DbClientFinalization = (typeof FinalizationRegistry === 'undefined')
@@ -177,6 +177,124 @@ export class DbClient {
     generation() {
         const ret = wasm.dbclient_generation(this.__wbg_ptr);
         return ret >>> 0;
+    }
+    /**
+     * Open `user`'s local copy with its stored storage key, or a fresh one (`stored`
+     * undefined). Returns the key to store.
+     * @param {string} user
+     * @param {string | null} [stored]
+     * @returns {string}
+     */
+    localOpen(user, stored) {
+        let deferred4_0;
+        let deferred4_1;
+        try {
+            const ptr0 = passStringToWasm0(user, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len0 = WASM_VECTOR_LEN;
+            var ptr1 = isLikeNone(stored) ? 0 : passStringToWasm0(stored, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            var len1 = WASM_VECTOR_LEN;
+            const ret = wasm.dbclient_localOpen(this.__wbg_ptr, ptr0, len0, ptr1, len1);
+            var ptr3 = ret[0];
+            var len3 = ret[1];
+            if (ret[3]) {
+                ptr3 = 0; len3 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred4_0 = ptr3;
+            deferred4_1 = len3;
+            return getStringFromWasm0(ptr3, len3);
+        } finally {
+            wasm.__wbindgen_free(deferred4_0, deferred4_1, 1);
+        }
+    }
+    /**
+     * A record (`json`) sealed for `store` and `key`, as bytes to store.
+     * @param {string} store
+     * @param {string} key
+     * @param {string} json
+     * @returns {Uint8Array}
+     */
+    localSeal(store, key, json) {
+        const ptr0 = passStringToWasm0(store, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ptr1 = passStringToWasm0(key, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len1 = WASM_VECTOR_LEN;
+        const ptr2 = passStringToWasm0(json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len2 = WASM_VECTOR_LEN;
+        const ret = wasm.dbclient_localSeal(this.__wbg_ptr, ptr0, len0, ptr1, len1, ptr2, len2);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return takeFromExternrefTable0(ret[0]);
+    }
+    /**
+     * @returns {string | undefined}
+     */
+    localUser() {
+        const ret = wasm.dbclient_localUser(this.__wbg_ptr);
+        let v1;
+        if (ret[0] !== 0) {
+            v1 = getStringFromWasm0(ret[0], ret[1]).slice();
+            wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+        }
+        return v1;
+    }
+    /**
+     * Rows written to the local copy, every locked value a cell (`k` or `o`).
+     * @param {string} table
+     * @param {string} rows
+     * @returns {string}
+     */
+    lockLocal(table, rows) {
+        let deferred4_0;
+        let deferred4_1;
+        try {
+            const ptr0 = passStringToWasm0(table, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len0 = WASM_VECTOR_LEN;
+            const ptr1 = passStringToWasm0(rows, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len1 = WASM_VECTOR_LEN;
+            const ret = wasm.dbclient_lockLocal(this.__wbg_ptr, ptr0, len0, ptr1, len1);
+            var ptr3 = ret[0];
+            var len3 = ret[1];
+            if (ret[3]) {
+                ptr3 = 0; len3 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred4_0 = ptr3;
+            deferred4_1 = len3;
+            return getStringFromWasm0(ptr3, len3);
+        } finally {
+            wasm.__wbindgen_free(deferred4_0, deferred4_1, 1);
+        }
+    }
+    /**
+     * `{rows, settle}` for rows of the local copy (see `Client::open_local`).
+     * @param {string} table
+     * @param {string} rows
+     * @param {boolean} settle
+     * @returns {string}
+     */
+    openLocal(table, rows, settle) {
+        let deferred4_0;
+        let deferred4_1;
+        try {
+            const ptr0 = passStringToWasm0(table, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len0 = WASM_VECTOR_LEN;
+            const ptr1 = passStringToWasm0(rows, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len1 = WASM_VECTOR_LEN;
+            const ret = wasm.dbclient_openLocal(this.__wbg_ptr, ptr0, len0, ptr1, len1, settle);
+            var ptr3 = ret[0];
+            var len3 = ret[1];
+            if (ret[3]) {
+                ptr3 = 0; len3 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred4_0 = ptr3;
+            deferred4_1 = len3;
+            return getStringFromWasm0(ptr3, len3);
+        } finally {
+            wasm.__wbindgen_free(deferred4_0, deferred4_1, 1);
+        }
     }
     /**
      * @param {string} id_token
@@ -239,6 +357,38 @@ export class DbClient {
         return ret;
     }
     /**
+     * JSON array of the indexes of `rows` (as the server sent them) that may not be stored
+     * (see `Client::local_check`).
+     * @param {string} table
+     * @param {string} rows
+     * @returns {string}
+     */
+    localCheck(table, rows) {
+        let deferred4_0;
+        let deferred4_1;
+        try {
+            const ptr0 = passStringToWasm0(table, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len0 = WASM_VECTOR_LEN;
+            const ptr1 = passStringToWasm0(rows, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len1 = WASM_VECTOR_LEN;
+            const ret = wasm.dbclient_localCheck(this.__wbg_ptr, ptr0, len0, ptr1, len1);
+            var ptr3 = ret[0];
+            var len3 = ret[1];
+            if (ret[3]) {
+                ptr3 = 0; len3 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred4_0 = ptr3;
+            deferred4_1 = len3;
+            return getStringFromWasm0(ptr3, len3);
+        } finally {
+            wasm.__wbindgen_free(deferred4_0, deferred4_1, 1);
+        }
+    }
+    localClose() {
+        wasm.dbclient_localClose(this.__wbg_ptr);
+    }
+    /**
      * The `select` to send for a read the app made with `select`.
      * @param {string} table
      * @param {string} select
@@ -294,6 +444,35 @@ export class DbClient {
             return getStringFromWasm0(ptr1, len1);
         } finally {
             wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
+        }
+    }
+    /**
+     * The record a stored `sealed` holds; `storage_unreadable` if it does not open.
+     * @param {string} store
+     * @param {string} key
+     * @param {Uint8Array} sealed
+     * @returns {string}
+     */
+    localUnseal(store, key, sealed) {
+        let deferred4_0;
+        let deferred4_1;
+        try {
+            const ptr0 = passStringToWasm0(store, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len0 = WASM_VECTOR_LEN;
+            const ptr1 = passStringToWasm0(key, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len1 = WASM_VECTOR_LEN;
+            const ret = wasm.dbclient_localUnseal(this.__wbg_ptr, ptr0, len0, ptr1, len1, sealed);
+            var ptr3 = ret[0];
+            var len3 = ret[1];
+            if (ret[3]) {
+                ptr3 = 0; len3 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred4_0 = ptr3;
+            deferred4_1 = len3;
+            return getStringFromWasm0(ptr3, len3);
+        } finally {
+            wasm.__wbindgen_free(deferred4_0, deferred4_1, 1);
         }
     }
     /**
@@ -467,11 +646,67 @@ export class DbClient {
         return ret;
     }
     /**
+     * @returns {boolean}
+     */
+    localKeysOpen() {
+        const ret = wasm.dbclient_localKeysOpen(this.__wbg_ptr);
+        return ret !== 0;
+    }
+    /**
+     * JSON `[[column, state], …]` of `table`'s manifest columns.
+     * @param {string} table
+     * @returns {string}
+     */
+    manifestStates(table) {
+        let deferred2_0;
+        let deferred2_1;
+        try {
+            const ptr0 = passStringToWasm0(table, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len0 = WASM_VECTOR_LEN;
+            const ret = wasm.dbclient_manifestStates(this.__wbg_ptr, ptr0, len0);
+            deferred2_0 = ret[0];
+            deferred2_1 = ret[1];
+            return getStringFromWasm0(ret[0], ret[1]);
+        } finally {
+            wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
+        }
+    }
+    /**
      * @returns {Promise<any>}
      */
     pendingDevices() {
         const ret = wasm.dbclient_pendingDevices(this.__wbg_ptr);
         return ret;
+    }
+    /**
+     * While the keys are open, the `meta` record `box` to store; otherwise undefined.
+     * @returns {Uint8Array | undefined}
+     */
+    localBoxRecord() {
+        const ret = wasm.dbclient_localBoxRecord(this.__wbg_ptr);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return takeFromExternrefTable0(ret[0]);
+    }
+    /**
+     * JSON array of `table`'s manifest columns, in any state.
+     * @param {string} table
+     * @returns {string}
+     */
+    manifestColumns(table) {
+        let deferred2_0;
+        let deferred2_1;
+        try {
+            const ptr0 = passStringToWasm0(table, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len0 = WASM_VECTOR_LEN;
+            const ret = wasm.dbclient_manifestColumns(this.__wbg_ptr, ptr0, len0);
+            deferred2_0 = ret[0];
+            deferred2_1 = ret[1];
+            return getStringFromWasm0(ret[0], ret[1]);
+        } finally {
+            wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
+        }
     }
     /**
      * @returns {number}
@@ -553,6 +788,15 @@ export class DbClient {
         const len3 = WASM_VECTOR_LEN;
         const ret = wasm.dbclient_signInWithTicket(this.__wbg_ptr, ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3, generation);
         return ret;
+    }
+    /**
+     * @param {Uint8Array} sealed
+     */
+    localUseBoxRecord(sealed) {
+        const ret = wasm.dbclient_localUseBoxRecord(this.__wbg_ptr, sealed);
+        if (ret[1]) {
+            throw takeFromExternrefTable0(ret[0]);
+        }
     }
     /**
      * A new recovery code, with a fresh ticket in place of the password.
@@ -870,7 +1114,7 @@ function __wbg_get_imports() {
                 const a = state0.a;
                 state0.a = 0;
                 try {
-                    return __wbg_adapter_106(a, state0.b, arg0, arg1);
+                    return __wbg_adapter_119(a, state0.b, arg0, arg1);
                 } finally {
                     state0.a = a;
                 }
@@ -987,8 +1231,8 @@ function __wbg_get_imports() {
         const ret = false;
         return ret;
     };
-    imports.wbg.__wbindgen_closure_wrapper589 = function(arg0, arg1, arg2) {
-        const ret = makeMutClosure(arg0, arg1, 135, __wbg_adapter_28);
+    imports.wbg.__wbindgen_closure_wrapper656 = function(arg0, arg1, arg2) {
+        const ret = makeMutClosure(arg0, arg1, 140, __wbg_adapter_28);
         return ret;
     };
     imports.wbg.__wbindgen_init_externref_table = function() {

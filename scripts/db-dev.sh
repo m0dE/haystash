@@ -7,7 +7,8 @@
 # "haystash_server" (HAYSTASH_DEV_ROLE): an ordinary role that can create roles, not the
 # cluster's superuser, as in production. It uses database "haystash_dev" (HAYSTASH_DEV_DB) owned
 # by that role, or DATABASE_URL when set, and keeps its secrets in .haystash-db/dev
-# (HAYSTASH_DATA_DIR). The example app is on (HAYSTASH_EXAMPLES=1): http://127.0.0.1:7400/journal/.
+# (HAYSTASH_DATA_DIR). The example apps are on (HAYSTASH_EXAMPLES=1): http://127.0.0.1:7400/journal/
+# and /offline-notes/ (apps/offline-notes/README.md).
 # The admin token is printed at every start; the service key only at the first start, by the
 # server itself (only its hash is kept; rotate it in the console to get a new one).
 # With HAYSTASH_OWN_SIGNIN_DEMO=1 the own-sign-in demo (scripts/own-signin-demo.sh) is started too,
@@ -83,6 +84,7 @@ echo
 echo "Haystash DB is running"
 echo "  Console:     $url/console/"
 echo "  Example app: $url/journal/"
+echo "  Offline notes: $url/offline-notes/  (set up with apps/offline-notes/setup.mjs)"
 echo "  API:         $url  (data API /v1, Key Gate /gate)"
 echo "  Admin token: $(cat "$data_dir/admin.token")"
 echo "  Data:        $data_dir"
