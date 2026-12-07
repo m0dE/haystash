@@ -68,6 +68,46 @@ Some things are outside Haystash's control or are a deliberate choice. Those are
   FIPS-validated post-quantum libraries (such as AWS-LC) don't target the browser. TLS now runs
   on AWS-LC.
 
+## December 2026: "AI broke RSA"
+
+Checked on 7 December 2026 from public reporting. Nothing below changes the code.
+
+**What happened.** On 28–29 November a post on X claimed an AI lab had broken RSA-2048. It named
+no lab and gave no evidence. On 30 November Anthropic published four papers on lattice
+mathematics, the math under ML-KEM and ML-DSA. One gives a quantum algorithm that is faster in
+theory but, in Anthropic's words, "not practical for the parameter sets of ML-KEM and ML-DSA".
+Trail of Bits, Cloudflare and the UK NCSC agree that nothing deployed is broken. On 2 December
+the NSA, CISA and ONCD said AI companies had privately disclosed findings that affect "some
+cryptography currently in use", without naming it, and that these "do not present an immediate
+and widespread threat". They and eight large companies urged a faster move to post-quantum
+cryptography. The largest RSA number factored in public is 896 bits, with AI help on GPUs.
+
+**What it means for Haystash.**
+
+- **RSA.** Locked data never uses RSA. The only RSA is the Keeper checking Google and Apple
+  sign-in tokens, and the Keeper is off by default (see "Still open").
+- **Hybrid was the right call.** Locked data needs X25519 *and* ML-KEM-768 broken to open,
+  and Ed25519 *and* ML-DSA-65 broken to forge. The new lattice papers cast doubt on the
+  post-quantum half in the long run; some read the NSA advisory as doubt about 256-bit curves,
+  the classical half. Neither is broken, and an attacker would need both.
+- **AES-256, HMAC, HKDF, Argon2.** Not affected by any of this.
+- **What changes.** Two things are now more pressing than on 6 December:
+  1. *Strength level.* The new lattice attack gets stronger as the ring degree grows. The
+     standards keep the degree fixed and add rank for higher levels, so ML-KEM-1024 and
+     ML-DSA-87 keep more margin. The NSA now asks vendors to move to CNSA 2.0 immediately,
+     and its buying rule starts on 1 January 2027. Moving costs a versioned format change, and
+     it costs more the more locked data exists.
+  2. *Swapping algorithms.* Being able to replace an algorithm without breaking stored data is
+     now expected. Each locked cell starts with a format tag (`hs1`), so a stronger format can
+     be added beside it and both read. Cells already written keep their old strength until
+     their owner's device rewrites them, so an upgrade is a migration, not a setting.
+- **Wording.** "Quantum-proof" claims more than any cryptographer would. "Post-quantum
+  encrypted" or "quantum-resistant" says the same thing without promising the math can't move.
+
+Sources: [Trail of Bits](https://blog.trailofbits.com/2026/12/01/answering-your-questions-about-anthropics-lattice-cryptography-results/),
+[CISA joint statement](https://www.cisa.gov/news-events/news/joint-statement-recent-advances-cryptographic-and-cybersecurity-capabilities),
+[industry statement](https://www.anthropic.com/news/joint-statement-post-quantum-cryptography).
+
 ## How the live check works
 
 `scripts/pq-tls-check.py <host>` sends a TLS 1.3 ClientHello that lists only X25519MLKEM768
