@@ -132,7 +132,7 @@ function renderCipher() {
       box.replaceChildren(...(rows.length ? rows.map(o => h('div', { class: 'row' + (seen.size && !seen.has(o.sig.slice(0, 32)) ? ' fresh' : ''), 'data-sig': o.sig.slice(0, 32) },
         h('div', {}, h('b', {}, 'stream '), sid.slice(0, 24) + '…'),
         h('div', {}, h('b', {}, 'body '), o.body.slice(0, 220) + `… (${o.body.length} chars)`),
-        h('div', {}, h('b', {}, 'signature '), o.sig.slice(0, 40) + '… (Ed25519 + ML-DSA-65)'))) : [h('p', {}, 'Node ' + (r.node + 1) + ' holds nothing for this list yet.')]));
+        h('div', {}, h('b', {}, 'signature '), o.sig.slice(0, 40) + '… (Ed25519 + ML-DSA-87)'))) : [h('p', {}, 'Node ' + (r.node + 1) + ' holds nothing for this list yet.')]));
       $('#node').textContent = `Node ${r.node + 1}, newest first`;
     } catch { box.replaceChildren(h('p', {}, 'Can’t reach a node right now.')); }
   }, 250);

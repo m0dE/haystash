@@ -10,12 +10,10 @@
 mod common;
 
 use common::*;
-use haystash_core::claim::Claim;
-use haystash_core::crypto::{self, SigningKey};
+use haystash_core::crypto;
 use haystash_core::encoding::{b64, unb64};
 use haystash_gate::test_util::TestDb;
-use haystash_gate::{migrate, AccountState, Gate, GateOptions};
-use serde_json::{json, Value};
+use haystash_gate::{migrate, AccountState, Gate};
 
 #[tokio::test]
 async fn signup_signin_device_session_round_trip_on_postgres() {
@@ -160,122 +158,20 @@ async fn dump_holds_no_key_half_without_master_key() {
     }
 }
 
+/// Every `gate.db` was written before the move to ML-KEM-1024 and ML-DSA-87 (7 December 2026),
+/// so its secrets can't be opened any more, even with the right master key. It is refused with
+/// a message that says so, and nothing is moved.
 #[tokio::test]
-async fn migrate_from_sqlite_keeps_everything() {
+async fn gate_db_from_before_level_5_is_refused() {
     let f = Fixture::copy();
     let db = TestDb::create();
     let mut cfg = db.config();
     cfg.master_key = f.master();
-    cfg.admin_token = "admin-token".into();
-    let gate = Gate::open_with(cfg.clone(), GateOptions::default()).await.unwrap();
-    let report = migrate::upgrade_from_file(&f.db(), &gate)
-        .await
-        .unwrap()
-        .expect("it moved the file");
-    assert!(!report.sessions_dropped);
-    let rows = |t: &str| report.rows.iter().find(|(n, _)| n == t).unwrap().1;
-    assert_eq!(
-        (rows("users"), rows("devices"), rows("sessions"), rows("kt"), rows("manifest"), rows("tickets")),
-        (2, 2, 4, 2, 1, 2)
-    );
-    assert!(!f.db().exists(), "gate.db is set aside");
-    assert!(f.dir.join("gate.db.migrated").exists());
-    // Run again (the next start): nothing left to move.
-    assert_eq!(migrate::upgrade_from_file(&f.db(), &gate).await.unwrap(), None);
-
-    let t = serve(gate).await;
-    let ada = &f.facts["ada"];
-    let s = |k: &str| ada[k].as_str().unwrap().to_string();
-    // The session ada had keeps working, and so do her password and her device.
-    let (st, me) = t.call("GET", "/me", Some(&s("session")), None).await;
-    assert_eq!(st, 200, "{me}");
-    assert_eq!(me["email"], "ada@x.com");
-    let (st, r) = t.login(&s("email"), &s("password")).await;
-    assert_eq!(st, 200, "{r}");
-    let fresh = r["session"].as_str().unwrap().to_string();
-    let seed: [u8; 32] = unb64(&s("device_seed")).unwrap().try_into().unwrap();
-    let (st, u) = t
-        .unlock(&s("user_id"), &s("device_id"), &SigningKey::from_seed(&seed), &fresh)
-        .await;
-    assert_eq!(st, 200, "{u}");
-    assert_eq!(u["gate_secret"], ada["device_gate_secret"], "the same gate half");
-    let (st, r) = t.call("POST", "/recover", Some(&fresh), None).await;
-    assert_eq!(st, 200, "{r}");
-    assert_eq!(r["recovery_gate_secret"], ada["recovery_gate_secret"]);
-
-    // The manifest, the transparency log, the policy, the import and the tickets.
-    let m = t.gate.manifest().await.expect("the manifest moved");
-    assert_eq!(m, serde_json::from_value::<Claim>(manifest_of(&db).await).unwrap());
-    let sth: Claim = serde_json::from_value(f.facts["sth"].clone()).unwrap();
-    let (before, after) = (head(&t.gate, &sth), head(&t.gate, &t.gate.sth()));
-    assert_eq!((before.size, before.root), (after.size, after.root), "the same tree");
-    assert_eq!(before.size, 2);
-    let (st, d) = t
-        .call("GET", "/directory?email=bob@x.com", Some(&fresh), None)
-        .await;
-    assert_eq!(st, 200, "{d}");
-    assert!(d["kt"]["inclusion"].is_array(), "{d}");
-    assert_eq!(t.gate.policy().await.max_unlocks_per_minute, 25);
-    assert_eq!(
-        t.gate.account_state(f.facts["imported"].as_str().unwrap()).await,
-        AccountState::Imported
-    );
-    assert_eq!(
-        t.gate.account_state(f.facts["external"].as_str().unwrap()).await,
-        AccountState::Imported
-    );
-    assert_eq!(count(&db, "SELECT COUNT(*) FROM hs_gate.tickets").await, 2);
-    // The access log goes on from where it was: the chain still links, numbers grow.
-    let (st, ev) = t.call("GET", "/events", Some(&fresh), None).await;
-    assert_eq!(st, 200, "{ev}");
-    let events = ev["events"].as_array().unwrap();
-    let kinds: Vec<&str> = events.iter().map(|e| e["kind"].as_str().unwrap()).collect();
-    assert_eq!(kinds, ["account_created", "unlock", "unlock", "recovery_started"]);
-    assert!(events[2]["seq"].as_i64() > events[1]["seq"].as_i64());
-    let mut prev = String::new();
-    for e in events {
-        let hash = haystash_core::custody::event_hash(
-            &prev,
-            &s("user_id"),
-            e["kind"].as_str().unwrap(),
-            e["detail_raw"].as_str().unwrap(),
-            e["at"].as_u64().unwrap(),
-        );
-        assert_eq!(e["hash"], hash.as_str(), "the chain links");
-        prev = hash;
-    }
-    // Mail numbers go on after the moved one.
-    let bob = &f.facts["bob"];
-    let (st, r) = t
-        .call(
-            "POST",
-            "/mailbox",
-            Some(&fresh),
-            Some(json!({ "to": bob["user_id"], "kind": "again", "blob": b64(b"sealed") })),
-        )
-        .await;
-    assert_eq!(st, 200, "{r}");
-    let (st, r) = t.call("GET", "/mailbox?since=0", bob["session"].as_str(), None).await;
-    assert_eq!(st, 200, "{r}");
-    let seqs: Vec<i64> = r["messages"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|m| m["seq"].as_i64().unwrap())
-        .collect();
-    assert_eq!(seqs.len(), 2);
-    assert!(seqs[1] > seqs[0], "{seqs:?}");
-}
-
-async fn manifest_of(db: &TestDb) -> Value {
-    let text: String = db
-        .client()
-        .await
-        .query_one("SELECT claim FROM manifest ORDER BY version DESC LIMIT 1", &[])
-        .await
-        .unwrap()
-        .get(0);
-    serde_json::from_str(&text).unwrap()
+    let gate = Gate::open(cfg).await.unwrap();
+    let e = format!("{:#}", migrate::upgrade_from_file(&f.db(), &gate).await.unwrap_err());
+    assert!(e.contains("before Haystash moved to ML-KEM-1024"), "{e}");
+    assert!(f.db().exists(), "gate.db is left where it was");
+    assert_eq!(count(&db, "SELECT COUNT(*) FROM hs_gate.users").await, 0);
 }
 
 #[tokio::test]
@@ -318,37 +214,6 @@ async fn a_migration_that_fails_leaves_nothing_behind() {
             "{table}"
         );
     }
-}
-
-/// A `gate.db` from before device-bound sessions (no `sessions.device_id`): its sessions are
-/// not moved (they belong to no device, so revoking a device could not end them; that release's
-/// own upgrade ended them too, SPEC §7 item 11), and everything else is.
-#[tokio::test]
-async fn sessions_from_before_device_sessions_end_with_the_move() {
-    let f = Fixture::copy();
-    {
-        let c = rusqlite::Connection::open(f.db()).unwrap();
-        c.execute_batch("DROP INDEX sessions_device; ALTER TABLE sessions DROP COLUMN device_id;")
-            .unwrap();
-    }
-    let db = TestDb::create();
-    let mut cfg = db.config();
-    cfg.master_key = f.master();
-    let t = serve(Gate::open(cfg).await.unwrap()).await;
-    let report = migrate::upgrade_from_file(&f.db(), &t.gate)
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(report.sessions_dropped);
-    assert_eq!(count(&db, "SELECT COUNT(*) FROM hs_gate.sessions").await, 0);
-    assert_eq!(count(&db, "SELECT COUNT(*) FROM hs_gate.users").await, 2);
-    let ada = &f.facts["ada"];
-    let (st, r) = t.call("GET", "/me", ada["session"].as_str(), None).await;
-    assert_eq!((st, r["code"].as_str()), (401, Some("session_expired")));
-    let (st, r) = t
-        .login(ada["email"].as_str().unwrap(), ada["password"].as_str().unwrap())
-        .await;
-    assert_eq!(st, 200, "{r}");
 }
 
 /// The master key never enters Postgres, so the schema could be opened with another one, which

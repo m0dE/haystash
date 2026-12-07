@@ -299,48 +299,6 @@ async fn nul_characters_are_refused_as_bad_input() {
     assert!(report.skipped[0].1.contains("NUL"), "{:?}", report.skipped);
 }
 
-/// 4. A `gate.db` from the SQLite releases may hold NUL characters: in a name they are dropped;
-/// anywhere else the move stops naming the table, column and row (never the value).
-#[tokio::test]
-async fn the_move_drops_nul_in_names_and_names_any_other() {
-    let f = Fixture::copy();
-    let ada = f.facts["ada"]["user_id"].as_str().unwrap().to_string();
-    {
-        let c = rusqlite::Connection::open(f.db()).unwrap();
-        c.execute("UPDATE devices SET name = 'first' || char(0) || 'x'", []).unwrap();
-    }
-    let db = TestDb::create();
-    let mut cfg = db.config();
-    cfg.master_key = f.master();
-    let gate = Gate::open(cfg).await.unwrap();
-    migrate::upgrade_from_file(&f.db(), &gate).await.unwrap();
-    let names: Vec<String> = db
-        .client()
-        .await
-        .query("SELECT name FROM devices", &[])
-        .await
-        .unwrap()
-        .iter()
-        .map(|r| r.get(0))
-        .collect();
-    assert!(names.iter().all(|n| n == "firstx"), "{names:?}");
-
-    let f = Fixture::copy();
-    {
-        let c = rusqlite::Connection::open(f.db()).unwrap();
-        c.execute("UPDATE users SET email = 'ada' || char(0) || 'secret@x.com' WHERE id=?1", [&ada])
-            .unwrap();
-    }
-    let db = TestDb::create();
-    let mut cfg = db.config();
-    cfg.master_key = f.master();
-    let gate = Gate::open(cfg).await.unwrap();
-    let e = format!("{:#}", migrate::upgrade_from_file(&f.db(), &gate).await.unwrap_err());
-    assert!(e.contains("users") && e.contains("email") && e.contains(&ada), "{e}");
-    assert!(!e.contains("secret"), "never the value: {e}");
-    assert!(f.db().exists());
-}
-
 /// 5. While the database is held (a long statement, a stuck connection), requests wait a bounded
 /// time and are answered `503 gate_unavailable`, not "sign in again".
 #[tokio::test]
