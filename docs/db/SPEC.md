@@ -17,7 +17,7 @@ security rule that has a named test in §11.*
 | `packages/cli` | `haystash` command-line tool: import and lock (§9). |
 | `apps/console` | The console, static files (§10). |
 | `apps/site/demo` | Example app: a private journal (served at `/journal/`; also the website's live demo). |
-| `apps/offline-notes` | Example app: notes on an offline table (served at `/offline-notes/`). |
+| `apps/site/offline-demo` | Example app: notes on an offline table (served at `/offline-notes/`; the same files are the website's offline live demo at `/offline-demo/`). |
 | `scripts/pg-dev.sh`, `scripts/db-dev.sh`, `scripts/build-db-wasm.sh`, `scripts/test-db.sh` | Local Postgres, run everything, build bindings, run every test. |
 
 One running `haystash-db` process is one project. It serves:

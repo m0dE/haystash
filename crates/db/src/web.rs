@@ -1,7 +1,8 @@
 //! Static files (`docs/db/SPEC.md` §1): `/console/` from `apps/console`, `/journal/` from
 //! `apps/site/demo` (only with `HAYSTASH_EXAMPLES=1`: it shares the console's origin; the same
-//! files are the website's live demo at `/demo/`), `/offline-notes/` from `apps/offline-notes`
-//! (the offline tables example, also only with `HAYSTASH_EXAMPLES=1`), `/sdk/` from
+//! files are the website's live demo at `/demo/`), `/offline-notes/` from `apps/site/offline-demo`
+//! (the offline tables example, also only with `HAYSTASH_EXAMPLES=1`; the same files are the
+//! website's offline live demo at `/offline-demo/`), `/sdk/` from
 //! `packages/db`, and `/` redirecting to `/console/`.
 //!
 //! Only files of known static types are served, with their content type. Never a directory
@@ -158,7 +159,7 @@ fn served<'a>(web_dir: &Path, path: &'a str) -> Option<(PathBuf, &'static str, &
     for (name, dir) in [
         ("console", "apps/console"),
         ("journal", "apps/site/demo"),
-        ("offline-notes", "apps/offline-notes"),
+        ("offline-notes", "apps/site/offline-demo"),
         ("sdk", "packages/db"),
     ] {
         if let Some(rest) = path

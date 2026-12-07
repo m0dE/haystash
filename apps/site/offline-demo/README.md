@@ -5,8 +5,16 @@ device, can be read and changed with no network, and sync when the network is ba
 has a `title` (an ordinary column) and a `body` (a locked column: encrypted on the device, the
 server only ever holds ciphertext).
 
-No framework, no build step, no request to any other origin. The page loads the client from the
-server's `/sdk/`, like the journal (`apps/site/demo`).
+No framework, no build step, no request to any other origin. The page reads its project's
+address from `config.js` and loads the client from that project's `/sdk/`, like the journal
+(`apps/site/demo`).
+
+The same files are served in two places: by `haystash-db` at `/offline-notes/` (with
+`HAYSTASH_EXAMPLES=1`; email and password, as below), and on the Haystash website at
+`/offline-demo/`, the **offline live demo** on a hosted project of its own (`demoAddress` in
+`config.js`): there one button makes a throwaway account (a random address on `demo.invalid`, a
+random password kept only in that browser) and the recovery code is skipped.
+the production server scripts, "The live demo", has the operator's steps.
 
 ## What it shows
 
@@ -32,7 +40,10 @@ server's `/sdk/`, like the journal (`apps/site/demo`).
   device's copy, so the app offers to stay signed in, to sync first, or to discard them.
 
 `sw.js` is a small service worker that keeps the page and the client files, so the page itself
-opens with no network. It caches nothing else (no API response, no note).
+opens with no network. It caches nothing else (no API response, no note). `app.js` registers
+it as `sw.js?sdk=<the project's /sdk/ path>` with this folder as its scope, so on the website it
+controls only `/offline-demo/` and answers only for that folder and the project's `/sdk/`; it
+creates and deletes no cache but its own.
 
 ## Run it
 
@@ -47,7 +58,7 @@ PORT=7460 HAYSTASH_DEV_DB=haystash_offline HAYSTASH_DATA_DIR=.haystash-db/offlin
 In a second terminal, make the table `notes` (owner access, `body` locked, offline on):
 
 ```sh
-HAYSTASH_URL=http://127.0.0.1:7460 HAYSTASH_DATA_DIR=.haystash-db/offline node apps/offline-notes/setup.mjs
+HAYSTASH_URL=http://127.0.0.1:7460 HAYSTASH_DATA_DIR=.haystash-db/offline node apps/site/offline-demo/setup.mjs
 ```
 
 (`HAYSTASH_ADMIN_TOKEN=…` works in place of `HAYSTASH_DATA_DIR`. The same with curl:
@@ -70,6 +81,9 @@ whole story in Chromium against a fresh server: sign up, write, go offline, edit
 a word in a locked body, reload offline, come back, sync; a second device signs in with the
 recovery code and sees the same notes; the server holds only cells for bodies and IndexedDB no
 readable title or body; sign-out with a waiting change asks first.
+
+The website's demo: the production server scripts against the hosted service's dev runner (the
+hosted service run locally), with the production server scripts setting up its project.
 
 ## Limits, in plain words
 

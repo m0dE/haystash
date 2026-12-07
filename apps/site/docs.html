@@ -27,10 +27,12 @@
     <a href="/hosted.html">Hosted: getting started</a>
     <a href="/self-hosting.html">Self-hosting</a>
     <a href="#concepts">Concepts</a>
+    <a href="#examples">Examples</a>
     <div class="group">Build</div>
     <a href="#client">The JavaScript client</a>
     <a href="#own-sign-in">Your app's own sign-in</a>
     <a href="#migrating">Migrating an existing app</a>
+    <a href="#offline">Offline tables</a>
     <div class="group">Operate</div>
     <a href="#console">The console and keys</a>
     <a href="#api">HTTP API overview</a>
@@ -168,6 +170,17 @@ ERROR:  new row for relation "notes" violates check constraint "hs_lock_body"</c
         <tr><td>Trust it against the server</td><td>Treat locked values as confidential, not tamper-proof</td></tr>
       </tbody>
     </table>
+
+    <h2 id="examples">Examples</h2>
+    <p>Two run here with a throwaway account, nothing to install. The rest are in the repository, each with a README.</p>
+    <ul>
+      <li><b>Journal</b> (<a href="/demo/">try it live</a>, <a href="https://github.com/m0dE/haystash/tree/main/apps/site/demo">code</a>): a new app with no backend. Titles are ordinary columns, bodies are locked; a side panel shows what the server stores.</li>
+      <li><b>Offline notes</b> (<a href="/offline-demo/">try it live</a>, <a href="https://github.com/m0dE/haystash/tree/main/apps/site/offline-demo">code</a>): an <a href="#offline">offline table</a>. Turn off your connection, keep writing, and watch it sync when you are back; search finds words inside locked text, on the device.</li>
+      <li><b>Full-stack starter</b> (<a href="https://github.com/m0dE/haystash/tree/main/packages/create-haystash-app">code</a>): run from the repository, <code>node packages/create-haystash-app/index.js my-app</code> makes a React frontend, your own Express backend using the service key, and a deploy guide.</li>
+      <li><b>Keeping your own sign-in</b> (<a href="https://github.com/m0dE/haystash/tree/main/apps/own-signin">code</a>): a backend that signs people in its own way and hands the browser a <a href="#own-sign-in">ticket</a>.</li>
+      <li><b>Moving a MongoDB app</b> (<a href="https://github.com/m0dE/haystash/tree/main/apps/migrate-demo">code</a>): imports users with their password hashes, locks the private columns, and shows old passwords still work.</li>
+      <li><b>An AI agent with SQL access</b> (<a href="https://github.com/m0dE/haystash/tree/main/apps/agent-demo">code</a>): Claude answers questions over the database; ordinary columns read normally, locked columns are ciphertext it cannot read. Needs a direct database connection, so it runs self-hosted.</li>
+    </ul>
 
     <h2 id="client">The JavaScript client</h2>
     <p><code>@haystash/db</code> runs in browsers and Node 22. Install it from <code>packages/db</code> or import it from the server's <code>/sdk/db.js</code>. Bundling is safer: the database server can't change code that handles user keys. Calls resolve to <code>{ data, error }</code> instead of throwing. Reference: <code>packages/db/README.md</code>.</p>
@@ -327,6 +340,20 @@ $ haystash lock memos.body</code></pre>
       <li><b>Scrub</b> (recommended) runs <code>VACUUM (FULL, ANALYZE)</code> so old plaintext row versions leave the disk. Earlier backups, replicas and logs are untouched; expire them yourself.</li>
     </ul>
     <p>There is no unlock. Keep the old database live until the Haystash copy is checked, and rehearse on a copy first.</p>
+
+    <h2 id="offline">Offline tables</h2>
+    <p>Optional, per table. Mark an owner table <b>available offline</b> (the console's switch on the table, or <code>PATCH /admin/tables/{table}</code> with <code>{"offline": true}</code>) and each user's device keeps an encrypted copy of their rows: the app reads and writes with no connection, and changes sync when it is back.</p>
+<pre><code>const db = await createClient(url, { pinned: ['notes.body'], offline: { tables: ['notes'] } })
+const notes = db.local('notes')
+await notes.insert({ title: 'Monday', body: 'written on the train' })   // no network needed
+const found = await notes.select({ search: { body: 'train' } })           // locked text too, on the device
+db.sync.on('status', s => showPill(s))                                     // online, pending, …</code></pre>
+    <ul>
+      <li><b>Locked values written offline</b> are sealed on the device to the user's own public key, so no key is needed to write them; they settle into ordinary locked values at the next sign-in. Reading locked values needs the keys, so after a restart with no connection they stay locked until the user is back online.</li>
+      <li><b>The copy on the device is encrypted</b> under a key kept on that device. It protects the browser's storage files, not a device with malware on it.</li>
+      <li><b>Sign-out and a revoked device wipe it.</b> Conflicts are per column, last writer wins.</li>
+    </ul>
+    <p>The full contract and limits: <code>docs/db/SPEC.md</code> §6.4 and §8.1, and <code>docs/db/SECURITY.md</code>.</p>
 
     <h2 id="console">The console and keys</h2>
     <p>Admin console at <code>/console/</code>: static files, no build step, light and dark.</p>

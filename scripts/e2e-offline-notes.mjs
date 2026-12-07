@@ -1,4 +1,4 @@
-// End-to-end: Offline notes (apps/offline-notes, served at /offline-notes/), the example of
+// End-to-end: Offline notes (apps/site/offline-demo, served at /offline-notes/), the example of
 // offline tables, in a real browser against a real haystash-db server. Device A signs up, writes
 // a note, goes offline, edits and adds, searches inside a locked body, reloads with no network
 // (strict: titles read, bodies locked, a new note still saves), comes back and syncs. Device B
@@ -9,7 +9,7 @@
 //   SHOTS_DIR=/tmp/shots node scripts/e2e-offline-notes.mjs   (also saves screenshots there)
 //
 // The server comes from packages/db/test/server.mjs (its own database on the scripts/pg-dev.sh
-// cluster, removed at the end); the table is made by apps/offline-notes/setup.mjs.
+// cluster, removed at the end); the table is made by apps/site/offline-demo/setup.mjs.
 
 import { chromium } from 'playwright-core';
 import { spawnSync } from 'node:child_process';
@@ -127,7 +127,7 @@ await step('before setup the app explains how to set up the table', async () => 
 
 await step('setup.mjs makes notes an offline owner table with body locked (and is safe to run again)', async () => {
   for (let i = 0; i < 2; i++) {
-    const r = spawnSync('node', ['apps/offline-notes/setup.mjs'], { cwd: repo, encoding: 'utf8', env: { ...process.env, HAYSTASH_URL: BASE, HAYSTASH_ADMIN_TOKEN: srv.adminToken } });
+    const r = spawnSync('node', ['apps/site/offline-demo/setup.mjs'], { cwd: repo, encoding: 'utf8', env: { ...process.env, HAYSTASH_URL: BASE, HAYSTASH_ADMIN_TOKEN: srv.adminToken } });
     assert(r.status === 0, r.stderr + r.stdout);
   }
   const t = (await srv.admin('GET', '/admin/tables/notes')).body;

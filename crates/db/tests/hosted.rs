@@ -521,6 +521,37 @@ async fn per_project_rate_limit_isolated() {
     }
 }
 
+/// Behind the cloud's proxy every request comes from the proxy's address: with
+/// `set_trust_proxy(true)` the per-address limits count the client's (`X-Forwarded-For`), so one
+/// busy client does not limit the others; without it the header is ignored.
+#[tokio::test]
+async fn per_address_limits_count_the_forwarded_client_when_trusted() {
+    for trusted in [true, false] {
+        let h = host(HostMode::Path, Duration::from_secs(600)).await;
+        h.comps.set_trust_proxy(trusted);
+        let mut slow = h.dir.spec("aaaa");
+        slow.settings.rate_per_sec = 1.0;
+        h.dir.set("aaaa", Some(State::Active(slow)));
+        let from = |ip: &str| {
+            h.req("GET", "/p/aaaa/v1/manifest")
+                .header("x-forwarded-for", ip)
+        };
+        let mut limited = 0;
+        for _ in 0..10 {
+            if send(from("203.0.113.1")).await.status == 429 {
+                limited += 1;
+            }
+        }
+        assert!(limited >= 5, "trusted {trusted}: {limited}");
+        let other = send(from("203.0.113.2")).await;
+        if trusted {
+            assert_eq!(other.status, 200, "another client: {}", other.body);
+        } else {
+            assert_eq!((other.status, other.code()), (429, "rate_limited"));
+        }
+    }
+}
+
 #[tokio::test]
 async fn in_flight_and_body_limits_per_project() {
     let h = host(HostMode::Path, Duration::from_secs(600)).await;

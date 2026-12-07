@@ -160,6 +160,17 @@ Browsers that used a dev server will refuse it after a reset or an old-backup re
 | Share it with another user | Not built yet |
 | Trust it against the server | Treat locked values as confidential, not tamper-proof |
 
+## Examples
+
+Two run here with a throwaway account, nothing to install. The rest are in the repository, each with a README.
+
+- **Journal** ([try it live](/demo/), [code](https://github.com/m0dE/haystash/tree/main/apps/site/demo)): a new app with no backend. Titles are ordinary columns, bodies are locked; a side panel shows what the server stores.
+- **Offline notes** ([try it live](/offline-demo/), [code](https://github.com/m0dE/haystash/tree/main/apps/site/offline-demo)): an [offline table](#offline). Turn off your connection, keep writing, and watch it sync when you are back; search finds words inside locked text, on the device.
+- **Full-stack starter** ([code](https://github.com/m0dE/haystash/tree/main/packages/create-haystash-app)): run from the repository, `node packages/create-haystash-app/index.js my-app` makes a React frontend, your own Express backend using the service key, and a deploy guide.
+- **Keeping your own sign-in** ([code](https://github.com/m0dE/haystash/tree/main/apps/own-signin)): a backend that signs people in its own way and hands the browser a [ticket](#own-sign-in).
+- **Moving a MongoDB app** ([code](https://github.com/m0dE/haystash/tree/main/apps/migrate-demo)): imports users with their password hashes, locks the private columns, and shows old passwords still work.
+- **An AI agent with SQL access** ([code](https://github.com/m0dE/haystash/tree/main/apps/agent-demo)): Claude answers questions over the database; ordinary columns read normally, locked columns are ciphertext it cannot read. Needs a direct database connection, so it runs self-hosted.
+
 ## The JavaScript client
 
 `@haystash/db` runs in browsers and Node 22. Install it from `packages/db` or import it from the server's `/sdk/db.js`. Bundling is safer: the database server can't change code that handles user keys. Calls resolve to `{ data, error }` instead of throwing. Reference: `packages/db/README.md`.
@@ -388,6 +399,24 @@ Once locking starts, devices encrypt all new values, and values whose owners hav
 - **Scrub** (recommended) runs `VACUUM (FULL, ANALYZE)` so old plaintext row versions leave the disk. Earlier backups, replicas and logs are untouched; expire them yourself.
 
 There is no unlock. Keep the old database live until the Haystash copy is checked, and rehearse on a copy first.
+
+## Offline tables
+
+Optional, per table. Mark an owner table **available offline** (the console's switch on the table, or `PATCH /admin/tables/{table}` with `{"offline": true}`) and each user's device keeps an encrypted copy of their rows: the app reads and writes with no connection, and changes sync when it is back.
+
+```
+const db = await createClient(url, { pinned: ['notes.body'], offline: { tables: ['notes'] } })
+const notes = db.local('notes')
+await notes.insert({ title: 'Monday', body: 'written on the train' })   // no network needed
+const found = await notes.select({ search: { body: 'train' } })           // locked text too, on the device
+db.sync.on('status', s => showPill(s))                                     // online, pending, …
+```
+
+- **Locked values written offline** are sealed on the device to the user's own public key, so no key is needed to write them; they settle into ordinary locked values at the next sign-in. Reading locked values needs the keys, so after a restart with no connection they stay locked until the user is back online.
+- **The copy on the device is encrypted** under a key kept on that device. It protects the browser's storage files, not a device with malware on it.
+- **Sign-out and a revoked device wipe it.** Conflicts are per column, last writer wins.
+
+The full contract and limits: `docs/db/SPEC.md` §6.4 and §8.1, and `docs/db/SECURITY.md`.
 
 ## The console and keys
 
