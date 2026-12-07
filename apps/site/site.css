@@ -117,6 +117,10 @@ section.band { padding: 76px 0; border-top: 1px solid var(--line); }
 .steps li::before { content: counter(step); display: block; font-family: var(--display); font-weight: 600; font-size: 15px; color: var(--locked); margin-bottom: 10px; font-variant-numeric: tabular-nums; }
 .steps h3 { margin-bottom: 8px; }
 .steps p { color: var(--ink-2); margin: 0; }
+.cards { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 36px; margin: 36px 0 0; padding: 0; }
+.cards li { list-style: none; border-top: 1.5px solid var(--ink); padding-top: 18px; }
+.cards h3 { margin-bottom: 8px; }
+.cards p { color: var(--ink-2); margin: 0; }
 
 /* Tables */
 table { border-collapse: collapse; width: 100%; font-size: 15.5px; }
@@ -189,8 +193,8 @@ footer { padding: 40px 0 64px; border-top: 1px solid var(--line); color: var(--i
 .ctas-row { display: flex; gap: 12px; flex-wrap: wrap; margin: 22px 0 0; }
 
 @media (max-width: 900px) {
-  .steps, .grid2, .strip { grid-template-columns: minmax(0, 1fr); }
-  .steps { gap: 28px; }
+  .steps, .cards, .grid2, .strip { grid-template-columns: minmax(0, 1fr); }
+  .steps, .cards { gap: 28px; }
   .grid2 { gap: 32px; }
   .docs { grid-template-columns: minmax(0, 1fr); gap: 24px; }
   .docs aside { position: static; max-height: none; }
@@ -216,7 +220,9 @@ footer { padding: 40px 0 64px; border-top: 1px solid var(--line); color: var(--i
 
 /* Home: the headline is the claim, set as large as the page allows. */
 .nowrap { white-space: nowrap; }
-.hero h1 { max-width: none; font-size: clamp(38px, 12vw, 128px); line-height: 0.94; letter-spacing: -0.045em; }
+.hero h1 { max-width: none; font-size: clamp(38px, 9vw, 112px); line-height: 0.94; letter-spacing: -0.045em; }
+.hero .kicker { margin-bottom: 18px; }
+@media (min-width: 601px) { .h1-line { display: block; } }
 .hero .scope { position: relative; margin: 18px 0 0; padding-left: 18px; max-width: 58ch; font-size: 16px; color: var(--ink); font-weight: 500; }
 /* Hatched like the console's "waiting" values: the same mark as the limits below. */
 .hero .scope::before { content: ""; position: absolute; left: 0; top: 3px; bottom: 3px; width: 6px; border-radius: 3px; background: repeating-linear-gradient(135deg, var(--amber) 0 2px, var(--amber-hatch) 2px 6px); }
