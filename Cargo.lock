@@ -1153,13 +1153,17 @@ dependencies = [
  "haystash-core",
  "haystash-gate",
  "haystash-keeper",
+ "haystash-node",
+ "rcgen",
  "reqwest",
  "ring",
+ "rusqlite",
  "rustls",
  "serde",
  "serde_json",
  "thiserror",
  "tokio",
+ "tokio-postgres",
 ]
 
 [[package]]
