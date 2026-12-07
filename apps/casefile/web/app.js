@@ -376,7 +376,7 @@ function renderServerView(c) {
   S.haystash.serverView(c.stream).then(r => mount(box, r.ops.length ? r.ops.slice(-10).reverse().map(o => h('div', { class: 'row' },
     h('div', {}, h('span', { class: 'k' }, 'kind '), o.kind, h('span', { class: 'k' }, '  signer '), o.signer),
     h('div', {}, h('span', { class: 'k' }, 'body '), o.body.slice(0, 300) + (o.body.length > 300 ? `… (${o.body.length} chars)` : '')),
-    h('div', {}, h('span', { class: 'k' }, 'signature '), o.sig.slice(0, 48) + `… (Ed25519 + ML-DSA-65, ${o.sig.length} chars)`))) : 'This node has nothing for this case yet.'))
+    h('div', {}, h('span', { class: 'k' }, 'signature '), o.sig.slice(0, 48) + `… (Ed25519 + ML-DSA-87, ${o.sig.length} chars)`))) : 'This node has nothing for this case yet.'))
     .catch(e => mount(box, 'That node is offline right now. (' + e.message + ')'));
   return h('div', {},
     h('p', {}, 'This is exactly what a storage node holds for this case: what a hacker who breaks into a node, or a curious operator, would get.'),
