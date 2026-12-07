@@ -535,7 +535,7 @@ What is planned next is listed in the [README](README.md#whats-next).
     the same backup, or the server will not start
     ([Self-hosting](SELF_HOSTING.md#restoring-a-backup)).
 33. **End-to-end post-quantum protection covers locked values only.** Locked cells and keys use
-    hybrid X25519 + ML-KEM-768 and Ed25519 + ML-DSA-65 end to end. Everything else (unlocked
+    hybrid X25519 + ML-KEM-1024 and Ed25519 + ML-DSA-87 end to end. Everything else (unlocked
     columns, passwords sent at sign-in, the admin token and service key, Waiting cells) is
     protected in transit by TLS. Haystash's own TLS (rustls with `aws-lc-rs`) and the Caddy that
     the reference deployment installs (2.10+) offer the hybrid post-quantum key exchange

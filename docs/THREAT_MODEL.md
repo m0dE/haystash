@@ -56,7 +56,7 @@ how far that holds, and where it stops.
 | **Signed, time-bounded, scoped read requests** | Nodes serve a stream only to holders of its key. |
 | **Signed node receipts** and quorum writes | A write is durable once a quorum signs for it; the receipt is evidence if the node later denies it. |
 | **Set-union gossip with re-verification** | Replication without consensus or trust between nodes; every replicated op is checked again. |
-| **Hybrid post-quantum crypto**: X25519 + ML-KEM-768 for all key sealing; Ed25519 + ML-DSA-65 hybrid signatures for ops, receipts, identities and gate log heads | Breaking a seal or forging a signature requires breaking **both** the classical and the post-quantum scheme. |
+| **Hybrid post-quantum crypto**: X25519 + ML-KEM-1024 for all key sealing; Ed25519 + ML-DSA-87 hybrid signatures for ops, receipts, identities and gate log heads | Breaking a seal or forging a signature requires breaking **both** the classical and the post-quantum scheme. |
 | **Split-key custody**: root wrapped under `KEK(device secret ‖ gate secret)`; recovery wrap under `KEK(recovery code ‖ gate recovery secret)` | Neither the platform nor a device alone can unwrap the root. |
 | **Escape hatch**: root wrapped under `KEK(recovery code ‖ Argon2id(password))`, stored on Haystash nodes | Users keep access if the platform disappears. A platform may disable it by policy. |
 | **Key Gate policy and risk checks** | Password session, device signature with fresh timestamp, device and account status, rate limits, offline grace, lockout, recovery limits. |
@@ -252,9 +252,9 @@ Records ciphertext and key exchanges today to break them with a quantum computer
 
 - **Gets (today):** recorded ciphertext, sealed key shares, signed ops and receipts.
 - **Stopped by:** content is encrypted with AES-256-GCM (symmetric; not meaningfully weakened by
-  known quantum attacks at 256 bits). All key sealing uses hybrid X25519 + ML-KEM-768, so
-  recorded sealed keys stay protected unless ML-KEM-768 is also broken. Signatures are hybrid
-  Ed25519 + ML-DSA-65.
+  known quantum attacks at 256 bits). All key sealing uses hybrid X25519 + ML-KEM-1024, so
+  recorded sealed keys stay protected unless ML-KEM-1024 is also broken. Signatures are hybrid
+  Ed25519 + ML-DSA-87.
 - **Residual risk:** data sealed **before** the hybrid scheme was deployed (X25519 only) is
   exposed to a future quantum adversary; re-key long-lived streams after upgrading. Post-quantum
   schemes are young; the hybrid construction keeps classical security if one turns out weak.
@@ -272,8 +272,9 @@ RSA-896) used existing algorithms on GPUs; they retire RSA-1024, not RSA-2048. H
 RSA in its protocol, so neither result affects it. The related November 2026 papers give a
 *quantum*, quasi-polynomial attack on some Module-LWE instances (the problem under ML-KEM and
 ML-DSA). Its authors and the reviewing group (CIRG) describe it as impractical for the standard
-parameter sets. It also scales poorly as the module rank `k` grows, and ML-KEM-768 and ML-DSA-65
-use `k` = 3 and above. Even if it improves, a break of ML-KEM or ML-DSA alone does not break
+parameter sets. It also scales poorly as the module rank `k` grows. Since 7 December 2026
+Haystash uses ML-KEM-1024 and ML-DSA-87 (NIST level 5, as CNSA 2.0 asks), whose ranks are 4 and
+above, for the extra margin. Even if it improves, a break of ML-KEM or ML-DSA alone does not break
 Haystash: by A2 and A3 the attacker must also break X25519 or Ed25519, which needs a large
 quantum computer. This is the case the hybrid design exists for. Keep watching for improvements
 to the attack, and keep the primitives replaceable.
@@ -372,8 +373,8 @@ These are limits of the design, not bugs. Reports that make them **worse** are w
 
 ## 9. Assumptions
 
-- The cryptographic primitives (AES-256-GCM, SHA-256, HKDF, HMAC, Ed25519, X25519, ML-KEM-768,
-  ML-DSA-65, Argon2) and the libraries implementing them behave as specified.
+- The cryptographic primitives (AES-256-GCM, SHA-256, HKDF, HMAC, Ed25519, X25519, ML-KEM-1024,
+  ML-DSA-87, Argon2) and the libraries implementing them behave as specified.
 - Devices produce good randomness.
 - Clocks are roughly correct (read requests and unlocks use short validity windows).
 - At least one witness node is honest and independent of the platform.

@@ -302,8 +302,11 @@ async fn copy(
         && signed;
     if !opens {
         bail!(
-            "the master key (gate.master.key) is not the one gate.db's secrets are sealed under; \
-             restore the master key that belongs to it. Nothing was moved."
+            "the master key (gate.master.key) is not the one gate.db's secrets are sealed under, \
+             or gate.db was written before Haystash moved to ML-KEM-1024 and ML-DSA-87 \
+             (7 December 2026), whose keys can't be opened any more. In the first case restore \
+             the master key that belongs to it; in the second, set gate.db aside and start fresh. \
+             Nothing was moved."
         );
     }
     // The access log and mailbox numbers go on from the highest SQLite ever handed out

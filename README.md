@@ -33,7 +33,7 @@ machine-checked in [`docs/proofs/`](docs/proofs/).
 - **Assumptions:**
   - AES-256-GCM is secure.
   - SHA-256 is collision-resistant.
-  - Ed25519 *or* ML-DSA-65 is unforgeable, and X25519 *or* ML-KEM-768 is secure (each pair
+  - Ed25519 *or* ML-DSA-87 is unforgeable, and X25519 *or* ML-KEM-1024 is secure (each pair
     is used together, so both would have to break).
   - Secrets stay on the device that made them.
   - A majority of nodes are honest. This is used for availability only, never for secrecy.

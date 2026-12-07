@@ -261,7 +261,7 @@ async function viewTransparency(root) {
       h('table', {}, h('tbody', {},
         h('tr', {}, h('td', {}, 'Entries'), h('td', { id: 'kt-size' }, sth.size)),
         h('tr', {}, h('td', {}, 'Root'), h('td', { class: 'mono' }, sth.root)),
-        h('tr', {}, h('td', {}, 'Signed'), h('td', {}, when(sth.at) + ' with a hybrid Ed25519 + ML-DSA-65 key'))))),
+        h('tr', {}, h('td', {}, 'Signed'), h('td', {}, when(sth.at) + ' with a hybrid Ed25519 + ML-DSA-87 key'))))),
     h('div', { class: 'panel' },
       h('h2', {}, 'Witnesses'),
       h('table', {}, h('thead', {}, h('tr', {}, h('th', {}, 'Node'), h('th', {}, 'Has seen'), h('th', {}, 'Agrees'))),
