@@ -65,7 +65,7 @@ process.once('SIGINT', () => process.exit(130));
 process.once('SIGTERM', () => process.exit(143));
 
 /**
- * Start a server. Resolves to `{ url, adminToken, serviceKey, admin, stop }`; `admin(method,
+ * Start a server. Resolves to `{ url, databaseUrl, adminToken, serviceKey, admin, stop }`; `admin(method,
  * path, body)` calls the admin API and resolves to `{ status, body }`. `ratePerSec` sets
  * HAYSTASH_RATE_PER_SEC (the per-address limit on `/v1` and the Key Gate); without it the
  * server's own defaults apply.
@@ -155,6 +155,8 @@ export async function startServer({ origins, ratePerSec, examples } = {}) {
 
   return {
     url,
+    /** The server's own Postgres connection (the role that owns its tables). */
+    databaseUrl: clusterUrl(db),
     adminToken,
     serviceKey,
     admin,

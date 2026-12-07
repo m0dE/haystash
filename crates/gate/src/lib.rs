@@ -1613,7 +1613,7 @@ async fn signup_checked(
     // Every signup does one hash verification, so none of these differ in work done.
     let (import, holder, attempt) = {
         let mut db = g.db().await?;
-        let import = imports::import_for(&g, &*db, &email).await?;
+        let import = imports::import_for(g, &*db, &email).await?;
         let holder: Option<Holder> = match db
             .query_opt(
                 &format!("SELECT {USER_COLS}, u.created FROM users u WHERE u.email=$1"),
@@ -2030,7 +2030,7 @@ async fn login_checked(
             .attempt_begin(&mut db, &email, true)
             .await?
             .ok_or_else(imports::too_many_attempts)?;
-        let target: Target = match imports::import_for(&g, &*db, &email).await? {
+        let target: Target = match imports::import_for(g, &*db, &email).await? {
             Some(i) => (None, Some(i.pw), None, true),
             None => match db
                 .query_opt(

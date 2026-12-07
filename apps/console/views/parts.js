@@ -18,7 +18,7 @@ export function stateTag(state) {
 /** Sealed (device + sealed) against waiting, for a column's lock counts. */
 export function progressBar(lock, { large = false } = {}) {
   if (lock.waiting_rows == null) return h('div', { class: ['bar', large && 'large', 'uncounted'], role: 'img', 'aria-label': 'Not counted: counting this table took too long' });
-  const done = lock.device_rows + lock.sealed_rows, waiting = lock.waiting_rows, total = done + waiting;
+  const done = lock.device_rows + lock.sealed_rows + (lock.offline_rows || 0), waiting = lock.waiting_rows, total = done + waiting;
   const pct = n => total ? `${(n / total) * 100}%` : '0%';
   return h('div', { class: ['bar', large && 'large'], role: 'img', 'aria-label': `${num(done)} of ${num(total)} values are ciphertext, ${num(waiting)} waiting` },
     h('span', { class: 'bar-seg cipher', style: { width: pct(done) } }),

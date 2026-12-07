@@ -18,7 +18,7 @@ are about not losing every user's data.*
    /gate   Key Gate ───────────────────▶  gate.master.key            the key that opens the Key Gate's secrets
    /v1     data API                       admin.token, service.key.hash
    /admin  admin API
-   /console/  /sdk/                       static files (and /journal/ with HAYSTASH_EXAMPLES=1)
+   /console/  /sdk/                       static files (and /journal/, /offline-notes/ with HAYSTASH_EXAMPLES=1)
         │ SQL (TLS if sslmode=require)
         ▼
  Postgres 15 or later                     tables, metadata schema "haystash",
@@ -96,7 +96,7 @@ An unknown flag, or a value that does not parse, stops the server with a message
 | `HAYSTASH_BIND` | `--bind` | `127.0.0.1` | Listen address. The Docker image sets `0.0.0.0`. |
 | `HAYSTASH_ORIGINS` | `--origins` | none | Comma-separated browser origins allowed to call `/v1` and `/gate` from another site (CORS), e.g. `https://app.example.com`. `*` allows any. `/admin` never sends CORS headers. `/sdk/` is always importable from any origin. |
 | `HAYSTASH_WEB_DIR` | `--web-dir` | the repository the binary was built from, else the current directory | Where `apps/` and `packages/` are found for the console, the client and the example app. |
-| `HAYSTASH_EXAMPLES` | `--examples` | `0` | `1` serves the example app at `/journal/`. It shares the console's origin, so it is off unless asked for; for trying the product, not for production. `scripts/db-dev.sh` turns it on. |
+| `HAYSTASH_EXAMPLES` | `--examples` | `0` | `1` serves the example apps at `/journal/` and `/offline-notes/`. They share the console's origin, so they are off unless asked for; for trying the product, not for production. `scripts/db-dev.sh` turns it on. |
 | `HAYSTASH_CONSOLE` | `--console` | `1` | `0` stops serving the console: `/console/` (and `/`, which leads there) answer 404. The admin API (`/admin`, behind the admin token) stays, for the CLI or your own tools. |
 | `HAYSTASH_TRUST_PROXY` | `--trust-proxy` | `0` | Set to `1` only behind a reverse proxy that sets `X-Forwarded-For`. The per-address limits then use the last address in that header. Without a proxy, leave it off: clients could choose their own address. |
 | `HAYSTASH_RATE_PER_SEC` | `--rate-per-sec` | unset | Requests per second from one client address, for `/v1` and the Key Gate alike, with bursts of twice that. 1 to 10000; the limit can be raised, not switched off. Unset: 50 for `/v1` and 20 for the Key Gate. |

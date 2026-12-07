@@ -453,7 +453,7 @@ attested enclave.
 *Superseded in order by the revised build order at the top of this page. The steps and their
 properties still apply.*
 
-Each step ships on its own and comes with a property test in `apps/casefile/tests/properties.rs`.
+Each step ships on its own and comes with a property test in `crates/sdk/tests/properties.rs`.
 
 | # | Step | Touches | New property |
 |---|---|---|---|

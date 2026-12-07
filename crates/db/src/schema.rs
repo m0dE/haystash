@@ -8,7 +8,7 @@ use crate::manifest::{advance_manifest, reconcile_locked, schema_guard, SchemaGu
 use crate::pg::{self, ApiRoles};
 use crate::AppState;
 use axum::http::StatusCode;
-use haystash_core::locked::{ManifestBody, ManifestColumn, CHECK_LOCKED, CHECK_LOCKING};
+use haystash_core::locked::{ManifestBody, ManifestColumn};
 use std::sync::Arc;
 use tokio_postgres::Transaction;
 
@@ -38,6 +38,12 @@ const MAX_NAME: usize = 55;
 /// A name the server will give a new table or column: a letter or `_`, then letters, digits
 /// or `_`, at most 55 bytes. Existing tables may have any name; they are always quoted.
 pub fn check_new_name(name: &str) -> Result<(), ApiError> {
+    if catalog::reserved(name) {
+        return Err(ApiError::bad(
+            "invalid_name",
+            format!("{name:?} is reserved: names starting with _hs_ belong to the server"),
+        ));
+    }
     let ok = !name.is_empty()
         && name.len() <= MAX_NAME
         && name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
@@ -277,10 +283,7 @@ pub async fn repair_locked(
         .ok_or_else(missing)?;
     let mut not_cells = Vec::new();
     for c in t.broken_constraints() {
-        let regex = match c.lock {
-            Some(LockState::Locking) => CHECK_LOCKING,
-            _ => CHECK_LOCKED,
-        };
+        let regex = catalog::check_regex(c.lock.unwrap_or(LockState::Locked), t.offline);
         let q = quote_ident(&c.name);
         let n: i64 = tx
             .query_one(
@@ -430,6 +433,12 @@ pub async fn set_access_locked(
         .await?
         .ok_or_else(missing)?;
     require_lock_constraints(&t)?;
+    if t.offline && access != Access::Owner {
+        return Err(ApiError::conflict(
+            "offline_on",
+            format!("table {table:?} is offline; turn offline off before changing its access"),
+        ));
+    }
     if access == Access::PublicRead && t.locked_columns().next().is_some() {
         return Err(ApiError::bad(
             "access_public_read",
@@ -698,15 +707,31 @@ async fn owner_index_pass(
         .iter()
         .map(|r| r.get(0))
         .collect();
+    let sync_missing: Vec<String> = client
+        .query(crate::sync::SYNC_INDEX_MISSING, &[])
+        .await?
+        .iter()
+        .map(|r| r.get(0))
+        .collect();
     client.batch_execute(SESSION_LOCK_TIMEOUT).await?;
     let mut pass = Pass::Done;
-    for table in missing {
+    let jobs = missing
+        .into_iter()
+        .map(|t| (t, false))
+        .chain(sync_missing.into_iter().map(|t| (t, true)));
+    for (table, sync) in jobs {
         if *stop.borrow() {
             pass = Pass::Stopped;
             break;
         }
         let token = client.cancel_token();
-        let build = build_owner_index(&client, &table);
+        let build = async {
+            if sync {
+                crate::sync::build_sync_index(&client, &table).await
+            } else {
+                build_owner_index(&client, &table).await
+            }
+        };
         tokio::pin!(build);
         let built = tokio::select! {
             built = &mut build => built,
@@ -753,13 +778,15 @@ fn dollar(text: &str) -> String {
     format!("{TAG}{text}{TAG}")
 }
 
-/// `<column> IS NULL OR <column> ~ CHECK_LOCKED` for every locked column, `AND`ed.
-fn locked_checks(columns: &[String]) -> String {
+/// `<column> IS NULL OR <column> ~ CHECK_LOCKED` for every locked column, `AND`ed; the regex
+/// also accepts Offline cells on an offline table (§6.4).
+fn locked_checks(columns: &[String], offline: bool) -> String {
+    let regex = catalog::check_regex(LockState::Locked, offline);
     columns
         .iter()
         .map(|c| {
             let c = quote_ident(c);
-            format!(" AND ({c} IS NULL OR {c} ~ {})", dollar(CHECK_LOCKED))
+            format!(" AND ({c} IS NULL OR {c} ~ {})", dollar(regex))
         })
         .collect()
 }
@@ -824,7 +851,7 @@ pub(crate) async fn rebuild_policies_without(
         .map(|c| c.name.clone())
         .collect();
     let mine = format!("\"owner\" = {UID}");
-    let check = format!("{mine}{}", locked_checks(&locked));
+    let check = format!("{mine}{}", locked_checks(&locked, t.offline));
     match t.access {
         Access::Private => {}
         Access::Owner => {
@@ -893,6 +920,32 @@ pub async fn put_lock_constraint(
     logical_type: &str,
     state: LockState,
 ) -> Result<(), ApiError> {
+    lock_constraint(tx, table, column, logical_type, state, false).await
+}
+
+/// [`put_lock_constraint`] for turning offline on (§6.4.1): the wider form is added `NOT VALID`,
+/// so the table's rows are not all checked while `ACCESS EXCLUSIVE` is held. Only for widening a
+/// constraint that is in place and the server's ([`require_lock_constraints`]): every row that
+/// passed the narrower check passes the wider one. Postgres checks new writes at once; the
+/// caller validates it afterwards ([`crate::sync::validate_lock_constraints`]).
+pub async fn widen_lock_constraint(
+    tx: &Transaction<'_>,
+    table: &str,
+    column: &str,
+    logical_type: &str,
+    state: LockState,
+) -> Result<(), ApiError> {
+    lock_constraint(tx, table, column, logical_type, state, true).await
+}
+
+async fn lock_constraint(
+    tx: &Transaction<'_>,
+    table: &str,
+    column: &str,
+    logical_type: &str,
+    state: LockState,
+    not_valid: bool,
+) -> Result<(), ApiError> {
     check_logical_type(logical_type)?;
     let constraint = format!("hs_lock_{column}");
     if constraint.len() > 63 {
@@ -906,17 +959,23 @@ pub async fn put_lock_constraint(
         quote_ident(column),
         quote_ident(&constraint),
     );
-    let regex = match state {
-        LockState::Locking => CHECK_LOCKING,
-        LockState::Locked => CHECK_LOCKED,
-    };
+    // The wider form on an offline table (§6.4.1).
+    let offline: bool = tx
+        .query_one(
+            "SELECT EXISTS (SELECT 1 FROM haystash_sync.state WHERE tbl = $1)",
+            &[&table],
+        )
+        .await?
+        .get(0);
+    let regex = catalog::check_regex(state, offline);
     // Statistics target 0: Postgres keeps no sample values of a locked column (§5, M2).
     tx.batch_execute(&format!(
         "ALTER TABLE {t} DROP CONSTRAINT IF EXISTS {k};\n\
-         ALTER TABLE {t} ADD CONSTRAINT {k} CHECK ({c} IS NULL OR {c} ~ {}), \
+         ALTER TABLE {t} ADD CONSTRAINT {k} CHECK ({c} IS NULL OR {c} ~ {}){}, \
            ALTER COLUMN {c} SET STATISTICS 0;\n\
          COMMENT ON CONSTRAINT {k} ON {t} IS {};",
         dollar(regex),
+        if not_valid { " NOT VALID" } else { "" },
         dollar(logical_type)
     ))
     .await?;

@@ -33,6 +33,7 @@ locked. "Earlier values" means what the column held before the lock.
 | **Server operator** | The machine running `haystash-db`: its data directory (Key Gate database and master key), the admin token, the service key, logs | Cannot read them. The Key Gate holds one factor of each user's key; the other is on the user's device, or is their recovery code or a passkey's secret answer. For an account with a Keeper copy, the other factor comes from the Keeper ([The Keeper](#the-keeper-a-weaker-promise-off-by-default)): an operator who also runs the Keeper, or reads its master key, can read that account's locked values, and so can a dishonest app backend. | As the thief | Readable, plus every user's email (limit 6), the imported password hashes not yet claimed, and the passwords sent at sign-in | Yes, as the administrator, and with the master key also as the Key Gate itself: can compute every MAC, so the [integrity checks](#known-limits) do not apply to them (limit 32); can suspend users and revoke devices |
 | **Malicious server** | The operator's access, plus the running process, changed | **Cannot:** read stored cells; make a device send back an opened value by naming a locked column as a row's key (the device refuses, C1 below); obtain a user's root key through device approval, or give a new device a root key it knows (C2, H1); roll the list of locked columns back on a device that has seen it, in any tab (H2); make a device delete its own factors (M1). **Can:** replace a locked value with one of its own (it holds every user's public key, so it can make Sealed cells), withhold rows, show stale rows and old cells, refuse service, and sign a false list of locked columns for devices that have never seen the real one and whose app pins nothing (limit 8). If apps load the client from the server's `/sdk/`, it can serve altered client code, which defeats all of the above (limit 2). | As above | Readable | Yes; can replace a locked value with one of its own (limit 1) |
 | **App publisher** | The app code that runs on the user's device | A malicious update can read what the user unlocks (limit 2) | — | Whatever the app reads | Through the user's session |
+| **Someone holding a user's session** | A stolen session token for one user (not their keys), or the app's backend signing in as the user with a ticket (limit 29) | Cannot read them. On an [offline table](SPEC.md#64-offline-tables), can write Offline cells (`hs1.o.…`, sealed to the user's public key) into that user's rows: the user's device opens them and settles them as the user's own values (limit 1). Elsewhere can only clear the user's cells or copy one of them into another of the user's rows | — | The user's rows (other columns readable), the user's change feed and pings | The user's rows only |
 | **Another user** | Their own account and devices | Cannot read or change other users' rows (L3); another user's cell does not open with their keys (L6) | — | Rows of `public_read` tables; that some row, possibly another user's, holds a value under a unique or foreign-key constraint (limit 18) | Only their own rows |
 | **Another database role on the same Postgres cluster** | Login to another database on the cluster, for example another project's server role | Nothing: each project has its own API roles (`hs_user_<id>`, `hs_anon_<id>`), `CONNECT` on the database is taken from `PUBLIC`, and the server refuses to start while any other role is a member of its API roles (L3). On Postgres 15 a role with `CREATEROLE` can still alter this server's roles (limit 21). | — | — | No |
 | **Passkey provider** (Apple, Google, a password manager), or whoever controls the person's account there | The person's synced passkey | With a session for the account as well (the password, or a ticket), can open that person's keys, as with the recovery code ([Passkeys](#passkeys)) | — | — | — |
@@ -61,6 +62,30 @@ named in the last column after "Added:".
 | L9 | The Key Gate never signs a manifest that drops a column, moves a state backwards or reuses a version, whatever Postgres contains; skipping versions after a restore keeps the list as it is. | `crates/core/src/locked.rs` `l9_advance_only_moves_forward`; `crates/gate/tests/imports.rs` `l9_gate_never_shrinks_the_manifest`, `concurrent_advances_never_reuse_a_version`. Added: `locked.rs` `l9_advance_and_skip_only_move_forward`; `imports.rs` `manifest_skip_jumps_the_version_and_keeps_the_list`; `crates/db/tests/admin_api.rs` `manifest_skip_recovers_from_a_restored_backup` | Property test, 256 cases: any change to any previous manifest is accepted only if it moves forward, keeps every column and bumps the version by one. Gate: backwards moves, no-op changes, another project, a new column starting `dropped` and type changes are refused and leave the stored manifest unchanged; it survives a restart; racing advances never share a version. The added tests mix advances and skips, and restore a backup on a real server and check that a device's manifest state with history refuses the restored list and accepts it after the skip. |
 | — | Device approval: a server can neither swap in a device of its own nor hand the new device a root key it knows. | Added: `crates/sdk/tests/account.rs` `a_new_device_never_shows_a_code_the_server_sent`, `a_new_device_opens_only_a_root_sealed_with_its_secret`, `an_approval_from_another_account_does_not_open`; `crates/db-wasm/tests/client.rs` `a_planted_root_abandons_the_approval`; `packages/db/test/approval.test.mjs` `c2_the_new_device_shows_its_own_code_and_the_attacker_device_is_not_approved`, `h1_a_root_the_server_routes_through_another_account_does_not_open` | A server that sends its own code, lists an attacker's device, or seals a root it knows (directly or through another account) is refused: the new device shows only its own code, the approving device refuses keys that do not match it, and the new device gives up after one root that does not open. |
 | — | A server's answer alone never deletes a device's factors; recovery stores them under the email the person typed. | Added: `packages/db/test/factors.test.mjs` `m1_a_device_revoked_answer_keeps_the_factors_until_recovery_completes`, `m1_a_login_naming_another_user_keeps_the_factors`, `l2_recovery_stores_the_factors_under_the_email_typed`, `i2_a_forged_claim_leaves_the_stored_record_untouched`, `a forged sign-up reusing the device id leaves the old factors retrievable` | Against a real Key Gate with forged answers: the stored factors are still there after `device_revoked`, after a sign-in naming another user and after a forged "claim this account" answer, and are replaced only when recovery or approval completes. An explicit sign-up for an email whose factors the device holds keeps the earlier ones aside. |
+
+Offline tables (server side; the device side, O4 to O8, follows below):
+
+| # | Guarantee | Test | What the test does |
+|---|---|---|---|
+| O1 | A user's change feed never contains another user's rows or tombstones, through the API or as the user role directly. | `crates/db/tests/offline.rs` `o1_the_feed_holds_only_the_callers_rows` | Two users insert and delete rows; each one's full and incremental feeds hold only their own rows and keys. As the user role with one user's id: only that user's tombstones, no row of the other's, no write to `haystash_sync`, no read of the server's state; with no id, nothing. |
+| O2 | The cursor never misses a row, including one written by a transaction that commits after a later one. | `offline.rs` `o2_a_late_commit_is_never_missed` | A transaction writes and stays open; another writes and commits; the device syncs; the first commits; the device syncs again and has received each row exactly once. |
+| O3 | Deleted rows reach the device; a purged range answers `410` and a full sync converges (server half). | `offline.rs` `o3_deletes_reach_the_device_and_a_purge_answers_410` | Pages of two bring every row once; a delete arrives as a key; a key deleted and written again is not deleted; the service key moving a row to another user is a delete for the first; after tombstones pass the retention, a cursor from before them gets `410` and one past them goes on; a full sync matches the table; deleting an account and dropping the table remove their tombstones. |
+| O9 | Pings carry no row data and reach only the streams of the rows' owners; a stream ends when its session does. | `offline.rs` `o9_pings_reach_only_the_owners_streams` | Two users' streams: a write by one (and a service-key write of the other's row) is heard only by the owner, as `{"table":"notes"}` and nothing else; a third stream for one session is `429`; a suspended user's stream gets `closed` at the next check. |
+| O10 | The server accepts an Offline cell only on an offline table, only into the writer's own rows, never from the service key; it opens only with the owner's keys. | `offline.rs` `o10_offline_cells_only_from_the_owner_on_offline_tables`; `crates/core/src/locked.rs` `offline_cell_round_trips_and_is_its_own_kind` | Through the API and in Postgres: refused on a table that is not offline (`400 not_offline`, and the constraint), from the service key, into another user's row (also as the user role directly). Core: another user's keys, project, table, column or owner do not open it, and an Offline cell relabelled as Sealed (or the reverse) does not open. |
+| O11 | Settling is compare-and-swap: a cell changed since the device read it is not replaced. | `offline.rs` `o11_settle_refuses_a_changed_cell` | For an Offline and a Sealed cell: the device reads, the cell changes, the settle replaces nothing; the old request shape is refused; read again, it settles. |
+| O12 | A cursor survives nothing it should not. | `offline.rs` `o12_the_cursor_survives_nothing_it_should_not` | `410` for a tampered or garbage cursor, another user's, another table's, another `system_identifier` (a restore into another cluster, simulated), after `TRUNCATE`, a column added, and offline turned off and on. Added: `a_restored_watermark_resets_the_table_once`: a stored state from another cluster, or a purge watermark above the current transaction counter, resets the table once (one `410`, one full sync) instead of refusing for ever. Not tested: a cursor above the current transaction counter (a database restored to an earlier point in the same cluster), which cannot be forged without the server's key. |
+| O13 | A replayed operation is applied once and answered with its first outcome. | `offline.rs` `o13_a_replayed_operation_is_applied_once` | An insert, an update and a delete sent twice with one operation id change the database once; the replay gets the first status; one id reused for another request is `409 op_reused`; an update or delete of a missing row is `404 row_gone`, also when replayed; bad ids and the service key are `400 invalid_op`; records go after 30 days. |
+
+Offline tables (device side, in `packages/db/test/offline.test.mjs` against a real server, and
+`scripts/e2e-offline.mjs` in a real browser):
+
+| # | Guarantee | Test | What the test does |
+|---|---|---|---|
+| O4 | The local copy and the outbox hold no readable value at rest, ordinary columns included. | `O4: the local copy and the outbox hold no readable value, ordinary columns included`; e2e step `IndexedDB holds no readable value`; `crates/core/src/local.rs` tests | Writes known values, syncs, and searches every stored record (in Node and in the browser's IndexedDB) for them. Core: a record opens only with its key and its binding (server, user, store, key); a changed byte is refused; sizes are padded into buckets. |
+| O5 | Offline writes replay in order, exactly once; a refused one is reported and dropped with what depends on it, not retried for ever. | `O5: offline writes replay in order, coalesced, exactly once`; `O5: a refused write is reported and dropped…`; `O13: a write whose answer was lost…` | Writes offline, reconnects, and checks the server's rows and the number of requests; a write the server refuses fires `error` and later writes to that row are dropped as `depends_on_refused`. |
+| O6 | A column locked while a device was offline never receives plaintext from its outbox. | `O6: a column locked while a device was offline never receives plaintext` | Queues a write, locks the column on the server, reconnects: what reaches the server is a cell, never the text. |
+| O7 | After an offline restart, ordinary columns read and locked values stay locked; writes to locked columns are sealed to the user's own public key and settle at the next unlock. | `O7: strict offline restart…` | Restarts with no network: locked values read as `{ locked: true }`, a new locked value is stored as an Offline cell, and after sign-in it is opened and settled into a Device cell with compare-and-swap. |
+| O8 | Sign-out and a revoked device wipe the local copy; an ended session keeps it. | `O8: signOut is refused while writes are pending, then wipes…`; `O8: a revoked device wipes…`; e2e step `signing out in one tab wipes the local copy…` | Sign-out with pending writes is refused unless told to discard them, then the records and the storage key are gone; a revoked device's copy is gone at its next resume; an expired session keeps rows and outbox and replays after signing in again; sign-out in one tab wipes the copy in another. |
 
 What these tests do **not** cover, stated so you can weigh them:
 
@@ -404,7 +429,12 @@ From the design:
 1. **A compromised server can replace a locked value** with one of its own, or swap two of one
    user's cells in the same column. It cannot read them. A database administrator can do the
    same while a column is `locking` (by writing a Waiting cell), and can swap cells at any
-   time. Locked values are confidential, not tamper-proof.
+   time. On an offline table, anyone holding the owner's session (a stolen token, or the
+   service key through a ticket) can do the same: an Offline cell needs only the owner's public
+   key, and the owner's device settles it as its own value. Settling is compare-and-swap, so a
+   planted cell never overwrites a newer one, but nothing tells an Offline cell the owner's
+   device wrote from one written by someone with the session. Locked values are confidential,
+   not tamper-proof.
 2. **The platform ships the app code.** A malicious update can read data after the user
    unlocks. This includes the client itself: an app that imports it from the database server's
    `/sdk/` lets that server change the code that runs with the user's keys. Bundling
@@ -543,6 +573,57 @@ What is planned next is listed in the [README](README.md#whats-next).
     `scripts/pq-tls-check.py`. Traffic sent before December 2026 used classical TLS, so rotate
     the service key and admin token. See [Is Haystash quantum-proof?](../QUANTUM.md).
 
+Added with offline tables (server side; see [SPEC §6.4](SPEC.md#64-offline-tables)):
+
+34. **A long or idle transaction anywhere on the Postgres cluster delays sync** for every
+    offline table (it never loses rows). The server ends its own transactions left idle for 60 s
+    (`idle_in_transaction_session_timeout`, set on each connection after it connects, so it also
+    works through PgBouncer); other sessions on the cluster are not its to limit.
+    `GET /admin/overview` shows the lag (`sync_lag`).
+35. **Deletions leave metadata for 30 days.** `haystash_sync.tombstones` keeps each deleted
+    row's key, owner and time (`HAYSTASH_TOMBSTONE_DAYS`), and `haystash_sync.applied` keeps
+    each outbox operation's id, a hash of the request and its status for 30 days. No row data is
+    kept in either.
+36. **A restore into the same cluster is not always detected.** A cursor is refused after a
+    restore into another cluster, a point-in-time recovery or a failover (a new timeline, seen as
+    soon as the new primary writes), `TRUNCATE`, schema changes and offline being turned off and
+    on. After a restore into another cluster, or when a restored purge watermark is ahead of the
+    cluster's transaction counter, each offline table is reset at its first sync: devices sync
+    from the start once instead of being refused for ever. A logical dump restored into the same
+    cluster keeps its identity and its counter, so a device may keep rows deleted between the
+    backup and the restore. After restoring, turn offline off and on for each offline table (a
+    new generation makes every device sync again from the start).
+37. **Pings come only from writes through `/v1`.** Writes made with SQL, by the sealer or by the
+    admin bulk insert reach devices at their next poll (every 45 s, on focus and on `online`).
+    A ping tells a user's own devices when their rows changed, and nothing to anyone else.
+38. **The ping stream checks the session every 60 s.** A revoked or suspended session's stream
+    stays open until the next check; every request it leads to is refused at once.
+39. **Turning offline on widens lock constraints without rechecking old rows first.** The wider
+    check is added `NOT VALID` (it cannot fail a row that passed the narrower one) and validated
+    just after, without blocking writes. Until then the server accepts that one form unvalidated,
+    on an offline table only, and devices don't see the table as offline. Someone who can change
+    the table's constraints directly could leave non-cell values behind it, but could already
+    write to the table directly; validation then keeps failing, with a warning in the log.
+
+Added with offline tables (device side; see [SPEC §8.1](SPEC.md#81-offline-tables-client)):
+
+40. **The device's copy is as safe as the device.** Each record is encrypted under a storage key
+    kept on the device (in a browser, wrapped by a WebCrypto key that can't be exported, in the
+    same browser profile). This keeps values out of the browser's storage files in readable
+    form; it does not stop malware on the device, or someone using the unlocked profile.
+    Locked values in the copy are cells, and stay unreadable until the user unlocks.
+41. **Some metadata is readable on the device.** The storage keys of records show the server
+    address, the user id, table names, row primary keys, how many rows there are and when
+    writes were queued. Values are not.
+42. **The copy is wiped only when the device can tell.** Sign-out wipes it. A revoked device
+    wipes it at its next resume or sign-in (with `persistSession: false` there is no resume).
+    An expired session, a suspended user and a deleted account keep it, because the device
+    cannot tell a deletion from a suspension; it stays until someone signs out on that device.
+43. **Conflicts are settled per column, last writer wins.** Two devices editing the same column
+    of the same row offline: the one that reaches the server last wins; text is not merged.
+44. **A write queued for more than 29 days is dropped, not sent** (`op_expired`), because the
+    server keeps the record that makes a replay safe for 30 days.
+
 ## When Haystash hosts your project
 
 Haystash DB can also be run for you by Haystash (see the
@@ -600,5 +681,5 @@ Other things to know:
 Report privately, as described in the repository's [`SECURITY.md`](../../SECURITY.md). Do not
 open a public issue. Haystash DB is in scope: `crates/db`, `crates/gate`, `crates/core`
 (`locked.rs`, `custody.rs`), `crates/keeper`, `crates/db-wasm`, `packages/db`, `packages/cli`, `apps/console`
-and `apps/journal`, and so is the hosted service. A failing test, or a change to one of the tests above that shows a guarantee
+and the journal (`apps/site/demo`), and so is the hosted service. A failing test, or a change to one of the tests above that shows a guarantee
 does not hold, is the most useful report.

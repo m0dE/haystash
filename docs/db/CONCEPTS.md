@@ -348,6 +348,29 @@ honest claim is "unreadable to the server since this date"; the manifest records
 | Share it with another user | Not built in this version | — |
 | Trust it against the server | A server that can write the column can swap a user's cells or put in one of its own ([SPEC §2.6](SPEC.md#26-what-a-cell-does-not-protect)) | Treat locked values as confidential, not as tamper-proof |
 
+## Offline tables
+
+An app can ask to keep a user's rows of some tables on the device, so that they can be read and
+changed with no network and are synced when it is back. It is optional, per table, and only
+for tables where each row belongs to one user (`owner` access).
+
+| What | How it works | Why |
+|---|---|---|
+| Turning it on | The admin makes a table offline (console or `PATCH /admin/tables/{t}`); the app lists it in `offline.tables` | Nothing changes for tables left as they are |
+| Which rows a device gets | Exactly the rows the user could read anyway: the server asks Postgres with the same access rules as for any read | One set of rules, so a device never receives another user's rows |
+| Writing | At once on the device; each write waits in an outbox and is sent in order when there is a network, under an id, so a write whose answer was lost is never applied twice | Fast, works offline, no duplicates |
+| Two edits of one row | The last one to reach the server wins, field by field; a write the server refuses is dropped and the app is told | Simple and predictable |
+| What is kept on the device | The rows as the server holds them: locked columns stay encrypted, and each record as a whole is encrypted again under a key of this device | A copied browser profile shows no values, ordinary columns included |
+| Locked columns with no network | Readable while the app stays open after an unlock. After a restart with no network they show as locked until the device reaches the server; new values are sealed so that only the user's keys open them | Opening private values always needs the Key Gate, so revoking a device still works |
+| Search and sort | Done on the device, locked columns included once they are open | The server can never do this for locked columns |
+| Signing out, a revoked device | The local copy and outbox are deleted (sign-out waits if writes are pending, unless the app says to drop them) | Nothing is left behind for the next person |
+| A session that expired | Everything is kept and sent after the same user signs in again | No work is lost |
+
+Limits: the device's encryption protects against copied files and casual inspection, not
+against malicious software running as the user in the same browser profile. A device that never
+comes back online cannot be told it was revoked. Ordering on the device may differ slightly from
+Postgres for text.
+
 ## The service key
 
 The service key (`apikey: hsk_…`) is for your backend. It reaches every row of every table,

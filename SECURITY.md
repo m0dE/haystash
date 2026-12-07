@@ -5,7 +5,7 @@
 > limits are described in [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md).
 
 > **Haystash DB** (Postgres with locked columns: `crates/db`, `crates/db-wasm`, `packages/db`,
-> `packages/cli`, `apps/console`, `apps/journal`) is in scope too, reported the same way. Its
+> `packages/cli`, `apps/console`, the journal in `apps/site/demo`) is in scope too, reported the same way. Its
 > threat model, guarantees with their tests, and known limits are in
 > [`docs/db/SECURITY.md`](docs/db/SECURITY.md).
 
@@ -41,8 +41,8 @@ within **10 business days**.
 | Storage/relay node: op verification, receipts, read authentication, gossip, storage | `crates/node` |
 | Key Gate: split-key custody, policy and risk checks, devices, recovery, mailbox, consent grants, access log | `crates/gate` |
 | Client SDK: the one implementation of the client protocol (native and WASM) | `crates/sdk`, `crates/wasm` |
-| Browser bindings | `crates/wasm`, `apps/casefile/web/sdk.js` |
-| Casefile demo app, including the platform console | `apps/casefile` |
+| Browser bindings | `crates/wasm`, `crates/db-wasm` |
+| Haystash DB: server, data and admin APIs, client, console | `crates/db`, `packages/db`, `apps/console` |
 
 Especially interesting: anything that lets a node, a peer, the platform or a network attacker
 read plaintext, forge or silently drop data, substitute keys, bypass the Key Gate, unlock
@@ -50,9 +50,6 @@ without all required factors, or edit the access log without detection.
 
 **Out of scope:**
 
-- Findings that depend on running Casefile in **demo mode** (the default): demo mode
-  deliberately exposes the admin token, recovery codes, seed accounts, and breach and
-  node-control endpoints. Run with `--no-demo` when testing the platform side.
 - Limits already documented in [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md) under
   "Out of scope / cannot be prevented" (for example metadata such as timing and size buckets,
   or malware on the user's device). New ways to make those worse are in scope.
@@ -89,8 +86,8 @@ We follow coordinated disclosure with a **90-day** default:
 We will not pursue or support legal action against anyone who researches and reports
 vulnerabilities in good faith under this policy. Good faith means you:
 
-- only test against systems you own or run yourself (for example a local `./scripts/dev.sh`
-  devnet), or have explicit permission to test;
+- only test against systems you own or run yourself (for example a local `scripts/db-dev.sh`
+  server), or have explicit permission to test;
 - do not access, change or destroy data that is not yours, and stop as soon as you reach
   someone else's data;
 - do not degrade service for others (no denial-of-service testing on shared infrastructure);

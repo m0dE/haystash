@@ -14,14 +14,10 @@ IMAGE="ubuntu-24-04-x64"
 # Four nodes in two New York datacenters: one metro (low write latency) but two facilities.
 NODES=(haystash-node-1:nyc1 haystash-node-2:nyc3 haystash-node-3:nyc1 haystash-node-4:nyc3)
 NODE_SIZE="s-2vcpu-4gb"         # $24/mo each
-APP="haystash-app:nyc3"
-APP_SIZE="s-2vcpu-2gb"          # $18/mo
-LOADGEN="haystash-loadgen:nyc3"
-LOADGEN_SIZE="s-4vcpu-8gb"      # hourly; exists only while a load test runs
 REPLICAS=3
 
 DEPLOY_KEY="$STATE/deploy_ed25519"      # full root access (provisioning)
-CONTROL_KEY="$STATE/control_ed25519"    # forced command: stop | start | scan only
+CONTROL_KEY="$STATE/control_ed25519"    # forced command: stop | start | scan only (for crash and breach checks)
 DO_KEY_NAME="haystash-network-deploy"
 
 [ -f "$DEPLOY_KEY" ] || ssh-keygen -q -t ed25519 -N '' -C haystash-network-deploy -f "$DEPLOY_KEY"

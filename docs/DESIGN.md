@@ -205,7 +205,7 @@ reasoning about the length, not by ProVerif.
 
 P6 (key-log non-equivocation) is a quorum-intersection argument and P7 is a counting argument,
 so they are exercised by tests rather than by ProVerif. Every property P1–P9 has a test of the
-same name in `apps/casefile/tests/properties.rs`, run against the real system.
+same name in `crates/sdk/tests/properties.rs`, run against real storage nodes and a real Key Gate.
 
 ## 7. Where each rule lives
 

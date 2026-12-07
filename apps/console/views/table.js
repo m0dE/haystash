@@ -12,6 +12,7 @@ export async function tableView(main, r, ctx) {
   const entries = m.manifest?.columns || [];
   const originalType = c => entries.find(e => e.table === t.name && e.column === c)?.type;
   const tab = TABS.some(([k]) => k === r.tab) ? r.tab : 'columns';
+  const offline = offlineSwitch(t);
   const panel = h('div', { class: 'tab-panel', role: 'region', 'aria-label': TABS.find(([k]) => k === tab)[1] });
   const page = h('div', { class: ['page', tab === 'data' && 'wide'] },
     h('header', { class: 'page-head table-head' },
@@ -21,16 +22,72 @@ export async function tableView(main, r, ctx) {
         h('p', { class: 'table-meta' },
           h('span', null, ACCESS[t.access]?.title || t.access, ' access'),
           h('span', null, counted(t.row_count, 'row')),
-          h('span', null, t.pk ? ['Primary key ', h('code', null, t.pk)] : 'No primary key')))),
+          h('span', null, t.pk ? ['Primary key ', h('code', null, t.pk)] : 'No primary key')),
+        offline.el)),
     policiesWarning(t, async () => { await ctx.refreshRail?.(); dispatchEvent(new HashChangeEvent('hashchange')); }),
     h('nav', { class: 'tabs', 'aria-label': 'Table sections' },
       TABS.map(([k, label]) => h('a', { href: href(`tables/${encodeURIComponent(t.name)}/${k}`), 'aria-current': k === tab ? 'page' : null }, label))),
     panel);
   mount(main, page);
   const reload = async () => { await ctx.refreshRail?.(); };
-  if (tab === 'columns') return columnsTab(panel, t, originalType, reload);
-  if (tab === 'data') return dataTab(panel, t, originalType);
-  return accessTab(panel, t, reload);
+  const stop = tab === 'columns' ? columnsTab(panel, t, originalType, reload) : tab === 'data' ? await dataTab(panel, t, originalType) : accessTab(panel, t, reload);
+  return () => { offline.stop(); stop?.(); };
+}
+
+// ---- Available offline (SPEC §6.4.1) -----------------------------------------------------
+const reloadView = () => dispatchEvent(new HashChangeEvent('hashchange'));
+/** Says a refusal to turn offline on or off in plain words (the static codes are in api.js). */
+function offlineError(x) {
+  if (x.code === 'offline_cells_remain') x.message = `${x.data.count == null ? 'Some values were' : `${plural(x.data.count, 'value was', 'values were')}`} written on a device while it was offline and ${x.data.count === 1 ? 'is' : 'are'} not settled yet. Each settles when its owner’s device next syncs and unlocks; try again after that. A value that will never settle (its device is gone) can be cleared by setting it to empty with the backend key.`;
+  return x;
+}
+
+/** The switch beside the access mode: shown for owner tables (and any table already offline). */
+function offlineSwitch(t) {
+  let timer = null, alive = true;
+  const el = h('div', { class: 'offline-switch' });
+  const stop = () => { alive = false; clearTimeout(timer); };
+  if (t.access !== 'owner' && !t.offline && !t.offline_building) return { el: null, stop };
+  const err = h('p', { class: 'form-error', role: 'alert' });
+
+  async function turn(on, input) {
+    err.textContent = '';
+    if (!on) {
+      input.checked = true; // stays on unless confirmed
+      const r = await confirmTyped({
+        title: `Turn off offline for ${t.name}`, phrase: t.name, action: 'Turn off', tone: 'danger',
+        body: [h('p', null, 'Users’ devices stop syncing this table. Changes they made offline and have not sent yet will not reach the server, and the copies on their devices are no longer updated.'),
+          h('p', null, 'You can turn it on again later; devices then fetch their rows again from the start.')],
+        run: () => api.setOffline(t.name, false).catch(x => { throw offlineError(x); }),
+      });
+      if (r) { toast(`${t.name} is no longer available offline`); reloadView(); }
+      return;
+    }
+    input.disabled = true;
+    try {
+      const r = await api.setOffline(t.name, true);
+      toast(r.offline ? `${t.name} is available offline` : `Preparing ${t.name} to be available offline`);
+      reloadView();
+    } catch (x) { input.checked = false; input.disabled = false; err.textContent = offlineError(x).message; }
+  }
+
+  function draw() {
+    const input = h('input', { type: 'checkbox', role: 'switch', id: 'offline-switch', checked: !!(t.offline || t.offline_building), 'aria-describedby': 'offline-line', onchange: e => turn(e.target.checked, e.target) });
+    mount(el,
+      h('div', { class: 'offline-row' },
+        h('label', { class: 'switch', for: 'offline-switch' }, input, h('span', { class: 'switch-track', 'aria-hidden': 'true' }), h('span', { class: 'switch-label' }, 'Available offline')),
+        t.offline_building ? h('span', { class: 'tag preparing', role: 'status' }, 'Preparing…') : null),
+      h('p', { class: 'help', id: 'offline-line' }, 'Users’ devices keep a copy of their own rows and can work offline; locked columns stay encrypted on the device.'),
+      err);
+    clearTimeout(timer);
+    // Postgres builds the sync index in the background; check again until it is ready.
+    if (alive && t.offline_building) timer = setTimeout(async () => {
+      try { const fresh = await api.table(t.name); if (!alive) return; Object.assign(t, fresh); draw(); }
+      catch { if (alive) timer = setTimeout(draw, 3000); }
+    }, 3000);
+  }
+  draw();
+  return { el, stop };
 }
 
 // ---- Columns -----------------------------------------------------------------------------
@@ -66,7 +123,7 @@ function columnsTab(panel, t0, originalType, reloadRail) {
           !special ? h('button', { class: 'btn danger-quiet small', type: 'button', onclick: () => dropColumn(t, c).then(x => x && afterChange()) }, 'Drop') : null)));
       if (c.lock?.state === 'locking') rows.push(lockingRow(t, c, afterChange));
       if (c.lock?.state === 'locked') rows.push(h('tr', { class: 'detail-row locked' }, h('td', { colspan: 6 },
-        h('p', { class: 'cell-counts' }, c.lock.device_rows == null ? 'Cells not counted: counting this table took too long.' : `${plural(c.lock.device_rows, 'device cell')}, ${plural(c.lock.sealed_rows, 'sealed cell')}. Sealed cells become device cells as their owners read them.`))));
+        h('p', { class: 'cell-counts' }, c.lock.device_rows == null ? 'Cells not counted: counting this table took too long.' : `${plural(c.lock.device_rows, 'device cell')}, ${plural(c.lock.sealed_rows, 'sealed cell')}${c.lock.offline_rows ? `, ${plural(c.lock.offline_rows, 'offline cell')}` : ''}. ${c.lock.offline_rows ? 'Sealed and offline cells' : 'Sealed cells'} become device cells as their owners read them.`))));
     }
     const lockedNames = t.columns.filter(c => c.lock).map(c => `${t.name}.${c.name}`);
     mount(panel,
@@ -93,7 +150,7 @@ function columnsTab(panel, t0, originalType, reloadRail) {
 function lockingRow(t, c, afterChange) {
   const l = c.lock;
   const uncounted = l.waiting_rows == null;
-  const cipher = l.device_rows + l.sealed_rows;
+  const cipher = l.device_rows + l.sealed_rows + (l.offline_rows || 0);
   return h('tr', { class: 'detail-row locking' }, h('td', { colspan: 6 },
     h('div', { class: 'locking-panel' },
       h('div', { class: 'locking-main' },
@@ -173,6 +230,7 @@ const PAGE = 50;
 const LEGEND = {
   device: 'Encrypted on the owner’s device. Only their devices hold the key.',
   sealed: 'Sealed by the server to the owner’s public key during locking. Becomes a device cell when the owner next reads it.',
+  offline: 'Written on the owner’s device while it worked offline. Becomes a device cell when that device next syncs.',
   waiting: 'Still readable. Its owner has not signed in since the import, so there is no key to seal it to yet.',
 };
 function dataTab(panel, t, originalType) {
@@ -183,11 +241,12 @@ function dataTab(panel, t, originalType) {
 
   async function load() {
     const { rows, total } = await api.rows(t.name, PAGE, offset);
-    const counts = { device: 0, sealed: 0, waiting: 0 };
+    const counts = { device: 0, sealed: 0, offline: 0, waiting: 0 };
     for (const row of rows) for (const c of lockedCols) { const f = cellForm(row[c]); if (f) counts[f]++; }
-    mount(legendSlot, lockedCols.size ? h('ul', { class: 'legend', 'aria-label': 'Cell forms on this page' },
-      [['device', counts.device], ['sealed', counts.sealed], ['waiting', counts.waiting]].map(([f, n]) => h('li', { class: f },
-        h('span', { class: ['sample', f], 'aria-hidden': 'true' }, f === 'waiting' ? 'hs0.' : f === 'device' ? 'hs1.k' : 'hs1.s'),
+    const forms = ['device', 'sealed', ...(t.offline || t.offline_building || counts.offline ? ['offline'] : []), 'waiting'];
+    mount(legendSlot, lockedCols.size ? h('ul', { class: ['legend', forms.length === 4 && 'four'], 'aria-label': 'Cell forms on this page' },
+      forms.map(f => [f, counts[f]]).map(([f, n]) => h('li', { class: f },
+        h('span', { class: ['sample', f], 'aria-hidden': 'true' }, { waiting: 'hs0.', device: 'hs1.k', sealed: 'hs1.s', offline: 'hs1.o' }[f]),
         h('span', null, h('strong', null, FORM_TEXT[f].name), ` ${num(n)} on this page`), h('span', { class: 'legend-line' }, LEGEND[f]))))
       : h('p', { class: 'notice' }, icon('alert'), h('span', null, 'No column in this table is locked. Every value below is readable by the server, your backend and anyone with access to Postgres.')));
 
@@ -252,6 +311,7 @@ function accessTab(panel, t, reloadRail) {
   const save = h('button', { class: 'btn primary', type: 'submit', disabled: true }, 'Change access');
   const why = k => {
     if (k !== 'private' && !hasOwner(t)) return 'Needs an owner column holding each row’s user id.';
+    if (k !== 'owner' && (t.offline || t.offline_building)) return 'Not available while the table is available offline. Turn that off first.';
     if (k === 'public_read' && hasLocked(t)) return 'Not available: this table has locked columns. A locked value can only be read by its owner.';
     return null;
   };

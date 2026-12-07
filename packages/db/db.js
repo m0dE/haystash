@@ -6,9 +6,14 @@ import init, { DbClient } from './pkg/haystash_db_wasm.js';
 import {
   Connection, HaystashError, Query, createServiceClient, errorOf, fail, isLocked, normalizeUrl, ok, timed,
 } from './server.js';
-import { browserStorage, defaultStorage, deviceNameFor, fileStorage, memoryStorage } from './storage.js';
+import {
+  browserStorage, defaultStorage, deviceNameFor, fileStorage, indexedDbLocalStore, memoryLocalStore, memoryStorage,
+} from './storage.js';
+import { Sync, localTable, offlineOptions } from './offline.js';
 
-export { HaystashError, createServiceClient, isLocked, browserStorage, fileStorage, memoryStorage };
+export {
+  HaystashError, createServiceClient, isLocked, browserStorage, fileStorage, memoryStorage, memoryLocalStore, indexedDbLocalStore,
+};
 
 const isNode = typeof process !== 'undefined' && !!process.versions?.node && typeof window === 'undefined';
 const isBrowser = typeof indexedDB !== 'undefined';
@@ -258,6 +263,8 @@ class DeviceConnection extends Connection {
     const text = await r.text();
     // Checked against what every tab of this device has seen, and stored as a merge (§3.1).
     await this.locked(() => this.wasm.applyManifest(text));
+    // Offline tables: kept, so that a start with no network can check and use it again.
+    this.manifestSeen?.(text);
   }
 
   /** Merge a stored manifest state (or null) into Rust's: `{ write, ahead }` (§3.1). */
@@ -633,6 +640,8 @@ class Auth {
       // refused, still tried at the next sign-in, and replaced only when recovery or
       // approval completes. The mark is best effort.
       if (r.refused) {
+        // Offline tables: a revoked device's local copy of this user goes (§8).
+        if (r.user?.id) this.revoked?.(r.user.id);
         await this.store.updateAccount(a => {
           if (a.refused[email]) return false;
           a.refused[email] = true;
@@ -864,7 +873,9 @@ class Auth {
         const r = await call(this.wasm, 'resume', session.email, session.token, JSON.stringify(creds), g);
         return r.cancelled ? fail(cancelled()) : ok({ user: r.user });
       } catch (e) {
-        if (e?.code === 'session_refused') await this.forget(session.token).catch(() => {});
+        if (e?.code === 'session_refused' || e?.code === 'device_revoked') await this.forget(session.token).catch(() => {});
+        // Offline tables: a revoked device's local copy of this user goes (§8).
+        if (e?.code === 'device_revoked' && typeof creds.user_id === 'string') this.revoked?.(creds.user_id);
         throw e;
       }
     });
@@ -932,8 +943,12 @@ export async function createClient(url, options = {}) {
   await loadWasm();
   const base = normalizeUrl(url);
   const fetch = timed(options.fetch ?? globalThis.fetch.bind(globalThis), options.timeoutMs);
-  const store = new Store(options.storage ?? defaultStorage(), base);
+  const storage = options.storage ?? defaultStorage();
+  const store = new Store(storage, base);
   const persist = options.persistSession ?? isBrowser;
+  const offline = offlineOptions(options.offline, storage);
+  /** Offline tables: the last manifest response, to start with when the server is out of reach. */
+  const manifestKey = `haystash-db/v1/${base}/offline/manifest`;
   let wasm, conn;
   try {
     const state = await store.manifest();
@@ -945,15 +960,59 @@ export async function createClient(url, options = {}) {
       JSON.stringify(options.pinned ?? []), options.deviceName ?? defaultDeviceName(), keeper,
     );
     conn = new DeviceConnection(base, fetch, wasm, store);
-    await conn.refresh();
+    if (offline) conn.manifestSeen = text => { store.use(() => store.storage.set(manifestKey, text)).catch(() => {}); };
+    try {
+      await conn.refresh();
+    } catch (e) {
+      // Offline tables: with no network, start with the manifest last accepted here, checked
+      // again against the stored state as any other (§3.1).
+      const kept = offline && e?.code === 'network' ? await store.use(() => store.storage.get(manifestKey)) : null;
+      if (kept === null) throw e;
+      await conn.locked(() => wasm.applyManifest(kept));
+    }
   } catch (e) {
     throw new HaystashError(errorOf(e));
   }
   const auth = new Auth(wasm, store, persist, { credentials: options.credentials, passkeys });
   conn.ended = token => auth.ended(token);
-  await auth.resume();
-  return {
+  const db = {
     auth,
     from: table => new Query(conn, table),
+  };
+  if (!offline) {
+    await auth.resume();
+    return db;
+  }
+
+  const sync = new Sync({
+    base, wasm, conn, auth, store, persist, options: offline,
+    fetch: options.fetch ?? globalThis.fetch.bind(globalThis),
+  });
+  // Before the first resume: a device the server calls revoked loses its local copy (§8).
+  auth.revoked = user => sync.revoked(user);
+  await auth.resume();
+  // signOut wipes this user's local copy and outbox, and is refused while writes are pending
+  // unless `{ discardPending: true }` (§8). The sign-out itself still takes effect at once.
+  const signOut = auth.signOut.bind(auth);
+  auth.signOut = async (opts = {}) => {
+    const refused = sync.pendingRefusal(opts);
+    if (refused) return fail(refused);
+    // At once, not after a round on its way: that round stops before it writes anything. And
+    // again after anything already queued (an open of this user's copy on its way).
+    const user = auth.user?.id ?? sync.user;
+    const wiping = sync.wipe(user).then(() => null, e => e);
+    sync.serial(() => sync.wipe(user, { tell: false })).catch(() => {});
+    const out = signOut();
+    const [r, w] = await Promise.all([out, wiping]);
+    return w && !r.error ? fail(new HaystashError({ code: 'storage_failed', message: 'signed out, but the local copy could not be deleted' })) : r;
+  };
+  await sync.start();
+  return {
+    ...db,
+    /** The local copy of an offline table: `not_offline` if it is not one. */
+    local: table => localTable(sync, table),
+    sync,
+    /** Stop syncing and close the local copy (kept on the device). */
+    close: () => sync.close(),
   };
 }

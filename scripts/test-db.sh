@@ -3,13 +3,14 @@
 #   scripts/test-db.sh                      everything
 #   scripts/test-db.sh --rust-only          the Rust suites and the packages/db/pkg check
 #   scripts/test-db.sh --node-only          the Node and browser suites
-#   scripts/test-db.sh --no-browser         everything but the browser suites (console and the e2e-console, e2e-own-signin, e2e-passkey suites)
+#   scripts/test-db.sh --no-browser         everything but the browser suites (console and the e2e-console, e2e-offline, e2e-offline-notes, e2e-own-signin, e2e-passkey suites)
 #   scripts/test-db.sh --only core,gate     only the named suites (combines with the flags above)
 #   scripts/test-db.sh --pg-image postgres:17
 #                                           the haystash-db Rust tests against that Postgres image,
 #                                           run in Docker as scripts/pg-dev.sh's cluster (port 54329
 #                                           must be free: scripts/pg-dev.sh stop), removed afterwards
-# Suites, in order: core gate sdk db-wasm db pkg node-db cli console e2e-db e2e-console e2e-own-signin e2e-passkey
+# Suites, in order: core gate sdk db-wasm db pkg node-db cli agent-demo console e2e-db e2e-offline e2e-offline-notes e2e-console e2e-own-signin e2e-passkey
+# The cli and agent-demo suites need their npm dependencies installed (npm ci in packages/cli, apps/agent-demo).
 # A suite whose files do not exist yet fails as MISSING, unless ALLOW_MISSING=1.
 # Postgres comes from scripts/pg-dev.sh (port 54329). CARGO_BUILD_JOBS defaults to 2. The browser
 # suites need playwright-core and Chromium (/usr/bin/chromium, or CHROME=...).
@@ -18,12 +19,16 @@ cd "$(dirname "$0")/.." || exit 1
 export PATH="$HOME/.cargo/bin:$PATH"
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}"
 
-ALL=(core gate keeper sdk db-wasm db pkg node-db cli console e2e-db e2e-console e2e-own-signin e2e-passkey)
+ALL=(core gate keeper sdk db-wasm db pkg node-db cli agent-demo console e2e-db e2e-offline e2e-offline-notes e2e-console e2e-own-signin e2e-passkey)
 RUST=" core gate keeper sdk db-wasm db pkg "
-BROWSER=" console e2e-console e2e-own-signin e2e-passkey "
-NEEDS_PG=" db cli e2e-db e2e-console e2e-own-signin e2e-passkey "
+BROWSER=" console e2e-offline e2e-offline-notes e2e-console e2e-own-signin e2e-passkey "
+NEEDS_PG=" db cli agent-demo e2e-db e2e-offline e2e-offline-notes e2e-console e2e-own-signin e2e-passkey "
+# migrate-demo: apps/migrate-demo against a private mongod (needs mongod, and npm ci in packages/cli
+# and apps/migrate-demo). Runs last.
+ALL+=(migrate-demo)
+NEEDS_PG+="migrate-demo "
 
-usage() { sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+usage() { sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
 
 rust_only=0 node_only=0 no_browser=0 only="" pg_image=""
 while (($#)); do
@@ -67,8 +72,12 @@ present() {
     pkg) [[ -x scripts/build-db-wasm.sh && -d packages/db/pkg ]] ;;
     node-db) has_tests packages/db/test ;;
     cli) has_tests packages/cli/test ;;
+    agent-demo) has_tests apps/agent-demo/test ;;
+    migrate-demo) has_tests apps/migrate-demo/test ;;
     console) [[ -f apps/console/test.mjs ]] ;;
     e2e-db) [[ -f scripts/e2e-db.mjs ]] ;;
+    e2e-offline) [[ -f scripts/e2e-offline.mjs ]] ;;
+    e2e-offline-notes) [[ -f scripts/e2e-offline-notes.mjs ]] ;;
     e2e-console) [[ -f scripts/e2e-console.mjs ]] ;;
     e2e-own-signin) [[ -f scripts/e2e-own-signin.mjs ]] ;;
     e2e-passkey) [[ -f scripts/e2e-passkey.mjs ]] ;;
@@ -93,8 +102,12 @@ run_suite() {
     pkg) pkg_check ;;
     node-db) node --test packages/db/test/ ;;
     cli) node --test packages/cli/test/ ;;
+    agent-demo) node --test apps/agent-demo/test/ ;;
+    migrate-demo) node --test apps/migrate-demo/test/ ;;
     console) node apps/console/test.mjs ;;
     e2e-db) node scripts/e2e-db.mjs ;;
+    e2e-offline) node scripts/e2e-offline.mjs ;;
+    e2e-offline-notes) node scripts/e2e-offline-notes.mjs ;;
     e2e-console) node scripts/e2e-console.mjs ;;
     e2e-own-signin) node scripts/e2e-own-signin.mjs ;;
     e2e-passkey) node scripts/e2e-passkey.mjs ;;
@@ -108,11 +121,11 @@ since() { awk -v a="$1" -v b="$(now)" 'BEGIN { printf "%.1f", b - a }'; }
 
 summary() {
   echo
-  printf '%-14s %-24s %8s\n' suite result seconds
-  printf '%-14s %-24s %8s\n' -------------- ------------------------ --------
+  printf '%-18s %-24s %8s\n' suite result seconds
+  printf '%-18s %-24s %8s\n' ------------------ ------------------------ --------
   local i
   for i in "${!names[@]}"; do
-    printf '%-14s %-24s %8s\n' "${names[$i]}" "${results[$i]}" "${times[$i]}"
+    printf '%-18s %-24s %8s\n' "${names[$i]}" "${results[$i]}" "${times[$i]}"
   done
 }
 

@@ -1,6 +1,8 @@
 //! Static files (`docs/db/SPEC.md` §1): `/console/` from `apps/console`, `/journal/` from
-//! `apps/journal` (only with `HAYSTASH_EXAMPLES=1`: it shares the console's origin), `/sdk/`
-//! from `packages/db`, and `/` redirecting to `/console/`.
+//! `apps/site/demo` (only with `HAYSTASH_EXAMPLES=1`: it shares the console's origin; the same
+//! files are the website's live demo at `/demo/`), `/offline-notes/` from `apps/offline-notes`
+//! (the offline tables example, also only with `HAYSTASH_EXAMPLES=1`), `/sdk/` from
+//! `packages/db`, and `/` redirecting to `/console/`.
 //!
 //! Only files of known static types are served, with their content type. Never a directory
 //! listing, a dot-file, a `*.mjs` development script, a test or screenshot directory, or
@@ -30,7 +32,7 @@ const CONSOLE_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'sel
     form-action 'none'; frame-ancestors 'none'";
 
 /// The example app's own policy (as in its `index.html`: the SDK compiles WebAssembly), plus
-/// `frame-ancestors`, as for the console.
+/// `frame-ancestors`, as for the console. The offline notes example uses the same one.
 const JOURNAL_CSP: &str = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; \
     style-src 'self'; font-src 'self'; img-src 'self' data:; connect-src 'self'; \
     base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
@@ -63,7 +65,7 @@ fn content_type(name: &str) -> Option<&'static str> {
 }
 
 /// The static routes; `/console/` (and `/`, leading there) unless the console is switched off
-/// (`HAYSTASH_CONSOLE=0`), `/journal/` only when the example app is switched on.
+/// (`HAYSTASH_CONSOLE=0`), `/journal/` and `/offline-notes/` only when the examples are switched on.
 pub fn router(st: Arc<AppState>) -> Router {
     let mut r = Router::new()
         .route("/sdk", get(|| async { Redirect::permanent("/sdk/") }))
@@ -86,7 +88,13 @@ pub fn router(st: Arc<AppState>) -> Router {
                 get(|| async { Redirect::permanent("/journal/") }),
             )
             .route("/journal/", get(file))
-            .route("/journal/*rest", get(file));
+            .route("/journal/*rest", get(file))
+            .route(
+                "/offline-notes",
+                get(|| async { Redirect::permanent("/offline-notes/") }),
+            )
+            .route("/offline-notes/", get(file))
+            .route("/offline-notes/*rest", get(file));
     }
     r.with_state(st)
 }
@@ -143,12 +151,14 @@ pub(crate) fn relative(rest: &str) -> Option<PathBuf> {
     Some(path)
 }
 
-/// The served directory for a request path, its name (`console`, `journal`, `sdk`), and the
+/// The served directory for a request path, its name (`console`, `journal`, `offline-notes`,
+/// `sdk`), and the
 /// rest of the path after its prefix.
 fn served<'a>(web_dir: &Path, path: &'a str) -> Option<(PathBuf, &'static str, &'a str)> {
     for (name, dir) in [
         ("console", "apps/console"),
-        ("journal", "apps/journal"),
+        ("journal", "apps/site/demo"),
+        ("offline-notes", "apps/offline-notes"),
         ("sdk", "packages/db"),
     ] {
         if let Some(rest) = path
@@ -230,7 +240,7 @@ async fn file(State(st): State<Arc<AppState>>, req: Request) -> Response {
     res
 }
 
-/// On every response: `nosniff` and `no-referrer`; on `/console/` and `/journal/`, no framing
+/// On every response: `nosniff` and `no-referrer`; on `/console/` and the examples, no framing
 /// and a content security policy; on `/sdk/`, `access-control-allow-origin: *`.
 pub(crate) async fn security_headers(req: Request, next: Next) -> Response {
     let path = req.uri().path().to_string();
@@ -240,7 +250,7 @@ pub(crate) async fn security_headers(req: Request, next: Next) -> Response {
     };
     let csp = if under("/console") {
         Some(CONSOLE_CSP)
-    } else if under("/journal") {
+    } else if under("/journal") || under("/offline-notes") {
         Some(JOURNAL_CSP)
     } else {
         None

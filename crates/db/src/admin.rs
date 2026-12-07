@@ -129,7 +129,10 @@ pub fn router(st: Arc<AppState>) -> Router {
     Router::new()
         .route("/overview", get(overview))
         .route("/tables", get(list_tables).post(create_table))
-        .route("/tables/:t", get(get_table).delete(delete_table))
+        .route(
+            "/tables/:t",
+            get(get_table).delete(delete_table).patch(patch_table),
+        )
         .route("/tables/:t/columns", post(add_column))
         .route("/tables/:t/columns/:c", axum::routing::delete(drop_column))
         .route("/tables/:t/access", put(set_access))
@@ -251,6 +254,9 @@ async fn table_json(
         select.push(format!(
             "count(*) FILTER (WHERE left({q}, 6) = 'hs1.k.')::int8"
         ));
+        select.push(format!(
+            "count(*) FILTER (WHERE left({q}, 6) = 'hs1.o.')::int8"
+        ));
     }
     let row = count_within(
         tx,
@@ -285,9 +291,10 @@ async fn table_json(
                     "waiting_rows": n(i),
                     "sealed_rows": n(i + 1),
                     "device_rows": n(i + 2),
+                    "offline_rows": n(i + 3),
                     "constraint_ok": c.constraint_ok(),
                 });
-                i += 3;
+                i += 4;
                 v
             });
             json!({
@@ -306,6 +313,8 @@ async fn table_json(
         "row_count": n(0),
         "columns": columns,
         "policies_intact": policies_intact(t),
+        "offline": t.offline_ready(),
+        "offline_building": t.offline && !t.offline_ready(),
     }))
 }
 
@@ -446,8 +455,12 @@ async fn overview(State(st): St, req: Request) -> Response {
                     }
                 }
             }
+            let sync_lag = crate::sync::lag(&tx).await?;
+            let offline_tables = tables.iter().filter(|t| t.offline_ready()).count();
             tx.commit().await?;
             Ok(Json(json!({
+                "offline_tables": offline_tables,
+                "sync_lag": sync_lag,
                 "project": st.project,
                 "postgres": version.split_whitespace().next().unwrap_or(&version),
                 "tables": tables.len(),
@@ -574,6 +587,7 @@ async fn delete_table(State(st): St, Path(name): Path<String>, req: Request) -> 
                 .await?;
             tx.execute("DELETE FROM haystash.tables WHERE name = $1", &[&name])
                 .await?;
+            crate::sync::forget(&tx, &name).await?;
             tx.commit().await?;
             drop(conn);
             let version = if retired.is_empty() {
@@ -684,6 +698,8 @@ async fn add_column(State(st): St, Path(table): Path<String>, req: Request) -> R
                 quote_ident(&spec.name)
             ))
             .await?;
+            // Existing rows gain the column without a write: devices sync again (§6.4.1).
+            crate::sync::bump(&tx, &table).await?;
             if spec.locked {
                 // Managed from now on (as `private`, the mode it already has), so reconcile
                 // completes the lock if the manifest cannot follow at once (L4).
@@ -780,6 +796,7 @@ async fn drop_column(
             }
             tx.batch_execute(&format!("ALTER TABLE {} DROP COLUMN {q}", t.sql_name()))
                 .await?;
+            crate::sync::bump(&tx, &table).await?;
             tx.commit().await?;
             drop(conn);
             let version = if retired.is_empty() {
@@ -793,6 +810,68 @@ async fn drop_column(
             let mut t = read_table(&st, &table).await?;
             t["manifest_version"] = json!(version);
             Ok(Json(t).into_response())
+        }
+        .await,
+    )
+}
+
+/// `PATCH /admin/tables/{t}` `{"offline": bool}` (§6.4.1): the `Table`, or `409
+/// offline_cells_remain` with `{count}` while Offline cells remain.
+async fn patch_table(State(st): St, Path(table): Path<String>, req: Request) -> Response {
+    done(
+        async {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Body {
+                offline: bool,
+            }
+            let b: Body = parse(
+                read_json(req.into_body()).await?,
+                "{\"offline\": true | false}",
+            )?;
+            let guard = schema_guard(&st).await?;
+            let r = crate::sync::set_offline_locked(&st, &guard, &table, b.offline).await?;
+            drop(guard);
+            if let crate::sync::Offline::CellsRemain { count, columns, pk } = r {
+                let sql_name = format!("public.{}", quote_ident(&table));
+                let clear = columns
+                    .iter()
+                    .map(|c| {
+                        let q = quote_ident(c);
+                        format!("UPDATE {sql_name} SET {q} = NULL WHERE left({q}, 6) = 'hs1.o.';")
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let nulls = columns
+                    .iter()
+                    .map(|c| format!("{c:?}: null"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return Ok((
+                    StatusCode::CONFLICT,
+                    Json(json!({
+                        "error": "offline_cells_remain",
+                        "message": format!(
+                            "{} an Offline cell (in {}), written by a device while its keys \
+                             were closed; offline stays on until none is left. Each settles when \
+                             a device of the row's owner next unlocks and syncs. To give those \
+                             values up instead, write null to them: with the service key, PATCH \
+                             /v1/rows/{table}?{pk}=eq.<key> with {{{nulls}}} for each such row, \
+                             or in SQL: {clear}",
+                            rows_have(count),
+                            columns
+                                .iter()
+                                .map(|c| format!("column {c:?}"))
+                                .collect::<Vec<_>>()
+                                .join(", "),
+                        ),
+                        "count": count,
+                        "columns": columns,
+                    })),
+                )
+                    .into_response());
+            }
+            Ok(Json(read_table(&st, &table).await?).into_response())
         }
         .await,
     )
@@ -1020,7 +1099,8 @@ async fn view_rows(State(st): St, Path(table): Path<String>, Query(p): Query<Pag
             let rows = tx
                 .query(
                     &format!(
-                        "SELECT to_json({r})::text FROM (SELECT * FROM {}{order} LIMIT $1 OFFSET $2) AS {r}",
+                        "SELECT to_json({r})::text FROM (SELECT {} FROM {} AS t{order} LIMIT $1 OFFSET $2) AS {r}",
+                        t.star("t"),
                         t.sql_name(),
                         r = t.row_alias()
                     ),

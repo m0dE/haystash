@@ -50,6 +50,13 @@ pub struct Config {
     /// The most any `/v1` statement may run, below the per-caller timeouts (§4.1). Set for a
     /// hosted project from its settings; `None` (self-hosted): those timeouts only.
     pub statement_timeout: Option<std::time::Duration>,
+    /// How long tombstones of offline tables are kept (`HAYSTASH_TOMBSTONE_DAYS`, 1 to 3650):
+    /// 30 days (§6.4.3).
+    pub tombstone_retention: std::time::Duration,
+    /// How often an open ping stream gets a keep-alive comment (§6.4.5): 25 s. Tests shorten it.
+    pub stream_keepalive: std::time::Duration,
+    /// How often an open ping stream checks its session again (§6.4.5): 60 s. Tests shorten it.
+    pub stream_recheck: std::time::Duration,
 }
 
 /// Never prints the database URL, only what `describe_database` allows.
@@ -142,7 +149,7 @@ const RATE_PER_SEC: std::ops::RangeInclusive<f64> = 1.0..=10_000.0;
 const SIGNUPS_PER_HOUR: std::ops::RangeInclusive<f64> = 1.0..=100_000.0;
 
 /// Flags and environment variables, flag first: `--database-url`/`DATABASE_URL` and so on.
-const SETTINGS: [(&str, &str); 13] = [
+const SETTINGS: [(&str, &str); 14] = [
     ("--database-url", "DATABASE_URL"),
     ("--data-dir", "HAYSTASH_DATA_DIR"),
     ("--port", "PORT"),
@@ -156,6 +163,7 @@ const SETTINGS: [(&str, &str); 13] = [
     ("--password-signin", "HAYSTASH_PASSWORD_SIGNIN"),
     ("--keeper", "HAYSTASH_KEEPER"),
     ("--console", "HAYSTASH_CONSOLE"),
+    ("--tombstone-days", "HAYSTASH_TOMBSTONE_DAYS"),
 ];
 
 impl Config {
@@ -179,6 +187,9 @@ impl Config {
             admin_count_budget: std::time::Duration::from_secs(10),
             console: true,
             statement_timeout: None,
+            tombstone_retention: std::time::Duration::from_secs(30 * 24 * 3600),
+            stream_keepalive: std::time::Duration::from_secs(25),
+            stream_recheck: std::time::Duration::from_secs(60),
         }
     }
 
@@ -289,6 +300,18 @@ impl Config {
                      their keys with a Keeper)"
                 ),
             };
+        }
+        if let Some(d) = get("--tombstone-days", "HAYSTASH_TOMBSTONE_DAYS") {
+            let days = d.parse::<u64>().ok().filter(|v| (1..=3650).contains(v));
+            cfg.tombstone_retention = std::time::Duration::from_secs(
+                days.with_context(|| {
+                    format!(
+                        "HAYSTASH_TOMBSTONE_DAYS {d:?} must be a whole number of days from 1 to \
+                         3650 (how long deletions of offline tables are kept for devices)"
+                    )
+                })? * 24
+                    * 3600,
+            );
         }
         Ok(cfg)
     }
@@ -558,8 +581,16 @@ mod tests {
             |v: &'static str| env(&[("DATABASE_URL", "postgres://x/y"), ("HAYSTASH_CONSOLE", v)]);
         assert!(Config::new("x").console);
         assert!(Config::from_args_and_env(args(&[]), e("")).unwrap().console);
-        assert!(!Config::from_args_and_env(args(&[]), e("0")).unwrap().console);
-        assert!(Config::from_args_and_env(args(&["--console=1"]), e("0")).unwrap().console);
+        assert!(
+            !Config::from_args_and_env(args(&[]), e("0"))
+                .unwrap()
+                .console
+        );
+        assert!(
+            Config::from_args_and_env(args(&["--console=1"]), e("0"))
+                .unwrap()
+                .console
+        );
         assert!(Config::from_args_and_env(args(&[]), e("maybe")).is_err());
     }
 

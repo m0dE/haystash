@@ -110,8 +110,10 @@ async fn overview_route_reports_counts() {
             "locked_columns",
             "locking_columns",
             "manifest_version",
+            "offline_tables",
             "postgres",
             "project",
+            "sync_lag",
             "tables",
             "users",
             "waiting_cells"
@@ -155,6 +157,7 @@ async fn overview_route_reports_counts() {
             "project": s.st().project, "postgres": r.body["postgres"], "tables": 2,
             "locked_columns": 1, "locking_columns": 1, "waiting_cells": 2,
             "users": 2, "imported_unclaimed": 2, "manifest_version": 2,
+            "offline_tables": 0, "sync_lag": r.body["sync_lag"],
         })
     );
 }
@@ -188,6 +191,7 @@ async fn table_routes_have_the_pinned_shape() {
         notes,
         &json!({
             "name": "notes", "access": "owner", "pk": "id", "row_count": 1, "policies_intact": true,
+            "offline": false, "offline_building": false,
             "columns": [
                 { "name": "id", "type": "uuid", "nullable": false, "default": "gen_random_uuid()", "lock": null },
                 { "name": "owner", "type": "text", "nullable": false,
@@ -197,7 +201,7 @@ async fn table_routes_have_the_pinned_shape() {
                 { "name": "n", "type": "integer", "nullable": true, "default": null, "lock": null },
                 { "name": "body", "type": "text", "nullable": true, "default": null,
                   "lock": { "state": "locked", "since": since, "waiting_rows": 0, "sealed_rows": 0, "device_rows": 1,
-                            "constraint_ok": true } },
+                            "offline_rows": 0, "constraint_ok": true } },
             ],
         })
     );
@@ -1337,9 +1341,12 @@ async fn static_files_are_served_safely() {
     std::fs::create_dir_all(web.join("packages/db/pkg")).unwrap();
     std::fs::create_dir_all(web.join("packages/db/test")).unwrap();
     std::fs::create_dir_all(web.join("packages/db/node_modules/x")).unwrap();
-    std::fs::create_dir_all(web.join("apps/journal")).unwrap();
+    std::fs::create_dir_all(web.join("apps/site/demo")).unwrap();
+    std::fs::create_dir_all(web.join("apps/offline-notes")).unwrap();
     for (path, text) in [
-        ("apps/journal/index.html", "<!doctype html>journal"),
+        ("apps/site/demo/index.html", "<!doctype html>journal"),
+        ("apps/offline-notes/index.html", "<!doctype html>notes"),
+        ("apps/offline-notes/setup.mjs", "secret setup"),
         ("apps/console/index.html", "<!doctype html>console"),
         ("apps/console/app.js", "export {}"),
         ("apps/console/views/lock.js", "export {}"),
@@ -1437,6 +1444,8 @@ async fn static_files_are_served_safely() {
         "/journal",
         "/journal/",
         "/journal/index.html",
+        "/offline-notes/",
+        "/offline-notes/index.html",
     ] {
         let r = get(path).await;
         assert_eq!(r.status, 404, "{path}: {}", r.body);
@@ -1468,7 +1477,12 @@ async fn static_files_are_served_safely() {
         c.examples = true;
     })
     .await;
-    for path in ["/journal/", "/journal/index.html"] {
+    for path in [
+        "/journal/",
+        "/journal/index.html",
+        "/offline-notes/",
+        "/offline-notes/index.html",
+    ] {
         let r = send(plain.get(format!("{}{path}", s.base))).await;
         assert_eq!(r.status, 200, "{path}");
         assert_eq!(r.header("x-frame-options"), Some("DENY"), "{path}");
@@ -1480,6 +1494,11 @@ async fn static_files_are_served_safely() {
     }
     let r = send(plain.get(format!("{}/journal", s.base))).await;
     assert_eq!(r.header("location"), Some("/journal/"));
+    let r = send(plain.get(format!("{}/offline-notes", s.base))).await;
+    assert_eq!(r.header("location"), Some("/offline-notes/"));
+    // Its setup script is not served.
+    let r = send(plain.get(format!("{}/offline-notes/setup.mjs", s.base))).await;
+    assert_eq!(r.status, 404);
     drop(s);
     let _ = std::fs::remove_dir_all(&web);
 }

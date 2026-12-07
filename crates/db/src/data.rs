@@ -9,6 +9,7 @@ use crate::error::ApiError;
 use crate::pg;
 use crate::pg::act_as;
 use crate::query::{self, known, Param, RowQuery, Sql};
+use crate::sync::{self, Op};
 use crate::AppState;
 use axum::body::Body;
 use axum::extract::{Path, Query, Request, State};
@@ -17,7 +18,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures::StreamExt;
-use haystash_core::locked::{form, Origin, CHECK_LOCKED};
+use haystash_core::locked::{form, Origin, CHECK_LOCKED, CHECK_LOCKED_OFFLINE};
 use serde_json::{json, Map, Value};
 use std::sync::{Arc, LazyLock};
 use tokio_postgres::error::SqlState;
@@ -51,6 +52,8 @@ pub fn router(st: Arc<AppState>) -> Router {
                 .delete(delete_rows),
         )
         .route("/settle/:table", post(settle))
+        .route("/changes/stream", get(crate::stream::stream))
+        .route("/changes/:table", get(sync::changes))
         .with_state(st)
 }
 
@@ -73,6 +76,15 @@ static DEVICE_CELL: LazyLock<regex::Regex> =
 /// A well-formed Device cell (§2.1).
 pub fn is_device_cell(s: &str) -> bool {
     form(s) == Some(Origin::Device) && DEVICE_CELL.is_match(s)
+}
+
+static OFFLINE_CELL: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(CHECK_LOCKED_OFFLINE).expect("CHECK_LOCKED_OFFLINE is a valid regex")
+});
+
+/// A well-formed Offline cell (§2.1, §6.4.4).
+pub fn is_offline_cell(s: &str) -> bool {
+    form(s) == Some(Origin::Offline) && OFFLINE_CELL.is_match(s)
 }
 
 /// `{"rows": [...]}` from rows Postgres already encoded as JSON text, so numbers are passed
@@ -124,7 +136,7 @@ fn check_manifest_header(st: &AppState, headers: &HeaderMap, who: &Caller) -> Re
 /// request's transaction, the table is locked `ACCESS SHARE` (waiting at most 5 s, else
 /// `409 busy`) and the catalog read again: that second read decides access, row-level security
 /// and the locked columns, and no schema change can land between it and the statement.
-async fn reachable(
+pub(crate) async fn reachable(
     st: &AppState,
     tx: &Transaction<'_>,
     who: &Caller,
@@ -222,7 +234,20 @@ fn check_row(
                     ))
                 }
                 _ => {
-                    if !v.as_str().is_some_and(is_device_cell) {
+                    let cell = v.as_str().unwrap_or_default();
+                    if is_offline_cell(cell) {
+                        // Sealed by the owner's own device while offline (§6.4.4): only on an
+                        // offline table, and only into the caller's own rows (the owner rule).
+                        if !t.offline {
+                            return Err(ApiError::bad(
+                                "not_offline",
+                                format!(
+                                    "table {:?} is not offline: write Device cells to {k:?}",
+                                    t.name
+                                ),
+                            ));
+                        }
+                    } else if !is_device_cell(cell) {
                         return Err(ApiError::manifest_stale());
                     }
                 }
@@ -250,19 +275,109 @@ async fn run(
     st: &AppState,
     who: &Caller,
     name: &str,
-    write: bool,
     build: impl FnOnce(&Table) -> Result<Sql, ApiError>,
 ) -> Result<Vec<String>, ApiError> {
-    run_unfiltered(st, who, name, write, build)
+    run_unfiltered(st, who, name, None, build)
         .await
+        .map(|d| d.rows)
         .map_err(|e| e.for_caller(who))
+}
+
+/// What kind of write a request is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Kind {
+    Insert,
+    Update,
+    Delete,
+}
+
+/// A write: its kind and its operation id (§6.4.4).
+pub(crate) struct Write {
+    kind: Kind,
+    op: Option<Op>,
+    /// Made against an older manifest (§3.2). With an operation id this is answered only once
+    /// the id is known not to be recorded: a retry of an operation already applied gets its
+    /// recorded outcome, not `manifest_stale` (which would have the device rewrite it, and the
+    /// rewrite be refused as `op_reused`).
+    stale: bool,
+}
+
+/// Run write `build` for `who` and answer it: the rows written; on an offline table, `404
+/// row_gone` for an update or delete with an operation id that matched nothing, and pings to
+/// the streams of the rows' owners (§6.4.4); a recorded outcome for an operation already
+/// applied.
+async fn run_write(
+    st: &AppState,
+    who: &Caller,
+    name: &str,
+    write: Write,
+    build: impl FnOnce(&Table) -> Result<Sql, ApiError>,
+) -> Result<Response, ApiError> {
+    let done = run_unfiltered(st, who, name, Some(&write), build)
+        .await
+        .map_err(|e| e.for_caller(who))?;
+    if let Some((status, body)) = done.replay {
+        return Ok(sync::replay(status, body));
+    }
+    let t = done.table;
+    if t.offline && !done.rows.is_empty() {
+        st.sync.hub.ping(&t.name, &owners_of(who, &done.rows));
+    }
+    let (status, body) = outcome(write.kind, &t, write.op.is_some(), &done.rows);
+    if status == StatusCode::NOT_FOUND {
+        return Err(sync::row_gone());
+    }
+    Ok((status, [(header::CONTENT_TYPE, "application/json")], body).into_response())
+}
+
+/// The owners of rows written: the signed-in caller, or each row's `owner` for the service key.
+fn owners_of(who: &Caller, rows: &[String]) -> Vec<String> {
+    match who {
+        Caller::User(uid) => vec![uid.clone()],
+        _ => {
+            let mut owners: Vec<String> = rows
+                .iter()
+                .filter_map(|r| serde_json::from_str::<Value>(r).ok())
+                .filter_map(|r| r.get("owner").and_then(Value::as_str).map(str::to_string))
+                .collect();
+            owners.sort();
+            owners.dedup();
+            owners
+        }
+    }
+}
+
+/// The status and body of a write that ran: `404 row_gone` for an update or delete carrying an
+/// operation id that matched nothing on an offline table (§6.4.4), else the rows.
+fn outcome(kind: Kind, t: &Table, op: bool, rows: &[String]) -> (StatusCode, String) {
+    if op && rows.is_empty() && kind != Kind::Insert && t.offline {
+        let e = sync::row_gone();
+        return (
+            e.status,
+            json!({ "error": e.code, "message": e.message }).to_string(),
+        );
+    }
+    let status = if kind == Kind::Insert {
+        StatusCode::CREATED
+    } else {
+        StatusCode::OK
+    };
+    (status, format!("{{\"rows\":[{}]}}", rows.join(",")))
+}
+
+/// What a request's transaction gave.
+struct Done {
+    rows: Vec<String>,
+    table: Table,
+    /// The recorded outcome of an operation already applied (§6.4.4).
+    replay: Option<(StatusCode, String)>,
 }
 
 /// A `/v1` request's connection, while the request uses it. If the request is dropped meanwhile
 /// (its client went away), the query running is cancelled in the background, the connection is
 /// waited for and closed, and only then is the request's in-flight place (§6) freed: a client
 /// cannot free its places early by hanging up (H1).
-struct RequestConn {
+pub(crate) struct RequestConn {
     conn: Option<deadpool_postgres::Object>,
     token: tokio_postgres::CancelToken,
     database_url: String,
@@ -270,7 +385,7 @@ struct RequestConn {
 }
 
 impl RequestConn {
-    async fn get(st: &AppState) -> Result<RequestConn, ApiError> {
+    pub(crate) async fn get(st: &AppState) -> Result<RequestConn, ApiError> {
         let conn = pg::conn(&st.pool).await?;
         Ok(RequestConn {
             token: conn.cancel_token(),
@@ -280,12 +395,12 @@ impl RequestConn {
         })
     }
 
-    fn conn(&mut self) -> &mut deadpool_postgres::Object {
+    pub(crate) fn conn(&mut self) -> &mut deadpool_postgres::Object {
         self.conn.as_mut().expect("a connection until done")
     }
 
     /// The work has ended: the connection, as any other (back to the pool when dropped).
-    fn done(mut self) -> deadpool_postgres::Object {
+    pub(crate) fn done(mut self) -> deadpool_postgres::Object {
         self.conn.take().expect("a connection until done")
     }
 }
@@ -334,14 +449,14 @@ async fn run_unfiltered(
     st: &AppState,
     who: &Caller,
     name: &str,
-    write: bool,
+    write: Option<&Write>,
     build: impl FnOnce(&Table) -> Result<Sql, ApiError>,
-) -> Result<Vec<String>, ApiError> {
+) -> Result<Done, ApiError> {
     let mut guard = RequestConn::get(st).await?;
     let rows = rows_in(st, guard.conn(), who, name, write, build).await;
     let conn = guard.done();
     match rows? {
-        Some(rows) => Ok(rows),
+        Some(done) => Ok(done),
         None => {
             // The cancel signal may arrive after the query ended and hit whatever the connection
             // runs next, so the connection is closed rather than returned to the pool.
@@ -361,13 +476,32 @@ async fn rows_in(
     conn: &mut deadpool_postgres::Object,
     who: &Caller,
     name: &str,
-    write: bool,
+    write: Option<&Write>,
     build: impl FnOnce(&Table) -> Result<Sql, ApiError>,
-) -> Result<Option<Vec<String>>, ApiError> {
+) -> Result<Option<Done>, ApiError> {
     let tx = conn.transaction().await?;
-    let t = reachable(st, &tx, who, name, write).await?;
-    let sql = build(&t)?;
+    let t = reachable(st, &tx, who, name, write.is_some()).await?;
     act_as(&tx, &st.roles, who, st.cfg.statement_timeout).await?;
+    let op = match (write.and_then(|w| w.op.as_ref()), who) {
+        (Some(op), Caller::User(uid)) => Some((op, uid)),
+        _ => None,
+    };
+    // A recorded operation is answered before anything about the request is checked again: the
+    // manifest, the values (the lock state may have changed since it was applied).
+    if let Some((op, uid)) = op {
+        if let Some(recorded) = sync::recorded(&tx, uid, op).await? {
+            tx.commit().await?;
+            return Ok(Some(Done {
+                rows: Vec::new(),
+                table: t,
+                replay: Some(recorded),
+            }));
+        }
+    }
+    if write.is_some_and(|w| w.stale) {
+        return Err(ApiError::manifest_stale());
+    }
+    let sql = build(&t)?;
     let stream = tx.query_raw(&sql.text, sql.refs()).await?;
     futures::pin_mut!(stream);
     let (mut rows, mut size) = (Vec::new(), 0usize);
@@ -385,8 +519,16 @@ async fn rows_in(
         }
         rows.push(text);
     }
+    if let (Some((op, uid)), Some(w)) = (op, write) {
+        let (status, body) = outcome(w.kind, &t, true, &rows);
+        sync::record(&tx, uid, op, status, &body).await?;
+    }
     tx.commit().await?;
-    Ok(Some(rows))
+    Ok(Some(Done {
+        rows,
+        table: t,
+        replay: None,
+    }))
 }
 
 async fn manifest(State(st): St) -> Json<Value> {
@@ -435,7 +577,12 @@ async fn schema_inner(st: &AppState, headers: &HeaderMap) -> Result<Response, Ap
             .collect();
         out.insert(
             t.name.clone(),
-            json!({ "access": t.access.as_str(), "pk": t.single_pk(), "columns": columns }),
+            json!({
+                "access": t.access.as_str(),
+                "pk": t.single_pk(),
+                "offline": t.offline_ready(),
+                "columns": columns,
+            }),
         );
     }
     Ok(Json(json!({ "tables": out })).into_response())
@@ -458,7 +605,7 @@ async fn select_inner(
 ) -> Result<Response, ApiError> {
     let who = caller(st, headers).await?;
     let q = RowQuery::parse(params)?;
-    let rows = run(st, &who, name, false, |t| {
+    let rows = run(st, &who, name, |t| {
         q.check(t)?;
         let mut sql = Sql::default();
         let filters = query::where_clause(t, &q.filters, "t", &mut sql);
@@ -466,7 +613,7 @@ async fn select_inner(
         let r = t.row_alias();
         sql.text = format!(
             "SELECT to_json({r})::text FROM (SELECT {} FROM {} AS t{filters}{} LIMIT {limit}::int8 OFFSET {offset}::int8) AS {r}",
-            query::projection(q.select.as_deref(), "t"),
+            query::projection(t, q.select.as_deref(), "t"),
             t.sql_name(),
             query::order_clause(&q.order, "t"),
         );
@@ -476,15 +623,52 @@ async fn select_inner(
     Ok(rows_response(StatusCode::OK, &rows))
 }
 
-/// Caller, then the manifest precondition, then the body: in that order (§3.2).
-async fn write_prelude(st: &AppState, req: Request) -> Result<(Caller, Value), ApiError> {
+/// Caller, then the manifest precondition, then the body: in that order (§3.2). Also the
+/// operation id, if any (§6.4.4). A write carrying an operation id is not refused for an older
+/// manifest here: it may be the retry of one already applied (see [`Write::stale`]).
+async fn write_prelude(
+    st: &AppState,
+    req: Request,
+) -> Result<(Caller, Value, Option<String>, bool), ApiError> {
     let (parts, body) = req.into_parts();
     let who = caller(st, &parts.headers).await?;
-    check_manifest_header(st, &parts.headers, &who)?;
-    if who == Caller::Anon {
+    let (op, stale) = write_checks(st, &parts.headers, &who)?;
+    Ok((who, read_json(body).await?, op, stale))
+}
+
+/// The checks every write starts with: the manifest precondition (§3.2), deferred to
+/// [`rows_in`] when the write carries an operation id; a caller; the operation id, if any
+/// (§6.4.4).
+fn write_checks(
+    st: &AppState,
+    headers: &HeaderMap,
+    who: &Caller,
+) -> Result<(Option<String>, bool), ApiError> {
+    // Only a valid id from a session defers it (any other is refused below, as before).
+    let has_op = matches!(sync::op_id(headers, who), Ok(Some(_)));
+    let stale = match check_manifest_header(st, headers, who) {
+        Ok(()) => false,
+        Err(e) if e.code == "manifest_stale" && has_op => true,
+        Err(e) => return Err(e),
+    };
+    if *who == Caller::Anon {
         return Err(ApiError::unauthorized("sign in to change data"));
     }
-    Ok((who, read_json(body).await?))
+    Ok((sync::op_id(headers, who)?, stale))
+}
+
+/// The write's operation, fingerprinted (§6.4.4).
+fn write_op(
+    id: Option<String>,
+    method: &str,
+    table: &str,
+    params: &[(String, String)],
+    body: &Value,
+) -> Option<Op> {
+    id.map(|id| Op {
+        fingerprint: sync::fingerprint(method, table, params, &body.to_string()),
+        id,
+    })
 }
 
 async fn insert_rows(State(st): St, Path(name): Path<String>, req: Request) -> Response {
@@ -492,7 +676,8 @@ async fn insert_rows(State(st): St, Path(name): Path<String>, req: Request) -> R
 }
 
 async fn insert_inner(st: &AppState, name: &str, req: Request) -> Result<Response, ApiError> {
-    let (who, body) = write_prelude(st, req).await?;
+    let (who, body, op, stale) = write_prelude(st, req).await?;
+    let op = write_op(op, "POST", name, &[], &body);
     let mut rows: Vec<Map<String, Value>> = match body {
         Value::Object(o) => vec![o],
         Value::Array(a) if !a.is_empty() && a.len() <= MAX_ROWS => a
@@ -512,7 +697,12 @@ async fn insert_inner(st: &AppState, name: &str, req: Request) -> Result<Respons
             ))
         }
     };
-    let rows = run(st, &who, name, true, |t| {
+    let write = Write {
+        kind: Kind::Insert,
+        op,
+        stale,
+    };
+    run_write(st, &who, name, write, |t| {
         if let Caller::User(uid) = &who {
             if t.has_owner() {
                 for r in &mut rows {
@@ -538,19 +728,21 @@ async fn insert_inner(st: &AppState, name: &str, req: Request) -> Result<Respons
         )));
         let table = t.sql_name();
         let insert = if keys.is_empty() {
-            format!("INSERT INTO {table} SELECT FROM jsonb_array_elements({p}::jsonb)")
+            format!("INSERT INTO {table} AS t SELECT FROM jsonb_array_elements({p}::jsonb)")
         } else {
             let cols = keys.iter().map(|k| quote_ident(k)).collect::<Vec<_>>().join(", ");
             format!(
-                "INSERT INTO {table} ({cols}) SELECT {cols} FROM jsonb_populate_recordset(NULL::{table}, {p}::jsonb)"
+                "INSERT INTO {table} AS t ({cols}) SELECT {cols} FROM jsonb_populate_recordset(NULL::{table}, {p}::jsonb)"
             )
         };
         let r = t.row_alias();
-        sql.text = format!("WITH {r} AS ({insert} RETURNING *) SELECT to_json({r})::text FROM {r}");
+        sql.text = format!(
+            "WITH {r} AS ({insert} RETURNING {}) SELECT to_json({r})::text FROM {r}",
+            t.star("t")
+        );
         Ok(sql)
     })
-    .await?;
-    Ok(rows_response(StatusCode::CREATED, &rows))
+    .await
 }
 
 fn filters_required(q: &RowQuery) -> Result<(), ApiError> {
@@ -579,7 +771,8 @@ async fn update_inner(
     params: &[(String, String)],
     req: Request,
 ) -> Result<Response, ApiError> {
-    let (who, body) = write_prelude(st, req).await?;
+    let (who, body, op, stale) = write_prelude(st, req).await?;
+    let op = write_op(op, "PATCH", name, params, &body);
     let q = RowQuery::parse(params)?;
     filters_required(&q)?;
     let Value::Object(set) = body else {
@@ -594,7 +787,12 @@ async fn update_inner(
             "send at least one column to set",
         ));
     }
-    let rows = run(st, &who, name, true, |t| {
+    let write = Write {
+        kind: Kind::Update,
+        op,
+        stale,
+    };
+    run_write(st, &who, name, write, |t| {
         q.check(t)?;
         if let (Caller::User(_), Some(k)) = (&who, set.keys().find(|k| t.pk.contains(k))) {
             return Err(ApiError::bad(
@@ -614,13 +812,13 @@ async fn update_inner(
         let (table, r) = (t.sql_name(), t.row_alias());
         sql.text = format!(
             "WITH s AS (SELECT * FROM jsonb_populate_record(NULL::{table}, {p}::jsonb)), \
-             {r} AS (UPDATE {table} AS t SET {assignments} FROM s{filters} RETURNING t.*) \
-             SELECT to_json({r})::text FROM {r}"
+             {r} AS (UPDATE {table} AS t SET {assignments} FROM s{filters} RETURNING {star}) \
+             SELECT to_json({r})::text FROM {r}",
+            star = t.star("t")
         );
         Ok(sql)
     })
-    .await?;
-    Ok(rows_response(StatusCode::OK, &rows))
+    .await
 }
 
 async fn delete_rows(
@@ -639,32 +837,49 @@ async fn delete_inner(
     headers: &HeaderMap,
 ) -> Result<Response, ApiError> {
     let who = caller(st, headers).await?;
-    check_manifest_header(st, headers, &who)?;
+    let (op, stale) = write_checks(st, headers, &who)?;
+    let op = write_op(
+        op,
+        "DELETE",
+        name,
+        params,
+        &Value::Null,
+    );
     let q = RowQuery::parse(params)?;
     filters_required(&q)?;
-    let rows = run(st, &who, name, true, |t| {
+    let write = Write {
+        kind: Kind::Delete,
+        op,
+        stale,
+    };
+    run_write(st, &who, name, write, |t| {
         q.check(t)?;
         let mut sql = Sql::default();
         let filters = query::where_clause(t, &q.filters, "t", &mut sql);
         let r = t.row_alias();
         sql.text = format!(
-            "WITH {r} AS (DELETE FROM {} AS t{filters} RETURNING t.*) SELECT to_json({r})::text FROM {r}",
-            t.sql_name()
+            "WITH {r} AS (DELETE FROM {} AS t{filters} RETURNING {}) SELECT to_json({r})::text FROM {r}",
+            t.sql_name(),
+            t.star("t")
         );
         Ok(sql)
     })
-    .await?;
-    Ok(rows_response(StatusCode::OK, &rows))
+    .await
 }
 
 async fn settle(State(st): St, Path(name): Path<String>, req: Request) -> Response {
     result(settle_inner(&st, &name, req).await)
 }
 
-/// `POST /v1/settle/{table}` (§2.5, §6.2): replace the caller's own Sealed or Waiting cells with
-/// Device cells. A cell in any other form is left as it is.
+/// `POST /v1/settle/{table}` (§2.5, §6.2): replace the caller's own Sealed, Offline or Waiting
+/// cells with Device cells, each only while it is still the exact cell the device opened
+/// (compare-and-swap). A cell in any other form is left as it is.
 async fn settle_inner(st: &AppState, name: &str, req: Request) -> Result<Response, ApiError> {
-    let (who, body) = write_prelude(st, req).await?;
+    let (who, body, _, stale) = write_prelude(st, req).await?;
+    if stale {
+        // A settle is never an outbox operation: an older manifest is refused at once.
+        return Err(ApiError::manifest_stale());
+    }
     let Caller::User(_) = &who else {
         return Err(ApiError::forbidden(
             "session_required",
@@ -684,18 +899,23 @@ async fn settle_inner(st: &AppState, name: &str, req: Request) -> Result<Respons
     let settled = settle_in(st, guard.conn(), &who, name, &entries).await;
     drop(guard.done());
     // Errors as the caller may see them, the commit's too (a deferred constraint).
-    let settled = settled.map_err(|e| e.for_caller(&who))?;
+    let (settled, offline) = settled.map_err(|e| e.for_caller(&who))?;
+    if offline && settled > 0 {
+        if let Caller::User(uid) = &who {
+            st.sync.hub.ping(name, std::slice::from_ref(uid));
+        }
+    }
     Ok(Json(json!({ "settled": settled })).into_response())
 }
 
-/// [`settle_inner`]'s transaction: how many rows were settled.
+/// [`settle_inner`]'s transaction: how many rows were settled, and whether the table is offline.
 async fn settle_in(
     st: &AppState,
     conn: &mut deadpool_postgres::Object,
     who: &Caller,
     name: &str,
     entries: &[Value],
-) -> Result<u64, ApiError> {
+) -> Result<(u64, bool), ApiError> {
     let tx = conn.transaction().await?;
     let t = reachable(st, &tx, who, name, true).await?;
     if t.access != Access::Owner {
@@ -740,15 +960,38 @@ async fn settle_in(
                     format!("column {column:?} is not locked"),
                 ));
             }
-            if !cell.as_str().is_some_and(is_device_cell) {
+            let (Some(new), Some(was)) = (
+                cell.get("cell").and_then(Value::as_str),
+                cell.get("was").and_then(Value::as_str),
+            ) else {
+                return Err(ApiError::bad(
+                    "invalid_cell",
+                    format!(
+                        "the value for {column:?} is not {{\"cell\": <Device cell>, \"was\": \
+                         <digest of the cell opened>}}"
+                    ),
+                ));
+            };
+            if !is_device_cell(new) {
                 return Err(ApiError::bad(
                     "invalid_cell",
                     format!("the value for {column:?} is not a Device cell"),
                 ));
             }
+            if was.len() != 64 || !was.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+                return Err(ApiError::bad(
+                    "invalid_cell",
+                    format!("\"was\" for {column:?} is not a SHA-256 in lowercase hex"),
+                ));
+            }
             let c = quote_ident(column);
-            let p = sql.bind(Param::Text(cell.as_str().unwrap_or_default().into()));
-            let upgradable = format!("(left({c}, 6) = 'hs1.s.' OR left({c}, 4) = 'hs0.')");
+            let p = sql.bind(Param::Text(new.into()));
+            let was = sql.bind(Param::Text(was.into()));
+            // Compare-and-swap (§2.5): only the exact cell the device opened is replaced.
+            let upgradable = format!(
+                "((left({c}, 6) IN ('hs1.s.', 'hs1.o.') OR left({c}, 4) = 'hs0.') \
+                 AND encode(sha256(convert_to({c}, 'UTF8')), 'hex') = {was}::text)"
+            );
             assignments.push(format!(
                 "{c} = CASE WHEN {upgradable} THEN {p}::text ELSE {c} END"
             ));
@@ -770,5 +1013,5 @@ async fn settle_in(
         settled += tx.execute(&sql.text, &sql.refs()).await?;
     }
     tx.commit().await?;
-    Ok(settled)
+    Ok((settled, t.offline))
 }

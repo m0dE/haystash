@@ -140,7 +140,7 @@ test('c1_settles_by_the_key_as_received_even_when_the_app_leaves_it_out', async 
     const [s] = settles(f);
     assert.equal(s.body.length, 1);
     assert.equal(s.body[0].pk, 'r-41');
-    assert.match(s.body[0].set.body, /^hs1\.k\.1\./);
+    assert.match(s.body[0].set.body.cell, /^hs1\.k\.1\./);
     assert.deepEqual(leaks(f.calls, Object.values(MARK)), []);
   } finally {
     await gate.stop();

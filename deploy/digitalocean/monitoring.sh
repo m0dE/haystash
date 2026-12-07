@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Alerting for the hosted network (idempotent; up.sh runs it). Emails the DigitalOcean account
 # owner when:
-#   - a node's or the app's HTTPS endpoint is down for 2 minutes (checked from 2 regions)
+#   - a node's HTTPS endpoint is down for 2 minutes (checked from 2 regions)
 #   - a TLS certificate is within 14 days of expiring
 #   - any haystash-network droplet's disk is >80%, memory >90% or CPU >90% for a sustained window
 source "$(dirname "$0")/lib.sh"
@@ -19,7 +19,6 @@ uptime() { # uptime <name> <url>
 }
 i=0
 for url in $(jq -r '.nodes[].url' "$STATE/network.json"); do i=$((i + 1)); uptime "haystash-node-$i" "$url/v1/health"; done
-uptime "haystash-app" "https://$(host_of "$(ip_of "$(name_of "$APP")")")/"
 
 resource() { # resource <metric type> <value> <window> <description>
   doctl monitoring alert list --format Description --no-header | grep -qxF "$4" && return 0

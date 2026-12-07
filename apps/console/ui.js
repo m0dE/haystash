@@ -161,18 +161,20 @@ export function cellForm(v) {
   if (typeof v !== 'string') return null;
   if (/^hs1\.k\.\d+\./.test(v)) return 'device';
   if (/^hs1\.s\.\d+\./.test(v)) return 'sealed';
+  if (/^hs1\.o\.\d+\./.test(v)) return 'offline';
   if (v.startsWith('hs0.')) return 'waiting';
   return null;
 }
 export const FORM_TEXT = {
   device: { name: 'Device cell', line: 'Encrypted on the owner’s device under the column key. Only the owner’s devices can open it.' },
   sealed: { name: 'Sealed cell', line: 'Sealed by the server to the owner’s public key while the column was locking. Only the owner can open it; their device re-encrypts it as a device cell the next time they read it.' },
+  offline: { name: 'Offline cell', line: 'Encrypted on the owner’s device while it worked offline, sealed to the owner’s own public key. Only the owner can open it; their device re-encrypts it as a device cell the next time it syncs.' },
   waiting: { name: 'Waiting', line: 'Still readable by anyone with database access. Its owner has no keys yet (not signed in since the import, or not finished signing up). It is sealed to them when they sign in, or removed by a purge. If the owner already has keys, it is sealed on the sealer’s next pass.' },
 };
 
 /** Splits a cell into its visible prefix and the rest. */
 export function cellParts(v) {
-  const m = /^(hs1\.[ks]\.\d+\.)(.*)$/s.exec(v) || /^(hs0\.)(.*)$/s.exec(v);
+  const m = /^(hs1\.[kso]\.\d+\.)(.*)$/s.exec(v) || /^(hs0\.)(.*)$/s.exec(v);
   return m ? [m[1], m[2]] : ['', v];
 }
 

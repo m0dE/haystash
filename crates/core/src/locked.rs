@@ -20,11 +20,18 @@ pub const MAX_VALUE_BYTES: usize = 1 << 20;
 pub const CHECK_LOCKED: &str = r"^hs1\.[ks]\.[0-9]{1,10}\.[A-Za-z0-9_-]+$";
 /// Postgres regex for a Device, Sealed or Waiting cell (§2.4).
 pub const CHECK_LOCKING: &str = r"^hs1\.[ks]\.[0-9]{1,10}\.[A-Za-z0-9_-]+$|^hs0\.";
+/// Postgres regex for a Device, Sealed or Offline cell: a locked column of an offline table
+/// (§2.4, §6.4).
+pub const CHECK_LOCKED_OFFLINE: &str = r"^hs1\.[kso]\.[0-9]{1,10}\.[A-Za-z0-9_-]+$";
+/// Postgres regex for a Device, Sealed, Offline or Waiting cell: a locking column of an offline
+/// table (§2.4, §6.4).
+pub const CHECK_LOCKING_OFFLINE: &str = r"^hs1\.[kso]\.[0-9]{1,10}\.[A-Za-z0-9_-]+$|^hs0\.";
 
 /// Version 1 always writes epoch 1 and reads any epoch (§2.1).
 const EPOCH: u32 = 1;
 const DEVICE: &str = "hs1.k.";
 const SEALED: &str = "hs1.s.";
+const OFFLINE: &str = "hs1.o.";
 const WAITING: &str = "hs0.";
 
 /// The ten logical types a locked column may have (§6.3). The server maps Postgres's own
@@ -63,8 +70,9 @@ impl CellCtx<'_> {
             .str(kind);
         t.into_bytes()
     }
-    fn sealed_context(&self, epoch: u32) -> String {
-        format!("cell|{}", b64(&self.bytes(epoch, "s")))
+    /// The `box_seal` context of a Sealed (`kind` "s") or Offline (`kind` "o") cell.
+    fn sealed_context(&self, epoch: u32, kind: &str) -> String {
+        format!("cell|{}", b64(&self.bytes(epoch, kind)))
     }
 }
 
@@ -74,6 +82,9 @@ pub enum Origin {
     Device,
     Sealed,
     Waiting,
+    /// Sealed by the owner's own device to its own box public key, written while its root key
+    /// was not open (offline tables, §6.4).
+    Offline,
 }
 
 /// Compact JSON of a value that may go in a cell: never `null`, at most `MAX_VALUE_BYTES`.
@@ -110,8 +121,30 @@ pub fn encrypt(keys: &UserKeys, ctx: &CellCtx, value: &Value) -> Result<String> 
 /// Sealed cell to the owner's box public key (the server's migration path).
 pub fn seal_for(owner_box_public: &[u8], ctx: &CellCtx, value: &Value) -> Result<String> {
     let plaintext = crypto::pad(&value_json(value)?);
-    let sealed = crypto::box_seal(owner_box_public, &plaintext, &ctx.sealed_context(EPOCH))?;
+    let sealed = crypto::box_seal(
+        owner_box_public,
+        &plaintext,
+        &ctx.sealed_context(EPOCH, "s"),
+    )?;
     Ok(format!("{SEALED}{EPOCH}.{}", b64(&sealed)))
+}
+
+/// Offline cell (`hs1.o.`, §2.4): sealed by the owner's own device to the owner's own box public
+/// key, for a write made while the root key is not open. `own_box_public` must come from the
+/// device's own root key, never from a server response; `ctx.owner` from the device's session.
+pub fn seal_for_self(own_box_public: &[u8], ctx: &CellCtx, value: &Value) -> Result<String> {
+    let plaintext = crypto::pad(&value_json(value)?);
+    let sealed = crypto::box_seal(own_box_public, &plaintext, &ctx.sealed_context(EPOCH, "o"))?;
+    Ok(format!("{OFFLINE}{EPOCH}.{}", b64(&sealed)))
+}
+
+/// What a settle names the cell it replaces by (§2.5): the lowercase hex SHA-256 of the cell's
+/// text, exactly as it was read.
+pub fn cell_digest(cell: &str) -> String {
+    crypto::sha256(cell.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 /// Open a Device, Sealed or Waiting cell.
@@ -134,7 +167,9 @@ pub fn open(keys: &UserKeys, ctx: &CellCtx, cell: &str) -> Result<(Value, Origin
             let iv: [u8; 12] = raw[..12].try_into().unwrap();
             crypto::open(&key, &iv, &raw[12..], &ctx.bytes(epoch, "k"))?
         }
-        _ => crypto::box_open(&keys.boxk, &raw, &ctx.sealed_context(epoch))?,
+        Origin::Sealed => crypto::box_open(&keys.boxk, &raw, &ctx.sealed_context(epoch, "s"))?,
+        Origin::Offline => crypto::box_open(&keys.boxk, &raw, &ctx.sealed_context(epoch, "o"))?,
+        Origin::Waiting => return invalid("not a cell"),
     };
     Ok((parse_value(crypto::unpad(&padded)?)?, origin))
 }
@@ -161,6 +196,8 @@ pub fn form(cell: &str) -> Option<Origin> {
         Some(Origin::Device)
     } else if cell.starts_with(SEALED) {
         Some(Origin::Sealed)
+    } else if cell.starts_with(OFFLINE) {
+        Some(Origin::Offline)
     } else if cell.starts_with(WAITING) {
         Some(Origin::Waiting)
     } else {
@@ -612,7 +649,9 @@ pub fn lock_row(
     Ok(())
 }
 
-/// Open every manifest column of `table` in `row`. Returns the columns that were Sealed or Waiting, re-encrypted as Device cells (for settling).
+/// Open every manifest column of `table` in `row`. Returns the columns that were Sealed, Offline
+/// or Waiting, each as `{"cell": <Device cell>, "was": <cell_digest of the cell opened>}`: the
+/// `set` of a compare-and-swap settle (§2.5).
 /// `owner` must be the row's own `owner` value: it is part of every cell's context.
 pub fn open_row(
     keys: &UserKeys,
@@ -648,8 +687,11 @@ pub fn open_row(
         let (value, origin) = open(keys, &ctx, cell)?;
         // Settling is best-effort (§2.5): a value that cannot be re-encrypted is still read.
         if origin != Origin::Device && c.state != "dropped" {
-            if let Ok(cell) = encrypt(keys, &ctx, &value) {
-                settle.insert(c.column.clone(), Value::String(cell));
+            if let Ok(new) = encrypt(keys, &ctx, &value) {
+                settle.insert(
+                    c.column.clone(),
+                    serde_json::json!({ "cell": new, "was": cell_digest(cell) }),
+                );
             }
         }
         opened.push((c.column.clone(), value));
@@ -1645,17 +1687,102 @@ mod tests {
             "body": seal_for(a.boxk.public(), &ctx("body"), &json!("sealed")).unwrap(),
             "score": waiting(&json!(3)).unwrap(),
         }));
+        let before = r.clone();
         let settle = open_row(a, &m, "notes", "u1", &mut r).unwrap();
         assert_eq!(r, row(json!({ "id": "r1", "body": "sealed", "score": 3 })));
         assert_eq!(settle.len(), 2);
         assert_eq!(
-            open(a, &ctx("body"), settle["body"].as_str().unwrap()).unwrap(),
+            open(a, &ctx("body"), settle["body"]["cell"].as_str().unwrap()).unwrap(),
             (json!("sealed"), Origin::Device)
         );
         assert_eq!(
-            open(a, &ctx("score"), settle["score"].as_str().unwrap()).unwrap(),
+            open(a, &ctx("score"), settle["score"]["cell"].as_str().unwrap()).unwrap(),
             (json!(3), Origin::Device)
         );
+        // Compare-and-swap: each names the exact cell it replaces.
+        for c in ["body", "score"] {
+            assert_eq!(
+                settle[c]["was"],
+                json!(cell_digest(before[c].as_str().unwrap()))
+            );
+        }
+    }
+
+    /// O10 (§2.4, §6.4): an Offline cell opens only with its owner's box key and only as an
+    /// Offline cell, never as a Sealed one (and the other way round), and settles like one.
+    #[test]
+    fn offline_cell_round_trips_and_is_its_own_kind() {
+        let (a, b) = users();
+        let v = json!({ "n": 2 });
+        let c = seal_for_self(a.boxk.public(), &CTX, &v).unwrap();
+        assert!(c.starts_with("hs1.o.1."));
+        assert_eq!(form(&c), Some(Origin::Offline));
+        assert_eq!(open(a, &CTX, &c).unwrap(), (v.clone(), Origin::Offline));
+        assert!(open(b, &CTX, &c).is_err(), "another user's keys");
+        for other in [
+            CellCtx { owner: "u2", ..CTX },
+            CellCtx { column: "x", ..CTX },
+            CellCtx { table: "x", ..CTX },
+            CellCtx {
+                project: "p_OTHER",
+                ..CTX
+            },
+        ] {
+            assert!(open(a, &other, &c).is_err());
+        }
+        // Relabelled: an `o` body under the `s` prefix and the other way round do not open.
+        let as_sealed = c.replacen("hs1.o.", "hs1.s.", 1);
+        assert!(open(a, &CTX, &as_sealed).is_err());
+        let s = seal_for(a.boxk.public(), &CTX, &v).unwrap();
+        assert!(open(a, &CTX, &s.replacen("hs1.s.", "hs1.o.", 1)).is_err());
+        // The Postgres checks: only the offline forms accept it.
+        let re = |p: &str| regex_lite(p, &c);
+        assert!(!re(CHECK_LOCKED) && !re(CHECK_LOCKING));
+        assert!(re(CHECK_LOCKED_OFFLINE) && re(CHECK_LOCKING_OFFLINE));
+        assert!(regex_lite(CHECK_LOCKED_OFFLINE, &s));
+        assert!(!regex_lite(CHECK_LOCKED_OFFLINE, "hs0.1"));
+        assert!(regex_lite(CHECK_LOCKING_OFFLINE, "hs0.1"));
+        // It settles like a Sealed cell.
+        let m = notes_manifest();
+        let mut r = row(json!({ "id": "r1", "body": c.clone() }));
+        let settle = open_row(a, &m, "notes", "u1", &mut r).unwrap();
+        assert_eq!(r["body"], v);
+        assert_eq!(settle["body"]["was"], json!(cell_digest(&c)));
+        assert_eq!(
+            cell_digest("abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    /// The four check regexes, matched the way Postgres does for these simple forms: one
+    /// alternative per `|`, each anchored, `[...]` classes, `{1,10}` and `+`.
+    fn regex_lite(pattern: &str, s: &str) -> bool {
+        pattern.split('|').any(|alt| {
+            let ks = alt.contains("[ks]");
+            let kso = alt.contains("[kso]");
+            if alt == r"^hs0\." {
+                return s.starts_with("hs0.");
+            }
+            let Some(rest) = s.strip_prefix("hs1.") else {
+                return false;
+            };
+            let mut parts = rest.splitn(3, '.');
+            let (kind, epoch, body) = (parts.next(), parts.next(), parts.next());
+            let kind_ok = match kind {
+                Some("k") | Some("s") => ks || kso,
+                Some("o") => kso,
+                _ => false,
+            };
+            kind_ok
+                && epoch.is_some_and(|e| {
+                    (1..=10).contains(&e.len()) && e.bytes().all(|b| b.is_ascii_digit())
+                })
+                && body.is_some_and(|b| {
+                    !b.is_empty()
+                        && b.bytes()
+                            .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
+                })
+        })
     }
 
     /// §2.5: settling is best-effort. A value that opens but cannot be re-encrypted (here a

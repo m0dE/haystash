@@ -157,11 +157,11 @@ test('settling pairs each cell with its own row, even if the app reorders data a
   assert.equal(req.headers['x-haystash-manifest'], '3');
   assert.ok(req.headers.authorization.startsWith('Bearer '));
   assert.deepEqual(req.body.map(e => e.pk), ['w1', 'w3']);
-  assert.ok(req.body.every(e => e.set.mood.startsWith('hs1.k.1.')), 'settled as Device cells');
+  assert.ok(req.body.every(e => e.set.mood.cell.startsWith('hs1.k.1.') && /^[0-9a-f]{64}$/.test(e.set.mood.was)), 'settled as Device cells');
   assert.ok(!JSON.stringify(req.body).match(/happy|sad/));
 
   // Each settled cell reads back as its own row's value.
-  s.rows = req.body.map(e => ({ id: e.pk, owner: user.id, mood: e.set.mood }));
+  s.rows = req.body.map(e => ({ id: e.pk, owner: user.id, mood: e.set.mood.cell }));
   assert.deepEqual(data(await db.from('notes').select()).map(r => [r.id, r.mood]), [['w1', 'happy'], ['w3', 'sad']]);
 
   // A failed settle does not fail the read.
@@ -228,7 +228,7 @@ test('includeStored: settling still happens; an error result has no stored', asy
   assert.deepEqual(r, { data: [{ id: 'k1', owner: user.id, kept: 'as typed' }], error: null, stored: [{ id: 'k1', owner: user.id, kept: 'hs0."as typed"' }] });
   await until(() => settles.length === 1);
   assert.deepEqual(settles[0].body.map(e => e.pk), ['k1']);
-  assert.ok(settles[0].body[0].set.kept.startsWith('hs1.k.1.'), 'settled as a Device cell');
+  assert.ok(settles[0].body[0].set.kept.cell.startsWith('hs1.k.1.'), 'settled as a Device cell');
 
   // A read that fails, here or at the server, has no `stored`.
   s.rows = [{ id: 'k2', owner: user.id, kept: 'not a cell' }];

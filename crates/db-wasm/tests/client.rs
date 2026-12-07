@@ -184,12 +184,13 @@ async fn lock_rows_then_open_rows_with_a_gate_signed_manifest() {
     let (key, set) = &opened.settle[0];
     assert_eq!(*key, json!("r2"), "named by its key as the server sent it");
     for col in ["body", "score"] {
-        assert_eq!(form(set[col].as_str().unwrap()), Some(Origin::Device));
+        assert_eq!(form(set[col]["cell"].as_str().unwrap()), Some(Origin::Device));
+        assert_eq!(set[col]["was"].as_str().unwrap().len(), 64, "the digest of the cell opened");
     }
     let back = c
         .open_rows(
             "notes",
-            &json!([{ "owner": me, "body": set["body"], "score": set["score"] }]),
+            &json!([{ "owner": me, "body": set["body"]["cell"], "score": set["score"]["cell"] }]),
         )
         .unwrap();
     assert_eq!(
@@ -1135,7 +1136,7 @@ async fn settle_key_is_the_primary_key_as_received() {
     assert_eq!(o.settle.len(), 1, "a row with no key value is not settled");
     assert_eq!(o.settle[0].0, json!("r1"));
     assert_eq!(
-        form(o.settle[0].1["title"].as_str().unwrap()),
+        form(o.settle[0].1["title"]["cell"].as_str().unwrap()),
         Some(Origin::Device)
     );
     assert!(!json!(o.settle).to_string().contains("TOP-SECRET"));
@@ -1922,5 +1923,119 @@ async fn known_passkeys_belong_to_the_signed_in_user() {
         x.known_passkeys(),
         ["cred-bob"],
         "B's listing kept; A's never offered"
+    );
+}
+
+/// Offline tables (§8): the local copy's records open only for their user, store and key; with
+/// the keys closed (a strict offline restart) locked values read as locked and writes become
+/// Offline cells to the box key stored at the last unlock; the next unlock opens and settles them.
+#[tokio::test]
+async fn offline_local_copy_and_offline_cells() {
+    use haystash_core::locked::cell_digest;
+    let t = start().await;
+    let a = t.client();
+    let up = a
+        .sign_up("off@x.com", PW, "Off", a.generation())
+        .await
+        .unwrap();
+    let uid = up.user.id.clone();
+    let v1 = t.advance(&[("notes", "body", "text", "locked")]).await;
+    a.apply_manifest(&t.response(Some(&v1))).unwrap();
+    a.use_schema(r#"{"tables":{"notes":{"pk":"id"}}}"#).unwrap();
+    let key = a.local_open(&uid, None).unwrap();
+    assert!(a.local_keys_open());
+    let boxrec = a.local_box_record().unwrap().unwrap();
+    let rec = a
+        .local_seal("row:notes", "r1", br#"{"title":"x"}"#)
+        .unwrap();
+    let k = a
+        .lock_local(
+            "notes",
+            &json!([{ "id": "r1", "title": "t", "body": "secret" }]),
+        )
+        .unwrap();
+    assert_eq!(form(k[0]["body"].as_str().unwrap()), Some(Origin::Device));
+
+    // A strict offline restart: no sign-in, only the stored storage key and records.
+    let b = t.client();
+    b.apply_manifest(&t.response(Some(&v1))).unwrap();
+    b.local_open(&uid, Some(&key)).unwrap();
+    assert!(!b.local_keys_open());
+    assert_eq!(
+        b.local_unseal("row:notes", "r1", &rec).unwrap(),
+        br#"{"title":"x"}"#
+    );
+    assert_eq!(
+        b.local_unseal("row:notes", "r2", &rec).unwrap_err().code,
+        "storage_unreadable"
+    );
+    // Ordinary columns are written as they are; a locked one needs the stored box key.
+    let plain = b.lock_local("notes", &json!([{ "title": "t" }])).unwrap();
+    assert_eq!(plain[0]["title"], "t");
+    assert_eq!(
+        b.lock_local("notes", &json!([{ "body": "x" }]))
+            .unwrap_err()
+            .code,
+        "keys_closed"
+    );
+    b.local_use_box_record(&boxrec).unwrap();
+    let o = b
+        .lock_local(
+            "notes",
+            &json!([{ "id": "r2", "title": "t", "body": "written offline" }]),
+        )
+        .unwrap();
+    let cell = o[0]["body"].as_str().unwrap().to_string();
+    assert_eq!(form(&cell), Some(Origin::Offline));
+    assert!(!cell.contains("written offline"));
+    assert_eq!(
+        b.lock_local("notes", &json!([{ "owner": "someone else", "body": "x" }]))
+            .unwrap_err()
+            .code,
+        "owner_mismatch"
+    );
+    let row = json!([{ "id": "r2", "owner": uid, "title": "t", "body": cell }]);
+    let shown = b.open_local("notes", &row, true).unwrap();
+    assert_eq!(shown["rows"][0]["body"], json!({ "locked": true }));
+    assert_eq!(shown["rows"][0]["title"], "t");
+    assert_eq!(shown["settle"], json!([]));
+
+    // The next unlock opens the Offline cell and settles it, compare-and-swap.
+    let opened = a.open_local("notes", &row, true).unwrap();
+    assert_eq!(opened["rows"][0]["body"], "written offline");
+    let entry = &opened["settle"][0];
+    assert_eq!(entry["pk"], "r2");
+    assert_eq!(
+        form(entry["set"]["body"]["cell"].as_str().unwrap()),
+        Some(Origin::Device)
+    );
+    assert_eq!(entry["set"]["body"]["was"], cell_digest(&cell));
+
+    // The form check, with no keys: a value that is not a cell, or a Waiting cell outside
+    // `locking`, may not be stored.
+    let page = json!([
+        { "id": "a", "body": cell },
+        { "id": "b", "body": "plain" },
+        { "id": "c", "body": null },
+        { "id": "d", "body": "hs0.\"x\"" },
+        { "id": "e", "body": 5 },
+    ]);
+    assert_eq!(b.local_check("notes", &page).unwrap(), vec![1, 3, 4]);
+    assert_eq!(
+        b.manifest_states("notes"),
+        vec![("body".to_string(), "locked".to_string())]
+    );
+
+    // The box record opens only under its user's storage key and for that user.
+    let c = t.client();
+    c.local_open("someone-else", Some(&key)).unwrap();
+    assert_eq!(
+        c.local_use_box_record(&boxrec).unwrap_err().code,
+        "storage_unreadable"
+    );
+    c.local_close();
+    assert_eq!(
+        c.local_seal("meta", "x", b"{}").unwrap_err().code,
+        "local_closed"
     );
 }

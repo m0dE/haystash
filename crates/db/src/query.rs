@@ -298,10 +298,10 @@ impl Sql {
     }
 }
 
-/// `alias."c"` for each column, or `alias.*`.
-pub fn projection(select: Option<&[String]>, alias: &str) -> String {
+/// `alias."c"` for each column, or every visible column (never a reserved `_hs_` one, §6.4.1).
+pub fn projection(t: &Table, select: Option<&[String]>, alias: &str) -> String {
     match select {
-        None => format!("{alias}.*"),
+        None => t.star(alias),
         Some(cols) => cols
             .iter()
             .map(|c| format!("{alias}.{}", quote_ident(c)))

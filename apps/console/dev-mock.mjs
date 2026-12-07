@@ -14,6 +14,7 @@ const DIR = fileURLToPath(new URL('.', import.meta.url));
 const PORT = +(process.env.PORT || 7499);
 const TOKEN = process.env.ADMIN_TOKEN || 'dev-admin-token';
 const SEAL_TICK_MS = +(process.env.SEAL_TICK_MS || 450);
+const OFFLINE_BUILD_MS = +(process.env.OFFLINE_BUILD_MS || 2500); // how long "Preparing…" lasts
 const NOW = Date.now();
 const MIN = 60_000, HOUR = 60 * MIN, DAY = 24 * HOUR;
 
@@ -29,7 +30,9 @@ const deviceCell = (v, type) => `hs1.k.1.${b64(12 + padded(jsonOf(v, type).lengt
 // ephemeral public key(32) + padded plaintext + tag(16)
 const sealedCell = (v, type) => `hs1.s.1.${b64(32 + padded(jsonOf(v, type).length) + 16)}`;
 const waitingCell = (v, type) => `hs0.${jsonOf(v, type)}`;
-const formOf = c => typeof c !== 'string' ? null : c.startsWith('hs1.k.') ? 'device' : c.startsWith('hs1.s.') ? 'sealed' : c.startsWith('hs0.') ? 'waiting' : null;
+// Written by the owner's device while offline: sealed to the owner's own key (SPEC §2.1, §6.4).
+const offlineCell = (v, type) => `hs1.o.1.${b64(32 + padded(jsonOf(v, type).length) + 16)}`;
+const formOf = c => typeof c !== 'string' ? null : c.startsWith('hs1.k.') ? 'device' : c.startsWith('hs1.s.') ? 'sealed' : c.startsWith('hs1.o.') ? 'offline' : c.startsWith('hs0.') ? 'waiting' : null;
 const uuid = () => 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, ch => { const r = Math.floor(rand() * 16); return (ch === 'x' ? r : (r & 3) | 8).toString(16); });
 const gid = p => `${p}_${b64(9)}`;
 
@@ -94,13 +97,14 @@ const manifest = { version: 0, columns: [] }; // {table, column, type, state, si
 
 function addTable(t) { tables.set(t.name, t); return t; }
 
-// notes: body is locked; settled rows hold Device cells, a few still Sealed.
+// notes: body is locked; settled rows hold Device cells, a few still Sealed. Available offline,
+// with a few Offline cells written by devices that have not synced since.
 {
   const titles = ['Monday', 'Call with the landlord', 'Gift ideas', 'Things to ask Dr. Patel', 'Reading list', 'Trip to Porto', 'Budget for March', 'Running log', 'Interview notes', 'Plants to repot', 'Recipe: dal', 'Questions for the bank', 'Letter to Ana', 'Weekend', 'Passwords to change'];
-  const t = addTable({ name: 'notes', access: 'owner', pk: 'id', columns: [...stdCols(), col('title', 'text'), col('body', 'text', { lock: { state: 'locked', since: NOW - 3 * DAY } }), col('pinned', 'boolean', { nullable: false, default: 'false' })], rows: [] });
+  const t = addTable({ name: 'notes', access: 'owner', pk: 'id', offline: true, columns: [...stdCols(), col('title', 'text'), col('body', 'text', { lock: { state: 'locked', since: NOW - 3 * DAY } }), col('pinned', 'boolean', { nullable: false, default: 'false' })], rows: [] });
   for (let i = 0; i < 38; i++) {
     const owner = keyed[i % keyed.length];
-    const body = i % 9 === 4 ? null : (i % 5 === 1 ? sealedCell('x'.repeat(30 + (i * 37) % 300), 'text') : deviceCell('x'.repeat(20 + (i * 53) % 600), 'text'));
+    const body = i % 9 === 4 ? null : (i % 5 === 1 ? sealedCell('x'.repeat(30 + (i * 37) % 300), 'text') : i % 11 === 3 ? offlineCell('x'.repeat(40), 'text') : deviceCell('x'.repeat(20 + (i * 53) % 600), 'text'));
     t.rows.push({ id: uuid(), owner, created_at: iso(NOW - (40 - i) * 19 * HOUR), title: titles[i % titles.length], body, pinned: i % 7 === 0 });
   }
   manifest.columns.push({ table: 'notes', column: 'body', type: 'text', state: 'locked', since: NOW - 3 * DAY });
@@ -168,16 +172,19 @@ let serviceKey = { suffix: 'Xk2Q', created: NOW - 41 * DAY };
 
 // ---- Derived state -----------------------------------------------------------------------
 function lockCounts(t, c) {
-  const n = { waiting_rows: 0, sealed_rows: 0, device_rows: 0 };
+  const n = { waiting_rows: 0, sealed_rows: 0, device_rows: 0, offline_rows: 0 };
   for (const r of t.rows) { const f = formOf(r[c]); if (f) n[f + '_rows']++; }
   return n;
 }
 // SPEC §6.3 `Table`. A locked column's `type` is its logical type, as the server reports it.
 // A missing lock constraint (`constraint_ok: false`) also makes `policies_intact` false (§4.4).
 const brokenChecks = t => t.columns.filter(c => c.lock && c.constraintOk === false);
+// §6.4.1: `offline` only once the sync index is built; `offline_building` until then.
+const building = t => !!t.offline && Date.now() < (t.buildingUntil || 0);
 function tableJson(t) {
   return {
     name: t.name, access: t.access, pk: t.pk, row_count: t.rows.length, policies_intact: t.policiesIntact !== false && !brokenChecks(t).length,
+    offline: !!t.offline && !building(t), offline_building: building(t),
     columns: t.columns.map(c => ({ name: c.name, type: c.lockType || c.type, nullable: c.nullable, default: c.default, lock: c.lock ? { state: c.lock.state, since: c.lock.since, ...lockCounts(t, c.name), constraint_ok: c.constraintOk !== false } : null })),
   };
 }
@@ -265,6 +272,9 @@ async function admin(method, parts, q, body) {
       waiting_cells: cols.filter(x => x.c.lock).reduce((s, x) => s + lockCounts(x.t, x.c.name).waiting_rows, 0),
       users: users.filter(u => u.status !== 'deleted').length, imported_unclaimed: imports.filter(i => !i.deleted).length,
       manifest_version: manifest.version,
+      // §6.4.2: nothing holds the change feed back here (the console test injects a lag).
+      offline_tables: [...tables.values()].filter(t => t.offline && !building(t)).length,
+      sync_lag: { xids: 0, oldest_transaction_seconds: null },
     };
   }
   if (a === 'tables' && !b) {
@@ -300,12 +310,31 @@ async function admin(method, parts, q, body) {
         tables.delete(t.name);
         return { ok: true, manifest_version: manifest.version };
       }
+      if (method === 'PATCH') {
+        // §6.4.1: turning offline on or off.
+        if (typeof body?.offline !== 'boolean' || Object.keys(body).length !== 1) throw new E(400, 'invalid_body', 'expected {"offline": true | false}');
+        if (body.offline) {
+          if (t.access !== 'owner') throw new E(400, 'offline_needs_owner', `table "${t.name}" must have access owner to be offline`);
+          const pk = t.columns.find(x => x.name === t.pk);
+          if (!pk || pk.type !== 'uuid' || pk.lock) throw new E(400, 'offline_needs_pk', `table "${t.name}" needs a single uuid primary key to be offline`);
+          if (t.name === 'stream') throw new E(400, 'offline_reserved_name', 'the table name "stream" is reserved');
+          if (!t.offline && t.columns.some(x => x.name.startsWith('_hs_'))) throw new E(409, 'offline_reserved_columns', `table "${t.name}" has a column starting with _hs_`);
+          requireChecks(t);
+          if (!t.offline) { t.offline = true; t.buildingUntil = Date.now() + OFFLINE_BUILD_MS; }
+        } else if (t.offline) {
+          const count = t.columns.filter(x => x.lock).reduce((n, x) => n + lockCounts(t, x.name).offline_rows, 0);
+          if (count) throw new E(409, 'offline_cells_remain', `${count} rows have an Offline cell, written by a device while its keys were closed; offline stays on until each owner's device has read and settled them`, { count });
+          t.offline = false; t.buildingUntil = 0;
+        }
+        return tableJson(t);
+      }
     }
     if (c === 'access' && method === 'PUT') {
       const acc = body?.access;
       if (!['private', 'owner', 'public_read'].includes(acc)) throw new E(400, 'invalid_access', 'Access must be private, owner or public_read.');
       if (acc !== 'private' && !t.columns.some(x => x.name === 'owner')) throw new E(400, 'no_owner_column', 'This mode needs an owner column.');
       if (acc === 'public_read' && t.columns.some(x => x.lock)) throw new E(400, 'access_public_read', 'a table with a locked column must be private or owner');
+      if (t.offline && acc !== 'owner') throw new E(409, 'offline_on', `table "${t.name}" is offline; turn offline off first`);
       requireChecks(t);
       t.access = acc; t.policiesIntact = true; return tableJson(t);
     }

@@ -35,6 +35,7 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
+mod offline;
 #[cfg(target_arch = "wasm32")]
 mod wasm;
 
@@ -351,6 +352,8 @@ struct Inner {
     /// Bumped by every change to `known`, so a listing that was already on its way when
     /// another change came does not overwrite it.
     known_epoch: u32,
+    /// The local copy of offline tables open on this device, if any (`offline.rs`).
+    local: Option<offline::Local>,
 }
 
 impl Inner {
@@ -496,6 +499,12 @@ async fn end_session(p: &Platform, session: &str) {
     let _ = p.gate("POST", "/logout", Some(session), None).await;
 }
 
+/// One entry of a `POST /v1/settle` body (§6.2): `set` is as `locked::open_row` made it
+/// (each column `{cell, was}`, compare-and-swap, §2.5).
+pub(crate) fn settle_entry(pk: Value, set: Map<String, Value>) -> Value {
+    json!({ "pk": pk, "set": set })
+}
+
 fn rows_of(rows: &Value) -> Result<Vec<Map<String, Value>>, DbError> {
     rows.as_array()
         .and_then(|a| a.iter().map(|r| r.as_object().cloned()).collect())
@@ -531,6 +540,7 @@ impl Client {
                 one_time: None,
                 known: None,
                 known_epoch: 0,
+                local: None,
             })),
         }
     }
@@ -934,7 +944,8 @@ impl Client {
 
     /// Stay signed in: unlock with a stored session and this device's factors (SPEC §8,
     /// `persistSession`). Only a 401 or 403 from the gate is `session_refused` (the stored
-    /// session is no good any more); anything else can be retried.
+    /// session is no good any more), or `device_revoked` when the gate says this device is
+    /// revoked (offline tables wipe its local copy); anything else can be retried.
     pub async fn resume(
         &self,
         email: &str,
@@ -948,8 +959,12 @@ impl Client {
             Err(e) => Err(self.failed(
                 generation,
                 match e {
-                    Error::Api(status @ (401 | 403), message, _) => DbError {
-                        code: "session_refused",
+                    // A revoked device is told apart: its local copy is wiped (§8).
+                    Error::Api(status @ (401 | 403), message, code) => DbError {
+                        code: match code.as_deref() {
+                            Some("device_revoked") => "device_revoked",
+                            _ => "session_refused",
+                        },
                         message,
                         status,
                     },

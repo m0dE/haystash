@@ -569,6 +569,8 @@ pub async fn begin_locked(
     .await?;
     put_lock_constraint(&tx, table, column, &logical, state).await?;
     rebuild_policies(&tx, &st.roles, manifest.as_ref(), table).await?;
+    // The column's values changed without a write: devices sync again (§6.4.1).
+    crate::sync::bump(&tx, table).await?;
     tx.commit().await?;
     Ok(Begin::Started {
         state,
