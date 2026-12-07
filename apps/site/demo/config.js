@@ -8,5 +8,5 @@ export default {
   address: '',
   // The live demo at /demo/: the hosted demo project, '/p/<ref>'. While empty, the demo page
   // says it is not set up yet.
-  demoAddress: '',
+  demoAddress: '/p/ghtsd887y6bu',
 };
