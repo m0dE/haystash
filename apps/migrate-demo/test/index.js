@@ -1,0 +1,8 @@
+// `node --test apps/migrate-demo/test/` runs this file: Node 22 treats a directory argument as a
+// module, not a glob. It loads every *.test.mjs here.
+
+import { readdirSync } from 'node:fs';
+
+for (const f of readdirSync(new URL('.', import.meta.url)).filter(f => f.endsWith('.test.mjs')).sort()) {
+  await import(new URL(f, import.meta.url));
+}

@@ -1,0 +1,13 @@
+{
+  "name": "create-haystash-app",
+  "version": "0.1.0",
+  "description": "Scaffold a full-stack Haystash DB app: a Vite + React notes app whose locked column is encrypted on the user's device, an Express backend that uses the backend key, and a setup script.",
+  "type": "module",
+  "bin": {
+    "create-haystash-app": "index.js"
+  },
+  "files": ["index.js", "template/", "README.md"],
+  "engines": { "node": ">=22.12" },
+  "scripts": { "test": "node --test test/*.test.mjs" },
+  "license": "Apache-2.0"
+}

@@ -1337,9 +1337,9 @@ async fn static_files_are_served_safely() {
     std::fs::create_dir_all(web.join("packages/db/pkg")).unwrap();
     std::fs::create_dir_all(web.join("packages/db/test")).unwrap();
     std::fs::create_dir_all(web.join("packages/db/node_modules/x")).unwrap();
-    std::fs::create_dir_all(web.join("apps/journal")).unwrap();
+    std::fs::create_dir_all(web.join("apps/site/demo")).unwrap();
     for (path, text) in [
-        ("apps/journal/index.html", "<!doctype html>journal"),
+        ("apps/site/demo/index.html", "<!doctype html>journal"),
         ("apps/console/index.html", "<!doctype html>console"),
         ("apps/console/app.js", "export {}"),
         ("apps/console/views/lock.js", "export {}"),

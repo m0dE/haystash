@@ -35,10 +35,11 @@ RUN set -eu; \
     cp -r /in/apps/console /web/apps/console; \
     rm -rf /web/apps/console/dev-mock.mjs /web/apps/console/test.mjs \
            /web/apps/console/shots /web/apps/console/shots.mjs; \
-    if [ -d /in/apps/journal ]; then \
-      cp -r /in/apps/journal /web/apps/journal; \
-      rm -rf /web/apps/journal/dev-mock.mjs /web/apps/journal/test.mjs /web/apps/journal/test \
-             /web/apps/journal/shots /web/apps/journal/shots.mjs; \
+    if [ -d /in/apps/site/demo ]; then \
+      mkdir -p /web/apps/site; \
+      cp -r /in/apps/site/demo /web/apps/site/demo; \
+      rm -rf /web/apps/site/demo/dev-mock.mjs /web/apps/site/demo/test.mjs /web/apps/site/demo/test \
+             /web/apps/site/demo/shots /web/apps/site/demo/shots.mjs; \
     fi; \
     cd /in/db; \
     cp -r db.js server.js storage.js index.d.ts package.json pkg /web/packages/db/; \

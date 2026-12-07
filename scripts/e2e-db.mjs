@@ -1,6 +1,6 @@
-// End-to-end: the journal (apps/journal) in a real browser against a real haystash-db server.
+// End-to-end: the journal (apps/site/demo, served at /journal/) in a real browser against a real haystash-db server.
 //   node scripts/e2e-db.mjs            (CHROME=/path/to/chromium to use another browser)
-//   SHOTS=0 node scripts/e2e-db.mjs    (skip the screenshots in apps/journal/shots)
+//   SHOTS=0 node scripts/e2e-db.mjs    (skip the screenshots in apps/site/demo/shots)
 //
 // The server is started with packages/db/test/server.mjs: its own database on the
 // scripts/pg-dev.sh cluster, its own data directory and port, all removed at the end. Browser
@@ -11,7 +11,7 @@ import { mkdirSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { startServer } from '../packages/db/test/server.mjs';
 
-const SHOTS = fileURLToPath(new URL('../apps/journal/shots', import.meta.url));
+const SHOTS = fileURLToPath(new URL('../apps/site/demo/shots', import.meta.url));
 const shooting = process.env.SHOTS !== '0';
 const PW = 'a long enough password';
 const IMPORTED_HASH = '$2b$04$vZtATkZEmxM6xJEuqJMz0.SFZ9L1rzM4ezPZZONDfWdQNVlTNlcu2'; // bcrypt of IMPORTED_PW

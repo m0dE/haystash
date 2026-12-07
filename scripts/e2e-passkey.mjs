@@ -1,7 +1,7 @@
 // End-to-end: passkeys first, the recovery code second (docs/db/SPEC.md §8), in a real browser.
 //   node scripts/e2e-passkey.mjs            (CHROME=/path/to/chromium to use another browser)
 //
-// The own-sign-in demo (apps/own-signin) and, briefly, the journal (apps/journal), against a real
+// The own-sign-in demo (apps/own-signin) and, briefly, the journal (apps/site/demo), against a real
 // haystash-db server started with packages/db/test/server.mjs (its own database on the
 // scripts/pg-dev.sh cluster, its own data directory and port, all removed at the end) and the
 // demo server on a free port; both are stopped by their own handles at the end.

@@ -600,5 +600,5 @@ Other things to know:
 Report privately, as described in the repository's [`SECURITY.md`](../../SECURITY.md). Do not
 open a public issue. Haystash DB is in scope: `crates/db`, `crates/gate`, `crates/core`
 (`locked.rs`, `custody.rs`), `crates/keeper`, `crates/db-wasm`, `packages/db`, `packages/cli`, `apps/console`
-and `apps/journal`, and so is the hosted service. A failing test, or a change to one of the tests above that shows a guarantee
+and the journal (`apps/site/demo`), and so is the hosted service. A failing test, or a change to one of the tests above that shows a guarantee
 does not hold, is the most useful report.

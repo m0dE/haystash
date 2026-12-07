@@ -38,13 +38,13 @@ const haystash = createServiceClient(upstream.origin, key);
 const sessions = new Map(); // session token -> person; in memory: a restart signs everyone out of the app
 
 const publicFile = name => new URL(`./public/${name}`, import.meta.url);
-const journalFile = name => new URL(`../journal/${name}`, import.meta.url);
+const journalFile = name => new URL(`../site/demo/${name}`, import.meta.url);
 const STATIC = {
   '/': [publicFile('index.html'), 'text/html; charset=utf-8'],
   '/index.html': [publicFile('index.html'), 'text/html; charset=utf-8'],
   '/app.js': [publicFile('app.js'), 'text/javascript; charset=utf-8'],
   '/styles.css': [publicFile('styles.css'), 'text/css; charset=utf-8'],
-  // The journal's look and fonts, read from apps/journal rather than copied.
+  // The journal's look and fonts, read from the journal (apps/site/demo) rather than copied.
   '/look/styles.css': [journalFile('styles.css'), 'text/css; charset=utf-8'],
   '/look/icon.svg': [journalFile('icon.svg'), 'image/svg+xml'],
   '/look/fonts/instrument-sans-var.woff2': [journalFile('fonts/instrument-sans-var.woff2'), 'font/woff2'],

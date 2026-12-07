@@ -5,7 +5,7 @@
 > limits are described in [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md).
 
 > **Haystash DB** (Postgres with locked columns: `crates/db`, `crates/db-wasm`, `packages/db`,
-> `packages/cli`, `apps/console`, `apps/journal`) is in scope too, reported the same way. Its
+> `packages/cli`, `apps/console`, the journal in `apps/site/demo`) is in scope too, reported the same way. Its
 > threat model, guarantees with their tests, and known limits are in
 > [`docs/db/SECURITY.md`](docs/db/SECURITY.md).
 

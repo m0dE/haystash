@@ -60,12 +60,16 @@ scripts/db-dev.sh
 
 ### Example apps
 
-| App | Shows | Run |
-|---|---|---|
-| [`apps/journal`](apps/journal) | **A new app with no backend.** Haystash handles sign-up, sign-in and data. Each entry's title is an ordinary column and its body is locked; a side panel shows exactly what the server stores. Passkeys and recovery codes included. | `scripts/db-dev.sh`, then `/journal/` |
-| [`apps/own-signin`](apps/own-signin) | **An existing app keeping its own sign-in.** A small backend signs people in its own way, then asks Haystash for a one-time ticket so the user's device can unlock. | `scripts/db-dev.sh`, then `scripts/own-signin-demo.sh` |
+**Try it without installing anything:** the [live demo](https://haystash.com/demo/) is the journal
+below, on a real hosted project, with a throwaway account.
 
-Both run on your own machine for now; there is no hosted demo yet.
+| Example | Shows | Run |
+|---|---|---|
+| [`apps/site/demo`](apps/site/demo) | **The journal: a new app with no backend.** Haystash handles sign-up, sign-in and data. Each entry's title is an ordinary column and its body is locked; a side panel shows exactly what the server stores. Also the website's live demo. | `scripts/db-dev.sh`, then `/journal/` |
+| [`packages/create-haystash-app`](packages/create-haystash-app) | **A full-stack starter:** a React frontend, your own Express backend using the backend key, and Haystash. One command makes a working app, with a deploy guide for DigitalOcean. | `node packages/create-haystash-app/index.js my-app` |
+| [`apps/own-signin`](apps/own-signin) | **An existing app keeping its own sign-in.** A small backend signs people in its own way, then asks Haystash for a one-time ticket so the user's device can unlock. | `scripts/db-dev.sh`, then `scripts/own-signin-demo.sh` |
+| [`apps/migrate-demo`](apps/migrate-demo) | **Moving an existing MongoDB app.** Imports users with their password hashes, locks the private columns, and shows the old passwords still work and Postgres now holds ciphertext. | see its README |
+| [`apps/agent-demo`](apps/agent-demo) | **An AI agent with full SQL access.** Claude answers questions over the database; ordinary columns read normally, locked columns are ciphertext it cannot read. Runs without an API key in `--scripted` mode. | see its README |
 
 ## Documentation
 
@@ -94,7 +98,7 @@ Both run on your own machine for now; there is no hosted demo yet.
 | `packages/cli` | The importer for Postgres and MongoDB. |
 | `apps/console` | The project console. |
 | `apps/site` | The website and docs (haystash.com). After editing `docs.html`, run `node scripts/agent-docs.mjs` to refresh its Markdown copy for AI agents. |
-| `apps/journal`, `apps/own-signin` | The example apps above. |
+| `apps/site/demo`, `apps/own-signin`, `apps/migrate-demo`, `apps/agent-demo`, `packages/create-haystash-app` | The examples above. |
 | `docs/` | Design, threat model, protocol proofs (`docs/proofs/`, ProVerif) and the Haystash DB docs (`docs/db/`). |
 
 ## Tests

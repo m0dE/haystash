@@ -16,7 +16,7 @@ security rule that has a named test in §11.*
 | `packages/db` | `@haystash/db`: the JavaScript client (§8). |
 | `packages/cli` | `haystash` command-line tool: import and lock (§9). |
 | `apps/console` | The console, static files (§10). |
-| `apps/journal` | Example app: a private journal. |
+| `apps/site/demo` | Example app: a private journal (served at `/journal/`; also the website's live demo). |
 | `scripts/pg-dev.sh`, `scripts/db-dev.sh`, `scripts/build-db-wasm.sh`, `scripts/test-db.sh` | Local Postgres, run everything, build bindings, run every test. |
 
 One running `haystash-db` process is one project. It serves:

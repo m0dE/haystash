@@ -13,7 +13,7 @@ import { createClient } from '/sdk/db.js';
 const TABLE = 'entries';
 const root = document.getElementById('app');
 
-// ---- DOM helpers (as in apps/journal) ------------------------------------------------------
+// ---- DOM helpers (as in the journal, apps/site/demo) ------------------------------------------------------
 function h(tag, attrs, ...children) {
   const svg = tag === 'svg' || tag === 'path';
   const el = svg ? document.createElementNS('http://www.w3.org/2000/svg', tag) : document.createElement(tag);

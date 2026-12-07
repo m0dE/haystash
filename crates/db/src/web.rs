@@ -1,6 +1,7 @@
 //! Static files (`docs/db/SPEC.md` §1): `/console/` from `apps/console`, `/journal/` from
-//! `apps/journal` (only with `HAYSTASH_EXAMPLES=1`: it shares the console's origin), `/sdk/`
-//! from `packages/db`, and `/` redirecting to `/console/`.
+//! `apps/site/demo` (only with `HAYSTASH_EXAMPLES=1`: it shares the console's origin; the same
+//! files are the website's live demo at `/demo/`), `/sdk/` from `packages/db`, and `/`
+//! redirecting to `/console/`.
 //!
 //! Only files of known static types are served, with their content type. Never a directory
 //! listing, a dot-file, a `*.mjs` development script, a test or screenshot directory, or
@@ -148,7 +149,7 @@ pub(crate) fn relative(rest: &str) -> Option<PathBuf> {
 fn served<'a>(web_dir: &Path, path: &'a str) -> Option<(PathBuf, &'static str, &'a str)> {
     for (name, dir) in [
         ("console", "apps/console"),
-        ("journal", "apps/journal"),
+        ("journal", "apps/site/demo"),
         ("sdk", "packages/db"),
     ] {
         if let Some(rest) = path
