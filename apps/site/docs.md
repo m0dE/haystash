@@ -8,7 +8,7 @@ Haystash DB is Postgres with a data API, sign-in and a JavaScript client, like S
 
 **Try it first:** the [live demo](/demo/) is a small journal on a real hosted project, nothing to install. Each entry's body is encrypted in your browser, and a side panel shows the ciphertext the server stores.
 
-**Status: a prototype, not audited.** Don't store production data yet. Hosted is invite-only. Full docs: `docs/db/` in the repository.
+**Status: a prototype, not audited.** Don't store production data yet. Full docs: `docs/db/` in the repository.
 
 **AI agents:** use [/llms.txt](/llms.txt), or this page as Markdown at [/docs.md](/docs.md).
 
