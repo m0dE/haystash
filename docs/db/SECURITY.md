@@ -545,7 +545,7 @@ What is planned next is listed in the [README](README.md#whats-next).
 
 ## When Haystash hosts your project
 
-Haystash DB can also be run for you by Haystash (invite-only, not yet running publicly; see the
+Haystash DB can also be run for you by Haystash (see the
 site's `hosted.html`; the hosted control plane is not part of this repository). Then Haystash is the **server operator** and the
 **malicious server** of the [threat model](#threat-model), for every hosted project. Nothing
 about locked columns changes; who holds what does.

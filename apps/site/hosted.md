@@ -2,13 +2,13 @@
 
 # Hosted: getting started
 
-> Haystash DB hosted by Haystash (invite-only): sign up, create a project, connect your app, settings, CLI, prices, pausing, billing, backups, deleting, and what we can and cannot see.
+> Haystash DB hosted by Haystash: sign up, create a project, connect your app, settings, CLI, prices, pausing, billing, backups, deleting, and what we can and cannot see.
 
-Haystash runs the server; each project gets its own Postgres database. **Status: invite-only, not public yet.** It is an unaudited prototype, so keep production data out, or [self-host](/self-hosting.html).
+Haystash runs the server; each project gets its own Postgres database. **Status: open to everyone.** It is an unaudited prototype, so keep production data out, or [self-host](/self-hosting.html).
 
 ## Sign up
 
-1. Create an account in the [dashboard](/app/#/signup) with email, password and your invite code (**invite-only for now**; an invite link fills it in).
+1. Create an account in the [dashboard](/app/#/signup) with your email and a password.
 2. **Confirm your address** from our email. Until then you can sign in but not create a project.
 
 Lost your password? Use **Forgot your password?** on the sign-in page.

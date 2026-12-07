@@ -36,7 +36,7 @@ writes for you.
 Today you run it yourself: one server beside your Postgres ([Self-hosting](SELF_HOSTING.md)).
 Haystash can also run it for you: sign up, create a project, copy its address and backend key
 into your app; each project gets its own Postgres. The hosted service's control plane (accounts,
-billing, the dashboard) is not part of this repository. The hosted service is invite-only and not yet running publicly; the site's
+billing, the dashboard) is not part of this repository. The hosted service is open to everyone; the site's
 `hosted.html` describes it, and [Security](SECURITY.md#when-haystash-hosts-your-project) says
 what Haystash as host can and cannot see.
 
