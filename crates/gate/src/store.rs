@@ -68,7 +68,10 @@ impl From<tokio_postgres::Error> for DbError {
         let unavailable = match e.as_db_error() {
             // query_canceled (statement_timeout), too_many_connections, admin_shutdown,
             // crash_shutdown, cannot_connect_now.
-            Some(db) => matches!(db.code().code(), "57014" | "53300" | "57P01" | "57P02" | "57P03"),
+            Some(db) => matches!(
+                db.code().code(),
+                "57014" | "53300" | "57P01" | "57P02" | "57P03"
+            ),
             // No answer from the server at all: a closed or broken connection.
             None => {
                 e.is_closed()
@@ -87,9 +90,10 @@ impl From<PoolError> for DbError {
     fn from(e: PoolError) -> Self {
         match e {
             PoolError::Backend(e) => e.into(),
-            PoolError::Timeout(_) => {
-                DbError::new(DbErrorKind::Unavailable, "no database connection free in time")
-            }
+            PoolError::Timeout(_) => DbError::new(
+                DbErrorKind::Unavailable,
+                "no database connection free in time",
+            ),
             other => DbError::new(
                 DbErrorKind::Unavailable,
                 format!("no database connection: {other}"),
@@ -186,6 +190,10 @@ pub(crate) fn search_path(schema: &str) -> anyhow::Result<String> {
 /// `sessions.hash` and `tickets.hash` are keyed hashes of the tokens; `users.pw` and
 /// `imports.pw` are sealed under the master key (`''` and `'!'` stay as they are: no password,
 /// deleted); `invites.code` is a keyed hash of the code.
+///
+/// `mailbox`, `grants` and `kt` belonged to the removed network product. Nothing writes them
+/// any more; they stay so that schema version 2 is unchanged and the move from `gate.db` still
+/// copies every table an old file has.
 const TABLES: &str = "
 CREATE TABLE meta(k text PRIMARY KEY, v text NOT NULL);
 CREATE TABLE users(id text PRIMARY KEY, email text UNIQUE NOT NULL, name text NOT NULL, pw text NOT NULL, status text NOT NULL,

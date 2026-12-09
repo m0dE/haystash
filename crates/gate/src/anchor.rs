@@ -47,9 +47,7 @@ impl ManifestAnchor for FileAnchor {
             let text = match std::fs::read_to_string(&path) {
                 Ok(t) => t,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-                Err(e) => {
-                    return Err(e).with_context(|| format!("cannot read {}", path.display()))
-                }
+                Err(e) => return Err(e).with_context(|| format!("cannot read {}", path.display())),
             };
             let mut lines = text.lines();
             let damaged = || {

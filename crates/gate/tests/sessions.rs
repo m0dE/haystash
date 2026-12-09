@@ -1,64 +1,16 @@
 //! Sessions belong to devices, and the error codes a client must tell apart (`docs/db/SPEC.md`
 //! §7 items 11 and 12). Against a real gate on a random port, with real device keys and proofs.
 
+mod common;
+
 use axum::http::HeaderMap;
+use common::*;
 use haystash_core::claim::Claim;
 use haystash_core::crypto::SigningKey;
-use haystash_core::custody::{
-    Approval, DeviceProof, DirectoryEntry, UnlockProof, UserKeys, KIND_APPROVE, KIND_DEVICE,
-    KIND_DIRECTORY, KIND_UNLOCK,
-};
+use haystash_core::custody::{Approval, DeviceProof, UserKeys, KIND_APPROVE, KIND_DEVICE};
 use haystash_core::encoding::b64;
-use haystash_core::hlc::now_ms;
-use haystash_gate::test_util::TestDb;
-use haystash_gate::{Gate, GateConfig, ImportUser};
+use haystash_gate::ImportUser;
 use serde_json::{json, Value};
-use std::sync::Arc;
-
-const ADMIN: &str = "admin-token";
-const PW: &str = "a long enough password";
-
-struct TestGate {
-    gate: Arc<Gate>,
-    base: String,
-    http: reqwest::Client,
-    server: tokio::task::JoinHandle<()>,
-    db: TestDb,
-}
-
-impl Drop for TestGate {
-    fn drop(&mut self) {
-        self.server.abort();
-    }
-}
-
-/// The configuration of the test gate on `db`.
-fn config(db: &TestDb) -> GateConfig {
-    GateConfig {
-        master_key: [7; 32],
-        admin_token: ADMIN.into(),
-        ..db.config()
-    }
-}
-
-async fn start() -> TestGate {
-    let db = TestDb::create();
-    let gate = Gate::open(config(&db)).await.unwrap();
-    gate.set_failure_floor_ms(0);
-    let app = axum::Router::new().nest("/gate/v1", gate.clone().router());
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base = format!("http://{}/gate/v1", listener.local_addr().unwrap());
-    let server = tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
-    });
-    TestGate {
-        gate,
-        base,
-        http: haystash_gate::tls::http_client(),
-        server,
-        db,
-    }
-}
 
 /// An account's keys, as only its devices hold them.
 struct Account {
@@ -74,57 +26,11 @@ struct Device {
 }
 
 impl TestGate {
-    async fn call(
-        &self,
-        method: &str,
-        path: &str,
-        auth: Option<&str>,
-        body: Option<Value>,
-    ) -> (u16, Value) {
-        let mut req = self.http.request(
-            reqwest::Method::from_bytes(method.as_bytes()).unwrap(),
-            format!("{}{path}", self.base),
-        );
-        if let Some(s) = auth {
-            req = req.header("authorization", format!("Bearer {s}"));
-        }
-        if path.starts_with("/admin") {
-            req = req.header("x-admin-token", ADMIN);
-        }
-        if let Some(b) = body {
-            req = req.json(&b);
-        }
-        let r = req.send().await.unwrap();
-        let status = r.status().as_u16();
-        (status, r.json().await.unwrap_or(Value::Null))
-    }
-
     /// `/signup` only: the account is not finished. Returns the account, its first device and
     /// the sign-up's session.
     async fn start_signup(&self, email: &str) -> (Account, Device, String) {
-        let keys = UserKeys::generate();
-        let entry = Claim::sign(
-            &keys.signing,
-            KIND_DIRECTORY,
-            &DirectoryEntry {
-                email: email.into(),
-                sign_pub: keys.sign_public_b64(),
-                box_pub: keys.box_public_b64(),
-            },
-        );
-        let key = SigningKey::generate();
-        let (st, r) = self
-            .call(
-                "POST",
-                "/signup",
-                None,
-                Some(
-                    json!({ "email": email, "name": "Someone", "password": PW, "entry": entry,
-                    "sign_pub": keys.sign_public_b64(), "box_pub": keys.box_public_b64(),
-                    "device": { "name": "first", "key": b64(key.public()) } }),
-                ),
-            )
-            .await;
+        let (body, keys, key) = new_signup(email, "Someone", PW, None);
+        let (st, r) = self.call("POST", "/signup", None, Some(body)).await;
         assert_eq!(st, 200, "{r}");
         let account = Account {
             user: r["user_id"].as_str().unwrap().into(),
@@ -139,7 +45,7 @@ impl TestGate {
     }
 
     /// A finished account: its first device, and the sign-up's session (tied to that device).
-    async fn account(&self, email: &str) -> (Account, Device, String) {
+    async fn new_account(&self, email: &str) -> (Account, Device, String) {
         let (account, device, session) = self.start_signup(email).await;
         let (st, r) = self
             .call(
@@ -154,7 +60,7 @@ impl TestGate {
     }
 
     /// `/login`: a session tied to no device yet.
-    async fn login(&self, a: &Account) -> String {
+    async fn sign_in(&self, a: &Account) -> String {
         let (st, r) = self
             .call(
                 "POST",
@@ -167,23 +73,8 @@ impl TestGate {
         r["session"].as_str().unwrap().into()
     }
 
-    async fn unlock(&self, a: &Account, d: &Device, session: &str) -> (u16, Value) {
-        let proof = Claim::sign(
-            &d.key,
-            KIND_UNLOCK,
-            &UnlockProof {
-                user: a.user.clone(),
-                device: d.id.clone(),
-                ts: now_ms(),
-            },
-        );
-        self.call(
-            "POST",
-            "/unlock",
-            Some(session),
-            Some(json!({ "device_id": d.id, "proof": proof })),
-        )
-        .await
+    async fn unlock_device(&self, a: &Account, d: &Device, session: &str) -> (u16, Value) {
+        Served::unlock(self, &a.user, &d.id, &d.key, session).await
     }
 
     /// Enroll a new device with `session`, as a device holding the user's keys does after
@@ -249,14 +140,14 @@ impl TestGate {
 
 #[tokio::test]
 async fn revoking_a_device_ends_its_sessions() {
-    let t = start().await;
-    let (a, first, signup_session) = t.account("ada@x.com").await;
+    let t = TestGate::start().await;
+    let (a, first, signup_session) = t.new_account("ada@x.com").await;
     // A second device, enrolled from its own sign-in (as after recovery).
-    let second_session = t.login(&a).await;
+    let second_session = t.sign_in(&a).await;
     let second = t.enroll(&a, &second_session).await;
     // The first device signs in again: a session tied to it by its unlock.
-    let first_session = t.login(&a).await;
-    assert_eq!(t.unlock(&a, &first, &first_session).await.0, 200);
+    let first_session = t.sign_in(&a).await;
+    assert_eq!(t.unlock_device(&a, &first, &first_session).await.0, 200);
     for s in [&signup_session, &first_session, &second_session] {
         assert!(t.alive(s).await);
     }
@@ -299,8 +190,8 @@ async fn revoking_a_device_ends_its_sessions() {
     assert!(!t.alive(&signup_session).await);
 
     // Another user's sessions are untouched.
-    let (_, _, other) = t.account("bob@x.com").await;
-    let (_, third, _) = t.account("cy@x.com").await;
+    let (_, _, other) = t.new_account("bob@x.com").await;
+    let (_, third, _) = t.new_account("cy@x.com").await;
     assert_eq!(
         t.call(
             "POST",
@@ -317,11 +208,11 @@ async fn revoking_a_device_ends_its_sessions() {
 
 #[tokio::test]
 async fn a_session_is_tied_to_the_device_it_unlocked() {
-    let t = start().await;
-    let (a, first, signup_session) = t.account("ada@x.com").await;
+    let t = TestGate::start().await;
+    let (a, first, signup_session) = t.new_account("ada@x.com").await;
 
     // Recovery: a sign-in on a new device is tied to the device it enrolls.
-    let recovering = t.login(&a).await;
+    let recovering = t.sign_in(&a).await;
     assert_eq!(
         t.call("POST", "/recover", Some(&recovering), None).await.0,
         200
@@ -329,7 +220,7 @@ async fn a_session_is_tied_to_the_device_it_unlocked() {
     let recovered = t.enroll(&a, &recovering).await;
 
     // Approval: the same for a device approved from a signed-in one.
-    let approving = t.login(&a).await;
+    let approving = t.sign_in(&a).await;
     let box_pub = UserKeys::generate().box_public_b64();
     let new_key = SigningKey::generate();
     let (st, p) = t
@@ -363,12 +254,12 @@ async fn a_session_is_tied_to_the_device_it_unlocked() {
 
     // A plain sign-in is tied by its first successful unlock, and can unlock that device again
     // (a resume); the sign-up's session can unlock the device it created.
-    let unlocked = t.login(&a).await;
-    assert_eq!(t.unlock(&a, &first, &unlocked).await.0, 200);
-    assert_eq!(t.unlock(&a, &first, &unlocked).await.0, 200);
-    assert_eq!(t.unlock(&a, &first, &signup_session).await.0, 200);
+    let unlocked = t.sign_in(&a).await;
+    assert_eq!(t.unlock_device(&a, &first, &unlocked).await.0, 200);
+    assert_eq!(t.unlock_device(&a, &first, &unlocked).await.0, 200);
+    assert_eq!(t.unlock_device(&a, &first, &signup_session).await.0, 200);
     // A sign-in that never unlocked belongs to no device.
-    let untied = t.login(&a).await;
+    let untied = t.sign_in(&a).await;
 
     // Revoking the recovered device ends only the session that enrolled it.
     t.call(
@@ -401,7 +292,7 @@ async fn a_session_is_tied_to_the_device_it_unlocked() {
     assert!(t.alive(&untied).await, "a session tied to no device stays");
 
     // An unlock refused because the device is revoked ends the session that tried it.
-    let (st, r) = t.unlock(&a, &first, &untied).await;
+    let (st, r) = t.unlock_device(&a, &first, &untied).await;
     assert_eq!(
         (st, &r),
         (
@@ -416,22 +307,25 @@ async fn a_session_is_tied_to_the_device_it_unlocked() {
 /// refused, with nothing released.
 #[tokio::test]
 async fn a_session_that_belongs_to_a_device_cannot_unlock_another_or_enrol_one() {
-    let t = start().await;
-    let (a, first, signup_session) = t.account("ada@x.com").await;
-    let second_session = t.login(&a).await;
+    let t = TestGate::start().await;
+    let (a, first, signup_session) = t.new_account("ada@x.com").await;
+    let second_session = t.sign_in(&a).await;
     let second = t.enroll(&a, &second_session).await;
     let other = json!({ "error": "this sign-in belongs to another device; sign in again" });
 
     // Unlocking another device: refused, no factor, and the session stays as it was.
     for (session, device) in [(&signup_session, &second), (&second_session, &first)] {
-        let (st, r) = t.unlock(&a, device, session).await;
+        let (st, r) = t.unlock_device(&a, device, session).await;
         assert_eq!((st, &r), (403, &other));
         assert!(t.alive(session).await);
     }
     // Tied by an unlock: the same.
-    let unlocked = t.login(&a).await;
-    assert_eq!(t.unlock(&a, &first, &unlocked).await.0, 200);
-    assert_eq!(t.unlock(&a, &second, &unlocked).await, (403, other.clone()));
+    let unlocked = t.sign_in(&a).await;
+    assert_eq!(t.unlock_device(&a, &first, &unlocked).await.0, 200);
+    assert_eq!(
+        t.unlock_device(&a, &second, &unlocked).await,
+        (403, other.clone())
+    );
 
     // Enrolling a new device: refused for every session that belongs to a device (sign-up,
     // unlock, enrolment), and no device is added.
@@ -458,18 +352,18 @@ async fn a_session_that_belongs_to_a_device_cannot_unlock_another_or_enrol_one()
 /// including one that was already another device's when it tried Y.
 #[tokio::test]
 async fn revoking_a_device_ends_a_session_that_unlocked_it() {
-    let t = start().await;
-    let (a, first, signup_session) = t.account("ada@x.com").await;
-    let enrolling = t.login(&a).await;
+    let t = TestGate::start().await;
+    let (a, first, signup_session) = t.new_account("ada@x.com").await;
+    let enrolling = t.sign_in(&a).await;
     let y = t.enroll(&a, &enrolling).await;
-    let on_y = t.login(&a).await;
-    let on_first = t.login(&a).await;
-    assert_eq!(t.unlock(&a, &first, &on_first).await.0, 200);
+    let on_y = t.sign_in(&a).await;
+    let on_first = t.sign_in(&a).await;
+    assert_eq!(t.unlock_device(&a, &first, &on_first).await.0, 200);
 
     // Who gets Y's factor.
     let mut got_y = vec![enrolling.clone()];
     for session in [&on_y, &on_first, &signup_session] {
-        let (st, r) = t.unlock(&a, &y, session).await;
+        let (st, r) = t.unlock_device(&a, &y, session).await;
         assert_eq!(st == 200, r.get("gate_secret").is_some(), "{r}");
         if st == 200 {
             got_y.push(session.clone());
@@ -497,17 +391,20 @@ async fn revoking_a_device_ends_a_session_that_unlocked_it() {
 
 #[tokio::test]
 async fn codes_appear_only_where_a_client_must_tell_cases_apart() {
-    let t = start().await;
-    t.account("ada@x.com").await;
+    let t = TestGate::start().await;
+    t.new_account("ada@x.com").await;
     // bcrypt (cost 4) of "an imported password".
     let hash = "$2b$04$29K3EsX8yZLgC9y8j57vJ.tG8GIC5EwnNiYwwx3Dp4OTnAMcg6LVW";
-    let report = t.gate.import_users(vec![ImportUser {
-        id: "u_old_1".into(),
-        email: Some("old@x.com".into()),
-        name: None,
-        password_hash: Some(hash.into()),
-        external: false,
-    }]).await;
+    let report = t
+        .gate
+        .import_users(vec![ImportUser {
+            id: "u_old_1".into(),
+            email: Some("old@x.com".into()),
+            name: None,
+            password_hash: Some(hash.into()),
+            external: false,
+        }])
+        .await;
     assert_eq!(report.imported, 1);
 
     // Sign-up at a taken email, and at an imported one without its password: the same answer.
@@ -537,7 +434,7 @@ async fn codes_appear_only_where_a_client_must_tell_cases_apart() {
 
     // An unfinished sign-up's device cannot unlock yet.
     let (a, d, session) = t.start_signup("bob@x.com").await;
-    let (st, r) = t.unlock(&a, &d, &session).await;
+    let (st, r) = t.unlock_device(&a, &d, &session).await;
     assert_eq!(
         (st, &r),
         (
@@ -558,27 +455,8 @@ async fn codes_appear_only_where_a_client_must_tell_cases_apart() {
 impl TestGate {
     /// `/signup` for `email` with a fresh device, answered as it is.
     async fn start_signup_raw(&self, email: &str) -> (u16, Value) {
-        let keys = UserKeys::generate();
-        let entry = Claim::sign(
-            &keys.signing,
-            KIND_DIRECTORY,
-            &DirectoryEntry {
-                email: email.into(),
-                sign_pub: keys.sign_public_b64(),
-                box_pub: keys.box_public_b64(),
-            },
-        );
-        self.call(
-            "POST",
-            "/signup",
-            None,
-            Some(
-                json!({ "email": email, "name": "Someone", "password": PW, "entry": entry,
-                "sign_pub": keys.sign_public_b64(), "box_pub": keys.box_public_b64(),
-                "device": { "name": "first", "key": b64(SigningKey::generate().public()) } }),
-            ),
-        )
-        .await
+        let body = signup_body(email, "Someone", PW, None);
+        self.call("POST", "/signup", None, Some(body)).await
     }
 }
 
@@ -587,18 +465,18 @@ impl TestGate {
 /// Revoked devices (no wrap either) are kept.
 #[tokio::test]
 async fn a_stranded_enrolment_is_removed_after_24_hours() {
-    let t = start().await;
-    let (a, _, _) = t.account("ada@x.com").await;
+    let t = TestGate::start().await;
+    let (a, _, _) = t.new_account("ada@x.com").await;
     let (t, a) = (&t, &a);
     let enrol = || async move {
-        let session = t.login(a).await;
+        let session = t.sign_in(a).await;
         let (st, r) = t.enroll_raw(a, &SigningKey::generate(), &session).await;
         assert_eq!(st, 200, "{r}");
         (r["device_id"].as_str().unwrap().to_string(), session)
     };
     let (stale, stale_session) = enrol().await;
     let (fresh, _) = enrol().await;
-    let revoked = t.enroll(a, &t.login(a).await).await;
+    let revoked = t.enroll(a, &t.sign_in(a).await).await;
     assert_eq!(
         t.call(
             "POST",
@@ -610,7 +488,7 @@ async fn a_stranded_enrolment_is_removed_after_24_hours() {
         .0,
         200
     );
-    let db = t.db.client().await;
+    let db = t.sql().await;
     db.execute(
         "UPDATE devices SET created = created - 25 * 3600000 WHERE id IN ($1, $2)",
         &[&stale, &revoked.id],
@@ -636,9 +514,9 @@ async fn a_stranded_enrolment_is_removed_after_24_hours() {
 /// session, even one tied to a device that still has no wrap, cannot use `/signup/complete`.
 #[tokio::test]
 async fn only_the_signup_session_can_complete_a_signup() {
-    let t = start().await;
-    let (a, _, _) = t.account("ada@x.com").await;
-    let session = t.login(&a).await;
+    let t = TestGate::start().await;
+    let (a, _, _) = t.new_account("ada@x.com").await;
+    let session = t.sign_in(&a).await;
     let (st, r) = t.enroll_raw(&a, &SigningKey::generate(), &session).await;
     assert_eq!(st, 200, "{r}");
     let (st, _) = t

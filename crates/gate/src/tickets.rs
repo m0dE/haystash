@@ -7,23 +7,26 @@
 //! which sets up its first device exactly as `/signup` does. No session ever exists for an
 //! account without keys.
 //!
-//! Tickets and passes are 256 random bits; only their SHA-256 is stored, and each is consumed by
-//! the one statement that reads it, so two redemptions of one ticket cannot both succeed.
+//! Tickets and passes are 256 random bits; only their keyed hash is stored (`integrity`), and
+//! each is consumed by the one statement that reads it, so two redemptions of one ticket cannot
+//! both succeed.
 
+use crate::error::{bad, conflict, too_many, unauthorized, ApiResult};
+use crate::http::G;
 use crate::imports::{self, account_state_in, no_email};
-use crate::{
-    account_closed, bad, check_new_keys, discard_unfinished_signup, unauthorized, valid_email,
-    AccountState, ApiError, ApiResult, Gate, NewKeys, SignupDevice, G,
-};
+use crate::integrity::F;
+use crate::rows::{USER_COLS, USER_COLS_LEN};
+use crate::sessions::account_closed;
+use crate::signup::{check_new_keys, discard_unfinished, valid_email, NewKeys, SignupDevice};
+use crate::store::{DbResult, GenericClient};
+use crate::{AccountState, Gate};
 use axum::body::Bytes;
 use axum::extract::{ConnectInfo, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::HeaderMap;
 use axum::Json;
 use haystash_core::claim::Claim;
 use haystash_core::encoding::b64;
 use haystash_core::{crypto, hlc::now_ms};
-use crate::integrity::F;
-use crate::store::{DbError, DbResult, GenericClient};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::net::SocketAddr;
@@ -98,13 +101,16 @@ fn new_secret(g: &Gate) -> (String, Vec<u8>) {
     (secret, hash)
 }
 
-pub(crate) fn ticket_mac(g: &Gate, hash: &[u8], user: &str, kind: &str, expires: i64) -> Vec<u8> {
-    g.row_mac(
-        "tickets",
-        &[F::B(hash), F::S(user), F::S(kind), F::I(expires)],
-    )
+/// The fields of a `tickets` row its MAC covers (`integrity`).
+fn ticket_fields<'a>(hash: &'a [u8], user: &'a str, kind: &'a str, expires: i64) -> [F<'a>; 4] {
+    [F::B(hash), F::S(user), F::S(kind), F::I(expires)]
 }
 
+pub(crate) fn ticket_mac(g: &Gate, hash: &[u8], user: &str, kind: &str, expires: i64) -> Vec<u8> {
+    g.row_mac("tickets", &ticket_fields(hash, user, kind, expires))
+}
+
+/// Store a ticket or pass of `kind` for `user`, good for `lifetime_ms`.
 async fn store(
     g: &Gate,
     db: &impl GenericClient,
@@ -145,7 +151,7 @@ async fn consume(
     g.check_row(
         "tickets",
         &user,
-        &[F::B(&hash), F::S(&user), F::S(kind), F::I(expires)],
+        &ticket_fields(&hash, &user, kind, expires),
         mac.as_deref(),
     )?;
     Ok(Some(user))
@@ -290,7 +296,7 @@ async fn mint_in(
         &[&id, &SIGNIN, &UNUSED_PER_USER],
     )
     .await?;
-    tx.commit().await.map_err(DbError::from)?;
+    tx.commit().await?;
     Ok(Ok(()))
 }
 
@@ -303,9 +309,8 @@ impl Gate {
     ) -> ApiResult<()> {
         match self.redemptions.allow(self.client_of(h, peer)) {
             true => Ok(()),
-            false => Err(ApiError(
-                StatusCode::TOO_MANY_REQUESTS,
-                "too many sign-in tickets from this address; try again in a minute".into(),
+            false => Err(too_many(
+                "too many sign-in tickets from this address; try again in a minute",
             )),
         }
     }
@@ -406,9 +411,8 @@ pub(crate) async fn enroll(
 
 /// Make way for the first device of `user`, as a claim does: an unfinished enrolment or claim
 /// of the account is discarded; an account already set up, or an ordinary password sign-up in
-/// progress, is refused (409). Returns the email and name on
-/// record (the import's, else the discarded sign-up's). The email falls back to `id:<user>` if
-/// another account now holds it.
+/// progress, is refused (409). Returns the email and name on record (the import's, else the
+/// discarded sign-up's). The email falls back to `id:<user>` if another account now holds it.
 async fn on_record(
     g: &Gate,
     db: &impl GenericClient,
@@ -416,12 +420,16 @@ async fn on_record(
 ) -> ApiResult<(String, Option<String>)> {
     let row: Option<(String, String, String)> = match db
         .query_opt(
-            &format!("SELECT {}, u.email, u.name FROM users u WHERE u.id=$1", crate::USER_COLS),
+            &format!("SELECT {USER_COLS}, u.email, u.name FROM users u WHERE u.id=$1"),
             &[&user],
         )
         .await?
     {
-        Some(r) => Some((g.user_from(&r, 0)?.status, r.get(7), r.get(8))),
+        Some(r) => Some((
+            g.user_from(&r, 0)?.status,
+            r.get(USER_COLS_LEN),
+            r.get(USER_COLS_LEN + 1),
+        )),
         None => None,
     };
     // An ordinary password sign-up in progress (no import behind it) is never discarded.
@@ -435,15 +443,10 @@ async fn on_record(
         .get(0);
     let mut record = match row {
         Some((status, email, name)) if status == "pending" && !ordinary => {
-            discard_unfinished_signup(db, user).await?;
+            discard_unfinished(db, user).await?;
             Some((email, Some(name)))
         }
-        Some(_) => {
-            return Err(ApiError(
-                StatusCode::CONFLICT,
-                "this account is already set up".into(),
-            ))
-        }
+        Some(_) => return Err(conflict("this account is already set up")),
         None => None,
     };
     let import: Option<(String, Option<String>, bool)> = db

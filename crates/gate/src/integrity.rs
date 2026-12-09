@@ -143,7 +143,13 @@ impl Gate {
     }
 
     /// Check an access-log entry's MAC.
-    pub(crate) fn check_event(&self, user: &str, seq: i64, hash: &str, mac: Option<&[u8]>) -> DbResult<()> {
+    pub(crate) fn check_event(
+        &self,
+        user: &str,
+        seq: i64,
+        hash: &str,
+        mac: Option<&[u8]>,
+    ) -> DbResult<()> {
         let want = self.event_mac(user, hash);
         if mac.is_some_and(|m| crypto::ct_eq(m, &want)) {
             return Ok(());
@@ -157,8 +163,8 @@ impl Gate {
         if pw.is_empty() || pw == "!" {
             return pw.to_string();
         }
-        let (iv, ct) = crypto::seal(&self.master, pw.as_bytes(), pw_context(table, id).as_bytes());
-        format!("{SEALED_PW}{}", b64(&[iv.to_vec(), ct].concat()))
+        let sealed = self.seal(pw.as_bytes(), &pw_context(table, id));
+        format!("{SEALED_PW}{}", b64(&sealed))
     }
 
     /// The password hash stored in `table` for `id`, opened. A value that is not sealed, or does
@@ -170,18 +176,22 @@ impl Gate {
         let opened = stored
             .strip_prefix(SEALED_PW)
             .and_then(|b| unb64(b).ok())
-            .filter(|blob| blob.len() > 12)
-            .and_then(|blob| {
-                crypto::open(
-                    &self.master,
-                    blob[..12].try_into().unwrap(),
-                    &blob[12..],
-                    pw_context(table, id).as_bytes(),
-                )
-                .ok()
-            })
+            .and_then(|blob| self.open_sealed(&blob, &pw_context(table, id)))
             .and_then(|pt| String::from_utf8(pt).ok());
         opened.ok_or_else(|| integrity_failure(table, id))
+    }
+
+    /// `plaintext` sealed under the master key (AES-GCM, bound to `context`): the IV, then the
+    /// ciphertext.
+    pub(crate) fn seal(&self, plaintext: &[u8], context: &str) -> Vec<u8> {
+        let (iv, ct) = crypto::seal(&self.master, plaintext, context.as_bytes());
+        [iv.to_vec(), ct].concat()
+    }
+
+    /// What [`Gate::seal`] sealed under `context`; `None` if it does not open.
+    pub(crate) fn open_sealed(&self, blob: &[u8], context: &str) -> Option<Vec<u8>> {
+        let (iv, ct) = blob.split_first_chunk::<12>()?;
+        crypto::open(&self.master, iv, ct, context.as_bytes()).ok()
     }
 }
 

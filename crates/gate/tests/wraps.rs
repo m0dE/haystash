@@ -1,75 +1,27 @@
 //! Extra wraps of an account's keys: passkeys and the Keeper wrap (`docs/db/SPEC.md` §7 items
 //! 18 and 19). Against a real gate on a random port, with real user keys, proofs and wraps.
 
+mod common;
+
+use common::{new_signup, TestGate, PW};
 use haystash_core::claim::Claim;
 use haystash_core::crypto::{Secret, SigningKey};
-use haystash_core::custody::{
-    DirectoryEntry, RecoveryProof, UserKeys, Wrap, WrapProof, KIND_DIRECTORY, KIND_RECOVERY,
-    KIND_WRAP,
-};
+use haystash_core::custody::{RecoveryProof, UserKeys, Wrap, WrapProof, KIND_RECOVERY, KIND_WRAP};
 use haystash_core::encoding::b64;
 use haystash_core::hlc::now_ms;
-use haystash_gate::test_util::TestDb;
-use haystash_gate::{Gate, GateConfig, GateOptions};
+use haystash_gate::GateOptions;
 use serde_json::{json, Value};
-use std::sync::Arc;
-
-const ADMIN: &str = "admin-token";
-const PW: &str = "a long enough password";
-
-struct TestGate {
-    base: String,
-    http: reqwest::Client,
-    server: tokio::task::JoinHandle<()>,
-    _gate: Arc<Gate>,
-    db: TestDb,
-}
-
-impl Drop for TestGate {
-    fn drop(&mut self) {
-        self.server.abort();
-    }
-}
-
-async fn start_with(opts: GateOptions) -> TestGate {
-    let db = TestDb::create();
-    let cfg = GateConfig {
-        pool: db.pool(),
-        schema: "hs_gate".into(),
-        master_key: [7; 32],
-        admin_token: ADMIN.into(),
-        rate_per_sec: 0.0,
-        trust_forwarded: false,
-        max_deletes_ceiling: 20,
-        manifest_anchor: db.anchor.clone(),
-    };
-    let gate = Gate::open_with(cfg, opts).await.unwrap();
-    gate.set_failure_floor_ms(0);
-    let app = axum::Router::new().nest("/gate/v1", gate.clone().router());
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base = format!("http://{}/gate/v1", listener.local_addr().unwrap());
-    let server = tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
-    });
-    TestGate {
-        base,
-        http: haystash_gate::tls::http_client(),
-        server,
-        _gate: gate,
-        db,
-    }
-}
 
 async fn start() -> TestGate {
-    start_with(GateOptions::default()).await
+    TestGate::start().await
 }
 
 async fn start_keeper() -> TestGate {
-    start_with(GateOptions {
+    let opts = GateOptions {
         keeper: true,
         ..GateOptions::default()
-    })
-    .await
+    };
+    TestGate::start_with(|cfg| cfg, opts).await
 }
 
 /// An account's keys, as only its devices hold them.
@@ -89,78 +41,23 @@ struct Add<'a> {
 }
 
 impl TestGate {
-    async fn call(
-        &self,
-        method: &str,
-        path: &str,
-        auth: Option<&str>,
-        body: Option<Value>,
-    ) -> (u16, Value) {
-        let mut req = self.http.request(
-            reqwest::Method::from_bytes(method.as_bytes()).unwrap(),
-            format!("{}{path}", self.base),
-        );
-        if let Some(s) = auth {
-            req = req.header("authorization", format!("Bearer {s}"));
-        }
-        if path.starts_with("/admin") {
-            req = req.header("x-admin-token", ADMIN);
-        }
-        if let Some(b) = body {
-            req = req.json(&b);
-        }
-        let r = req.send().await.unwrap();
-        let status = r.status().as_u16();
-        (status, r.json().await.unwrap_or(Value::Null))
-    }
-
     /// A finished account and the sign-up's session (tied to its first device).
-    async fn account(&self, email: &str) -> (Account, String) {
-        let keys = UserKeys::generate();
-        let entry = Claim::sign(
-            &keys.signing,
-            KIND_DIRECTORY,
-            &DirectoryEntry {
-                email: email.into(),
-                sign_pub: keys.sign_public_b64(),
-                box_pub: keys.box_public_b64(),
-            },
-        );
-        let key = SigningKey::generate();
-        let (st, r) = self
-            .call(
-                "POST",
-                "/signup",
-                None,
-                Some(
-                    json!({ "email": email, "name": "Someone", "password": PW, "entry": entry,
-                    "sign_pub": keys.sign_public_b64(), "box_pub": keys.box_public_b64(),
-                    "device": { "name": "first", "key": b64(key.public()) } }),
-                ),
-            )
-            .await;
+    async fn keyed_account(&self, email: &str) -> (Account, String) {
+        let (body, keys, _) = new_signup(email, "Someone", PW, None);
+        let (st, r) = self.call("POST", "/signup", None, Some(body)).await;
         assert_eq!(st, 200, "{r}");
-        let user: String = r["user_id"].as_str().unwrap().into();
-        let session: String = r["session"].as_str().unwrap().into();
-        let (st, r) = self
-            .call(
-                "POST",
-                "/signup/complete",
-                Some(&session),
-                Some(json!({ "device_id": r["device_id"], "device_wrap": b64(b"device wrap"), "recovery_wrap": b64(b"recovery wrap") })),
-            )
-            .await;
-        assert_eq!(st, 200, "{r}");
+        let (st, c) = self.complete(&r).await;
+        assert_eq!(st, 200, "{c}");
         let a = Account {
-            user,
+            user: r["user_id"].as_str().unwrap().into(),
             email: email.into(),
             keys,
         };
-        (a, session)
+        (a, r["session"].as_str().unwrap().into())
     }
 
     /// `/login`: a session tied to no device yet.
-    async fn login(&self, a: &Account) -> String {
+    async fn sign_in(&self, a: &Account) -> String {
         let (st, r) = self
             .call(
                 "POST",
@@ -319,7 +216,7 @@ const CRED: &str = "AQIDBAUGBwgJCgsMDQ4PEA-_x";
 #[tokio::test]
 async fn a_passkey_wrap_is_added_listed_opened_and_removed() {
     let t = start().await;
-    let (a, session) = t.account("ada@x.com").await;
+    let (a, session) = t.keyed_account("ada@x.com").await;
     assert_eq!(t.me(&session).await["passkeys"], 0);
 
     let ((st, r), prf, gate) = t.add_passkey(&a, &session, CRED).await;
@@ -327,7 +224,7 @@ async fn a_passkey_wrap_is_added_listed_opened_and_removed() {
     assert_eq!(t.me(&session).await["passkeys"], 1);
 
     // Listed for any live session of the account, even one that belongs to no device yet.
-    let fresh = t.login(&a).await;
+    let fresh = t.sign_in(&a).await;
     let (st, r) = t.call("GET", "/passkeys", Some(&fresh), None).await;
     assert_eq!(st, 200, "{r}");
     let list = r["passkeys"].as_array().unwrap();
@@ -405,9 +302,9 @@ async fn a_passkey_wrap_is_added_listed_opened_and_removed() {
 #[tokio::test]
 async fn adding_or_removing_a_passkey_needs_a_device_session_and_the_users_key() {
     let t = start().await;
-    let (a, session) = t.account("ada@x.com").await;
-    let (b, _) = t.account("bob@x.com").await;
-    let nodevice = t.login(&a).await;
+    let (a, session) = t.keyed_account("ada@x.com").await;
+    let (b, _) = t.keyed_account("bob@x.com").await;
+    let nodevice = t.sign_in(&a).await;
     let device_required =
         json!({ "error": "finish signing in on this device first", "code": "device_required" });
 
@@ -547,7 +444,7 @@ async fn adding_or_removing_a_passkey_needs_a_device_session_and_the_users_key()
         .await;
     assert_eq!(st, 400);
     // Another user's ticket is not this user's.
-    let (_, cy_session) = t.account("cy@x.com").await;
+    let (_, cy_session) = t.keyed_account("cy@x.com").await;
     let (_, cy_ticket) = t.new_half(&cy_session).await;
     let (st, _) = t
         .send_add(
@@ -641,7 +538,7 @@ async fn adding_or_removing_a_passkey_needs_a_device_session_and_the_users_key()
 #[tokio::test]
 async fn a_passkey_is_recorded_once_and_at_most_ten_per_account() {
     let t = start().await;
-    let (a, session) = t.account("ada@x.com").await;
+    let (a, session) = t.keyed_account("ada@x.com").await;
     let ((st, _), _, _) = t.add_passkey(&a, &session, "c0").await;
     assert_eq!(st, 201);
     let ((st, r), _, _) = t.add_passkey(&a, &session, "c0").await;
@@ -656,7 +553,7 @@ async fn a_passkey_is_recorded_once_and_at_most_ten_per_account() {
     assert_eq!(r["code"], "too_many_passkeys");
     assert_eq!(t.me(&session).await["passkeys"], 10);
     // The same credential id may be recorded for another account.
-    let (b, b_session) = t.account("bob@x.com").await;
+    let (b, b_session) = t.keyed_account("bob@x.com").await;
     let ((st, _), _, _) = t.add_passkey(&b, &b_session, "c0").await;
     assert_eq!(st, 201);
     // Removing one makes room.
@@ -669,8 +566,8 @@ async fn a_passkey_is_recorded_once_and_at_most_ten_per_account() {
 #[tokio::test]
 async fn opening_is_for_the_sessions_own_account_only() {
     let t = start_keeper().await;
-    let (a, a_session) = t.account("ada@x.com").await;
-    let (b, b_session) = t.account("bob@x.com").await;
+    let (a, a_session) = t.keyed_account("ada@x.com").await;
+    let (b, b_session) = t.keyed_account("bob@x.com").await;
     let ((st, _), _, _) = t.add_passkey(&a, &a_session, CRED).await;
     assert_eq!(st, 201);
     let ((st, _), _, _) = t.set_keeper(&a, &a_session).await;
@@ -723,7 +620,7 @@ async fn opening_is_for_the_sessions_own_account_only() {
 #[tokio::test]
 async fn opens_share_the_recovery_budget() {
     let t = start_keeper().await;
-    let (a, session) = t.account("ada@x.com").await;
+    let (a, session) = t.keyed_account("ada@x.com").await;
     let ((st, _), _, _) = t.add_passkey(&a, &session, CRED).await;
     assert_eq!(st, 201);
     let ((st, _), _, _) = t.set_keeper(&a, &session).await;
@@ -772,7 +669,7 @@ async fn opens_share_the_recovery_budget() {
 #[tokio::test]
 async fn keeper_routes_are_off_by_default() {
     let t = start().await;
-    let (a, session) = t.account("ada@x.com").await;
+    let (a, session) = t.keyed_account("ada@x.com").await;
     let off = json!({ "error": "the Keeper is turned off on this platform", "code": "keeper_off" });
     for (m, p) in [
         ("GET", "/keeper"),
@@ -794,8 +691,8 @@ async fn keeper_routes_are_off_by_default() {
 #[tokio::test]
 async fn a_keeper_wrap_is_set_replaced_opened_and_removed() {
     let t = start_keeper().await;
-    let (a, session) = t.account("ada@x.com").await;
-    let fresh = t.login(&a).await;
+    let (a, session) = t.keyed_account("ada@x.com").await;
+    let fresh = t.sign_in(&a).await;
     assert_eq!(t.me(&session).await["keeper"], false);
     let (st, r) = t.call("GET", "/keeper", Some(&fresh), None).await;
     assert_eq!((st, &r), (200, &json!({ "set": false })));
@@ -910,8 +807,8 @@ async fn a_keeper_wrap_is_set_replaced_opened_and_removed() {
 #[tokio::test]
 async fn deleting_an_account_removes_its_wraps() {
     let t = start_keeper().await;
-    let (a, session) = t.account("ada@x.com").await;
-    let (b, b_session) = t.account("bob@x.com").await;
+    let (a, session) = t.keyed_account("ada@x.com").await;
+    let (b, b_session) = t.keyed_account("bob@x.com").await;
     for (acc, s) in [(&a, &session), (&b, &b_session)] {
         let ((st, _), _, _) = t.add_passkey(acc, s, CRED).await;
         assert_eq!(st, 201);
@@ -943,17 +840,21 @@ async fn deleting_an_account_removes_its_wraps() {
 #[tokio::test]
 async fn a_wrap_row_changed_in_sql_is_refused() {
     let t = start().await;
-    let (a, session) = t.account("ada@x.com").await;
+    let (a, session) = t.keyed_account("ada@x.com").await;
     let ((st, _), _, _) = t.add_passkey(&a, &session, CRED).await;
     assert_eq!(st, 201);
-    t.db
-        .client()
+    t.db.client()
         .await
         .execute("UPDATE wraps SET ref='other'", &[])
         .await
         .unwrap();
     let (st, r) = t
-        .call("POST", "/passkeys/open", Some(&session), Some(json!({ "id": "other" })))
+        .call(
+            "POST",
+            "/passkeys/open",
+            Some(&session),
+            Some(json!({ "id": "other" })),
+        )
         .await;
     assert_ne!(st, 200, "{r}");
     assert!(r.get("gate_secret").is_none(), "{r}");
