@@ -5,6 +5,8 @@ import { ACCESS, TYPES, stateTag, progressBar, hasOwner, hasLocked, policiesWarn
 import { openLock, purgeColumn } from './lock.js';
 
 const TABS = [['columns', 'Columns'], ['data', 'What the database holds'], ['access', 'Access']];
+/** Draws the current route again (the router listens for `hashchange`). */
+const reloadView = () => dispatchEvent(new HashChangeEvent('hashchange'));
 
 export async function tableView(main, r, ctx) {
   const [t, m] = await Promise.all([api.table(r.table), api.manifest()]);
@@ -35,7 +37,6 @@ export async function tableView(main, r, ctx) {
 }
 
 // ---- Available offline (SPEC §6.4.1) -----------------------------------------------------
-const reloadView = () => dispatchEvent(new HashChangeEvent('hashchange'));
 /** Says a refusal to turn offline on or off in plain words (the static codes are in api.js). */
 function offlineError(x) {
   if (x.code === 'offline_cells_remain') x.message = `${x.data.count == null ? 'Some values were' : `${plural(x.data.count, 'value was', 'values were')}`} written on a device while it was offline and ${x.data.count === 1 ? 'is' : 'are'} not settled yet. Each settles when its owner’s device next syncs and unlocks; try again after that. A value that will never settle (its device is gone) can be cleared by setting it to empty with the backend key.`;
