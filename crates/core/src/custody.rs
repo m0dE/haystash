@@ -1,6 +1,6 @@
 //! M3: custody. A user's root exists outside a device only wrapped under two factors held by
-//! different parties. This module also defines the claim bodies of the gate protocol, so the
-//! gate and every client share one definition.
+//! different parties. This module also defines the recovery and device-approval codes, and the
+//! claim bodies of the Key Gate protocol, so the gate and every client share one definition.
 
 use crate::claim::Claim;
 use crate::crypto::{self, BoxKey, Secret, SigningKey};
@@ -84,6 +84,8 @@ pub enum Wrap<'a> {
 }
 
 impl Wrap<'_> {
+    /// The key-encryption key (from the purpose and both factors) and the additional data (the
+    /// purpose, the user, and the slot the wrap fills).
     fn key_and_aad(&self) -> ([u8; 32], Vec<u8>) {
         let (purpose, a, b, who, slot): (&str, &[u8], &[u8], &str, &str) = match self {
             Wrap::Device {
@@ -168,13 +170,17 @@ impl RecoveryCode {
         })?))
     }
     pub fn display(&self) -> String {
-        base32(&self.0)
-            .as_bytes()
-            .chunks(4)
-            .map(|c| std::str::from_utf8(c).unwrap())
-            .collect::<Vec<_>>()
-            .join("-")
+        grouped(&base32(&self.0))
     }
+}
+
+/// Four characters per group, dash-separated (a recovery or an approval code as shown).
+fn grouped(code: &str) -> String {
+    code.as_bytes()
+        .chunks(4)
+        .map(|x| std::str::from_utf8(x).unwrap())
+        .collect::<Vec<_>>()
+        .join("-")
 }
 
 // ---- the device approval code (docs/db/SPEC.md §8) ------------------------------------------
@@ -199,7 +205,7 @@ pub struct ApprovalSecret([u8; APPROVAL_SECRET_BYTES]);
 
 impl Drop for ApprovalSecret {
     fn drop(&mut self) {
-        crate::crypto::wipe(&mut self.0);
+        crypto::wipe(&mut self.0);
     }
 }
 
@@ -207,15 +213,6 @@ impl ApprovalSecret {
     pub fn random() -> Self {
         ApprovalSecret(crypto::random())
     }
-}
-
-/// Four characters per group, dash-separated.
-fn grouped(code: &str) -> String {
-    code.as_bytes()
-        .chunks(4)
-        .map(|x| std::str::from_utf8(x).unwrap())
-        .collect::<Vec<_>>()
-        .join("-")
 }
 
 fn approval_hash(sign_pub: &[u8], box_pub: &[u8]) -> [u8; APPROVAL_KEYS_BYTES] {

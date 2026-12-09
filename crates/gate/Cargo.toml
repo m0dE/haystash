@@ -6,7 +6,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-haystash-core.workspace = true
+haystash-core = { workspace = true, features = ["tls"] }
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

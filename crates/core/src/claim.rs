@@ -57,13 +57,6 @@ impl Claim {
         )?;
         Ok(serde_json::from_slice(&body)?)
     }
-
-    /// Content address of what was claimed (signatures are deterministic, so one body has one claim).
-    pub fn id(&self) -> String {
-        let mut t = Transcript::new("haystash-id:v3");
-        t.str(&self.kind).str(&self.signer).str(&self.body);
-        b64(&crypto::sha256(&t.into_bytes())[..16])
-    }
 }
 
 #[cfg(test)]
@@ -102,8 +95,8 @@ mod tests {
             "kind change breaks signature"
         );
         assert_eq!(
-            c.id(),
-            Claim::sign(&k, "note", &json!({ "a": 1 })).id(),
+            c,
+            Claim::sign(&k, "note", &json!({ "a": 1 })),
             "deterministic"
         );
     }

@@ -1,9 +1,14 @@
 [package]
 name = "haystash-core"
-description = "Sans-IO core of the Haystash network: keys, encryption, signed op envelopes, CRDT document store, replica state."
+description = "The trusted core of Haystash DB: hybrid post-quantum primitives, signed claims, custody of user keys, locked cells and the manifest rules. No I/O."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+
+[features]
+# `tls`: the post-quantum rustls provider and the reqwest clients built on it (module `tls`), for
+# the native crates that make HTTPS calls. Off by default: the core also compiles to WebAssembly.
+tls = ["dep:rustls", "dep:reqwest"]
 
 [dependencies]
 serde.workspace = true
@@ -17,6 +22,8 @@ aes-gcm.workspace = true
 ed25519-dalek.workspace = true
 x25519-dalek.workspace = true
 getrandom.workspace = true
+rustls = { workspace = true, optional = true }
+reqwest = { workspace = true, optional = true }
 
 # Post-quantum primitives from libcrux (Cryspen), developed with formal verification.
 # Portable code everywhere; AVX2 code on x86-64, chosen at runtime.

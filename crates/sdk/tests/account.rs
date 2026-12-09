@@ -268,13 +268,16 @@ async fn imported_user_first_sign_in_returns_recovery_code() {
     let t = start().await;
     // bcrypt (cost 4) of "an imported password", as another system would have stored it.
     let hash = "$2b$04$29K3EsX8yZLgC9y8j57vJ.tG8GIC5EwnNiYwwx3Dp4OTnAMcg6LVW";
-    let report = t.gate.import_users(vec![ImportUser {
-        id: "legacy-7".into(),
-        email: Some("Old@X.com".into()),
-        name: Some("Old Timer".into()),
-        password_hash: Some(hash.into()),
-        ..Default::default()
-    }]).await;
+    let report = t
+        .gate
+        .import_users(vec![ImportUser {
+            id: "legacy-7".into(),
+            email: Some("Old@X.com".into()),
+            name: Some("Old Timer".into()),
+            password_hash: Some(hash.into()),
+            ..Default::default()
+        }])
+        .await;
     assert_eq!(report.imported, 1);
     let pw = "an imported password";
     assert!(
@@ -282,7 +285,10 @@ async fn imported_user_first_sign_in_returns_recovery_code() {
             .await
             .is_err()
     );
-    assert_eq!(t.gate.account_state("legacy-7").await, AccountState::Imported);
+    assert_eq!(
+        t.gate.account_state("legacy-7").await,
+        AccountState::Imported
+    );
 
     let (acct, code) = signed_in(
         Account::sign_in(&t.p, "old@x.com", pw, None, "laptop")
@@ -392,7 +398,7 @@ async fn revoked_device_cannot_unlock() {
 
 /// An admin call to the gate, as the console would make it.
 async fn admin(t: &TestGate, path: &str) {
-    let r = haystash_sdk::tls::http_client()
+    let r = haystash_core::tls::http_client()
         .post(format!("{}/gate/v1{path}", t.p.base))
         .header("x-admin-token", haystash_gate::test_util::ADMIN_TOKEN)
         .send()
@@ -937,7 +943,10 @@ async fn ticket_first_sign_in_enrols_and_gives_a_recovery_code() {
     assert_eq!(a.user_id, "app-User_1");
     assert_eq!(a.creds.user_id, "app-User_1");
     assert_eq!(a.email, "id:app-User_1", "the handle keeps the id as it is");
-    assert_eq!(t.gate.account_state("app-User_1").await, AccountState::Active);
+    assert_eq!(
+        t.gate.account_state("app-User_1").await,
+        AccountState::Active
+    );
     assert_eq!(
         t.gate.box_public("app-User_1").await,
         Some(a.keys().boxk.public().to_vec())
@@ -1043,10 +1052,11 @@ async fn enrolled_false_is_refused_on_a_device_that_holds_factors_for_the_user()
         (vec![held_creds.clone()], vec![]),
         (vec![], vec!["u1".to_string()]),
     ] {
-        let refused = Account::sign_in_ticket(&p, "u1", &t.ticket("u1").await, kept, &held, "laptop")
-            .await
-            .err()
-            .unwrap();
+        let refused =
+            Account::sign_in_ticket(&p, "u1", &t.ticket("u1").await, kept, &held, "laptop")
+                .await
+                .err()
+                .unwrap();
         assert!(matches!(refused, Error::SignUpRefused), "{refused}");
     }
     assert!(!sent_any(&sent, "POST /enroll"));
@@ -1306,9 +1316,15 @@ async fn re_enrolment_stops_at_three_unconfirmed_records() {
     let mut marked: Vec<haystash_sdk::DeviceCreds> = vec![];
     for _ in 0..haystash_sdk::account::MAX_UNCONFIRMED {
         let held: Vec<String> = marked.iter().map(|c| c.user_id.clone()).collect();
-        let Err(Error::Unconfirmed(u)) =
-            Account::sign_in_ticket(&lossy, "u1", &t.ticket("u1").await, marked.clone(), &held, "x")
-                .await
+        let Err(Error::Unconfirmed(u)) = Account::sign_in_ticket(
+            &lossy,
+            "u1",
+            &t.ticket("u1").await,
+            marked.clone(),
+            &held,
+            "x",
+        )
+        .await
         else {
             panic!("expected an unconfirmed enrolment");
         };

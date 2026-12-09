@@ -5,14 +5,14 @@
 //! the transport differs. See `docs/db/SPEC.md` §7 and §8 for the rules it follows.
 
 pub mod account;
+mod platform;
 pub mod session;
-#[cfg(feature = "native")]
-pub mod tls;
 pub mod transport;
 pub mod wraps;
 
 pub use account::Account;
-pub use session::{DeviceCreds, Pending, Platform, Unconfirmed};
+pub use platform::Platform;
+pub use session::{end_session, DeviceCreds, Pending, Unconfirmed};
 pub use transport::{Http, Response, Transport};
 
 #[derive(Debug, thiserror::Error)]

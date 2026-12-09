@@ -1,9 +1,10 @@
 //! The `#[wasm_bindgen]` face of [`crate::Client`]. JavaScript supplies `fetch` and a timer;
 //! values cross as JSON strings. Errors are JavaScript `Error`s carrying `code` and `status`.
 
+use crate::error::local;
 use crate::{Client, DbError, Enrolled, Options, SignInOutcome};
 use futures::FutureExt;
-use haystash_core::locked::ManifestState;
+use haystash_core::crypto::wipe;
 use haystash_sdk::transport::{Fut, Response, Transport};
 use haystash_sdk::{DeviceCreds, Platform};
 use js_sys::{Function, Promise, Reflect, Uint8Array};
@@ -83,11 +84,7 @@ fn err(e: DbError) -> JsValue {
 }
 
 fn bad_input(what: &str) -> JsValue {
-    err(DbError {
-        code: "invalid_rows",
-        message: format!("{what} must be JSON"),
-        status: 0,
-    })
+    err(local("invalid_rows", format!("{what} must be JSON")))
 }
 
 fn parse(text: &str, what: &str) -> Result<Value, JsValue> {
@@ -136,20 +133,14 @@ fn outcome(o: SignInOutcome) -> Value {
 /// array at once (JavaScript wipes its own copy after the call).
 fn prf_bytes(prf: &Uint8Array) -> Result<[u8; 32], JsValue> {
     if prf.length() != 32 {
-        return Err(err(DbError {
-            code: "passkey_unsupported",
-            message: "a passkey's PRF output must be exactly 32 bytes".into(),
-            status: 0,
-        }));
+        return Err(err(local(
+            "passkey_unsupported",
+            "a passkey's PRF output must be exactly 32 bytes",
+        )));
     }
     let mut out = [0u8; 32];
     prf.copy_to(&mut out);
     Ok(out)
-}
-
-fn wipe(bytes: &mut [u8; 32]) {
-    bytes.fill(0);
-    std::hint::black_box(bytes);
 }
 
 /// The device client for one server. Every method that talks to the Key Gate returns a
@@ -191,26 +182,12 @@ impl DbClient {
         device_name: String,
         keeper_url: Option<String>,
     ) -> Result<DbClient, JsValue> {
-        let state: ManifestState = match state {
-            None => ManifestState::default(),
-            Some(text) => {
-                let state = serde_json::from_str(&text).map_err(|_| {
-                    err(DbError {
-                        code: "storage_unreadable",
-                        message: "the stored list of locked columns is unreadable".into(),
-                        status: 0,
-                    })
-                })?;
-                crate::check_state(&state).map_err(err)?;
-                state
-            }
-        };
+        let state = crate::parse_state(state.as_deref()).map_err(err)?;
         let pins: Vec<String> = serde_json::from_str(pins).map_err(|_| {
-            err(DbError {
-                code: "bad_pin",
-                message: "pinned must be a list of \"table.column\"".into(),
-                status: 0,
-            })
+            err(local(
+                "bad_pin",
+                "pinned must be a list of \"table.column\"",
+            ))
         })?;
         crate::check_pins(&pins).map_err(err)?;
         let http: haystash_sdk::Http = Rc::new(JsTransport { fetch, sleep });
@@ -511,11 +488,10 @@ impl DbClient {
     ) -> Promise {
         promise!(self, |c| {
             let creds: DeviceCreds = serde_json::from_str(&creds).map_err(|_| {
-                err(DbError {
-                    code: "session_refused",
-                    message: "the stored device factors are unreadable".into(),
-                    status: 0,
-                })
+                err(local(
+                    "session_refused",
+                    "the stored device factors are unreadable",
+                ))
             })?;
             enrolled(
                 c.resume(&email, &session, creds, generation)

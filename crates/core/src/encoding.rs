@@ -46,6 +46,7 @@ impl Transcript {
 
 const CROCKFORD: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 
+/// Crockford base32, no padding (the last character carries the leftover bits).
 pub fn base32(bytes: &[u8]) -> String {
     let mut out = String::new();
     let (mut buf, mut bits) = (0u32, 0u32);
@@ -63,6 +64,8 @@ pub fn base32(bytes: &[u8]) -> String {
     out
 }
 
+/// Read Crockford base32 as a person typed it: dashes, spaces and case ignored; O, I and L read
+/// as 0, 1 and 1. Leftover bits at the end are dropped.
 pub fn unbase32(s: &str) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     let (mut buf, mut bits) = (0u32, 0u32);
@@ -73,10 +76,9 @@ pub fn unbase32(s: &str) -> Result<Vec<u8>> {
             'I' | 'L' => '1',
             c => c,
         };
-        let v = CROCKFORD
-            .iter()
-            .position(|&x| x as char == c)
-            .ok_or_else(|| crate::Error::Invalid("bad character in code".into()))?;
+        let Some(v) = CROCKFORD.iter().position(|&x| x as char == c) else {
+            return invalid("bad character in code");
+        };
         buf = (buf << 5) | v as u32;
         bits += 5;
         if bits >= 8 {

@@ -1,4 +1,6 @@
-//! Post-quantum TLS for outgoing HTTPS (reqwest).
+//! Post-quantum TLS for outgoing HTTPS (reqwest): the one copy the native crates share (the Key
+//! Gate, the SDK's native transport, the Keeper). Behind the `tls` feature: the core also
+//! compiles to WebAssembly, which has no use for it.
 //!
 //! reqwest 0.12 has no aws-lc-rs feature, so the workspace builds it `-no-provider`: it takes the
 //! process's default rustls provider, and panics if there is none. [`install_provider`] makes that

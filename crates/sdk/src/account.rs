@@ -1,10 +1,11 @@
 //! A signed-in account: the custody protocol with the Key Gate. Haystash DB apps use it to hold
 //! the user's keys for locked columns (`docs/db/SPEC.md` §7, §8).
 
+use crate::platform::s;
 use crate::session::{
     end_session, gate_approve, gate_approved_keys, gate_check_password, gate_enroll,
     gate_finish_first_device, gate_recovery_keys, gate_request_approval, gate_signup, gate_unlock,
-    s, FirstDevice, NewAccount,
+    FirstDevice, NewAccount,
 };
 use crate::wraps::{self, keeper_keys, keeper_secret, passkey_keys, prf_secret, OneTimeKey};
 use crate::{DeviceCreds, Error, Pending, Platform};
@@ -41,6 +42,15 @@ pub enum SignIn {
     /// The password was right but this device is not enrolled: use a recovery code or ask an
     /// existing device to approve it.
     NewDevice { user_id: String, session: String },
+}
+
+impl SignIn {
+    fn signed_in(account: Account, recovery_code: Option<RecoveryCode>) -> SignIn {
+        SignIn::SignedIn {
+            account: Box::new(account),
+            recovery_code,
+        }
+    }
 }
 
 /// What this client calls an account that signs in with tickets: `id:<user id>`, made from the
@@ -262,49 +272,40 @@ impl Account {
             let (account, code) =
                 Self::sign_up_holding(p, &email, &claim_name(&email), password, device_name, held)
                     .await?;
-            return Ok(SignIn::SignedIn {
-                account: Box::new(account),
-                recovery_code: Some(code),
-            });
+            return Ok(SignIn::signed_in(account, Some(code)));
         }
         let (user, mut session) = (s(&r, "user_id")?, s(&r, "session")?);
         let mut tries = kept.into_iter().filter(|c| c.user_id == user).peekable();
-        if tries.peek().is_none() {
+        let Some(mut c) = tries.next() else {
             return Ok(SignIn::NewDevice {
                 user_id: user,
                 session,
             });
-        }
+        };
         // Each record kept for this user, in order, until one unlocks. A refused unlock may
         // end the session, so the next record gets a sign-in of its own. A refused record is
         // left as it is: only the caller ever replaces stored factors.
-        let mut first = true;
-        while let Some(c) = tries.next() {
-            if !first {
-                let r = login().await?;
-                if r["claim_required"] == json!(true) {
-                    return Err(Error::ClaimRefused);
-                }
-                if s(&r, "user_id")? != user {
-                    return Err(Error::Protocol(
-                        "the server named another user on signing in again".into(),
-                    ));
-                }
-                session = s(&r, "session")?;
-            }
-            first = false;
+        loop {
             match gate_unlock(p, &session, &c, p.now()).await {
                 Ok(keys) => {
-                    return Ok(SignIn::SignedIn {
-                        account: Box::new(Self::from_parts(p, email, session, keys, c)),
-                        recovery_code: None,
-                    })
+                    let account = Self::from_parts(p, email, session, keys, c);
+                    return Ok(SignIn::signed_in(account, None));
                 }
                 Err(e @ Error::Api(..)) if tries.peek().is_some() => drop(e),
                 Err(e) => return Err(e),
             }
+            let r = login().await?;
+            if r["claim_required"] == json!(true) {
+                return Err(Error::ClaimRefused);
+            }
+            if s(&r, "user_id")? != user {
+                return Err(Error::Protocol(
+                    "the server named another user on signing in again".into(),
+                ));
+            }
+            session = s(&r, "session")?;
+            c = tries.next().expect("peeked above");
         }
-        unreachable!("the loop returns on the last record")
     }
 
     /// Sign in with a ticket the app's backend obtained for `user_id` (SPEC §7 item 17, §8).
@@ -328,42 +329,56 @@ impl Account {
         held: &[String],
         device_name: &str,
     ) -> Result<SignIn, Error> {
-        let session = match redeem(p, user_id, ticket).await? {
-            Redeemed::Session(session) => session,
+        match redeem(p, user_id, ticket).await? {
+            Redeemed::Session(session) => Self::unlock_ticket(p, user_id, session, kept).await,
             Redeemed::Enroll(pass) => {
-                // Only factors this device itself marked unconfirmed may be enrolled over: the
-                // account they were made for was never finished (SPEC §8). At most
-                // MAX_UNCONFIRMED of them, so a server that keeps answering as if each enrolment
-                // failed cannot push a real record out of the device's kept records.
-                let mine: Vec<&DeviceCreds> =
-                    kept.iter().filter(|c| c.user_id == user_id).collect();
-                let marked: BTreeSet<&str> = mine.iter().map(|c| c.device_id.as_str()).collect();
-                let unfinished = !mine.is_empty()
-                    && mine.iter().all(|c| c.unconfirmed)
-                    && marked.len() < MAX_UNCONFIRMED;
-                if !unfinished && (!mine.is_empty() || held.iter().any(|h| h == user_id)) {
-                    return Err(Error::SignUpRefused);
-                }
-                let others: Vec<String> = held.iter().filter(|h| *h != user_id).cloned().collect();
-                let NewAccount {
-                    session,
-                    keys,
-                    creds,
-                    code,
-                    ..
-                } = enroll_first(p, user_id, &pass, device_name, &others).await?;
-                return Ok(SignIn::SignedIn {
-                    account: Box::new(Self::from_parts(
-                        p,
-                        ticket_handle(user_id),
-                        session,
-                        keys,
-                        creds,
-                    )),
-                    recovery_code: Some(code),
-                });
+                Self::enroll_ticket(p, user_id, &pass, &kept, held, device_name).await
             }
-        };
+        }
+    }
+
+    /// [`sign_in_ticket`](Account::sign_in_ticket) for an account without keys yet: enrol this
+    /// device as its first.
+    async fn enroll_ticket(
+        p: &Platform,
+        user_id: &str,
+        pass: &str,
+        kept: &[DeviceCreds],
+        held: &[String],
+        device_name: &str,
+    ) -> Result<SignIn, Error> {
+        // Only factors this device itself marked unconfirmed may be enrolled over: the account
+        // they were made for was never finished (SPEC §8). At most MAX_UNCONFIRMED of them, so
+        // a server that keeps answering as if each enrolment failed cannot push a real record
+        // out of the device's kept records.
+        let mine: Vec<&DeviceCreds> = kept.iter().filter(|c| c.user_id == user_id).collect();
+        let marked: BTreeSet<&str> = mine.iter().map(|c| c.device_id.as_str()).collect();
+        let unfinished = !mine.is_empty()
+            && mine.iter().all(|c| c.unconfirmed)
+            && marked.len() < MAX_UNCONFIRMED;
+        if !unfinished && (!mine.is_empty() || held.iter().any(|h| h == user_id)) {
+            return Err(Error::SignUpRefused);
+        }
+        let others: Vec<String> = held.iter().filter(|h| *h != user_id).cloned().collect();
+        let NewAccount {
+            session,
+            keys,
+            creds,
+            code,
+            ..
+        } = enroll_first(p, user_id, pass, device_name, &others).await?;
+        let account = Self::from_parts(p, ticket_handle(user_id), session, keys, creds);
+        Ok(SignIn::signed_in(account, Some(code)))
+    }
+
+    /// [`sign_in_ticket`](Account::sign_in_ticket) for an account with keys: unlock with the
+    /// first kept record the gate lists as usable, else continue as a new device.
+    async fn unlock_ticket(
+        p: &Platform,
+        user_id: &str,
+        session: String,
+        kept: Vec<DeviceCreds>,
+    ) -> Result<SignIn, Error> {
         let mine: Vec<DeviceCreds> = kept.into_iter().filter(|c| c.user_id == user_id).collect();
         if mine.is_empty() {
             return Ok(SignIn::NewDevice {
@@ -396,16 +411,8 @@ impl Account {
         while let Some(c) = tries.next() {
             match gate_unlock(p, &session, &c, p.now()).await {
                 Ok(keys) => {
-                    return Ok(SignIn::SignedIn {
-                        account: Box::new(Self::from_parts(
-                            p,
-                            ticket_handle(user_id),
-                            session,
-                            keys,
-                            c,
-                        )),
-                        recovery_code: None,
-                    })
+                    let account = Self::from_parts(p, ticket_handle(user_id), session, keys, c);
+                    return Ok(SignIn::signed_in(account, None));
                 }
                 Err(e) if e.code() == Some("device_revoked") => return Err(e),
                 Err(e @ Error::Api(..)) if tries.peek().is_some() => drop(e),
@@ -707,7 +714,7 @@ impl Account {
         self.platform
             .gate(
                 "DELETE",
-                &format!("/passkeys/{}", crate::session::urlencode(credential_id)),
+                &format!("/passkeys/{}", crate::platform::urlencode(credential_id)),
                 Some(&self.session),
                 None,
             )

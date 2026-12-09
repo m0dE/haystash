@@ -21,7 +21,6 @@ mod config;
 mod jwks;
 mod jwt;
 mod limit;
-pub mod tls;
 
 pub use config::{
     apple, check_issuers, check_jwks_uri, google, load_or_create_master, parse_issuers,
@@ -36,8 +35,9 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use haystash_core::crypto::{box_seal, ct_eq, hmac, sha256, BOX_PUB_LEN};
+use haystash_core::crypto::{box_seal, ct_eq, hmac, sha256, wipe, BOX_PUB_LEN};
 use haystash_core::encoding::{b64, unb64, Transcript};
+use haystash_core::tls;
 use serde::Deserialize;
 use serde_json::json;
 use std::collections::HashMap;
@@ -103,16 +103,7 @@ pub struct Issuer {
 /// The `nonce` an id token must carry to be good for `key`:
 /// `base64url(SHA-256("haystash-keeper-nonce:v1" || key))`, no padding.
 pub fn nonce_for(key: &[u8]) -> String {
-    let mut m = Vec::with_capacity(NONCE_DOMAIN.len() + key.len());
-    m.extend_from_slice(NONCE_DOMAIN);
-    m.extend_from_slice(key);
-    b64(&sha256(&m))
-}
-
-/// Overwrite key bytes with zeros; `black_box` keeps the writes from being removed.
-pub(crate) fn wipe(bytes: &mut [u8]) {
-    bytes.fill(0);
-    std::hint::black_box(bytes);
+    b64(&sha256(&[NONCE_DOMAIN, key].concat()))
 }
 
 struct Master([u8; 32]);
@@ -270,42 +261,14 @@ async fn secret(State(st): State<Arc<AppState>>, body: Result<Bytes, BytesReject
     }
 }
 
-/// Every check of §13 on the id token, for `key`.
+/// Every check of §13 on the id token, for `key`, in this order: the token's shape, its
+/// configuration entry, `sub`, its times, its nonce, and last its signature.
 async fn check(st: &AppState, token: &str, key: &[u8]) -> Result<Identity, Refusal> {
     let t = jwt::parse(token)?;
     let c = &t.claims;
-    let iss = c.iss.as_deref().ok_or("no iss")?;
-    let aud = c.aud.as_ref().ok_or("no aud")?;
-    // The one entry that accepts this `iss` and one of the token's audiences. A token whose
-    // audiences belong to two entries is refused: which app it is for would be a guess.
-    let mut entries = st
-        .issuers
-        .iter()
-        .filter(|i| i.issuer.iter().any(|v| v == iss));
-    let mut matched = entries
-        .clone()
-        .filter(|i| i.audiences.iter().any(|a| aud.contains(a)));
-    if entries.next().is_none() {
-        return Err("issuer not configured".into());
-    }
-    let entry = matched.next().ok_or("audience not configured")?;
-    if matched.next().is_some() {
-        return Err("audiences of two entries".into());
-    }
+    let entry = matching_entry(&st.issuers, c)?;
     let sub = c.sub.as_deref().filter(|s| !s.is_empty()).ok_or("no sub")?;
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|_| "clock before 1970")?
-        .as_secs_f64();
-    if now > c.exp.ok_or("no exp")? + LEEWAY {
-        return Err("expired".into());
-    }
-    if c.iat.ok_or("no iat")? > now + LEEWAY {
-        return Err("issued in the future".into());
-    }
-    if c.nbf.is_some_and(|nbf| nbf > now + LEEWAY) {
-        return Err("not yet valid".into());
-    }
+    check_times(c)?;
     let nonce = c.nonce.as_deref().ok_or("no nonce")?;
     if !ct_eq(nonce.as_bytes(), nonce_for(key).as_bytes()) {
         return Err("nonce is not for this key".into());
@@ -324,6 +287,43 @@ async fn check(st: &AppState, token: &str, key: &[u8]) -> Result<Identity, Refus
         app: entry.app.clone(),
         sub: sub.to_string(),
     })
+}
+
+/// The one entry that accepts the token's `iss` and one of its audiences. A token whose
+/// audiences belong to two entries is refused: which app it is for would be a guess.
+fn matching_entry<'a>(issuers: &'a [Issuer], c: &jwt::Claims) -> Result<&'a Issuer, Refusal> {
+    let iss = c.iss.as_deref().ok_or("no iss")?;
+    let aud = c.aud.as_ref().ok_or("no aud")?;
+    let mut entries = issuers.iter().filter(|i| i.issuer.iter().any(|v| v == iss));
+    let mut matched = entries
+        .clone()
+        .filter(|i| i.audiences.iter().any(|a| aud.contains(a)));
+    if entries.next().is_none() {
+        return Err("issuer not configured".into());
+    }
+    let entry = matched.next().ok_or("audience not configured")?;
+    if matched.next().is_some() {
+        return Err("audiences of two entries".into());
+    }
+    Ok(entry)
+}
+
+/// `exp` (required), `iat` (required) and `nbf` (if present), each with [`LEEWAY`].
+fn check_times(c: &jwt::Claims) -> Result<(), Refusal> {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| "clock before 1970")?
+        .as_secs_f64();
+    if now > c.exp.ok_or("no exp")? + LEEWAY {
+        return Err("expired".into());
+    }
+    if c.iat.ok_or("no iat")? > now + LEEWAY {
+        return Err("issued in the future".into());
+    }
+    if c.nbf.is_some_and(|nbf| nbf > now + LEEWAY) {
+        return Err("not yet valid".into());
+    }
+    Ok(())
 }
 
 async fn info(State(st): State<Arc<AppState>>) -> Json<serde_json::Value> {

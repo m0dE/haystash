@@ -7,7 +7,7 @@ license.workspace = true
 
 [features]
 default = ["native"]
-native = ["dep:reqwest", "dep:rustls", "dep:tokio"]
+native = ["dep:reqwest", "dep:tokio", "haystash-core/tls"]
 
 [dependencies]
 haystash-core.workspace = true
@@ -16,7 +16,6 @@ serde_json.workspace = true
 thiserror.workspace = true
 futures.workspace = true
 reqwest = { workspace = true, optional = true }
-rustls = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
 
 [dev-dependencies]

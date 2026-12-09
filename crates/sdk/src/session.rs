@@ -1,7 +1,8 @@
 //! The custody protocol with the Key Gate (`docs/db/SPEC.md` §7, §8): sign-up, unlock,
 //! recovery, enrolment and device approval. [`Account`](crate::Account) builds on it.
 
-use crate::transport::Http;
+use crate::platform::s;
+pub use crate::platform::Platform;
 use crate::Error;
 use haystash_core::claim::Claim;
 use haystash_core::crypto::{BoxKey, Secret, SigningKey};
@@ -13,81 +14,6 @@ use haystash_core::encoding::{b64, unb64};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
-
-// ---- platform (Key Gate) client ----------------------------------------------------------
-
-#[derive(Clone)]
-pub struct Platform {
-    pub base: String,
-    http: Http,
-}
-
-impl Platform {
-    pub fn new(base: &str, http: Http) -> Self {
-        Platform {
-            base: base.trim_end_matches('/').into(),
-            http,
-        }
-    }
-    /// The same transport for another server (the Keeper, SPEC §13).
-    pub fn with_base(&self, base: &str) -> Self {
-        Platform::new(base, self.http.clone())
-    }
-    pub async fn call(
-        &self,
-        method: &str,
-        path: &str,
-        session: Option<&str>,
-        body: Option<Value>,
-    ) -> Result<Value, Error> {
-        let headers = session
-            .map(|s| vec![("authorization".to_string(), format!("Bearer {s}"))])
-            .unwrap_or_default();
-        let r = self
-            .http
-            .request(
-                method,
-                &format!("{}{path}", self.base),
-                headers,
-                body.map(|b| serde_json::to_vec(&b).unwrap()),
-            )
-            .await
-            .map_err(Error::Network)?;
-        let v = r.json();
-        if !r.ok() {
-            return Err(Error::Api(
-                r.status,
-                v["error"].as_str().unwrap_or("request failed").into(),
-                v["code"].as_str().map(String::from),
-            ));
-        }
-        Ok(v)
-    }
-    pub async fn gate(
-        &self,
-        method: &str,
-        path: &str,
-        session: Option<&str>,
-        body: Option<Value>,
-    ) -> Result<Value, Error> {
-        self.call(method, &format!("/gate/v1{path}"), session, body)
-            .await
-    }
-    /// The transport's clock (ms since epoch).
-    pub(crate) fn now(&self) -> u64 {
-        self.http.now()
-    }
-    /// Wait on the transport's timer.
-    pub(crate) async fn sleep(&self, ms: u64) {
-        self.http.sleep(ms).await
-    }
-}
-
-pub(crate) fn s(v: &Value, k: &str) -> Result<String, Error> {
-    v[k].as_str()
-        .map(String::from)
-        .ok_or_else(|| Error::Protocol(format!("missing {k}")))
-}
 
 /// What a device stores about itself. Useless without the gate secret (P3).
 #[derive(Clone, Serialize, Deserialize, Debug)]
@@ -135,17 +61,6 @@ const ABANDONED: &str = "this approval request received keys that do not open wi
 impl Pending {
     pub(crate) fn name(&self) -> &str {
         &self.name
-    }
-    /// No approval requested yet (the slot holds only the sign-in context).
-    pub fn placeholder() -> Self {
-        Pending {
-            id: String::new(),
-            code: String::new(),
-            seed: Secret::random(),
-            secret: ApprovalSecret::random(),
-            name: String::new(),
-            abandoned: AtomicBool::new(false),
-        }
     }
     /// Was this request given up, after a root that did not open with its code?
     pub fn abandoned(&self) -> bool {
@@ -323,43 +238,61 @@ async fn finish_first_device(
         device_seed: seed.export_factor(),
         unconfirmed: false,
     };
+    match send_complete(p, &session, &complete).await {
+        Complete::Done => Ok(NewAccount {
+            session,
+            keys,
+            creds,
+            code,
+        }),
+        Complete::Refused(e) => Err(e),
+        Complete::Unconfirmed => Err(Error::Unconfirmed(Box::new(Unconfirmed {
+            user_id: user,
+            creds: DeviceCreds {
+                unconfirmed: true,
+                ..creds
+            },
+            code,
+        }))),
+    }
+}
+
+/// How sending `/signup/complete` ended.
+enum Complete {
+    Done,
+    /// Refused on the first attempt: nothing got through.
+    Refused(Error),
+    /// No answer was heard, or a refusal came after an attempt that may have got through.
+    Unconfirmed,
+}
+
+/// Send `/signup/complete` up to [`COMPLETE_ATTEMPTS`] times while no answer is heard (a
+/// network error or a 5xx), waiting longer before each repeat.
+async fn send_complete(p: &Platform, session: &str, complete: &Value) -> Complete {
     let mut attempt = 1;
     loop {
         let e = match p
             .gate(
                 "POST",
                 "/signup/complete",
-                Some(&session),
+                Some(session),
                 Some(complete.clone()),
             )
             .await
         {
-            Ok(_) => break,
+            Ok(_) => return Complete::Done,
             Err(e) => e,
         };
         let unheard = matches!(e, Error::Network(_) | Error::Api(500..=599, _, _));
         if !unheard && attempt == 1 {
-            return Err(e);
+            return Complete::Refused(e);
         }
         if !unheard || attempt == COMPLETE_ATTEMPTS {
-            return Err(Error::Unconfirmed(Box::new(Unconfirmed {
-                user_id: user,
-                creds: DeviceCreds {
-                    unconfirmed: true,
-                    ..creds
-                },
-                code,
-            })));
+            return Complete::Unconfirmed;
         }
         p.sleep(COMPLETE_BACKOFF_MS * attempt).await;
         attempt += 1;
     }
-    Ok(NewAccount {
-        session,
-        keys,
-        creds,
-        code,
-    })
 }
 
 /// Unlock with an enrolled device: the gate's factor plus the device's opens the user's keys.
@@ -554,7 +487,7 @@ pub(crate) async fn gate_approve(
 }
 
 /// End a session nobody will use, best effort.
-pub(crate) async fn end_session(p: &Platform, session: &str) {
+pub async fn end_session(p: &Platform, session: &str) {
     let _ = p.gate("POST", "/logout", Some(session), None).await;
 }
 
@@ -572,9 +505,7 @@ pub(crate) async fn gate_check_password(
             Some(json!({ "email": email, "password": password })),
         )
         .await?;
-    let _ = p
-        .gate("POST", "/logout", Some(&s(&check, "session")?), None)
-        .await;
+    end_session(p, &s(&check, "session")?).await;
     Ok(())
 }
 
@@ -588,7 +519,14 @@ pub(crate) async fn gate_request_approval(
 ) -> Result<Pending, Error> {
     let seed = Secret::random();
     let dk = device_keys(&seed);
-    let r = p.gate("POST", "/pending", Some(session), Some(json!({ "name": name, "sign_pub": b64(dk.sign.public()), "box_pub": b64(dk.boxk.public()) }))).await?;
+    let body = json!({
+        "name": name,
+        "sign_pub": b64(dk.sign.public()),
+        "box_pub": b64(dk.boxk.public()),
+    });
+    let r = p
+        .gate("POST", "/pending", Some(session), Some(body))
+        .await?;
     if !custody::approval_code_matches(dk.sign.public(), dk.boxk.public(), &s(&r, "code")?) {
         return Err(Error::Protocol(
             "the server answered with an approval request that is not this device's: start again"
@@ -608,16 +546,4 @@ pub(crate) async fn gate_request_approval(
 
 fn obj(v: Value) -> Map<String, Value> {
     v.as_object().cloned().unwrap_or_default()
-}
-
-pub fn urlencode(s: &str) -> String {
-    s.bytes()
-        .map(|b| {
-            if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
-                (b as char).to_string()
-            } else {
-                format!("%{b:02X}")
-            }
-        })
-        .collect()
 }
