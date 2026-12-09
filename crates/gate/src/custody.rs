@@ -9,11 +9,14 @@ use haystash_core::custody::{
 };
 use haystash_core::encoding::unb64;
 
+/// How far a signed request's timestamp may be from the gate's clock, either way.
 pub const UNLOCK_SKEW_MS: u64 = 2 * 60 * 1000;
 
 /// Unlock denials a client must tell apart: the gate gives each a stable code (SPEC §7 item 12).
 pub const DEVICE_REVOKED: &str = "device revoked";
 pub const DEVICE_INCOMPLETE: &str = "device setup incomplete";
+/// The unlock denial of a user over `max_unlocks_per_minute`: answered `429`.
+pub const RATE_LIMITED: &str = "rate limited";
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Denial {
@@ -29,7 +32,18 @@ fn key(b64: &str) -> Option<VerifyKey> {
     VerifyKey::from_bytes(&unb64(b64).ok()?).ok()
 }
 
-/// Sign-up: the directory entry must be self-signed by the very keys being registered.
+/// A public key given as base64url, if it decodes to exactly `len` bytes.
+pub(crate) fn key_of(s: &str, len: usize) -> Option<Vec<u8>> {
+    unb64(s).ok().filter(|k| k.len() == len)
+}
+
+/// A signed request's timestamp `ts` is within [`UNLOCK_SKEW_MS`] of `now`, either way.
+fn fresh(ts: u64, now: u64) -> bool {
+    ts + UNLOCK_SKEW_MS >= now && ts <= now + UNLOCK_SKEW_MS
+}
+
+/// Sign-up: the account's entry (a `directory` claim, as `haystash_core` names it) must be
+/// self-signed by the very keys being registered and name the account as `email`.
 pub fn check_signup(
     email: &str,
     sign_pub: &str,
@@ -76,15 +90,11 @@ pub fn decide_unlock(
     let p: UnlockProof = proof
         .open(KIND_UNLOCK, &k)
         .map_err(|_| deny("bad device proof", "high"))?;
-    if p.user != user
-        || p.device != device_id
-        || p.ts + UNLOCK_SKEW_MS < now
-        || p.ts > now + UNLOCK_SKEW_MS
-    {
+    if p.user != user || p.device != device_id || !fresh(p.ts, now) {
         return Err(deny("bad device proof", "high"));
     }
     if recent_unlocks >= max_per_minute {
-        return Err(deny("rate limited", "medium"));
+        return Err(deny(RATE_LIMITED, "medium"));
     }
     if !d.ready {
         return Err(deny(DEVICE_INCOMPLETE, "low"));
@@ -101,6 +111,8 @@ pub fn check_device(user_sign_pub: &str, user: &str, device_key: &str, proof: &C
         && key(device_key).is_some()
 }
 
+/// A pending device may be approved only with a claim by the user's own key, for that request
+/// and the box key it gave.
 pub fn check_approval(user_sign_pub: &str, pending: &str, box_pub: &str, proof: &Claim) -> bool {
     key(user_sign_pub)
         .and_then(|k| proof.open::<Approval>(KIND_APPROVE, &k).ok())
@@ -116,8 +128,7 @@ pub fn check_recovery_replace(
     now: u64,
 ) -> Option<(String, String)> {
     let p: RecoveryProof = proof.open(KIND_RECOVERY, &key(user_sign_pub)?).ok()?;
-    let fresh = p.ts + UNLOCK_SKEW_MS >= now && p.ts <= now + UNLOCK_SKEW_MS;
-    (p.user == user && fresh && unb64(&p.wrap).is_ok() && unb64(&p.ticket).is_ok())
+    (p.user == user && fresh(p.ts, now) && unb64(&p.wrap).is_ok() && unb64(&p.ticket).is_ok())
         .then_some((p.wrap, p.ticket))
 }
 
@@ -131,10 +142,9 @@ pub fn check_wrap_add(
     now: u64,
 ) -> Option<WrapProof> {
     let p: WrapProof = proof.open(KIND_WRAP, &key(user_sign_pub)?).ok()?;
-    let fresh = p.ts + UNLOCK_SKEW_MS >= now && p.ts <= now + UNLOCK_SKEW_MS;
     (p.user == user
         && p.kind == kind
-        && fresh
+        && fresh(p.ts, now)
         && unb64(&p.wrap).is_ok()
         && unb64(&p.ticket).is_ok())
     .then_some(p)

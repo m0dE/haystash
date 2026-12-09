@@ -9,10 +9,14 @@
 //! under the same daily budget as `/recover`.
 
 use crate::custody::check_wrap_add;
-use crate::{
-    bad, device_session_in, forbidden, not_found, parse_body, recovery_budget_in,
-    session_in, unauthorized, ApiError, ApiResult, Gate, G,
-};
+use crate::error::{bad, conflict, forbidden, not_found, ApiResult};
+use crate::http::{parse_body, G};
+use crate::integrity::F;
+use crate::recovery::recovery_budget_in;
+use crate::rows::new_id;
+use crate::sessions::{device_session_in, session_in};
+use crate::store::{DbResult, GenericClient};
+use crate::Gate;
 use axum::body::Bytes;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -21,8 +25,6 @@ use haystash_core::claim::Claim;
 use haystash_core::custody::WrapProof;
 use haystash_core::encoding::{b64, unb64};
 use haystash_core::{crypto, hlc::now_ms};
-use crate::integrity::F;
-use crate::store::{DbResult, GenericClient};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -118,7 +120,8 @@ async fn checked_add(
     Ok((p, ticket))
 }
 
-/// The account may record wraps: it finished signing up and is not closed.
+/// The account may record wraps: it finished signing up and is not closed. (So an unfinished
+/// sign-up never holds one.)
 async fn active(db: &impl GenericClient, user: &str) -> ApiResult<()> {
     db.query_opt(
         "SELECT 1 FROM users WHERE id=$1 AND status='active'",
@@ -156,21 +159,14 @@ pub(crate) async fn add_passkey(
         )
         .await?;
     if exists.is_some() {
-        return Err(ApiError(StatusCode::CONFLICT, PASSKEY_EXISTS.into()));
+        return Err(conflict(PASSKEY_EXISTS));
     }
-    let held: i64 = tx
-        .query_one(
-            "SELECT COUNT(*) FROM wraps WHERE user_id=$1 AND kind=$2",
-            &[&s.user, &PASSKEY],
-        )
-        .await?
-        .get(0);
-    if held >= MAX_PASSKEYS {
+    if passkeys_in(&tx, &s.user).await? >= MAX_PASSKEYS {
         return Err(bad(TOO_MANY_PASSKEYS));
     }
     tx.execute(
         "INSERT INTO wraps(id, user_id, kind, ref, name, wrap, secret, created, mac) VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9)",
-        &[&crate::new_id("w"), &s.user, &PASSKEY, &p.r#ref, &name, &p.wrap, &ticket, &(now_ms() as i64),
+        &[&new_id("w"), &s.user, &PASSKEY, &p.r#ref, &name, &p.wrap, &ticket, &(now_ms() as i64),
           &g.row_mac("wraps", &wrap_fields(&s.user, PASSKEY, &p.r#ref))],
     )
     .await?;
@@ -216,8 +212,8 @@ async fn open_wrap(
     event: &str,
     detail: Value,
 ) -> ApiResult<Option<Json<Value>>> {
-    let hash = g.session_hash(h).ok_or_else(|| unauthorized("sign in required"))?;
-    // The session, the budget and the release under one hold of the lock (see `unlock`).
+    let hash = g.required_session_hash(h)?;
+    // The session, the budget and the release under one hold of the database (see `unlock`).
     let mut db = g.db().await?;
     let (s, _) = session_in(g, &*db, &hash).await?;
     recovery_budget_in(g, &*db, &s.user).await?;
@@ -371,11 +367,12 @@ pub(crate) async fn set_keeper(State(g): G, h: HeaderMap, body: Bytes) -> ApiRes
         "INSERT INTO wraps(id, user_id, kind, ref, name, wrap, secret, created, mac) VALUES($1, $2, $3, '', $4, $5, $6, $7, $8)
          ON CONFLICT(user_id, kind, ref) DO UPDATE SET name=excluded.name, wrap=excluded.wrap, secret=excluded.secret,
            created=excluded.created, last_used=NULL, mac=excluded.mac",
-        &[&crate::new_id("w"), &s.user, &KEEPER, &name, &p.wrap, &ticket, &(now_ms() as i64),
+        &[&new_id("w"), &s.user, &KEEPER, &name, &p.wrap, &ticket, &(now_ms() as i64),
           &g.row_mac("wraps", &wrap_fields(&s.user, KEEPER, ""))],
     )
     .await?;
-    g.log_in(&tx, &s.user, "keeper_set", "medium", json!({})).await?;
+    g.log_in(&tx, &s.user, "keeper_set", "medium", json!({}))
+        .await?;
     tx.commit().await?;
     Ok(Json(json!({ "ok": true })))
 }

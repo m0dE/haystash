@@ -1,6 +1,6 @@
 [package]
 name = "haystash-gate"
-description = "Key Gate: the platform's share of the split key, policy + risk checks, device management, consent grants, verifiable access log."
+description = "Key Gate: the platform's share of the split key, sign-up and sign-in, device management, policy and risk checks, the manifest of locked columns, verifiable access log."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

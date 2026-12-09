@@ -118,14 +118,19 @@ impl TestDb {
 
 impl Drop for TestDb {
     fn drop(&mut self) {
-        on_cluster(format!("DROP DATABASE IF EXISTS {} WITH (FORCE)", self.name));
+        on_cluster(format!(
+            "DROP DATABASE IF EXISTS {} WITH (FORCE)",
+            self.name
+        ));
     }
 }
 
 /// A gate opened with `opts` on a fresh test database ([`TestDb::config`]).
 pub async fn test_gate(opts: GateOptions) -> (Arc<Gate>, TestDb) {
     let db = TestDb::create();
-    let gate = Gate::open_with(db.config(), opts).await.expect("open the gate");
+    let gate = Gate::open_with(db.config(), opts)
+        .await
+        .expect("open the gate");
     (gate, db)
 }
 

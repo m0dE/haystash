@@ -180,15 +180,8 @@ impl Check {
         work: impl FnOnce() -> T + Send + 'static,
     ) -> Option<T> {
         tokio::task::spawn_blocking(move || {
-            HASHED.with(|h| h.set(Duration::ZERO));
-            let out = work();
-            let took = HASHED.with(Cell::get);
-            let took = took.as_micros().try_into().unwrap_or(u64::MAX);
-            self.ticket
-                .inner
-                .longest_us
-                .fetch_max(took, Ordering::AcqRel);
-            drop(self);
+            let (out, took) = measured(work);
+            self.finish(took);
             out
         })
         .await
@@ -209,17 +202,30 @@ impl Check {
         let fut = work(hashed.clone());
         tokio::spawn(async move {
             let out = fut.await;
-            let took = hashed.0.load(Ordering::Acquire);
-            self.ticket
-                .inner
-                .longest_us
-                .fetch_max(took, Ordering::AcqRel);
-            drop(self);
+            self.finish(hashed.0.load(Ordering::Acquire));
             out
         })
         .await
         .ok()
     }
+
+    /// End the check, which spent `took_us` microseconds hashing: record it toward
+    /// [`PasswordLimiter::longest_hashing`] and free the slot and the place.
+    fn finish(self, took_us: u64) {
+        self.ticket
+            .inner
+            .longest_us
+            .fetch_max(took_us, Ordering::AcqRel);
+    }
+}
+
+/// Run `work` on this thread and measure the time it spent inside [`hashing`], in
+/// microseconds.
+fn measured<T>(work: impl FnOnce() -> T) -> (T, u64) {
+    HASHED.with(|h| h.set(Duration::ZERO));
+    let out = work();
+    let took = HASHED.with(Cell::get);
+    (out, took.as_micros().try_into().unwrap_or(u64::MAX))
 }
 
 /// The hashing of one check run by [`Check::run_async`]: its blocking work, and the time it
@@ -230,13 +236,13 @@ pub struct Hashing(Arc<AtomicU64>);
 impl Hashing {
     /// Run `work` on the blocking pool; its time inside [`hashing`] counts toward this check.
     /// A panic in `work` is raised again here.
-    pub async fn blocking<T: Send + 'static>(&self, work: impl FnOnce() -> T + Send + 'static) -> T {
+    pub async fn blocking<T: Send + 'static>(
+        &self,
+        work: impl FnOnce() -> T + Send + 'static,
+    ) -> T {
         let total = self.0.clone();
         let done = tokio::task::spawn_blocking(move || {
-            HASHED.with(|h| h.set(Duration::ZERO));
-            let out = work();
-            let took = HASHED.with(Cell::get);
-            let took: u64 = took.as_micros().try_into().unwrap_or(u64::MAX);
+            let (out, took) = measured(work);
             total.fetch_add(took, Ordering::AcqRel);
             out
         })
