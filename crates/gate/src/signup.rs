@@ -131,7 +131,7 @@ pub(crate) async fn discard_unfinished(db: &impl GenericClient, id: &str) -> DbR
             "DELETE FROM devices WHERE user_id=$1",
             "DELETE FROM pending WHERE user_id=$1",
             "DELETE FROM wraps WHERE user_id=$1",
-            "DELETE FROM users WHERE id=$1",
+            "DELETE FROM users WHERE id=$1 AND status='pending'",
         ] {
             db.execute(sql, &[&id]).await?;
         }
