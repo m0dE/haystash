@@ -16,7 +16,6 @@ argon2.workspace = true
 bcrypt.workspace = true
 tracing.workspace = true
 reqwest.workspace = true
-rustls.workspace = true
 tokio-postgres.workspace = true
 deadpool-postgres.workspace = true
 anyhow.workspace = true
