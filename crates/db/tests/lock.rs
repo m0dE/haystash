@@ -39,22 +39,31 @@ async fn diary_rows(s: &Server, rows: &[(&str, Option<&str>)]) {
     }
 }
 
+/// `POST …/lock`: start locking `table.column`.
 async fn lock(s: &Server, table: &str, column: &str) -> Response {
-    s.admin(
-        "POST",
-        &format!("/admin/tables/{table}/columns/{column}/lock"),
-        Some(json!({})),
-    )
-    .await
+    let path = format!("/admin/tables/{table}/columns/{column}/lock");
+    s.admin("POST", &path, Some(json!({}))).await
 }
 
+/// `POST …/lock` with `dry_run`: the report.
 async fn dry_run(s: &Server, table: &str, column: &str) -> Response {
-    s.admin(
-        "POST",
-        &format!("/admin/tables/{table}/columns/{column}/lock"),
-        Some(json!({ "dry_run": true })),
-    )
-    .await
+    let path = format!("/admin/tables/{table}/columns/{column}/lock");
+    s.admin("POST", &path, Some(json!({ "dry_run": true })))
+        .await
+}
+
+/// `POST …/purge` on `diary.entry` with `body`.
+async fn purge_entry(s: &Server, body: Option<Value>) -> Response {
+    s.admin("POST", "/admin/tables/diary/columns/entry/purge", body)
+        .await
+}
+
+/// Whether every cell of `table.column` is a Waiting cell.
+async fn all_waiting(s: &Server, table: &str, column: &str) -> bool {
+    s.cells(table, column)
+        .await
+        .iter()
+        .all(|(_, c)| c.as_deref().is_some_and(|c| c.starts_with("hs0.")))
 }
 
 /// Wait until the admin API reports `table.column` as `locked`.
@@ -441,11 +450,7 @@ async fn a_users_first_request_after_a_lock_seals_their_cells() {
     sealer::pass(s.st()).await.unwrap();
     let bob = s.claim("bob@example.com").await;
     // Nothing has sealed bob's cells yet: the background pass runs once a minute.
-    assert!(s
-        .cells("diary", "entry")
-        .await
-        .iter()
-        .all(|(_, c)| c.as_deref().is_some_and(|c| c.starts_with("hs0."))));
+    assert!(all_waiting(&s, "diary", "entry").await);
     let r = s.get("/v1/rows/diary", As::User(&bob)).await;
     assert_eq!(r.status, 200, "{}", r.body);
     for (_, c) in s.cells("diary", "entry").await {
@@ -641,29 +646,15 @@ async fn an_active_account_without_keys_is_reported_and_never_purged() {
 
     assert_eq!(lock(&s, "diary", "entry").await.body["state"], "locking");
     sealer::pass(s.st()).await.unwrap();
+    assert!(all_waiting(&s, "diary", "entry").await);
     let before = s.cells("diary", "entry").await;
-    assert!(before
-        .iter()
-        .all(|(_, c)| c.as_deref().is_some_and(|c| c.starts_with("hs0."))));
-    let r = s
-        .admin(
-            "POST",
-            "/admin/tables/diary/columns/entry/purge",
-            Some(json!({ "dry_run": true })),
-        )
-        .await;
+    let r = purge_entry(&s, Some(json!({ "dry_run": true }))).await;
     assert_eq!(r.status, 200, "{}", r.body);
     assert_eq!(
         r.body,
         json!({ "to_seal": 0, "to_remove": 1, "kept_for_active_users": 1 })
     );
-    let r = s
-        .admin(
-            "POST",
-            "/admin/tables/diary/columns/entry/purge",
-            Some(json!({ "confirm": "diary.entry" })),
-        )
-        .await;
+    let r = purge_entry(&s, Some(json!({ "confirm": "diary.entry" }))).await;
     assert_eq!(r.status, 409, "{}", r.body);
     assert_eq!(r.code(), "purge_incomplete");
     let message = r.body["message"].as_str().unwrap();
@@ -720,13 +711,7 @@ async fn purge_seals_owners_with_keys_first_and_leaves_other_columns() {
     let carol = s.claim("carol@example.com").await;
     let mood_before = s.cells("diary", "mood").await;
 
-    let r = s
-        .admin(
-            "POST",
-            "/admin/tables/diary/columns/entry/purge",
-            Some(json!({ "confirm": "diary.entry" })),
-        )
-        .await;
+    let r = purge_entry(&s, Some(json!({ "confirm": "diary.entry" }))).await;
     assert_eq!(r.status, 200, "{}", r.body);
     assert_eq!(r.body["sealed"], 2, "{}", r.body);
     assert_eq!(r.body["purged"], 2, "{}", r.body);
@@ -768,22 +753,19 @@ async fn purge_requires_confirmation_and_completes_the_lock() {
     assert_eq!(lock(&s, "diary", "entry").await.body["state"], "locking");
     sealer::pass(s.st()).await.unwrap();
     assert_eq!(s.lock_of("diary", "entry").await["state"], "locking");
-    let path = "/admin/tables/diary/columns/entry/purge";
     for body in [
         None,
         Some(json!({})),
         Some(json!({ "confirm": "entry" })),
         Some(json!({ "confirm": "diary" })),
     ] {
-        let r = s.admin("POST", path, body).await;
+        let r = purge_entry(&s, body).await;
         assert_eq!(r.status, 400, "{}", r.body);
         assert_eq!(r.code(), "confirm_required");
     }
     assert_eq!(s.lock_of("diary", "entry").await["waiting_rows"], 2);
     let v = s.st().manifest_version();
-    let r = s
-        .admin("POST", path, Some(json!({ "confirm": "diary.entry" })))
-        .await;
+    let r = purge_entry(&s, Some(json!({ "confirm": "diary.entry" }))).await;
     assert_eq!(r.status, 200, "{}", r.body);
     assert_eq!(
         r.body,
@@ -813,9 +795,7 @@ async fn purge_requires_confirmation_and_completes_the_lock() {
         err.as_db_error().unwrap().constraint(),
         Some("hs_lock_entry")
     );
-    let again = s
-        .admin("POST", path, Some(json!({ "confirm": "diary.entry" })))
-        .await;
+    let again = purge_entry(&s, Some(json!({ "confirm": "diary.entry" }))).await;
     assert_eq!(again.status, 409);
     assert_eq!(again.code(), "not_locking");
 }
@@ -845,10 +825,7 @@ async fn a_purge_dry_run_says_what_the_purge_does() {
     s.claim("carol@example.com").await;
     let before = snapshot(&s, "diary").await;
     let version = s.st().manifest_version();
-    let path = "/admin/tables/diary/columns/entry/purge";
-    let r = s
-        .admin("POST", path, Some(json!({ "dry_run": true })))
-        .await;
+    let r = purge_entry(&s, Some(json!({ "dry_run": true }))).await;
     assert_eq!(r.status, 200, "{}", r.body);
     assert_eq!(
         r.body,
@@ -856,17 +833,13 @@ async fn a_purge_dry_run_says_what_the_purge_does() {
     );
     assert_eq!(snapshot(&s, "diary").await, before, "nothing changed");
     assert_eq!(s.st().manifest_version(), version);
-    let r = s
-        .admin("POST", path, Some(json!({ "confirm": "diary.entry" })))
-        .await;
+    let r = purge_entry(&s, Some(json!({ "confirm": "diary.entry" }))).await;
     assert_eq!(r.status, 200, "{}", r.body);
     assert_eq!(
         (r.body["sealed"].clone(), r.body["purged"].clone()),
         (json!(1), json!(2))
     );
-    let r = s
-        .admin("POST", path, Some(json!({ "dry_run": true })))
-        .await;
+    let r = purge_entry(&s, Some(json!({ "dry_run": true }))).await;
     assert_eq!((r.status, r.code()), (409, "not_locking"), "{}", r.body);
 }
 
@@ -1074,13 +1047,7 @@ async fn planner_statistics_keep_no_sample_of_a_locked_column() {
         .get(0);
     assert_eq!(target, 0);
 
-    let r = s
-        .admin(
-            "POST",
-            "/admin/tables/diary/columns/entry/purge",
-            Some(json!({ "confirm": "diary.entry" })),
-        )
-        .await;
+    let r = purge_entry(&s, Some(json!({ "confirm": "diary.entry" }))).await;
     assert_eq!(r.status, 200, "{}", r.body);
     // Rows added after the last ANALYZE show whether scrub analyzes.
     pg.batch_execute("INSERT INTO diary(owner) SELECT 'imp_zed' FROM generate_series(1, 900)")
@@ -1198,10 +1165,8 @@ async fn rename_and_unlock_are_refused() {
     assert_eq!(r.code(), "manifest_stale");
     let e = haystash_db::reconcile(s.st()).await.unwrap_err();
     assert_eq!(e.code, "manifest_mismatch");
-    let run = s.run.take().unwrap();
-    let cfg = run.state.cfg.clone();
-    let roles = run.state.roles.clone();
-    run.stop().await;
+    let roles = s.st().roles.clone();
+    let cfg = s.stop().await;
     let err = haystash_db::start(cfg)
         .await
         .err()
@@ -1227,16 +1192,7 @@ async fn rename_and_unlock_are_refused() {
             .await
             .unwrap();
     }
-    let cfg = {
-        let mut c = config(&s.db, &s.dir, &[]);
-        c.port = 0;
-        c
-    };
-    let run = haystash_db::start(cfg)
-        .await
-        .expect("starts after the rename");
-    s.base = run.base_url.clone();
-    s.run = Some(run);
+    s.resume(config(&s.db, &s.dir, &[])).await;
     assert_eq!(
         manifest_state(&s, "notes", "body").as_deref(),
         Some("dropped")
@@ -1435,11 +1391,7 @@ async fn interrupted_lock_is_repaired_at_startup() {
         )
         .await;
     assert_eq!(r.code(), "manifest_stale");
-    assert!(s
-        .cells("diary", "entry")
-        .await
-        .iter()
-        .all(|(_, c)| c.as_deref().is_some_and(|c| c.starts_with("hs0."))));
+    assert!(all_waiting(&s, "diary", "entry").await);
 
     // A fresh server on the same database and data directory lists it, seals it and locks it.
     s.restart().await;
@@ -1481,13 +1433,7 @@ async fn interrupted_lock_is_repaired_at_startup() {
     }
     haystash_db::advance_manifest(
         s.st(),
-        &[haystash_core::locked::ManifestColumn {
-            table: "diary".into(),
-            column: "note".into(),
-            logical_type: "text".into(),
-            state: "locking".into(),
-            since: 0,
-        }],
+        &[manifest_column("diary", "note", "text", "locking")],
     )
     .await
     .unwrap();
@@ -1560,21 +1506,12 @@ async fn deleted_users_waiting_cells_are_removed() {
     )
     .await;
     // Erin's account and Carol's import are deleted before the lock.
-    let gate_admin = |method: &str, path: String| {
-        s.http
-            .request(
-                reqwest::Method::from_bytes(method.as_bytes()).unwrap(),
-                format!("{}{path}", s.base),
-            )
-            .header("x-admin-token", &s.admin_token)
-    };
-    let r = send(gate_admin(
-        "DELETE",
-        format!("/gate/admin/users/{}", erin.user_id),
-    ))
-    .await;
+    let path = format!("/gate/admin/users/{}", erin.user_id);
+    let r = s.admin("DELETE", &path, None).await;
     assert_eq!(r.status, 200, "{}", r.body);
-    let r = send(gate_admin("DELETE", "/gate/admin/imports/imp_carol".into())).await;
+    let r = s
+        .admin("DELETE", "/gate/admin/imports/imp_carol", None)
+        .await;
     assert_eq!(r.status, 200, "{}", r.body);
 
     let report = dry_run(&s, "diary", "entry").await.body;
@@ -1598,7 +1535,9 @@ async fn deleted_users_waiting_cells_are_removed() {
     assert_eq!(s.lock_of("diary", "entry").await["state"], "locking");
     // Dave's import is deleted after the lock started: the next pass removes his cell and the
     // lock completes.
-    let r = send(gate_admin("DELETE", "/gate/admin/imports/imp_dave".into())).await;
+    let r = s
+        .admin("DELETE", "/gate/admin/imports/imp_dave", None)
+        .await;
     assert_eq!(r.status, 200, "{}", r.body);
     sealer::pass(s.st()).await.unwrap();
     wait_locked(&s, "diary", "entry").await;

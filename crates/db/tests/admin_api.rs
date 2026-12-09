@@ -1,5 +1,5 @@
-//! The admin API (`docs/db/SPEC.md` §6.3), static files (§1) and the Task 4 follow-ups. The lock,
-//! purge and column-drop routes are exercised in `tests/lock.rs`.
+//! The admin API (`docs/db/SPEC.md` §6.3), static files (§1), startup, and the bounds on waiting
+//! for a busy table. The lock, purge and column-drop routes are exercised in `tests/lock.rs`.
 
 mod common;
 
@@ -8,6 +8,7 @@ use haystash_db::sealer;
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
 
+/// A request to `path` carrying `token` as the admin token.
 fn with_token(s: &Server, method: &str, path: &str, token: &str) -> reqwest::RequestBuilder {
     s.http
         .request(
@@ -463,8 +464,8 @@ async fn access_route_and_altered_policies_are_reported() {
     );
     assert_eq!(put("nope", "owner").await.status, 404);
 
-    // Task 4 follow-up: a policy altered by hand makes the table unreachable for users; the
-    // admin shape says so, and setting the same mode again rebuilds the policies.
+    // A policy altered by hand makes the table unreachable for users; the admin shape says so,
+    // and setting the same mode again rebuilds the policies.
     assert_eq!(
         s.admin("GET", "/admin/tables/notes", None).await.body["policies_intact"],
         true
@@ -1189,12 +1190,20 @@ async fn copy_gate_tables(s: &Server, from: &str, to: &str) {
     let mut sql = format!("CREATE SCHEMA IF NOT EXISTS {to};");
     for t in haystash_gate::store::DATA_TABLES {
         if to == "hs_gate" {
-            sql += &format!("TRUNCATE hs_gate.{t}; INSERT INTO hs_gate.{t} SELECT * FROM {from}.{t};");
+            sql +=
+                &format!("TRUNCATE hs_gate.{t}; INSERT INTO hs_gate.{t} SELECT * FROM {from}.{t};");
         } else {
-            sql += &format!("DROP TABLE IF EXISTS {to}.{t}; CREATE TABLE {to}.{t} AS TABLE {from}.{t};");
+            sql += &format!(
+                "DROP TABLE IF EXISTS {to}.{t}; CREATE TABLE {to}.{t} AS TABLE {from}.{t};"
+            );
         }
     }
     s.pg().await.batch_execute(&sql).await.unwrap();
+}
+
+/// `POST /admin/manifest/skip` with `body`.
+async fn skip(s: &Server, body: Value) -> Response {
+    s.admin("POST", "/admin/manifest/skip", Some(body)).await
 }
 
 /// §3 "After restoring a backup": a restored Key Gate signs an older version than devices have
@@ -1203,11 +1212,7 @@ async fn copy_gate_tables(s: &Server, from: &str, to: &str) {
 #[tokio::test]
 async fn manifest_skip_recovers_from_a_restored_backup() {
     let mut s = start().await;
-    let skip = |body: Value| {
-        let s = &s;
-        async move { s.admin("POST", "/admin/manifest/skip", Some(body)).await }
-    };
-    let r = skip(json!({ "by": 1, "confirm": "skip" })).await;
+    let r = skip(&s, json!({ "by": 1, "confirm": "skip" })).await;
     assert_eq!((r.status, r.code()), (409, "no_manifest"), "{}", r.body);
     s.notes().await;
     assert_eq!(s.st().manifest_version(), 1);
@@ -1221,10 +1226,6 @@ async fn manifest_skip_recovers_from_a_restored_backup() {
     s.resume(cfg).await;
     let mut device = haystash_core::locked::ManifestState::default();
     assert_eq!(device_accepts(&s, &mut device).await, Ok(1));
-    let skip = |body: Value| {
-        let s = &s;
-        async move { s.admin("POST", "/admin/manifest/skip", Some(body)).await }
-    };
     for (body, code) in [
         (json!({ "by": 1 }), "confirm_required"),
         (json!({ "by": 1, "confirm": "yes" }), "confirm_required"),
@@ -1237,11 +1238,11 @@ async fn manifest_skip_recovers_from_a_restored_backup() {
         (json!({ "by": "2", "confirm": "skip" }), "invalid_skip"),
         (json!({ "confirm": "skip" }), "invalid_skip"),
     ] {
-        let r = skip(body.clone()).await;
+        let r = skip(&s, body.clone()).await;
         assert_eq!((r.status, r.code()), (400, code), "{body}: {}", r.body);
     }
     assert_eq!(s.st().manifest_version(), 1);
-    let r = skip(json!({ "by": 1, "confirm": "skip" })).await;
+    let r = skip(&s, json!({ "by": 1, "confirm": "skip" })).await;
     assert_eq!(r.status, 200, "{}", r.body);
     assert_eq!(r.body, json!({ "manifest_version": 2 }));
     assert_eq!(device_accepts(&s, &mut device).await, Ok(2));
@@ -1258,13 +1259,7 @@ async fn manifest_skip_recovers_from_a_restored_backup() {
     );
 
     // The operator skips past every version devices may have seen.
-    let r = s
-        .admin(
-            "POST",
-            "/admin/manifest/skip",
-            Some(json!({ "by": 5, "confirm": "skip" })),
-        )
-        .await;
+    let r = skip(&s, json!({ "by": 5, "confirm": "skip" })).await;
     assert_eq!(r.status, 200, "{}", r.body);
     assert_eq!(r.body, json!({ "manifest_version": 6 }));
     assert_eq!(
@@ -1382,7 +1377,8 @@ async fn static_files_are_served_safely() {
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .unwrap();
-    let get = |path: &str| send(plain.get(format!("{}{path}", s.base)));
+    let get_from = |s: &Server, path: &str| send(plain.get(format!("{}{path}", s.base)));
+    let get = |path: &str| get_from(&s, path);
     for (path, ty) in [
         ("/console/", "text/html; charset=utf-8"),
         ("/console/index.html", "text/html; charset=utf-8"),
@@ -1483,7 +1479,7 @@ async fn static_files_are_served_safely() {
         "/offline-notes/",
         "/offline-notes/index.html",
     ] {
-        let r = send(plain.get(format!("{}{path}", s.base))).await;
+        let r = get_from(&s, path).await;
         assert_eq!(r.status, 200, "{path}");
         assert_eq!(r.header("x-frame-options"), Some("DENY"), "{path}");
         let csp = r.header("content-security-policy").unwrap_or_default();
@@ -1492,12 +1488,12 @@ async fn static_files_are_served_safely() {
             "{path}: {csp}"
         );
     }
-    let r = send(plain.get(format!("{}/journal", s.base))).await;
+    let r = get_from(&s, "/journal").await;
     assert_eq!(r.header("location"), Some("/journal/"));
-    let r = send(plain.get(format!("{}/offline-notes", s.base))).await;
+    let r = get_from(&s, "/offline-notes").await;
     assert_eq!(r.header("location"), Some("/offline-notes/"));
     // Its setup script is not served.
-    let r = send(plain.get(format!("{}/offline-notes/setup.mjs", s.base))).await;
+    let r = get_from(&s, "/offline-notes/setup.mjs").await;
     assert_eq!(r.status, 404);
     drop(s);
     let _ = std::fs::remove_dir_all(&web);
@@ -1531,7 +1527,7 @@ async fn the_repository_console_and_sdk_are_served() {
     }
 }
 
-// ---- Task 4 follow-ups -----------------------------------------------------------------------
+// ---- Waiting for a busy table, and startup --------------------------------------------------
 
 /// Another session holding `haystash.tables` cannot make a `/v1` request wait without limit.
 #[tokio::test]
@@ -1807,7 +1803,9 @@ async fn start_moves_an_old_gate_db_into_postgres_once() {
         .unwrap();
     let cfg = config(&db, &dir, &[]);
 
-    let run = haystash_db::start(cfg.clone()).await.expect("starts and moves gate.db");
+    let run = haystash_db::start(cfg.clone())
+        .await
+        .expect("starts and moves gate.db");
     assert!(!dir.join("gate.db").exists());
     assert!(dir.join("gate.db.migrated").exists());
     let users = |run: &haystash_db::Running| {
@@ -1830,7 +1828,13 @@ async fn start_moves_an_old_gate_db_into_postgres_once() {
     let run = haystash_db::start(cfg).await.expect("starts again");
     let gate_files = std::fs::read_dir(&dir)
         .unwrap()
-        .filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().starts_with("gate.db"))
+        .filter(|e| {
+            e.as_ref()
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with("gate.db")
+        })
         .count();
     assert_eq!(gate_files, 1, "only gate.db.migrated");
     assert_eq!(users(&run).await, 2);

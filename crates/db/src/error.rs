@@ -2,6 +2,7 @@
 //! fitting status. A message never carries SQL text, a connection string or a stored value; the
 //! detail of an unexpected failure goes to the server log only.
 
+use crate::auth::Caller;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -65,12 +66,9 @@ impl ApiError {
     /// exclusion check sees every user's rows, so naming the constraint, or answering
     /// differently for each, would tell one user about another's data: all of them become one
     /// generic `409 conflict`. The service key and the admin API keep the detailed form.
-    pub fn for_caller(self, who: &crate::auth::Caller) -> Self {
-        let leaky = matches!(
-            self.code.as_str(),
-            "unique_violation" | "foreign_key_violation" | "exclusion_violation"
-        );
-        if leaky && *who != crate::auth::Caller::Service {
+    pub fn for_caller(self, who: &Caller) -> Self {
+        let leaky = CONFLICTS.iter().any(|(_, code, ..)| *code == self.code);
+        if leaky && *who != Caller::Service {
             Self::conflict(
                 "conflict",
                 "this change conflicts with data already stored (a unique value or a reference); \
@@ -102,10 +100,39 @@ impl IntoResponse for ApiError {
     }
 }
 
+/// A handler's answer: its response, or its error as a response.
+pub(crate) fn respond(r: Result<Response, ApiError>) -> Response {
+    r.unwrap_or_else(IntoResponse::into_response)
+}
+
 /// The column a `hs_lock_<column>` constraint guards, or the constraint name itself.
 fn constraint_column(constraint: &str) -> &str {
     constraint.strip_prefix("hs_lock_").unwrap_or(constraint)
 }
+
+/// Violations of a check that sees every user's rows, answered `409`: the Postgres code, the
+/// error code, what to call the constraint when Postgres does not name it, and the sentence its
+/// name follows. [`ApiError::for_caller`] makes them one generic answer for a session caller.
+const CONFLICTS: [(SqlState, &str, &str, &str); 3] = [
+    (
+        SqlState::UNIQUE_VIOLATION,
+        "unique_violation",
+        "a unique constraint",
+        "a row with this value already exists",
+    ),
+    (
+        SqlState::FOREIGN_KEY_VIOLATION,
+        "foreign_key_violation",
+        "a foreign key",
+        "this change breaks a reference",
+    ),
+    (
+        SqlState::EXCLUSION_VIOLATION,
+        "exclusion_violation",
+        "an exclusion constraint",
+        "this row conflicts with a row already stored",
+    ),
+];
 
 impl From<tokio_postgres::Error> for ApiError {
     fn from(e: tokio_postgres::Error) -> Self {
@@ -113,26 +140,9 @@ impl From<tokio_postgres::Error> for ApiError {
             return ApiError::internal(format!("postgres: {e}"));
         };
         let code = db.code();
-        if *code == SqlState::UNIQUE_VIOLATION {
-            let what = db.constraint().unwrap_or("a unique constraint");
-            return ApiError::conflict(
-                "unique_violation",
-                format!("a row with this value already exists ({what})"),
-            );
-        }
-        if *code == SqlState::FOREIGN_KEY_VIOLATION {
-            let what = db.constraint().unwrap_or("a foreign key");
-            return ApiError::conflict(
-                "foreign_key_violation",
-                format!("this change breaks a reference ({what})"),
-            );
-        }
-        if *code == SqlState::EXCLUSION_VIOLATION {
-            let what = db.constraint().unwrap_or("an exclusion constraint");
-            return ApiError::conflict(
-                "exclusion_violation",
-                format!("this row conflicts with a row already stored ({what})"),
-            );
+        if let Some((_, name, unnamed, sentence)) = CONFLICTS.iter().find(|(c, ..)| c == code) {
+            let what = db.constraint().unwrap_or(unnamed);
+            return ApiError::conflict(name, format!("{sentence} ({what})"));
         }
         if *code == SqlState::NOT_NULL_VIOLATION {
             let column = db.column().unwrap_or("a column");

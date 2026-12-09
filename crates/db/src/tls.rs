@@ -54,48 +54,33 @@ fn refused(what: &str) -> anyhow::Error {
     anyhow::anyhow!("DATABASE_URL {what} (its text is not shown, as it may hold a password)")
 }
 
+fn not_valid() -> anyhow::Error {
+    refused("is not a valid Postgres connection string")
+}
+
+/// Whether `url` is in URL form (`postgres://…`) rather than libpq's `key=value` form.
+pub(crate) fn is_url(url: &str) -> bool {
+    url.starts_with("postgres://") || url.starts_with("postgresql://")
+}
+
+/// The two TLS settings of a connection string, as written.
+#[derive(Default)]
+struct TlsSettings {
+    sslmode: Option<String>,
+    sslrootcert: Option<String>,
+}
+
 /// Split `sslmode` and `sslrootcert` out of a connection string (URL or `key=value` form).
 /// Returns the TLS mode and the string without those two settings, for tokio-postgres.
 pub fn split(url: &str) -> anyhow::Result<(Mode, String)> {
-    let mut mode = None;
-    let mut root = None;
-    let rest = if url.starts_with("postgres://") || url.starts_with("postgresql://") {
-        match url.split_once('?') {
-            None => url.to_string(),
-            Some((base, query)) => {
-                let mut kept = Vec::new();
-                for pair in query.split('&') {
-                    let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-                    match k {
-                        "sslmode" => mode = Some(percent_decode(v)?),
-                        "sslrootcert" => root = Some(percent_decode(v)?),
-                        _ => kept.push(pair),
-                    }
-                }
-                if kept.is_empty() {
-                    base.to_string()
-                } else {
-                    format!("{base}?{}", kept.join("&"))
-                }
-            }
-        }
+    let (settings, rest) = if is_url(url) {
+        split_url(url)?
     } else {
-        let mut out = String::new();
-        for (k, v) in key_values(url)? {
-            match k.as_str() {
-                "sslmode" => mode = Some(v),
-                "sslrootcert" => root = Some(v),
-                _ => {
-                    let quoted = v.replace('\\', "\\\\").replace('\'', "\\'");
-                    out.push_str(&format!("{k}='{quoted}' "));
-                }
-            }
-        }
-        out.trim_end().to_string()
+        split_keywords(url)?
     };
-    let mode = match mode.as_deref() {
+    let mode = match settings.sslmode.as_deref() {
         None | Some("disable") | Some("allow") | Some("prefer") => {
-            if root.is_some() {
+            if settings.sslrootcert.is_some() {
                 bail!(refused(
                     "has sslrootcert without sslmode=require, verify-ca or verify-full"
                 ));
@@ -103,7 +88,7 @@ pub fn split(url: &str) -> anyhow::Result<(Mode, String)> {
             Mode::Plain
         }
         Some("require") | Some("verify-ca") | Some("verify-full") => Mode::Verified {
-            root_file: root.map(PathBuf::from),
+            root_file: settings.sslrootcert.map(PathBuf::from),
         },
         Some(_) => bail!(refused(
             "has an sslmode the server does not support (use disable, allow, prefer, require, \
@@ -111,6 +96,46 @@ pub fn split(url: &str) -> anyhow::Result<(Mode, String)> {
         )),
     };
     Ok((mode, rest))
+}
+
+/// The TLS settings of a URL's query, and the URL without them.
+fn split_url(url: &str) -> anyhow::Result<(TlsSettings, String)> {
+    let mut settings = TlsSettings::default();
+    let Some((base, query)) = url.split_once('?') else {
+        return Ok((settings, url.to_string()));
+    };
+    let mut kept = Vec::new();
+    for pair in query.split('&') {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        match k {
+            "sslmode" => settings.sslmode = Some(percent_decode(v)?),
+            "sslrootcert" => settings.sslrootcert = Some(percent_decode(v)?),
+            _ => kept.push(pair),
+        }
+    }
+    let rest = if kept.is_empty() {
+        base.to_string()
+    } else {
+        format!("{base}?{}", kept.join("&"))
+    };
+    Ok((settings, rest))
+}
+
+/// The TLS settings of a `key=value` string, and the string without them (every value quoted).
+fn split_keywords(s: &str) -> anyhow::Result<(TlsSettings, String)> {
+    let mut settings = TlsSettings::default();
+    let mut out = String::new();
+    for (k, v) in key_values(s)? {
+        match k.as_str() {
+            "sslmode" => settings.sslmode = Some(v),
+            "sslrootcert" => settings.sslrootcert = Some(v),
+            _ => {
+                let quoted = v.replace('\\', "\\\\").replace('\'', "\\'");
+                out.push_str(&format!("{k}='{quoted}' "));
+            }
+        }
+    }
+    Ok((settings, out.trim_end().to_string()))
 }
 
 fn percent_decode(s: &str) -> anyhow::Result<String> {
@@ -123,7 +148,7 @@ fn percent_decode(s: &str) -> anyhow::Result<String> {
                 .get(i + 1..i + 3)
                 .and_then(|h| std::str::from_utf8(h).ok())
                 .and_then(|h| u8::from_str_radix(h, 16).ok())
-                .ok_or_else(|| refused("is not a valid Postgres connection string"))?;
+                .ok_or_else(not_valid)?;
             out.push(hex);
             i += 3;
         } else {
@@ -131,13 +156,13 @@ fn percent_decode(s: &str) -> anyhow::Result<String> {
             i += 1;
         }
     }
-    String::from_utf8(out).map_err(|_| refused("is not a valid Postgres connection string"))
+    String::from_utf8(out).map_err(|_| not_valid())
 }
 
 /// The `key=value` pairs of a libpq keyword string (values optionally single-quoted, with `\`
 /// escapes), in order.
 fn key_values(s: &str) -> anyhow::Result<Vec<(String, String)>> {
-    let bad = || refused("is not a valid Postgres connection string");
+    let bad = not_valid;
     let mut out = Vec::new();
     let mut it = s.chars().peekable();
     loop {

@@ -1,5 +1,5 @@
 //! TLS offers and prefers the hybrid post-quantum key exchange X25519MLKEM768, checked with real
-//! handshakes (moved here from the deleted storage node's tests, `docs/QUANTUM.md`).
+//! handshakes (`docs/QUANTUM.md`).
 //!
 //! - The connector the server uses for Postgres (`haystash_db::tls::MakeRustls`) completes a
 //!   handshake with a server that offers only X25519MLKEM768.
@@ -12,35 +12,45 @@ use rustls::NamedGroup;
 use std::sync::Arc;
 use tokio_postgres::tls::{MakeTlsConnect, TlsConnect};
 
-/// A self-signed certificate for `localhost`: its DER, its key, and a PEM file holding it (for
-/// `sslrootcert`).
-fn localhost_cert() -> (
-    CertificateDer<'static>,
-    PrivateKeyDer<'static>,
-    std::path::PathBuf,
-) {
+/// A self-signed certificate for `localhost`: its DER, its key and its PEM.
+fn localhost_cert() -> (CertificateDer<'static>, PrivateKeyDer<'static>, String) {
     let ck = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
-    let dir = std::env::temp_dir().join(format!(
-        "haystash-pq-tls-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    let pem = dir.join("cert.pem");
-    std::fs::write(&pem, ck.cert.pem()).unwrap();
     let key = PrivatePkcs8KeyDer::from(ck.key_pair.serialize_der()).into();
-    (ck.cert.der().clone(), key, pem)
+    (ck.cert.der().clone(), key, ck.cert.pem())
 }
 
-/// The aws-lc-rs provider with only the given key-exchange groups.
-fn provider_with(
-    groups: Vec<&'static dyn rustls::crypto::SupportedKxGroup>,
-) -> Arc<rustls::crypto::CryptoProvider> {
+/// `pem` in a file of its own (for `sslrootcert`), removed when this is dropped.
+struct PemFile(std::path::PathBuf);
+
+impl PemFile {
+    fn new(pem: &str) -> PemFile {
+        let dir = std::env::temp_dir().join(format!(
+            "haystash-pq-tls-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cert.pem");
+        std::fs::write(&path, pem).unwrap();
+        PemFile(path)
+    }
+}
+
+impl Drop for PemFile {
+    fn drop(&mut self) {
+        if let Some(dir) = self.0.parent() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
+/// The aws-lc-rs provider offering X25519MLKEM768 only.
+fn only_pq() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(rustls::crypto::CryptoProvider {
-        kx_groups: groups,
+        kx_groups: vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768],
         ..rustls::crypto::aws_lc_rs::default_provider()
     })
 }
@@ -72,9 +82,9 @@ fn https_client_helper_prefers_x25519mlkem768() {
 #[tokio::test]
 async fn postgres_connector_handshake_negotiates_x25519mlkem768() {
     let (cert, key, pem) = localhost_cert();
-    let only_pq = provider_with(vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768]);
-    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_config(only_pq, cert, key)));
-    let (mut make, _) = haystash_db::tls::MakeRustls::new(Some(&pem)).unwrap();
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_config(only_pq(), cert, key)));
+    let pem = PemFile::new(&pem);
+    let (mut make, _) = haystash_db::tls::MakeRustls::new(Some(&pem.0)).unwrap();
     let connect = <haystash_db::tls::MakeRustls as MakeTlsConnect<tokio::io::DuplexStream>>::make_tls_connect(
         &mut make,
         "localhost",
@@ -103,8 +113,7 @@ async fn pq_only_client_handshake_negotiates_x25519mlkem768() {
 
     let mut roots = rustls::RootCertStore::empty();
     roots.add(cert).unwrap();
-    let only_pq = provider_with(vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768]);
-    let client = rustls::ClientConfig::builder_with_provider(only_pq)
+    let client = rustls::ClientConfig::builder_with_provider(only_pq())
         .with_protocol_versions(&[&rustls::version::TLS13])
         .unwrap()
         .with_root_certificates(roots)

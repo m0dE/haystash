@@ -571,12 +571,9 @@ async fn l8_revoked_or_suspended_is_refused() {
     // Deleted: the account's session is refused.
     let (d, _) = s.sign_up("d@example.com").await;
     assert_eq!(s.get("/v1/rows/notes", As::User(&d)).await.status, 200);
-    let r = send(
-        s.http
-            .delete(format!("{}/gate/admin/users/{}", s.base, d.user_id))
-            .header("x-admin-token", &s.admin_token),
-    )
-    .await;
+    let r = s
+        .admin("DELETE", &format!("/gate/admin/users/{}", d.user_id), None)
+        .await;
     assert_eq!(r.status, 200, "{}", r.body);
     assert_eq!(s.get("/v1/rows/notes", As::User(&d)).await.status, 401);
     assert_eq!(s.get("/v1/schema", As::User(&d)).await.status, 401);
@@ -650,16 +647,7 @@ async fn l1_dump_contains_no_plaintext() {
     assert!(!r.rows().is_empty());
     hidden.push(secret);
 
-    let dump = std::process::Command::new(pg_dump())
-        .arg(&s.db.url)
-        .output()
-        .expect("pg_dump");
-    assert!(
-        dump.status.success(),
-        "{}",
-        String::from_utf8_lossy(&dump.stderr)
-    );
-    let mut haystack = dump.stdout;
+    let mut haystack = dump(&s);
     // Planner statistics are a copy of sampled values that pg_dump leaves out (M2).
     let pg = s.pg().await;
     pg.batch_execute("ANALYZE").await.unwrap();
@@ -694,6 +682,20 @@ async fn l1_dump_contains_no_plaintext() {
         !rows.to_string().contains("L1-locked"),
         "the service key sees only cells"
     );
+}
+
+/// `pg_dump` of the test database.
+fn dump(s: &Server) -> Vec<u8> {
+    let out = std::process::Command::new(pg_dump())
+        .arg(&s.db.url)
+        .output()
+        .expect("pg_dump");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    out.stdout
 }
 
 /// `pg_dump`: in `$PG_BIN`, else in `pg_config --bindir`, else on the PATH.
@@ -949,16 +951,13 @@ async fn l4_lock_migration() {
         assert_eq!(s.lock_of("profile", c).await["state"], "locking");
     }
     // No plaintext of a user with keys is left in the database.
-    let dump = std::process::Command::new(pg_dump())
-        .arg(&s.db.url)
-        .output()
-        .expect("pg_dump");
-    let dump = String::from_utf8_lossy(&dump.stdout);
+    let bytes = dump(&s);
+    let text = String::from_utf8_lossy(&bytes);
     assert!(
-        !dump.contains(&alice_secret),
+        !text.contains(&alice_secret),
         "alice's value is in the dump"
     );
-    assert!(dump.contains(&bob_secret), "bob's value waits for his keys");
+    assert!(text.contains(&bob_secret), "bob's value waits for his keys");
 
     // Bob claims his account; one sealer pass seals his cells and completes every lock.
     let bob = s.claim("bob@example.com").await;
@@ -986,10 +985,7 @@ async fn l4_lock_migration() {
             assert!(re.is_match(row[c].as_str().unwrap()), "{c}");
         }
     }
-    let dump = std::process::Command::new(pg_dump())
-        .arg(&s.db.url)
-        .output()
-        .expect("pg_dump");
-    let dump = String::from_utf8_lossy(&dump.stdout);
-    assert!(!dump.contains(&alice_secret) && !dump.contains(&bob_secret));
+    let bytes = dump(&s);
+    let text = String::from_utf8_lossy(&bytes);
+    assert!(!text.contains(&alice_secret) && !text.contains(&bob_secret));
 }

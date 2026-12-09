@@ -17,20 +17,20 @@
 //! - Per project: request rate (per client address, on `/v1` and the Key Gate), requests in
 //!   flight, body size and statement timeout, from [`ProjectSettings`].
 
-use crate::auth::KeyStore;
-use crate::compartment::{self, Pools, Secrets, Tasks, DRAIN_WAIT};
-use crate::config::Config;
+mod load;
+mod routing;
+
+use crate::compartment::{Tasks, DRAIN_WAIT};
 use crate::error::ApiError;
-use crate::{admin, pg, AppState};
+use crate::AppState;
 use async_trait::async_trait;
 use axum::body::Body;
 use axum::extract::Request;
-use axum::http::{header, HeaderValue, StatusCode, Uri};
+use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Router;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
@@ -49,7 +49,7 @@ pub struct ProjectSpec {
     pub settings: ProjectSettings,
     /// Where the project's Key Gate keeps its manifest anchor, outside the project's database
     /// (Haystash Cloud: the control database).
-    pub anchor: Arc<dyn haystash_gate::ManifestAnchor>,
+    pub anchor: Arc<dyn ManifestAnchor>,
 }
 
 impl std::fmt::Debug for ProjectSpec {
@@ -123,10 +123,10 @@ pub enum HostMode {
 const LOAD_TIMEOUT: Duration = Duration::from_secs(20);
 /// A pooled connection unused this long is closed, so a quiet project's database can sleep.
 const IDLE_CONNECTION: Duration = Duration::from_secs(60);
-/// Connections per compartment: `/v1`, admin API and sealer, Key Gate.
-const V1_CONNECTIONS: usize = 4;
-const ADMIN_CONNECTIONS: usize = 2;
-const GATE_CONNECTIONS: usize = 2;
+/// How long a load waits for the directory to confirm the project is still active.
+const RECHECK_TIMEOUT: Duration = Duration::from_secs(10);
+/// Rounds of looking for a compartment (a load or an unload may end in between) before 503.
+const ATTEMPTS: usize = 5;
 
 /// One loaded project.
 struct Loaded {
@@ -163,6 +163,17 @@ impl Loaded {
         }
         self.tasks.lock().await.finish(&self.state).await;
     }
+
+    fn closing(&self) -> bool {
+        self.closing.load(Ordering::SeqCst)
+    }
+
+    /// No request in flight, none for `idle`, and no schema change or lock step running.
+    fn idle_for(&self, idle: Duration) -> bool {
+        self.last_used.lock().unwrap().elapsed() >= idle
+            && self.permits.available_permits() == self.max_in_flight as usize
+            && self.state.schema_lock.try_lock().is_ok()
+    }
 }
 
 /// What a load or an unload ended in, for the requests waiting on it.
@@ -184,6 +195,57 @@ enum Entry {
     },
     Ready(Arc<Loaded>),
     Unloading(watch::Receiver<Option<Outcome>>),
+}
+
+/// What the directory said about a project, and its compartment when it is active.
+enum Found {
+    Loaded(Loaded),
+    Paused,
+    Unknown,
+}
+
+/// Why a request does not enter a project's compartment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Refusal {
+    /// 503 `project_paused`.
+    Paused,
+    /// 404 `not_found`.
+    Unknown,
+    /// 503 `project_unavailable`.
+    Unavailable,
+    /// 429 `rate_limited`: every place among the project's requests in flight is taken.
+    Full,
+}
+
+impl From<Outcome> for Refusal {
+    fn from(o: Outcome) -> Self {
+        match o {
+            Outcome::Paused => Refusal::Paused,
+            Outcome::Unknown => Refusal::Unknown,
+            _ => Refusal::Unavailable,
+        }
+    }
+}
+
+impl IntoResponse for Refusal {
+    fn into_response(self) -> Response {
+        match self {
+            Refusal::Paused => ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "project_paused",
+                "this project is paused",
+            )
+            .into_response(),
+            Refusal::Unknown => not_found(),
+            Refusal::Unavailable => unavailable(),
+            Refusal::Full => ApiError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate_limited",
+                "too many requests to this project at once; wait for some to finish",
+            )
+            .into_response(),
+        }
+    }
 }
 
 /// The registry of loaded projects, and the router that serves them.
@@ -248,21 +310,23 @@ impl Compartments {
     /// An in-process call to project `reference`'s `/admin/…` or `/gate/admin/…` routes, with its
     /// admin token added (any given is replaced). Loads the compartment when needed.
     pub async fn admin(&self, reference: &str, mut req: Request) -> Response {
-        let path = req.uri().path();
-        let allowed = (path.starts_with("/admin/") || path.starts_with("/gate/admin/"))
-            && clean_path(path);
-        if !allowed {
+        if !routing::admin_path(req.uri().path()) {
             return not_found();
         }
         let (l, permit) = match self.enter(reference).await {
             Ok(entered) => entered,
-            Err(resp) => return resp,
+            Err(refused) => return refused.into_response(),
         };
         let Ok(token) = HeaderValue::from_str(&l.state.admin_token) else {
             return unavailable();
         };
         req.headers_mut().insert("x-admin-token", token);
-        let resp = l.admin.clone().oneshot(req).await.unwrap_or_else(|e| match e {});
+        let resp = l
+            .admin
+            .clone()
+            .oneshot(req)
+            .await
+            .unwrap_or_else(|e| match e {});
         drop(permit);
         resp
     }
@@ -291,18 +355,16 @@ impl Compartments {
                     }
                 }
             };
-            match unloading {
-                Some((l, tx)) => {
-                    l.shutdown().await;
-                    self.entries.lock().unwrap().remove(reference);
-                    tx.send_replace(Some(Outcome::Retry));
-                    tracing::info!("project {reference}: unloaded");
-                    return;
-                }
-                None => {
-                    let _ = wait.wait_for(Option::is_some).await;
-                }
-            }
+            let Some((l, tx)) = unloading else {
+                // A load or another unload is under way: look again once it has ended.
+                let _ = wait.wait_for(Option::is_some).await;
+                continue;
+            };
+            l.shutdown().await;
+            self.entries.lock().unwrap().remove(reference);
+            tx.send_replace(Some(Outcome::Retry));
+            tracing::info!("project {reference}: unloaded");
+            return;
         }
     }
 
@@ -321,116 +383,69 @@ impl Compartments {
     // ---- Serving --------------------------------------------------------------------------
 
     async fn public(&self, mode: &HostMode, mut req: Request) -> Response {
-        let (reference, path_and_query) = match mode {
-            HostMode::Subdomain { domain } => {
-                let Some(r) = ref_from_host(&req, domain) else {
-                    return not_found();
-                };
-                let pq = req
-                    .uri()
-                    .path_and_query()
-                    .map(|p| p.as_str().to_string())
-                    .unwrap_or_else(|| "/".into());
-                (r, pq)
-            }
-            HostMode::Path => {
-                let Some((r, rest)) = ref_from_path(req.uri()) else {
-                    return not_found();
-                };
-                (r, rest)
-            }
-        };
-        let path = path_and_query.split('?').next().unwrap_or("");
-        if !public_path(path) {
-            return not_found();
-        }
-        let Ok(uri) = path_and_query.parse::<Uri>() else {
+        let Some((reference, uri)) = routing::project_target(mode, &req) else {
             return not_found();
         };
         *req.uri_mut() = uri;
         let (l, permit) = match self.enter(&reference).await {
             Ok(entered) => entered,
-            Err(resp) => return resp,
+            Err(refused) => return refused.into_response(),
         };
         self.dir.touched(&reference);
-        let too_large = || {
-            ApiError::new(
+        let Some(req) = limit_body(req, l.max_body).await else {
+            return ApiError::new(
                 StatusCode::PAYLOAD_TOO_LARGE,
                 "body_too_large",
                 format!("request bodies are limited to {} bytes", l.max_body),
             )
-            .into_response()
+            .into_response();
         };
-        let declared = req
-            .headers()
-            .get(header::CONTENT_LENGTH)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.parse::<usize>().ok());
-        if declared.is_some_and(|n| n > l.max_body) {
-            return too_large();
-        }
-        let (parts, body) = req.into_parts();
-        let Ok(bytes) = axum::body::to_bytes(body, l.max_body).await else {
-            return too_large();
-        };
-        let req = Request::from_parts(parts, Body::from(bytes));
-        let mut resp = l.public.clone().oneshot(req).await.unwrap_or_else(|e| match e {});
+        let mut resp = l
+            .public
+            .clone()
+            .oneshot(req)
+            .await
+            .unwrap_or_else(|e| match e {});
         drop(permit);
         if matches!(mode, HostMode::Path) {
-            under_prefix(&mut resp, &format!("/p/{reference}"));
+            routing::under_prefix(&mut resp, &format!("/p/{reference}"));
         }
         resp
     }
 
-    /// The loaded compartment of `reference` and a place among its requests in flight; or the
-    /// response saying why not.
-    async fn enter(&self, reference: &str) -> Result<(Arc<Loaded>, OwnedSemaphorePermit), Response> {
-        for _ in 0..5 {
-            let l = self.get(reference).await.map_err(|o| match o {
-                Outcome::Paused => ApiError::new(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "project_paused",
-                    "this project is paused",
-                )
-                .into_response(),
-                Outcome::Unknown => not_found(),
-                _ => unavailable(),
-            })?;
+    /// The loaded compartment of `reference` and a place among its requests in flight; or why
+    /// not.
+    async fn enter(&self, reference: &str) -> Result<(Arc<Loaded>, OwnedSemaphorePermit), Refusal> {
+        for _ in 0..ATTEMPTS {
+            let l = self.get(reference).await.map_err(Refusal::from)?;
             if l.lost.load(Ordering::SeqCst) {
                 // Another server took this database's lock: stop serving it here.
                 if let Some(me) = self.me.upgrade() {
                     let r = reference.to_string();
                     tokio::spawn(async move { me.unload(&r).await });
                 }
-                return Err(unavailable());
+                return Err(Refusal::Unavailable);
             }
-            if l.closing.load(Ordering::SeqCst) {
+            if l.closing() {
                 tokio::task::yield_now().await;
                 continue;
             }
             match l.permits.clone().try_acquire_owned() {
-                Ok(p) if !l.closing.load(Ordering::SeqCst) => {
+                Ok(p) if !l.closing() => {
                     *l.last_used.lock().unwrap() = Instant::now();
                     return Ok((l, p));
                 }
                 Ok(_) => continue,
-                Err(_) if l.closing.load(Ordering::SeqCst) => continue,
-                Err(_) => {
-                    return Err(ApiError::new(
-                        StatusCode::TOO_MANY_REQUESTS,
-                        "rate_limited",
-                        "too many requests to this project at once; wait for some to finish",
-                    )
-                    .into_response())
-                }
+                Err(_) if l.closing() => continue,
+                Err(_) => return Err(Refusal::Full),
             }
         }
-        Err(unavailable())
+        Err(Refusal::Unavailable)
     }
 
     /// The loaded compartment of `reference`, loading it (once, however many ask) when needed.
     async fn get(&self, reference: &str) -> Result<Arc<Loaded>, Outcome> {
-        for _ in 0..5 {
+        for _ in 0..ATTEMPTS {
             let mut done = {
                 let mut m = self.entries.lock().unwrap();
                 match m.get(reference) {
@@ -469,6 +484,8 @@ impl Compartments {
         Err(Outcome::Unavailable)
     }
 
+    // ---- Loading and unloading ------------------------------------------------------------
+
     /// Remove `reference`'s entry if it is still the load `cancel` belongs to.
     fn forget_load(&self, reference: &str, cancel: &Arc<AtomicBool>) {
         let mut m = self.entries.lock().unwrap();
@@ -479,6 +496,8 @@ impl Compartments {
         }
     }
 
+    /// Load `reference` within the load timeout and register it unless cancelled; then tell the
+    /// requests waiting on `tx` how it ended.
     async fn load(
         self: Arc<Self>,
         reference: String,
@@ -495,11 +514,12 @@ impl Compartments {
         let guard = Guard(&self, &reference, &cancel);
         let timeout = *self.load_timeout.lock().unwrap();
         let deadline = Instant::now() + timeout;
-        let loaded = tokio::time::timeout(timeout, self.lookup_and_load(&reference, deadline)).await;
-        let outcome = match loaded {
+        let found = tokio::time::timeout(timeout, self.lookup_and_load(&reference, deadline)).await;
+        let outcome = match found {
             Err(_) => {
                 tracing::warn!(
-                    "project {reference}: not loaded within {}s; its database may be asleep or unreachable",
+                    "project {reference}: not loaded within {}s; its database may be asleep or \
+                     unreachable",
                     timeout.as_secs_f32()
                 );
                 Outcome::Unavailable
@@ -508,58 +528,53 @@ impl Compartments {
                 tracing::warn!("project {reference}: cannot load: {e:#}");
                 Outcome::Unavailable
             }
-            Ok(Ok(None)) => Outcome::Paused,
-            Ok(Ok(Some(Err(())))) => Outcome::Unknown,
-            Ok(Ok(Some(Ok(l)))) => {
-                let l = Arc::new(l);
-                // Deleted or paused while loading? Then this load must not serve anything.
-                let again =
-                    tokio::time::timeout(Duration::from_secs(10), self.dir.lookup(&reference))
-                        .await;
-                let still = match again {
-                    Ok(Ok(Lookup::Active(_))) => Outcome::Ready,
-                    Ok(Ok(Lookup::Paused)) => Outcome::Paused,
-                    Ok(Ok(Lookup::Unknown)) => Outcome::Unknown,
-                    _ => Outcome::Unavailable,
-                };
-                let registered = still == Outcome::Ready && {
-                    let mut m = self.entries.lock().unwrap();
-                    // `cancel` is set under this lock, so an unload either saw `Ready` or
-                    // cancelled this load.
-                    !cancel.load(Ordering::SeqCst) && {
-                        m.insert(reference.clone(), Entry::Ready(l.clone()));
-                        true
-                    }
-                };
-                if registered {
-                    tracing::info!("project {reference}: loaded");
-                    Outcome::Ready
-                } else {
-                    l.shutdown().await;
-                    match still {
-                        Outcome::Ready => Outcome::Retry,
-                        other => other,
-                    }
-                }
-            }
+            Ok(Ok(Found::Paused)) => Outcome::Paused,
+            Ok(Ok(Found::Unknown)) => Outcome::Unknown,
+            Ok(Ok(Found::Loaded(l))) => self.register(&reference, &cancel, Arc::new(l)).await,
         };
         drop(guard);
         tx.send_replace(Some(outcome));
     }
 
-    /// `None`: paused; `Some(Err(()))`: unknown.
-    async fn lookup_and_load(
-        &self,
-        reference: &str,
-        deadline: Instant,
-    ) -> anyhow::Result<Option<Result<Loaded, ()>>> {
+    async fn lookup_and_load(&self, reference: &str, deadline: Instant) -> anyhow::Result<Found> {
         let spec = match self.dir.lookup(reference).await? {
             Lookup::Active(spec) => spec,
-            Lookup::Paused => return Ok(None),
-            Lookup::Unknown => return Ok(Some(Err(()))),
+            Lookup::Paused => return Ok(Found::Paused),
+            Lookup::Unknown => return Ok(Found::Unknown),
         };
         let trust_proxy = self.trust_proxy.load(Ordering::SeqCst);
-        Ok(Some(Ok(load_compartment(&spec, deadline, trust_proxy).await?)))
+        let loaded = load::load_compartment(&spec, deadline, trust_proxy).await?;
+        Ok(Found::Loaded(loaded))
+    }
+
+    /// Register a finished load, unless the project was deleted or paused while it loaded (the
+    /// directory is asked again) or an unload cancelled it: then it is shut down instead.
+    async fn register(&self, reference: &str, cancel: &AtomicBool, l: Arc<Loaded>) -> Outcome {
+        let again = tokio::time::timeout(RECHECK_TIMEOUT, self.dir.lookup(reference)).await;
+        let still = match again {
+            Ok(Ok(Lookup::Active(_))) => Outcome::Ready,
+            Ok(Ok(Lookup::Paused)) => Outcome::Paused,
+            Ok(Ok(Lookup::Unknown)) => Outcome::Unknown,
+            _ => Outcome::Unavailable,
+        };
+        let registered = still == Outcome::Ready && {
+            let mut m = self.entries.lock().unwrap();
+            // `cancel` is set under this lock, so an unload either saw `Ready` or cancelled this
+            // load.
+            !cancel.load(Ordering::SeqCst) && {
+                m.insert(reference.to_string(), Entry::Ready(l.clone()));
+                true
+            }
+        };
+        if registered {
+            tracing::info!("project {reference}: loaded");
+            return Outcome::Ready;
+        }
+        l.shutdown().await;
+        match still {
+            Outcome::Ready => Outcome::Retry,
+            other => other,
+        }
     }
 
     /// Unload compartments idle for `idle_unload` (or whose server lock was lost); close pooled
@@ -571,10 +586,7 @@ impl Compartments {
             let m = self.entries.lock().unwrap();
             for (r, e) in m.iter() {
                 let Entry::Ready(l) = e else { continue };
-                let quiet = l.last_used.lock().unwrap().elapsed() >= self.idle_unload
-                    && l.permits.available_permits() == l.max_in_flight as usize
-                    && l.state.schema_lock.try_lock().is_ok();
-                if quiet || l.lost.load(Ordering::SeqCst) {
+                if l.idle_for(self.idle_unload) || l.lost.load(Ordering::SeqCst) {
                     idle.push(r.clone());
                 }
                 all.push(l.clone());
@@ -592,105 +604,20 @@ impl Compartments {
     }
 }
 
-/// Load one project: pools (few connections), its database reachable, its server lock, its
-/// state ([`compartment::build`]) and tasks. Everything taken is given back on failure.
-async fn load_compartment(
-    spec: &ProjectSpec,
-    deadline: Instant,
-    trust_proxy: bool,
-) -> anyhow::Result<Loaded> {
-    let s = &spec.settings;
-    let url = spec.database_url.as_str();
-    let mut cfg = Config::new(url);
-    cfg.trust_proxy = trust_proxy;
-    cfg.origins = s
-        .origins
-        .iter()
-        .map(|o| o.trim().trim_end_matches('/').to_string())
-        .filter(|o| !o.is_empty())
-        .collect();
-    cfg.password_signin = s.password_signin;
-    cfg.rate_per_sec = Some(if s.rate_per_sec.is_finite() {
-        s.rate_per_sec.clamp(1.0, 10_000.0)
-    } else {
-        50.0
-    });
-    cfg.console = false;
-    cfg.examples = false;
-    cfg.statement_timeout = Some(Duration::from_millis(s.statement_timeout_ms.max(1)));
-    cfg.startup_wait = deadline.saturating_duration_since(Instant::now());
-    // No data directory: the secrets come from the control service, the service key record
-    // lives in `hs_gate.service_key`.
-    cfg.data_dir = PathBuf::new();
-    if let Some(web) = std::env::var_os("HAYSTASH_WEB_DIR").filter(|w| !w.is_empty()) {
-        cfg.web_dir = web.into();
+/// The request with its body read, if that is at most `max` bytes (by its declared length, then
+/// by what arrives).
+async fn limit_body(req: Request, max: usize) -> Option<Request> {
+    let declared = req
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<usize>().ok());
+    if declared.is_some_and(|n| n > max) {
+        return None;
     }
-    let pools = Pools {
-        pool: pg::sized_pool(url, V1_CONNECTIONS)?,
-        admin: pg::sized_pool(url, ADMIN_CONNECTIONS)?,
-        gate: pg::sized_pool(url, GATE_CONNECTIONS)?,
-    };
-    let kept = [pools.pool.clone(), pools.admin.clone(), pools.gate.clone()];
-    let close = |kept: &[deadpool_postgres::Pool; 3]| kept.iter().for_each(|p| p.close());
-    let ready = async {
-        drop(pg::first_connection(&pools.pool, &pg::target(url), cfg.startup_wait).await?);
-        take_lock(url, deadline).await
-    }
-    .await;
-    let lock = match ready {
-        Ok(lock) => lock,
-        Err(e) => {
-            close(&kept);
-            return Err(e);
-        }
-    };
-    let secrets = Secrets {
-        master_key: spec.master_key,
-        admin_token: spec.admin_token.clone(),
-        key_store: KeyStore::Postgres,
-        manifest_anchor: spec.anchor.clone(),
-    };
-    let state = match compartment::build(cfg, pools, secrets, None).await {
-        Ok((state, _)) => state,
-        Err(e) => {
-            lock.release().await;
-            close(&kept);
-            return Err(e);
-        }
-    };
-    let tasks = Tasks::spawn(&state, Some(lock));
-    let public = crate::routes(state.clone(), false);
-    let admin = Router::new()
-        .nest("/admin", admin::router(state.clone()))
-        .nest("/gate", state.gate.clone().router());
-    let max_in_flight = s.max_in_flight.clamp(1, 100_000) as u32;
-    Ok(Loaded {
-        public,
-        admin,
-        lost: tasks.lost_flag(),
-        tasks: tokio::sync::Mutex::new(tasks),
-        permits: Arc::new(Semaphore::new(max_in_flight as usize)),
-        max_in_flight,
-        max_body: s.max_body_bytes.max(1),
-        closing: AtomicBool::new(false),
-        last_used: Mutex::new(Instant::now()),
-        pools: kept,
-        state,
-    })
-}
-
-/// The project database's server lock (§4.1): one program serves a project at a time. Another
-/// may be letting go of it (a restart), so it is tried again until `deadline`.
-async fn take_lock(url: &str, deadline: Instant) -> anyhow::Result<pg::ServerLock> {
-    loop {
-        match pg::ServerLock::acquire(url).await {
-            Ok(lock) => return Ok(lock),
-            Err(_) if Instant::now() + Duration::from_millis(250) < deadline => {
-                tokio::time::sleep(Duration::from_millis(250)).await;
-            }
-            Err(e) => return Err(e),
-        }
-    }
+    let (parts, body) = req.into_parts();
+    let bytes = axum::body::to_bytes(body, max).await.ok()?;
+    Some(Request::from_parts(parts, Body::from(bytes)))
 }
 
 fn not_found() -> Response {
@@ -704,162 +631,4 @@ fn unavailable() -> Response {
         "this project cannot be reached right now; try again shortly",
     )
     .into_response()
-}
-
-/// A project reference as it may appear in a host name or path: 1 to 63 of `a-z`, `0-9`, `-`.
-fn valid_ref(r: &str) -> bool {
-    (1..=63).contains(&r.len())
-        && r
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-}
-
-/// `<ref>` of a request to `<ref>.<domain>`: from the `Host` header (or the URI's authority, for
-/// HTTP/2), never from `X-Forwarded-Host` or the path.
-fn ref_from_host(req: &Request, domain: &str) -> Option<String> {
-    let host = req
-        .headers()
-        .get(header::HOST)
-        .and_then(|h| h.to_str().ok())
-        .map(str::to_string)
-        .or_else(|| req.uri().authority().map(|a| a.as_str().to_string()))?;
-    let host = host.rsplit_once('@').map_or(host.as_str(), |(_, h)| h);
-    let name = match host.rsplit_once(':') {
-        Some((name, port)) if port.bytes().all(|b| b.is_ascii_digit()) => name,
-        _ => host,
-    };
-    let name = name.trim_end_matches('.').to_ascii_lowercase();
-    let domain = domain.trim_end_matches('.').to_ascii_lowercase();
-    let label = name.strip_suffix(&domain)?.strip_suffix('.')?;
-    valid_ref(label).then(|| label.to_string())
-}
-
-/// `(<ref>, the rest with its query)` of `/p/<ref>/<rest>`.
-fn ref_from_path(uri: &Uri) -> Option<(String, String)> {
-    let rest = uri.path().strip_prefix("/p/")?;
-    let (r, rest) = rest.split_once('/')?;
-    if !valid_ref(r) {
-        return None;
-    }
-    let rest = match uri.query() {
-        Some(q) => format!("/{rest}?{q}"),
-        None => format!("/{rest}"),
-    };
-    Some((r.to_string(), rest))
-}
-
-/// In path mode the project's routes answer below `/p/<ref>`: a redirect to an absolute path of
-/// the project (`/sdk` → `/sdk/`) is moved under `prefix`.
-fn under_prefix(resp: &mut Response, prefix: &str) {
-    if !resp.status().is_redirection() {
-        return;
-    }
-    let Some(loc) = resp
-        .headers()
-        .get(header::LOCATION)
-        .and_then(|l| l.to_str().ok())
-        .filter(|l| l.starts_with('/') && !l.starts_with("//"))
-    else {
-        return;
-    };
-    if let Ok(v) = HeaderValue::from_str(&format!("{prefix}{loc}")) {
-        resp.headers_mut().insert(header::LOCATION, v);
-    }
-}
-
-/// No `.`/`..` or empty segments, and no escaped dot, slash or backslash.
-fn clean_path(path: &str) -> bool {
-    let lower = path.to_ascii_lowercase();
-    !(lower.contains("%2e")
-        || lower.contains("%2f")
-        || lower.contains("%5c")
-        || path.contains('\\')
-        || path.contains("//")
-        || path.split('/').any(|s| s == "." || s == ".."))
-}
-
-/// What a project address serves: `/health`, `/v1/…`, `/gate/…` and `/gate/v1/…` (not their
-/// admin routes), `/sdk/…`.
-fn public_path(path: &str) -> bool {
-    let under = |prefix: &str| path == prefix || path.starts_with(&format!("{prefix}/"));
-    clean_path(path)
-        && !under("/gate/admin")
-        && !under("/gate/v1/admin")
-        && (path == "/health" || under("/v1") || under("/gate") || under("/sdk"))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn only_project_routes_are_public() {
-        for yes in [
-            "/health",
-            "/v1/rows/notes",
-            "/gate/v1/login",
-            "/gate/login",
-            "/sdk/",
-            "/sdk/index.js",
-        ] {
-            assert!(public_path(yes), "{yes}");
-        }
-        for no in [
-            "/",
-            "/admin/overview",
-            "/console/",
-            "/gate/admin/users",
-            "/gate/v1/admin/users",
-            "/gate/admin",
-            "/v1/../admin/overview",
-            "/v1/%2e%2e/admin",
-            "/gate//admin/users",
-            "/healthz",
-            "/journal/",
-        ] {
-            assert!(!public_path(no), "{no}");
-        }
-    }
-
-    fn req(host: &str) -> Request {
-        Request::builder()
-            .uri("/v1/x")
-            .header("host", host)
-            .header("x-forwarded-host", "bbbb.example.com")
-            .body(Body::empty())
-            .unwrap()
-    }
-
-    #[test]
-    fn the_host_names_the_project() {
-        let d = "example.com";
-        assert_eq!(ref_from_host(&req("aaaa.example.com"), d).as_deref(), Some("aaaa"));
-        assert_eq!(ref_from_host(&req("AAAA.Example.com:443"), d).as_deref(), Some("aaaa"));
-        assert_eq!(ref_from_host(&req("aaaa.example.com."), d).as_deref(), Some("aaaa"));
-        for none in ["example.com", "x.aaaa.example.com", "aaaaexample.com", "aaaa.other.com", ""] {
-            assert_eq!(ref_from_host(&req(none), d), None, "{none}");
-        }
-    }
-
-    #[test]
-    fn path_mode_redirects_stay_under_the_project() {
-        let mut r = axum::response::Redirect::permanent("/sdk/").into_response();
-        under_prefix(&mut r, "/p/aaaa");
-        assert_eq!(r.headers()[header::LOCATION], "/p/aaaa/sdk/");
-        let mut r = axum::response::Redirect::permanent("//evil.example/").into_response();
-        under_prefix(&mut r, "/p/aaaa");
-        assert_eq!(r.headers()[header::LOCATION], "//evil.example/");
-    }
-
-    #[test]
-    fn the_path_names_the_project_and_is_stripped() {
-        let u = |s: &str| s.parse::<Uri>().unwrap();
-        assert_eq!(
-            ref_from_path(&u("/p/aaaa/v1/rows/x?limit=2")),
-            Some(("aaaa".into(), "/v1/rows/x?limit=2".into()))
-        );
-        assert_eq!(ref_from_path(&u("/p/aaaa")), None);
-        assert_eq!(ref_from_path(&u("/p/AA/v1")), None);
-        assert_eq!(ref_from_path(&u("/v1/rows")), None);
-    }
 }

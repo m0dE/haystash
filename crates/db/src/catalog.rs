@@ -8,6 +8,7 @@ use haystash_core::locked::{
     ManifestBody, CHECK_LOCKED, CHECK_LOCKED_OFFLINE, CHECK_LOCKING, CHECK_LOCKING_OFFLINE,
 };
 use serde::Deserialize;
+use tokio_postgres::error::SqlState;
 use tokio_postgres::types::Json;
 use tokio_postgres::GenericClient;
 
@@ -46,9 +47,6 @@ pub struct Column {
     pub constraint_malformed: bool,
     /// The logical type recorded with that constraint (its comment), if any.
     pub constraint_type: Option<String>,
-    /// The constraint is in the form that also accepts Offline cells (`CHECK_LOCKED_OFFLINE`,
-    /// §6.4). A form that does not match the table's offline state counts as malformed.
-    pub constraint_offline: bool,
     /// The column's lock state: the manifest's, or else the constraint's (§3: a column is
     /// locked if the manifest says so **or** it carries the constraint). Set by
     /// `Table::apply_manifest`.
@@ -213,11 +211,7 @@ impl Table {
     /// Merge the manifest into each column's lock state and logical type.
     pub fn apply_manifest(&mut self, m: Option<&ManifestBody>) {
         for c in &mut self.columns {
-            let listed = m.and_then(|m| {
-                m.columns
-                    .iter()
-                    .find(|mc| mc.table == self.name && mc.column == c.name)
-            });
+            let listed = crate::manifest::listed(m, &self.name, &c.name);
             c.lock = match listed.map(|l| l.state.as_str()) {
                 Some("locking") => Some(LockState::Locking),
                 // A dropped name should never be back in a table (§3); if it is, nothing but a
@@ -403,103 +397,109 @@ pub fn constraint_form(quoted: &str, def: &str) -> Option<(LockState, bool)> {
     None
 }
 
-/// [`constraint_form`]'s state alone.
-pub fn constraint_state(quoted: &str, def: &str) -> Option<LockState> {
-    constraint_form(quoted, def).map(|(s, _)| s)
+async fn load<C: GenericClient>(client: &C, name: Option<&str>) -> Result<Vec<Table>, ApiError> {
+    client
+        .query(CATALOG_SQL, &[&name])
+        .await?
+        .iter()
+        .map(table_from_row)
+        .collect()
 }
 
-async fn load<C: GenericClient>(client: &C, name: Option<&str>) -> Result<Vec<Table>, ApiError> {
-    let rows = client.query(CATALOG_SQL, &[&name]).await?;
-    let mut out = Vec::with_capacity(rows.len());
+/// One row of [`CATALOG_SQL`] as a [`Table`], without the manifest.
+fn table_from_row(row: &tokio_postgres::Row) -> Result<Table, ApiError> {
     // A schema change committed while the query ran can leave a definition it prints NULL
     // (`pg_get_constraintdef` of a constraint just dropped): a retryable error, never a panic.
     // Readers that must not race hold a lock on the table first ([`lock_table`]).
     let changed =
         |_| ApiError::conflict("busy", "a table changed while it was being read; try again");
-    for row in rows {
-        let Json(raw): Json<Vec<RawColumn>> = row.try_get(2).map_err(changed)?;
-        let Json(pk): Json<Vec<String>> = row.try_get(3).map_err(changed)?;
-        let Json(locks): Json<Vec<RawLock>> = row.try_get(4).map_err(changed)?;
-        let access: String = row.get(1);
-        let registered = !access.is_empty();
-        let access = if registered { access } else { "private".into() };
-        let offline: bool = row.get(8);
-        // Only the wider form, only on an offline table, may be `NOT VALID` (see
-        // `offline_unvalidated`); anything else stays "not the server's".
-        let mut offline_unvalidated = false;
-        let locks: Vec<RawLock> = locks
-            .into_iter()
-            .map(|mut l| {
-                if let Some(def) = l.def.strip_suffix(" NOT VALID") {
-                    if offline && constraint_form(&l.quoted, def).is_some_and(|(_, o)| o) {
-                        l.def = def.to_string();
-                        offline_unvalidated = true;
-                    }
+    let Json(raw): Json<Vec<RawColumn>> = row.try_get(2).map_err(changed)?;
+    let Json(pk): Json<Vec<String>> = row.try_get(3).map_err(changed)?;
+    let Json(locks): Json<Vec<RawLock>> = row.try_get(4).map_err(changed)?;
+    let access: String = row.get(1);
+    let registered = !access.is_empty();
+    let access = if registered { access } else { "private".into() };
+    let offline: bool = row.get(8);
+    let (locks, offline_unvalidated) = accept_unvalidated(locks, offline);
+    let (mut hidden, mut xid_column) = (Vec::new(), false);
+    let columns = raw
+        .into_iter()
+        .filter(|c| {
+            if reserved(&c.name) {
+                xid_column |= c.name == "_hs_xid" && c.pg_type == "xid8";
+                hidden.push(c.name.clone());
+                false
+            } else {
+                true
+            }
+        })
+        .map(|c| column_from_raw(c, &locks, offline))
+        .collect();
+    Ok(Table {
+        name: row.get(0),
+        access: Access::parse(&access).map_err(|_| {
+            ApiError::internal(format!(
+                "haystash.tables holds an unknown access mode {access:?}"
+            ))
+        })?,
+        columns,
+        pk,
+        rls: row.get(5),
+        registered,
+        restrictive: row.get(6),
+        restrictive_intact: row.get(7),
+        hidden,
+        xid_column,
+        offline,
+        offline_index: row.get(9),
+        offline_triggers: row.get(10),
+        offline_unvalidated,
+    })
+}
+
+/// Only the wider form, only on an offline table, may be `NOT VALID` (see
+/// [`Table::offline_unvalidated`]): such a definition is read without its suffix, and the
+/// second value says one was found. Anything else stays "not the server's".
+fn accept_unvalidated(locks: Vec<RawLock>, offline: bool) -> (Vec<RawLock>, bool) {
+    let mut unvalidated = false;
+    let locks = locks
+        .into_iter()
+        .map(|mut l| {
+            if let Some(def) = l.def.strip_suffix(" NOT VALID") {
+                if offline && constraint_form(&l.quoted, def).is_some_and(|(_, o)| o) {
+                    l.def = def.to_string();
+                    unvalidated = true;
                 }
-                l
-            })
-            .collect();
-        let (mut hidden, mut xid_column) = (Vec::new(), false);
-        let columns = raw
-            .into_iter()
-            .filter(|c| {
-                if reserved(&c.name) {
-                    xid_column |= c.name == "_hs_xid" && c.pg_type == "xid8";
-                    hidden.push(c.name.clone());
-                    false
-                } else {
-                    true
-                }
-            })
-            .map(|c| {
-                let mut mine = locks.iter().filter(|l| l.column == c.name);
-                let lock = mine.next();
-                // A second one could allow what the first forbids: not the server's.
-                let more = mine.next().is_some();
-                // A form wider than the table allows (Offline cells on a table that is not
-                // offline) is not the server's either; a narrower one on an offline table is
-                // repaired the same way.
-                let state = lock.map(|l| {
-                    constraint_form(&l.quoted, &l.def).filter(|(_, o)| !more && *o == offline)
-                });
-                Column {
-                    constraint: state.map(|s| s.map_or(LockState::Locked, |(s, _)| s)),
-                    constraint_malformed: state.is_some_and(|s| s.is_none()),
-                    constraint_offline: offline,
-                    constraint_type: lock.and_then(|l| l.logical_type.clone()),
-                    lock: None,
-                    logical_type: None,
-                    name: c.name,
-                    pg_type: c.pg_type,
-                    nullable: !c.not_null,
-                    default: c.default,
-                    generated: c.generated,
-                    identity: c.identity,
-                }
-            })
-            .collect();
-        out.push(Table {
-            name: row.get(0),
-            access: Access::parse(&access).map_err(|_| {
-                ApiError::internal(format!(
-                    "haystash.tables holds an unknown access mode {access:?}"
-                ))
-            })?,
-            columns,
-            pk,
-            rls: row.get(5),
-            registered,
-            restrictive: row.get(6),
-            restrictive_intact: row.get(7),
-            hidden,
-            xid_column,
-            offline,
-            offline_index: row.get(9),
-            offline_triggers: row.get(10),
-            offline_unvalidated,
-        });
+            }
+            l
+        })
+        .collect();
+    (locks, unvalidated)
+}
+
+/// A column with its `hs_lock_` constraint (if any) read; the manifest is applied later.
+fn column_from_raw(c: RawColumn, locks: &[RawLock], offline: bool) -> Column {
+    let mut mine = locks.iter().filter(|l| l.column == c.name);
+    let lock = mine.next();
+    // A second one could allow what the first forbids: not the server's.
+    let more = mine.next().is_some();
+    // A form wider than the table allows (Offline cells on a table that is not offline) is not
+    // the server's either; a narrower one on an offline table is repaired the same way.
+    let state =
+        lock.map(|l| constraint_form(&l.quoted, &l.def).filter(|(_, o)| !more && *o == offline));
+    Column {
+        constraint: state.map(|s| s.map_or(LockState::Locked, |(s, _)| s)),
+        constraint_malformed: state.is_some_and(|s| s.is_none()),
+        constraint_type: lock.and_then(|l| l.logical_type.clone()),
+        lock: None,
+        logical_type: None,
+        name: c.name,
+        pg_type: c.pg_type,
+        nullable: !c.not_null,
+        default: c.default,
+        generated: c.generated,
+        identity: c.identity,
     }
-    Ok(out)
 }
 
 /// Lock table `name` of `public` in `mode` (`"ACCESS SHARE"`, `"ACCESS EXCLUSIVE"`, …) for the
@@ -518,9 +518,33 @@ pub async fn lock_table(
         .await
     {
         Ok(()) => Ok(true),
-        Err(e) if e.code() == Some(&tokio_postgres::error::SqlState::UNDEFINED_TABLE) => Ok(false),
+        Err(e) if e.code() == Some(&SqlState::UNDEFINED_TABLE) => Ok(false),
         Err(e) => Err(e.into()),
     }
+}
+
+/// `404 not_found` for a table that does not exist.
+pub(crate) fn no_table(name: &str) -> ApiError {
+    ApiError::not_found(format!("no table named {name:?}"))
+}
+
+/// Table `name` locked in `mode` for the rest of `tx` ([`lock_table`]), then read with the
+/// manifest as it is once the lock is held, which is returned with it; `404 not_found` when
+/// there is no such table. The caller has set a lock timeout.
+pub(crate) async fn locked_table(
+    st: &crate::AppState,
+    tx: &tokio_postgres::Transaction<'_>,
+    name: &str,
+    mode: &str,
+) -> Result<(Table, Option<ManifestBody>), ApiError> {
+    if !lock_table(tx, name, mode).await? {
+        return Err(no_table(name));
+    }
+    let m = st.manifest_body();
+    let t = table(tx, name, m.as_ref())
+        .await?
+        .ok_or_else(|| no_table(name))?;
+    Ok((t, m))
 }
 
 /// Lock every table of `public` in `ACCESS SHARE` mode for the rest of `tx`, before reading all
@@ -542,12 +566,10 @@ pub async fn lock_all_shared(tx: &tokio_postgres::Transaction<'_>) -> Result<(),
         .await
     {
         Ok(()) => Ok(()),
-        Err(e) if e.code() == Some(&tokio_postgres::error::SqlState::UNDEFINED_TABLE) => {
-            Err(ApiError::conflict(
-                "busy",
-                "a table was dropped while the tables were read; try again",
-            ))
-        }
+        Err(e) if e.code() == Some(&SqlState::UNDEFINED_TABLE) => Err(ApiError::conflict(
+            "busy",
+            "a table was dropped while the tables were read; try again",
+        )),
         Err(e) => Err(e.into()),
     }
 }
@@ -618,6 +640,10 @@ pub async fn tables<C: GenericClient>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn constraint_state(quoted: &str, def: &str) -> Option<LockState> {
+        constraint_form(quoted, def).map(|(s, _)| s)
+    }
 
     #[test]
     fn constraint_definitions_must_match_exactly() {

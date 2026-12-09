@@ -25,13 +25,12 @@ use axum::http::StatusCode;
 use haystash_core::locked::{ManifestColumn, MAX_VALUE_BYTES};
 use haystash_gate::AccountState;
 use serde::Serialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use tokio_postgres::Transaction;
 
 /// Session settings under which Postgres prints values exactly as §2.2 wants them: times in UTC,
 /// floating-point numbers in their shortest exact form.
-pub(crate) const PRINT_SETTINGS: &str =
-    "SET LOCAL TimeZone = 'UTC'; SET LOCAL extra_float_digits = 1";
+const PRINT_SETTINGS: &str = "SET LOCAL TimeZone = 'UTC'; SET LOCAL extra_float_digits = 1";
 
 /// One reason a column cannot be locked yet (§5, §6.3).
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
@@ -160,7 +159,7 @@ pub(crate) enum OwnerFate {
     Unknown,
 }
 
-pub(crate) async fn owner_fate(gate: &haystash_gate::Gate, owner: &str) -> OwnerFate {
+async fn owner_fate(gate: &haystash_gate::Gate, owner: &str) -> OwnerFate {
     if let Some(key) = gate.box_public(owner).await {
         return OwnerFate::Seal(key);
     }
@@ -172,8 +171,76 @@ pub(crate) async fn owner_fate(gate: &haystash_gate::Gate, owner: &str) -> Owner
     }
 }
 
-/// The blockers that depend only on the table's definition.
+/// The fate of each owner, looked up in the Key Gate.
+pub(crate) async fn fates(st: &AppState, owners: Vec<String>) -> HashMap<String, OwnerFate> {
+    let mut out = HashMap::with_capacity(owners.len());
+    for o in owners {
+        let f = owner_fate(&st.gate, &o).await;
+        out.insert(o, f);
+    }
+    out
+}
+
+/// SQL: whether the (quoted) column `qc` holds a Waiting cell.
+pub(crate) fn is_waiting(qc: &str) -> String {
+    format!("left({qc}, 4) = 'hs0.'")
+}
+
+/// The number of Waiting cells of `column` per owner (`None`: rows without one).
+pub(crate) async fn waiting_by_owner(
+    tx: &Transaction<'_>,
+    t: &Table,
+    column: &str,
+) -> Result<Vec<(Option<String>, u64)>, ApiError> {
+    let rows = tx
+        .query(
+            &format!(
+                "SELECT \"owner\", count(*)::int8 FROM {} WHERE {} GROUP BY \"owner\"",
+                t.sql_name(),
+                is_waiting(&quote_ident(column))
+            ),
+            &[],
+        )
+        .await?;
+    Ok(rows
+        .iter()
+        .map(|r| (r.get(0), r.get::<_, i64>(1) as u64))
+        .collect())
+}
+
+/// Whether `column` holds any Waiting cell.
+pub(crate) async fn has_waiting(
+    tx: &Transaction<'_>,
+    t: &Table,
+    column: &str,
+) -> Result<bool, ApiError> {
+    Ok(tx
+        .query_one(
+            &format!(
+                "SELECT EXISTS (SELECT 1 FROM {} WHERE {})",
+                t.sql_name(),
+                is_waiting(&quote_ident(column))
+            ),
+            &[],
+        )
+        .await?
+        .get(0))
+}
+
+/// The owners named in `counts`, for a lookup of their fates.
+fn owners_of<T>(counts: &[(Option<String>, T)]) -> Vec<String> {
+    counts.iter().filter_map(|(o, _)| o.clone()).collect()
+}
+
+/// The blockers that depend only on the table's definition and the objects using the column.
 fn structural_blockers(t: &Table, c: &Column, dependents: &[String]) -> Vec<Blocker> {
+    let mut b = definition_blockers(t, c);
+    b.extend(dependent_blockers(dependents));
+    b
+}
+
+/// The blockers in the table's and the column's own definition.
+fn definition_blockers(t: &Table, c: &Column) -> Vec<Blocker> {
     let mut b = Vec::new();
     let pk = t.single_pk();
     if pk.is_none() {
@@ -263,6 +330,12 @@ fn structural_blockers(t: &Table, c: &Column, dependents: &[String]) -> Vec<Bloc
             "the column name is too long to carry its lock constraint; use at most 55 bytes",
         ));
     }
+    b
+}
+
+/// One blocker per kind of object using the column ([`dependents`]), naming them.
+fn dependent_blockers(dependents: &[String]) -> Vec<Blocker> {
+    let mut b = Vec::new();
     // `kind:name` → the blocker it belongs to.
     let code_of = |d: &str| match d.split_once(':').map_or(d, |(k, _)| k) {
         "index" => "column_has_index",
@@ -393,98 +466,16 @@ pub(crate) async fn report(
     let (total, present_rows): (i64, i64) = (row.get(0), row.get(1));
     report.rows_total = total as u64;
     report.rows_null = (total - present_rows) as u64;
-
     if examinable {
         let l = logical.as_deref().unwrap_or("text");
-        let unrep = unrepresentable(l, &qc).unwrap_or_else(|| "false".into());
-        let row = tx
-            .query_one(
-                &format!(
-                    "SELECT count(*) FILTER (WHERE {present} AND {unrep})::int8,
-                            count(*) FILTER (WHERE {present} AND octet_length({}) > {MAX_VALUE_BYTES})::int8
-                     FROM {table}",
-                    json_text(l, &qc)
-                ),
-                &[],
-            )
-            .await?;
-        let (unrep_rows, large_rows): (i64, i64) = (row.get(0), row.get(1));
-        if unrep_rows > 0 {
-            blockers.push(blocker(
-                "unrepresentable_values",
-                unrep_rows as u64,
-                match l {
-                    "jsonb" => format!(
-                        "{unrep_rows} values hold a number a device cannot store exactly (beyond 64-bit range or precision); change them first"
-                    ),
-                    _ => format!(
-                        "{unrep_rows} values are NaN or infinite, which JSON cannot hold; change them first"
-                    ),
-                },
-            ));
-        }
-        if large_rows > 0 {
-            blockers.push(blocker(
-                "value_too_large",
-                large_rows as u64,
-                format!("{large_rows} values are larger than 1 MiB as JSON; a locked value is limited to 1 MiB"),
-            ));
-        }
+        blockers.extend(value_blockers(tx, &table, &qc, l, &present).await?);
     }
-
     // Owners: every row needs an owner the Key Gate knows (§5).
     let owner_ok = t
         .column("owner")
         .is_some_and(|o| o.pg_type == "text" && o.lock.is_none());
     if owner_ok {
-        let rows = tx
-            .query(
-                &format!(
-                    "SELECT \"owner\", count(*)::int8, count(*) FILTER (WHERE {present})::int8
-                     FROM {table} GROUP BY \"owner\""
-                ),
-                &[],
-            )
-            .await?;
-        let owners: Vec<(Option<String>, i64, i64)> = rows
-            .iter()
-            .map(|r| (r.get(0), r.get(1), r.get(2)))
-            .collect();
-        let fate_of = crate::sealer::fates(
-            st,
-            owners.iter().filter_map(|(o, _, _)| o.clone()).collect(),
-        )
-        .await?;
-        let fates: Vec<(Option<String>, OwnerFate, u64, u64)> = owners
-            .into_iter()
-            .map(|(o, all, vals)| {
-                let fate = o
-                    .as_ref()
-                    .and_then(|o| fate_of.get(o).cloned())
-                    .unwrap_or(OwnerFate::Unknown);
-                (o, fate, all as u64, vals as u64)
-            })
-            .collect();
-        let mut orphans = 0;
-        for (owner, fate, all, vals) in fates {
-            match fate {
-                OwnerFate::Seal(_) => report.rows_sealable_now += vals,
-                OwnerFate::Remove => report.rows_owner_deleted += vals,
-                OwnerFate::Wait => {
-                    report.rows_waiting += vals;
-                    if vals > 0 {
-                        report.owners_waiting += 1;
-                    }
-                }
-                OwnerFate::NoKeys => {
-                    report.rows_owner_without_keys += vals;
-                    if let Some(o) = &owner {
-                        st.sealer.anomaly(o);
-                    }
-                }
-                OwnerFate::Unknown => orphans += all,
-            }
-        }
+        let orphans = count_owners(st, tx, &table, &present, &mut report).await?;
         if orphans > 0 {
             blockers.push(blocker(
                 "rows_without_owner",
@@ -500,18 +491,112 @@ pub(crate) async fn report(
     Ok(report)
 }
 
+/// The blockers among the values (`present` ones) of column `qc` of logical type `l`: values
+/// JSON cannot hold exactly, and values too large to lock.
+async fn value_blockers(
+    tx: &Transaction<'_>,
+    table: &str,
+    qc: &str,
+    l: &str,
+    present: &str,
+) -> Result<Vec<Blocker>, ApiError> {
+    let unrep = unrepresentable(l, qc).unwrap_or_else(|| "false".into());
+    let row = tx
+        .query_one(
+            &format!(
+                "SELECT count(*) FILTER (WHERE {present} AND {unrep})::int8,
+                        count(*) FILTER (WHERE {present} AND octet_length({}) > {MAX_VALUE_BYTES})::int8
+                 FROM {table}",
+                json_text(l, qc)
+            ),
+            &[],
+        )
+        .await?;
+    let (unrep_rows, large_rows): (i64, i64) = (row.get(0), row.get(1));
+    let mut blockers = Vec::new();
+    if unrep_rows > 0 {
+        blockers.push(blocker(
+            "unrepresentable_values",
+            unrep_rows as u64,
+            match l {
+                "jsonb" => format!(
+                    "{unrep_rows} values hold a number a device cannot store exactly (beyond 64-bit range or precision); change them first"
+                ),
+                _ => format!(
+                    "{unrep_rows} values are NaN or infinite, which JSON cannot hold; change them first"
+                ),
+            },
+        ));
+    }
+    if large_rows > 0 {
+        blockers.push(blocker(
+            "value_too_large",
+            large_rows as u64,
+            format!("{large_rows} values are larger than 1 MiB as JSON; a locked value is limited to 1 MiB"),
+        ));
+    }
+    Ok(blockers)
+}
+
+/// Count the rows (and their `present` values) by what the sealer will do with their owner,
+/// into `report`; returns the rows whose owner is empty or unknown.
+async fn count_owners(
+    st: &AppState,
+    tx: &Transaction<'_>,
+    table: &str,
+    present: &str,
+    report: &mut Report,
+) -> Result<u64, ApiError> {
+    let rows = tx
+        .query(
+            &format!(
+                "SELECT \"owner\", count(*)::int8, count(*) FILTER (WHERE {present})::int8
+                 FROM {table} GROUP BY \"owner\""
+            ),
+            &[],
+        )
+        .await?;
+    let owners: Vec<(Option<String>, i64, i64)> = rows
+        .iter()
+        .map(|r| (r.get(0), r.get(1), r.get(2)))
+        .collect();
+    let fate_of = fates(
+        st,
+        owners.iter().filter_map(|(o, _, _)| o.clone()).collect(),
+    )
+    .await;
+    let mut orphans = 0;
+    for (owner, all, vals) in owners {
+        let (all, vals) = (all as u64, vals as u64);
+        let fate = owner.as_ref().and_then(|o| fate_of.get(o));
+        match fate.unwrap_or(&OwnerFate::Unknown) {
+            OwnerFate::Seal(_) => report.rows_sealable_now += vals,
+            OwnerFate::Remove => report.rows_owner_deleted += vals,
+            OwnerFate::Wait => {
+                report.rows_waiting += vals;
+                if vals > 0 {
+                    report.owners_waiting += 1;
+                }
+            }
+            OwnerFate::NoKeys => {
+                report.rows_owner_without_keys += vals;
+                if let Some(o) = &owner {
+                    st.sealer.anomaly(o);
+                }
+            }
+            OwnerFate::Unknown => orphans += all,
+        }
+    }
+    Ok(orphans)
+}
+
 /// `POST …/lock` with `dry_run`: the report, in a read-only transaction.
 pub async fn dry_run(st: &AppState, table: &str, column: &str) -> Result<Report, ApiError> {
     let mut conn = pg::admin_conn(st).await?;
     let tx = conn.transaction().await?;
     tx.batch_execute(&format!("SET TRANSACTION READ ONLY; {}", pg::LOCK_TIMEOUT))
         .await?;
-    if !catalog::lock_table(&tx, table, "ACCESS SHARE").await? {
-        return Err(ApiError::not_found(format!("no table named {table:?}")));
-    }
-    let t = catalog::table(&*tx, table, st.manifest_body().as_ref())
-        .await?
-        .ok_or_else(|| ApiError::not_found(format!("no table named {table:?}")))?;
+    let (t, _) = catalog::locked_table(st, &tx, table, "ACCESS SHARE").await?;
     let r = report(st, &tx, &t, column).await?;
     tx.rollback().await?;
     Ok(r)
@@ -531,14 +616,7 @@ pub async fn begin_locked(
     let mut conn = pg::admin_conn(st).await?;
     let tx = conn.transaction().await?;
     tx.batch_execute(pg::LOCK_TIMEOUT).await?;
-    let missing = || ApiError::not_found(format!("no table named {table:?}"));
-    if !catalog::lock_table(&tx, table, "ACCESS EXCLUSIVE").await? {
-        return Err(missing());
-    }
-    let manifest = st.manifest_body();
-    let t = catalog::table(&*tx, table, manifest.as_ref())
-        .await?
-        .ok_or_else(missing)?;
+    let (t, manifest) = catalog::locked_table(st, &tx, table, "ACCESS EXCLUSIVE").await?;
     require_lock_constraints(&t)?;
     let r = report(st, &tx, &t, column).await?;
     if !r.blockers.is_empty() {
@@ -669,73 +747,14 @@ pub async fn finish_locked(
         }
         _ => return Ok(Finish::NotLocking),
     }
-    let qc = quote_ident(column);
     let mut purged = 0;
     if purge {
-        let rows = tx
-            .query(
-                &format!(
-                    "SELECT \"owner\", count(*)::int8 FROM {} WHERE left({qc}, 4) = 'hs0.'
-                     GROUP BY \"owner\"",
-                    t.sql_name()
-                ),
-                &[],
-            )
-            .await?;
-        let counts: Vec<(Option<String>, i64)> =
-            rows.iter().map(|r| (r.get(0), r.get(1))).collect();
-        let fate_of =
-            crate::sealer::fates(st, counts.iter().filter_map(|(o, _)| o.clone()).collect())
-                .await?;
-        let (mut no_keys, mut no_keys_rows) = (Vec::new(), 0);
-        // The owners this purge decides to remove (L1): never signed in, deleted, or unknown.
-        let mut removable: Vec<String> = Vec::new();
-        for (owner, n) in &counts {
-            match owner.as_ref().and_then(|o| fate_of.get(o)) {
-                Some(OwnerFate::Seal(_)) => return Ok(Finish::Waiting),
-                Some(OwnerFate::NoKeys) => {
-                    no_keys.push(owner.clone().unwrap_or_default());
-                    no_keys_rows += *n as u64;
-                }
-                _ => removable.extend(owner.clone()),
-            }
-        }
-        if !no_keys.is_empty() {
-            return Ok(Finish::OwnersWithoutKeys {
-                rows: no_keys_rows,
-                owners: no_keys,
-            });
-        }
-        #[cfg(feature = "test-hooks")]
-        st.sealer.purge_pause.point().await;
-        purged = tx
-            .execute(
-                &format!(
-                    "UPDATE {} SET {qc} = NULL WHERE left({qc}, 4) = 'hs0.'
-                       AND (\"owner\" IS NULL OR \"owner\" = ANY ($1::text[]))",
-                    t.sql_name()
-                ),
-                &[&removable],
-            )
-            .await?;
-        // An owner who got keys since the lookup (a claim completing now) keeps their values:
-        // nothing is removed, and the purge seals again.
-        let now = crate::sealer::fates(st, removable).await?;
-        if now.values().any(|f| matches!(f, OwnerFate::Seal(_))) {
-            return Ok(Finish::Waiting);
+        match purge_waiting(st, &tx, &t, column).await? {
+            Purge::Removed(n) => purged = n,
+            Purge::Stopped(finish) => return Ok(finish),
         }
     }
-    let waiting: bool = tx
-        .query_one(
-            &format!(
-                "SELECT EXISTS (SELECT 1 FROM {} WHERE left({qc}, 4) = 'hs0.')",
-                t.sql_name()
-            ),
-            &[],
-        )
-        .await?
-        .get(0);
-    if waiting {
+    if has_waiting(&tx, &t, column).await? {
         return Ok(Finish::Waiting);
     }
     put_lock_constraint(&tx, table, column, &logical, LockState::Locked).await?;
@@ -755,6 +774,68 @@ pub async fn finish_locked(
     Ok(Finish::Locked { purged, version })
 }
 
+/// What [`purge_waiting`] did.
+enum Purge {
+    /// This many Waiting cells were set to `NULL`.
+    Removed(u64),
+    /// Nothing was removed; the finish ends here.
+    Stopped(Finish),
+}
+
+/// In the final step's transaction: set the Waiting cells of `column` to `NULL`, unless an owner
+/// has keys ([`Finish::Waiting`]) or is an active account without a key
+/// ([`Finish::OwnersWithoutKeys`]). Only the cells of the owners looked up are removed, and if
+/// one of them has keys once they are, the caller must roll back ([`Finish::Waiting`], L1).
+async fn purge_waiting(
+    st: &AppState,
+    tx: &Transaction<'_>,
+    t: &Table,
+    column: &str,
+) -> Result<Purge, ApiError> {
+    let counts = waiting_by_owner(tx, t, column).await?;
+    let fate_of = fates(st, owners_of(&counts)).await;
+    let (mut no_keys, mut no_keys_rows) = (Vec::new(), 0);
+    // The owners this purge decides to remove (L1): never signed in, deleted, or unknown.
+    let mut removable: Vec<String> = Vec::new();
+    for (owner, n) in &counts {
+        match owner.as_ref().and_then(|o| fate_of.get(o)) {
+            Some(OwnerFate::Seal(_)) => return Ok(Purge::Stopped(Finish::Waiting)),
+            Some(OwnerFate::NoKeys) => {
+                no_keys.push(owner.clone().unwrap_or_default());
+                no_keys_rows += *n;
+            }
+            _ => removable.extend(owner.clone()),
+        }
+    }
+    if !no_keys.is_empty() {
+        return Ok(Purge::Stopped(Finish::OwnersWithoutKeys {
+            rows: no_keys_rows,
+            owners: no_keys,
+        }));
+    }
+    #[cfg(feature = "test-hooks")]
+    st.sealer.purge_pause.point().await;
+    let qc = quote_ident(column);
+    let removed = tx
+        .execute(
+            &format!(
+                "UPDATE {} SET {qc} = NULL WHERE {}
+                   AND (\"owner\" IS NULL OR \"owner\" = ANY ($1::text[]))",
+                t.sql_name(),
+                is_waiting(&qc)
+            ),
+            &[&removable],
+        )
+        .await?;
+    // An owner who got keys since the lookup (a claim completing now) keeps their values:
+    // nothing is removed, and the purge seals again.
+    let now = fates(st, removable).await;
+    if now.values().any(|f| matches!(f, OwnerFate::Seal(_))) {
+        return Ok(Purge::Stopped(Finish::Waiting));
+    }
+    Ok(Purge::Removed(removed))
+}
+
 /// `POST /admin/tables/{t}/scrub` (§5): `VACUUM (FULL, ANALYZE)` the table, so old row versions
 /// that still hold plaintext leave the table file and the planner statistics are taken afresh
 /// (a locked column has none). `VACUUM` cannot run in a transaction, so it runs on a
@@ -764,7 +845,7 @@ pub async fn scrub(st: &AppState, table: &str) -> Result<(), ApiError> {
     let conn = pg::admin_conn(st).await?;
     let exists = catalog::access_of(&**conn, table).await?.is_some();
     if !exists {
-        return Err(ApiError::not_found(format!("no table named {table:?}")));
+        return Err(catalog::no_table(table));
     }
     let result = async {
         conn.batch_execute("SET lock_timeout = '5s'").await?;
