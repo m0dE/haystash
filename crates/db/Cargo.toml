@@ -17,11 +17,9 @@ haystash-core.workspace = true
 haystash-gate.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-thiserror.workspace = true
 anyhow.workspace = true
 tokio.workspace = true
 axum.workspace = true
-tower-http.workspace = true
 tower = { workspace = true, features = ["util"] }
 tokio-postgres.workspace = true
 deadpool-postgres.workspace = true
@@ -49,3 +47,5 @@ haystash-sdk = { workspace = true, features = ["native"] }
 reqwest.workspace = true
 # The upgrade test edits an old release's gate.db before the server moves it into Postgres.
 rusqlite.workspace = true
+# tests/pq_tls.rs: a throwaway certificate for the post-quantum TLS handshakes.
+rcgen.workspace = true

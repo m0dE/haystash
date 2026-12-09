@@ -1,6 +1,6 @@
 // Users: accounts on the Key Gate, their devices, and imported users who have not signed in.
 import { api } from '../api.js';
-import { h, mount, num, plural, date, ago, toast, confirmTyped, sheet, sheetHead } from '../ui.js';
+import { h, mount, num, plural, date, ago, toast, confirmTyped, sheet, sheetHead, busy, idle } from '../ui.js';
 
 /** Accounts asked for at a time; the Key Gate returns at most 500. */
 const PAGE = 100;
@@ -28,9 +28,9 @@ export async function usersView(main) {
     const deleted = users.length - live.length;
     const more = users.length < total;
     const btn = more ? h('button', { class: 'btn secondary small', type: 'button', onclick: async () => {
-      btn.disabled = true; btn.classList.add('busy');
+      busy(btn);
       try { const next = await api.users({ limit: PAGE, offset: users.length }); users.push(...next.users); total = next.total; drawAccounts(); }
-      catch (e) { btn.disabled = false; btn.classList.remove('busy'); toast(e.message, 'error'); }
+      catch (e) { idle(btn); toast(e.message, 'error'); }
     } }, 'Show more') : null;
     mount(accounts,
       h('div', { class: 'block-head' }, h('h2', { id: 'u-h' }, 'Accounts'), h('p', { class: 'help' }, more
@@ -96,7 +96,7 @@ function manage(id, redraw) {
               u.status === 'suspended'
                 ? h('div', { class: 'action-line' }, h('p', null, 'Let this user sign in again.'), h('button', { class: 'btn secondary small', type: 'button', onclick: () => act(() => api.reactivate(u.id), `Reactivated ${label(u)}`) }, 'Reactivate'))
                 : h('div', { class: 'action-line' }, h('p', null, 'Ends their sessions and refuses every request until you reactivate them. Their data stays as it is.'), h('button', { class: 'btn secondary small', type: 'button', disabled: !['active', 'pending'].includes(u.status), onclick: () => act(() => api.suspend(u.id), `Suspended ${label(u)}`) }, 'Suspend')),
-              h('div', { class: 'action-line' }, h('p', null, 'Ends every session. Their devices stay enrolled and sign in again with the password.'), h('button', { class: 'btn secondary small', type: 'button', onclick: () => act(async () => { const r = await api.signOut(u.id); return r; }, `Signed ${label(u)} out everywhere`) }, 'Sign out everywhere')),
+              h('div', { class: 'action-line' }, h('p', null, 'Ends every session. Their devices stay enrolled and sign in again with the password.'), h('button', { class: 'btn secondary small', type: 'button', onclick: () => act(() => api.signOut(u.id), `Signed ${label(u)} out everywhere`) }, 'Sign out everywhere')),
               h('div', { class: 'action-line danger' }, h('p', null, 'Destroys this user’s key material. Their locked values become unreadable to everyone, for good.'), h('button', { class: 'btn danger small', type: 'button', onclick: () => remove(u).then(x => { if (x) { changed = true; close(); } }) }, 'Delete user')))));
       };
       draw();

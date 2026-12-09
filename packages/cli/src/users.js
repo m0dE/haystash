@@ -3,9 +3,10 @@
 // only counts, reasons and email addresses leave this module. With `external` (an app that signs
 // its users in itself) no hash is read and rows go as `{id, email?, name?, external: true}`.
 
-export const USER_BATCH = 1000; // the server takes up to 10000 per request
+const USER_BATCH = 1000; // the server takes up to 10000 per request
 
 const EXAMPLES = 3;
+const NO_HASH = 'empty password hash: the account signs in another way and cannot be claimed with a password (use --external if your app signs users in itself)';
 
 /**
  * @param {object} a
@@ -48,29 +49,16 @@ export async function importUsers({ client, source, opts, io }) {
   for await (const u of source.users(opts)) {
     result.read++;
     const email = u.email?.trim();
-    let user;
-    if (opts.external) {
-      if (!u.id) {
-        skip(`no id in ${opts.id}`, email);
-        continue;
-      }
-      user = { id: u.id, external: true };
-      if (email) user.email = email;
-    } else {
-      if (!u.hash) {
-        skip('empty password hash: the account signs in another way and cannot be claimed with a password (use --external if your app signs users in itself)', email);
-        continue;
-      }
-      if (!u.id) {
-        skip(`no id in ${opts.id}`, email);
-        continue;
-      }
-      if (!email) {
-        skip(`no email in ${opts.email}`, null);
-        continue;
-      }
-      user = { id: u.id, email, password_hash: u.hash };
+    const reason = !opts.external && !u.hash ? NO_HASH
+      : !u.id ? `no id in ${opts.id}`
+      : !opts.external && !email ? `no email in ${opts.email}`
+      : null;
+    if (reason) {
+      skip(reason, email); // an example only when there is an email
+      continue;
     }
+    const user = opts.external ? { id: u.id, external: true } : { id: u.id, email, password_hash: u.hash };
+    if (opts.external && email) user.email = email;
     if (u.name) user.name = u.name;
     batch.push(user);
     if (batch.length >= USER_BATCH) await send();

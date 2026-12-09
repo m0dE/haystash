@@ -9,7 +9,7 @@ use crate::{admin, manifest, pg, schema, sealer, AppState, InFlight};
 use anyhow::Context;
 use haystash_gate::ratelimit::{self, RateLimiter};
 use haystash_gate::{Gate, GateConfig, GateOptions};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -57,51 +57,9 @@ pub(crate) async fn build(
     secrets: Secrets,
     upgrade_from: Option<PathBuf>,
 ) -> anyhow::Result<(Arc<AppState>, Option<String>)> {
-    // The Key Gate keeps its tables in this database, schema `hs_gate`, sealed under the master
-    // key (§6). Its own small pool: it uses one connection at a time.
-    let gate = Gate::open_with(
-        GateConfig {
-            pool: pools.gate,
-            schema: haystash_gate::store::DEFAULT_SCHEMA.into(),
-            master_key: secrets.master_key,
-            admin_token: secrets.admin_token.clone(),
-            services: vec![],
-            witnesses: vec![],
-            rate_per_sec: cfg.rate_per_sec.unwrap_or(GATE_RATE_PER_SEC),
-            trust_forwarded: cfg.trust_proxy,
-            max_deletes_ceiling: 20,
-            manifest_anchor: secrets.manifest_anchor.clone(),
-        },
-        GateOptions {
-            signups_per_hour: cfg.signups_per_hour,
-            password_signin: cfg.password_signin,
-            keeper: cfg.keeper,
-        },
-    )
-    .await
-    .context("cannot open the Key Gate's tables in Postgres (schema hs_gate)")?;
-    // Upgrading from a release that kept the Key Gate in SQLite: its gate.db moves into
-    // Postgres once, whole or not at all, and is renamed gate.db.migrated (SPEC §7). A gate.db that
-    // cannot be moved stops the start.
+    let gate = open_gate(&cfg, pools.gate, &secrets).await?;
     if let Some(gate_db) = upgrade_from {
-        if let Some(report) = haystash_gate::migrate::upgrade_from_file(&gate_db, &gate)
-            .await
-            .with_context(|| {
-                format!(
-                    "cannot move the Key Gate database {} into Postgres; nothing was changed",
-                    gate_db.display()
-                )
-            })?
-        {
-            tracing::info!(
-                "moved the Key Gate from {} into Postgres ({} rows); the file is now gate.db.migrated",
-                gate_db.display(),
-                report.total()
-            );
-            if report.sessions_dropped {
-                tracing::warn!("sessions from before device-bound sessions ended with the move; users sign in again");
-            }
-        }
+        upgrade_gate_db(&gate_db, &gate).await?;
     }
     let (service_key, new_service_key): (ServiceKey, Option<String>) = secrets
         .key_store
@@ -128,10 +86,7 @@ pub(crate) async fn build(
         key_store: secrets.key_store,
         key_rotation: tokio::sync::Mutex::new(()),
         manifest: RwLock::new(current),
-        v1_limiter: match cfg.rate_per_sec {
-            Some(rate) => RateLimiter::new(rate, rate * 2.0, ratelimit::DEFAULT_CAPACITY),
-            None => RateLimiter::new(V1_RATE_PER_SEC, V1_BURST, ratelimit::DEFAULT_CAPACITY),
-        },
+        v1_limiter: v1_limiter(&cfg),
         v1_in_flight: InFlight::default(),
         schema_lock: tokio::sync::Mutex::new(()),
         sealer: sealer::Sealer::new(cfg.sealer_interval),
@@ -145,6 +100,71 @@ pub(crate) async fn build(
         .map_err(|e| anyhow::anyhow!("{}", e.message))?;
     schema::rebuild_all(&state).await?;
     Ok((state, new_service_key))
+}
+
+/// The Key Gate, which keeps its tables in this database, schema `hs_gate`, sealed under the
+/// master key (§6). Its own small pool: it uses one connection at a time.
+async fn open_gate(
+    cfg: &Config,
+    pool: deadpool_postgres::Pool,
+    secrets: &Secrets,
+) -> anyhow::Result<Arc<Gate>> {
+    Gate::open_with(
+        GateConfig {
+            pool,
+            schema: haystash_gate::store::DEFAULT_SCHEMA.into(),
+            master_key: secrets.master_key,
+            admin_token: secrets.admin_token.clone(),
+            rate_per_sec: cfg.rate_per_sec.unwrap_or(GATE_RATE_PER_SEC),
+            trust_forwarded: cfg.trust_proxy,
+            max_deletes_ceiling: 20,
+            manifest_anchor: secrets.manifest_anchor.clone(),
+        },
+        GateOptions {
+            signups_per_hour: cfg.signups_per_hour,
+            password_signin: cfg.password_signin,
+            keeper: cfg.keeper,
+        },
+    )
+    .await
+    .context("cannot open the Key Gate's tables in Postgres (schema hs_gate)")
+}
+
+/// Upgrading from a release that kept the Key Gate in SQLite: its `gate.db` moves into Postgres
+/// once, whole or not at all, and is renamed `gate.db.migrated` (SPEC §7). A `gate.db` that
+/// cannot be moved stops the start.
+async fn upgrade_gate_db(gate_db: &Path, gate: &Gate) -> anyhow::Result<()> {
+    let moved = haystash_gate::migrate::upgrade_from_file(gate_db, gate)
+        .await
+        .with_context(|| {
+            format!(
+                "cannot move the Key Gate database {} into Postgres; nothing was changed",
+                gate_db.display()
+            )
+        })?;
+    if let Some(report) = moved {
+        tracing::info!(
+            "moved the Key Gate from {} into Postgres ({} rows); the file is now gate.db.migrated",
+            gate_db.display(),
+            report.total()
+        );
+        if report.sessions_dropped {
+            tracing::warn!(
+                "sessions from before device-bound sessions ended with the move; users sign in \
+                 again"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// `/v1`'s per-address limit (§6): `HAYSTASH_RATE_PER_SEC` with bursts of twice that, else the
+/// default rate and burst.
+fn v1_limiter(cfg: &Config) -> RateLimiter {
+    match cfg.rate_per_sec {
+        Some(rate) => RateLimiter::new(rate, rate * 2.0, ratelimit::DEFAULT_CAPACITY),
+        None => RateLimiter::new(V1_RATE_PER_SEC, V1_BURST, ratelimit::DEFAULT_CAPACITY),
+    }
 }
 
 /// A compartment's background tasks: the sealer (§5), the owner-index builder (§6) and, when

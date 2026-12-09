@@ -79,11 +79,17 @@ async fn the_file_anchor_keeps_the_newest_version() {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(dir.join("manifest.anchor")).unwrap().permissions().mode();
+        let mode = std::fs::metadata(dir.join("manifest.anchor"))
+            .unwrap()
+            .permissions()
+            .mode();
         assert_eq!(mode & 0o777, 0o600);
     }
     std::fs::write(dir.join("manifest.anchor"), "garbage").unwrap();
-    assert!(a.load().await.is_err(), "a damaged anchor is an error, not none");
+    assert!(
+        a.load().await.is_err(),
+        "a damaged anchor is an error, not none"
+    );
     let _ = std::fs::remove_dir_all(&dir);
     let m = MemoryAnchor::default();
     m.store(1, "x").await.unwrap();
@@ -117,7 +123,9 @@ async fn session_and_ticket_rows_written_in_sql_sign_nobody_in() {
     )
     .await
     .unwrap();
-    let (st, r) = t.call("POST", "/ticket", None, Some(json!({ "ticket": token }))).await;
+    let (st, r) = t
+        .call("POST", "/ticket", None, Some(json!({ "ticket": token })))
+        .await;
     assert_eq!(st, 401, "{r}");
 
     // Eve's own session, moved to Ada.
@@ -146,7 +154,10 @@ async fn rows_that_grant_power_changed_in_sql_are_refused() {
     let session = r["session"].as_str().unwrap().to_string();
     db.client()
         .await
-        .execute("UPDATE devices SET sign_pub=$1 WHERE id=$2", &[&b64(mine.public()), &device])
+        .execute(
+            "UPDATE devices SET sign_pub=$1 WHERE id=$2",
+            &[&b64(mine.public()), &device],
+        )
         .await
         .unwrap();
     let (st, r) = t.unlock(&ada, &device, &mine, &session).await;
@@ -162,10 +173,16 @@ async fn rows_that_grant_power_changed_in_sql_are_refused() {
         .await
         .unwrap()
         .get(0);
-    let (st, _) = t.call("POST", &format!("/admin/users/{bob}/suspend"), None, None).await;
+    let (st, _) = t
+        .call("POST", &format!("/admin/users/{bob}/suspend"), None, None)
+        .await;
     assert_eq!(st, 200);
     assert_eq!(t.login("bob@x.com", PW).await.0, 403);
-    sql(&db, "UPDATE users SET status='active' WHERE email='bob@x.com'").await;
+    sql(
+        &db,
+        "UPDATE users SET status='active' WHERE email='bob@x.com'",
+    )
+    .await;
     assert_ne!(t.login("bob@x.com", PW).await.0, 200);
 
     // A policy loosened in SQL is not used.
@@ -173,7 +190,12 @@ async fn rows_that_grant_power_changed_in_sql_are_refused() {
     assert_eq!(st, 200);
     let mut p = p;
     p["max_unlocks_per_minute"] = json!(1);
-    assert_eq!(t.call("PUT", "/admin/policy", None, Some(p.clone())).await.0, 200);
+    assert_eq!(
+        t.call("PUT", "/admin/policy", None, Some(p.clone()))
+            .await
+            .0,
+        200
+    );
     p["max_unlocks_per_minute"] = json!(1000);
     db.client()
         .await
@@ -196,7 +218,10 @@ async fn an_access_log_rewritten_in_sql_is_refused() {
     assert_eq!(st, 200, "{ev}");
     let c = db.client().await;
     let rows = c
-        .query("SELECT seq, kind, detail, at FROM events WHERE user_id=$1 ORDER BY seq", &[&ada])
+        .query(
+            "SELECT seq, kind, detail, at FROM events WHERE user_id=$1 ORDER BY seq",
+            &[&ada],
+        )
         .await
         .unwrap();
     let mut prev = String::new();
@@ -204,9 +229,12 @@ async fn an_access_log_rewritten_in_sql_is_refused() {
         let (seq, kind, at): (i64, String, i64) = (r.get(0), r.get(1), r.get(3));
         let detail = "{\"rewritten\":true}";
         let hash = haystash_core::custody::event_hash(&prev, &ada, &kind, detail, at as u64);
-        c.execute("UPDATE events SET detail=$2, hash=$3 WHERE seq=$1", &[&seq, &detail, &hash])
-            .await
-            .unwrap();
+        c.execute(
+            "UPDATE events SET detail=$2, hash=$3 WHERE seq=$1",
+            &[&seq, &detail, &hash],
+        )
+        .await
+        .unwrap();
         prev = hash;
     }
     let (st, r) = t.call("GET", "/events", Some(session), None).await;
@@ -233,38 +261,44 @@ async fn passwords_and_invite_codes_are_not_stored_readable() {
         .await;
     assert_eq!(report.imported, 1, "{:?}", report.skipped);
     let (st, inv) = t
-        .call("POST", "/admin/invites", None, Some(json!({ "email": "c@x.com", "name": "C" })))
+        .call(
+            "POST",
+            "/admin/invites",
+            None,
+            Some(json!({ "email": "c@x.com", "name": "C" })),
+        )
         .await;
     assert_eq!(st, 200, "{inv}");
     let code = inv["code"].as_str().unwrap();
 
     let c = db.client().await;
-    let pw: String = c.query_one("SELECT pw FROM users", &[]).await.unwrap().get(0);
+    let pw: String = c
+        .query_one("SELECT pw FROM users", &[])
+        .await
+        .unwrap()
+        .get(0);
     assert!(!pw.contains("argon2"), "{pw}");
-    let pw: String = c.query_one("SELECT pw FROM imports", &[]).await.unwrap().get(0);
+    let pw: String = c
+        .query_one("SELECT pw FROM imports", &[])
+        .await
+        .unwrap()
+        .get(0);
     assert!(!pw.contains("$2b$") && !pw.contains("29K3EsX8"), "{pw}");
-    let stored: String = c.query_one("SELECT code FROM invites", &[]).await.unwrap().get(0);
+    let stored: String = c
+        .query_one("SELECT code FROM invites", &[])
+        .await
+        .unwrap()
+        .get(0);
     assert_ne!(stored, code);
     assert!(!stored.contains(code));
     // All still work.
     assert_eq!(t.login("ada@x.com", PW).await.0, 200);
     let (st, r) = t.login("imp@x.com", "an imported password").await;
-    assert_eq!((st, r["claim_required"].as_bool()), (200, Some(true)), "{r}");
-}
-
-/// 3. A sign-up whose request ended after its transaction committed but before the in-memory
-/// transparency log caught up must not break every later sign-up.
-#[tokio::test]
-async fn a_missed_transparency_leaf_does_not_break_sign_ups() {
-    let db = TestDb::create();
-    let t = serve(Gate::open(db.config()).await.unwrap()).await;
-    t.account("ada@x.com").await;
-    t.gate.forget_last_kt_leaf();
-    t.account("bob@x.com").await;
-    t.account("cat@x.com").await;
-    let key = crypto::VerifyKey::from_bytes(&haystash_core::encoding::unb64(&t.gate.public_key()).unwrap()).unwrap();
-    let head = haystash_core::kt::open_head(&t.gate.sth(), &key).unwrap();
-    assert_eq!(head.size, 3);
+    assert_eq!(
+        (st, r["claim_required"].as_bool()),
+        (200, Some(true)),
+        "{r}"
+    );
 }
 
 /// 4. Postgres cannot store NUL in text: input that holds one is refused with 400, never 500.
@@ -282,7 +316,12 @@ async fn nul_characters_are_refused_as_bad_input() {
         .await;
     assert_eq!(st, 400, "{r}");
     let (st, r) = t
-        .call("POST", "/admin/invites", None, Some(json!({ "email": "c@x.com", "name": "C\u{0}" })))
+        .call(
+            "POST",
+            "/admin/invites",
+            None,
+            Some(json!({ "email": "c@x.com", "name": "C\u{0}" })),
+        )
         .await;
     assert_eq!(st, 400, "{r}");
     let report = t
@@ -308,21 +347,34 @@ async fn a_busy_database_answers_503() {
     let (_, _, _, signup) = t.account("ada@x.com").await;
     t.gate.set_database_wait_ms(300);
     let g = t.gate.clone();
-    let hold = tokio::spawn(async move { g.hold_database_lock(std::time::Duration::from_secs(3)).await });
+    let hold = tokio::spawn(async move {
+        g.hold_database_lock(std::time::Duration::from_secs(3))
+            .await
+    });
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     let at = std::time::Instant::now();
     let (st, r) = t.call("GET", "/me", signup["session"].as_str(), None).await;
-    assert_eq!((st, r["code"].as_str()), (503, Some("gate_unavailable")), "{r}");
+    assert_eq!(
+        (st, r["code"].as_str()),
+        (503, Some("gate_unavailable")),
+        "{r}"
+    );
     assert!(at.elapsed() < std::time::Duration::from_secs(2));
     assert_eq!(
-        t.gate.session(&{
-            let mut h = axum::http::HeaderMap::new();
-            h.insert("authorization", format!("Bearer {}", signup["session"].as_str().unwrap()).parse().unwrap());
-            h
-        })
-        .await
-        .err()
-        .map(|e| e.0.as_u16()),
+        t.gate
+            .session(&{
+                let mut h = axum::http::HeaderMap::new();
+                h.insert(
+                    "authorization",
+                    format!("Bearer {}", signup["session"].as_str().unwrap())
+                        .parse()
+                        .unwrap(),
+                );
+                h
+            })
+            .await
+            .err()
+            .map(|e| e.0.as_u16()),
         Some(503)
     );
     hold.abort();
@@ -341,11 +393,18 @@ async fn the_gate_refuses_a_schema_others_can_use() {
     let db = TestDb::create();
     let cfg = db.config();
     drop(Gate::open(cfg.clone()).await.unwrap());
-    let role = format!("hs_test_x_{}", b64(&crypto::random::<6>()).to_lowercase().replace(['-', '_'], "x"));
+    let role = format!(
+        "hs_test_x_{}",
+        b64(&crypto::random::<6>())
+            .to_lowercase()
+            .replace(['-', '_'], "x")
+    );
     let c = db.client().await;
-    c.batch_execute(&format!("CREATE ROLE {role} NOLOGIN; GRANT SELECT ON hs_gate.users TO {role};"))
-        .await
-        .unwrap();
+    c.batch_execute(&format!(
+        "CREATE ROLE {role} NOLOGIN; GRANT SELECT ON hs_gate.users TO {role};"
+    ))
+    .await
+    .unwrap();
     let e = Gate::open(cfg.clone()).await.err().expect("refused");
     assert!(format!("{e:#}").contains(&role), "{e:#}");
     c.batch_execute(&format!("REVOKE ALL ON hs_gate.users FROM {role}; ALTER DEFAULT PRIVILEGES IN SCHEMA hs_gate GRANT SELECT ON TABLES TO {role};"))
@@ -353,13 +412,17 @@ async fn the_gate_refuses_a_schema_others_can_use() {
         .unwrap();
     let e = Gate::open(cfg.clone()).await.err().expect("refused");
     assert!(format!("{e:#}").contains("default"), "{e:#}");
-    c.batch_execute(&format!("ALTER DEFAULT PRIVILEGES IN SCHEMA hs_gate REVOKE SELECT ON TABLES FROM {role};"))
-        .await
-        .unwrap();
+    c.batch_execute(&format!(
+        "ALTER DEFAULT PRIVILEGES IN SCHEMA hs_gate REVOKE SELECT ON TABLES FROM {role};"
+    ))
+    .await
+    .unwrap();
     assert!(Gate::open(cfg.clone()).await.is_ok(), "clean again");
-    c.batch_execute(&format!("GRANT {role} TO CURRENT_USER; ALTER SCHEMA hs_gate OWNER TO {role};"))
-        .await
-        .unwrap();
+    c.batch_execute(&format!(
+        "GRANT {role} TO CURRENT_USER; ALTER SCHEMA hs_gate OWNER TO {role};"
+    ))
+    .await
+    .unwrap();
     let e = Gate::open(cfg.clone()).await.err().expect("refused");
     assert!(format!("{e:#}").contains("own"), "{e:#}");
     c.batch_execute(&format!("ALTER SCHEMA hs_gate OWNER TO CURRENT_USER; REVOKE {role} FROM CURRENT_USER; DROP OWNED BY {role}; DROP ROLE {role};"))
@@ -379,13 +442,19 @@ async fn the_move_checks_the_key_against_wraps_and_the_manifest() {
     }
     let db = TestDb::create();
     let gate = Gate::open(db.config()).await.unwrap(); // a random master key
-    let e = migrate::upgrade_from_file(&f.db(), &gate).await.unwrap_err();
+    let e = migrate::upgrade_from_file(&f.db(), &gate)
+        .await
+        .unwrap_err();
     assert!(format!("{e:#}").contains("not the one"), "{e:#}");
 
     let f = Fixture::copy();
     let ada = f.facts["ada"]["user_id"].as_str().unwrap().to_string();
     {
-        let (iv, ct) = crypto::seal(&f.master(), &[9u8; 32], format!("gate-secret|{ada}/wrap").as_bytes());
+        let (iv, ct) = crypto::seal(
+            &f.master(),
+            &[9u8; 32],
+            format!("gate-secret|{ada}/wrap").as_bytes(),
+        );
         let c = rusqlite::Connection::open(f.db()).unwrap();
         c.execute_batch("UPDATE devices SET secret=NULL; UPDATE users SET recovery_secret=NULL; DELETE FROM manifest;")
             .unwrap();
@@ -397,7 +466,9 @@ async fn the_move_checks_the_key_against_wraps_and_the_manifest() {
     }
     let db = TestDb::create();
     let gate = Gate::open(db.config()).await.unwrap();
-    let e = migrate::upgrade_from_file(&f.db(), &gate).await.unwrap_err();
+    let e = migrate::upgrade_from_file(&f.db(), &gate)
+        .await
+        .unwrap_err();
     assert!(format!("{e:#}").contains("not the one"), "{e:#}");
     // With the right key the same file moves, wrap and all, and the wrap row is sealed.
     let db = TestDb::create();
@@ -406,6 +477,12 @@ async fn the_move_checks_the_key_against_wraps_and_the_manifest() {
     let gate = Gate::open(cfg).await.unwrap();
     migrate::upgrade_from_file(&f.db(), &gate).await.unwrap();
     assert_eq!(gate.latest_manifest().await.unwrap(), None);
-    let wraps: i64 = db.client().await.query_one("SELECT COUNT(*) FROM wraps WHERE mac IS NOT NULL", &[]).await.unwrap().get(0);
+    let wraps: i64 = db
+        .client()
+        .await
+        .query_one("SELECT COUNT(*) FROM wraps WHERE mac IS NOT NULL", &[])
+        .await
+        .unwrap()
+        .get(0);
     assert_eq!(wraps, 1);
 }

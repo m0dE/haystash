@@ -1,28 +1,28 @@
 //! Static files (`docs/db/SPEC.md` §1): `/console/` from `apps/console`, `/journal/` from
 //! `apps/site/demo` (only with `HAYSTASH_EXAMPLES=1`: it shares the console's origin; the same
-//! files are the website's live demo at `/demo/`), `/offline-notes/` from `apps/site/offline-demo`
-//! (the offline tables example, also only with `HAYSTASH_EXAMPLES=1`; the same files are the
-//! website's offline live demo at `/offline-demo/`), `/sdk/` from
+//! files are the website's live demo at `/demo/`), `/offline-notes/` from
+//! `apps/site/offline-demo` (the offline tables example, also only with `HAYSTASH_EXAMPLES=1`;
+//! the same files are the website's offline live demo at `/offline-demo/`), `/sdk/` from
 //! `packages/db`, and `/` redirecting to `/console/`.
 //!
 //! Only files of known static types are served, with their content type. Never a directory
 //! listing, a dot-file, a `*.mjs` development script, a test or screenshot directory, or
 //! `node_modules`; JSON only for the files listed in `SERVED_JSON` (none today, so neither
 //! `package.json` nor any stray JSON file). A path is checked segment by segment, then resolved
-//! with symlinks followed, and the resolved path is checked again the same way: it must still lie
-//! inside the served directory.
+//! with symlinks followed, and the resolved path is checked again the same way: it must still
+//! lie inside the served directory.
 //!
-//! `/sdk/` responses carry `access-control-allow-origin: *` (public files, no credentials), so an
-//! app on another origin can `import` the SDK (§1).
+//! `/sdk/` responses carry `access-control-allow-origin: *` (public files, no credentials), so
+//! an app on another origin can `import` the SDK (§1).
 
+use crate::error::ApiError;
 use crate::AppState;
 use axum::extract::{Request, State};
-use axum::http::{header, HeaderValue, StatusCode};
+use axum::http::{header, HeaderValue};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::get;
-use axum::{Json, Router};
-use serde_json::json;
+use axum::Router;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -65,47 +65,35 @@ fn content_type(name: &str) -> Option<&'static str> {
     })
 }
 
-/// The static routes; `/console/` (and `/`, leading there) unless the console is switched off
-/// (`HAYSTASH_CONSOLE=0`), `/journal/` and `/offline-notes/` only when the examples are switched on.
+/// The static routes: `/sdk/`; `/console/` (and `/`, leading there) unless the console is
+/// switched off (`HAYSTASH_CONSOLE=0`); `/journal/` and `/offline-notes/` only when the examples
+/// are switched on.
 pub fn router(st: Arc<AppState>) -> Router {
-    let mut r = Router::new()
-        .route("/sdk", get(|| async { Redirect::permanent("/sdk/") }))
-        .route("/sdk/", get(file))
-        .route("/sdk/*rest", get(file));
+    let mut r = serve_dir(Router::new(), "sdk");
     if st.cfg.console {
-        r = r
-            .route("/", get(|| async { Redirect::temporary("/console/") }))
-            .route(
-                "/console",
-                get(|| async { Redirect::permanent("/console/") }),
-            )
-            .route("/console/", get(file))
-            .route("/console/*rest", get(file));
+        r = serve_dir(r, "console").route("/", get(|| async { Redirect::temporary("/console/") }));
     }
     if st.cfg.examples {
-        r = r
-            .route(
-                "/journal",
-                get(|| async { Redirect::permanent("/journal/") }),
-            )
-            .route("/journal/", get(file))
-            .route("/journal/*rest", get(file))
-            .route(
-                "/offline-notes",
-                get(|| async { Redirect::permanent("/offline-notes/") }),
-            )
-            .route("/offline-notes/", get(file))
-            .route("/offline-notes/*rest", get(file));
+        r = serve_dir(serve_dir(r, "journal"), "offline-notes");
     }
     r.with_state(st)
 }
 
-fn not_found() -> Response {
-    (
-        StatusCode::NOT_FOUND,
-        Json(json!({ "error": "not_found", "message": "no such file" })),
+/// The routes of served directory `name`: `/<name>` redirecting to `/<name>/`, and the files
+/// below `/<name>/`.
+fn serve_dir(r: Router<Arc<AppState>>, name: &str) -> Router<Arc<AppState>> {
+    let slashed = format!("/{name}/");
+    let to = slashed.clone();
+    r.route(
+        &format!("/{name}"),
+        get(move || async move { Redirect::permanent(&to) }),
     )
-        .into_response()
+    .route(&slashed, get(file))
+    .route(&format!("/{name}/*rest"), get(file))
+}
+
+fn not_found() -> Response {
+    ApiError::not_found("no such file").into_response()
 }
 
 /// Decode `%XX` escapes; `None` for a bad escape or text that is not UTF-8.
@@ -153,8 +141,7 @@ pub(crate) fn relative(rest: &str) -> Option<PathBuf> {
 }
 
 /// The served directory for a request path, its name (`console`, `journal`, `offline-notes`,
-/// `sdk`), and the
-/// rest of the path after its prefix.
+/// `sdk`), and the rest of the path after its prefix.
 fn served<'a>(web_dir: &Path, path: &'a str) -> Option<(PathBuf, &'static str, &'a str)> {
     for (name, dir) in [
         ("console", "apps/console"),

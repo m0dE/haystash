@@ -88,8 +88,9 @@ async function call(method, path, body, tok = cfg.auth === 'token' ? token.get()
   return data;
 }
 /** The server's messages are lower-case clauses; show them as sentences. */
-const sentence = s => { s = String(s).trim(); return s.charAt(0).toUpperCase() + s.slice(1) + (/[.?!]$/.test(s) ? '' : '.'); };
-const seg = s => encodeURIComponent(s);
+export const sentence = s => { s = String(s).trim(); return s.charAt(0).toUpperCase() + s.slice(1) + (/[.?!]$/.test(s) ? '' : '.'); };
+/** One path segment. */
+export const seg = s => encodeURIComponent(s);
 
 /**
  * `503 manifest_pending` means the change was made and Postgres enforces it; only the signed

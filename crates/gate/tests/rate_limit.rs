@@ -1,63 +1,25 @@
 //! The gate's per-client rate limit against a real gate on a random port: behind a trusted
 //! proxy only the entry the proxy appended to `x-forwarded-for` counts (SPEC §1).
 
-use haystash_core::crypto;
-use haystash_gate::test_util::TestDb;
-use haystash_gate::{Gate, GateConfig};
-use std::net::SocketAddr;
+mod common;
 
-struct TestGate {
-    base: String,
-    server: tokio::task::JoinHandle<()>,
-    _db: TestDb,
-}
-
-impl Drop for TestGate {
-    fn drop(&mut self) {
-        self.server.abort();
-    }
-}
+use common::TestGate;
+use haystash_gate::{GateConfig, GateOptions};
 
 async fn start(rate_per_sec: f64, trust_forwarded: bool) -> TestGate {
-    let db = TestDb::create();
-    let gate = Gate::open(GateConfig {
-        pool: db.pool(),
-        schema: "hs_gate".into(),
-        master_key: crypto::random::<32>(),
-        admin_token: "admin-token".into(),
-        services: vec![],
-        witnesses: vec![],
+    let config = |cfg| GateConfig {
         rate_per_sec,
         trust_forwarded,
-        max_deletes_ceiling: 20,
-        manifest_anchor: db.anchor.clone(),
-    })
-    .await
-    .unwrap();
-    let app = axum::Router::new().nest("/gate/v1", gate.router());
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base = format!("http://{}/gate/v1", listener.local_addr().unwrap());
-    let server = tokio::spawn(async move {
-        axum::serve(
-            listener,
-            app.into_make_service_with_connect_info::<SocketAddr>(),
-        )
-        .await
-        .unwrap();
-    });
-    TestGate {
-        base,
-        server,
-        _db: db,
-    }
+        ..cfg
+    };
+    TestGate::start_with(config, GateOptions::default()).await
 }
 
 /// How many of `n` back-to-back `/info` requests are served, each sent with `xff(i)`.
 async fn served(g: &TestGate, n: usize, xff: impl Fn(usize) -> Option<String>) -> usize {
-    let http = haystash_gate::tls::http_client();
     let mut ok = 0;
     for i in 0..n {
-        let mut req = http.get(format!("{}/info", g.base));
+        let mut req = g.http.get(format!("{}/info", g.base));
         if let Some(v) = xff(i) {
             req = req.header("x-forwarded-for", v);
         }

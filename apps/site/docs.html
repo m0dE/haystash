@@ -45,7 +45,7 @@
     <h1>Docs</h1>
     <p style="margin-top:14px">Haystash DB is Postgres with a data API, sign-in and a JavaScript client, like Supabase or Neon. Columns you mark <b>locked</b> are encrypted on the user's device with a key the server never holds, so the database, backups, server and anyone who copies them see only ciphertext. Everything else is ordinary, searchable Postgres you can reach with <code>psql</code>. Row-level security, written by the server, decides who reaches which rows.</p>
     <p><b>Try it first:</b> the <a href="/demo/">live demo</a> is a small journal on a real hosted project, nothing to install. Each entry's body is encrypted in your browser, and a side panel shows the ciphertext the server stores.</p>
-    <p><b>Status: a prototype, not audited.</b> Don't store production data yet. Full docs: <code>docs/db/</code> in the repository.</p>
+    <p><b>Status: a prototype, not audited.</b> Don't store production data yet. Full docs: <a href="https://github.com/m0dE/haystash/tree/main/docs/db"><code>docs/db/</code></a> in the repository; this page is the short version.</p>
     <p class="agent-note"><b>AI agents:</b> use <a href="/llms.txt">/llms.txt</a>, or this page as Markdown at <a href="/docs.md">/docs.md</a>.</p>
 
     <h2 id="quickstart">Quickstart</h2>
@@ -105,6 +105,7 @@ ERROR:  new row for relation "notes" violates check constraint "hs_lock_body"</c
     <p>Postgres rejects plaintext in a locked column, even from the table's owner role. To stop, press Ctrl-C in <code>scripts/db-dev.sh</code>, then run <code>scripts/pg-dev.sh stop</code>.</p>
 
     <h2 id="concepts">Concepts</h2>
+    <p>The short version; the full one is <a href="https://github.com/m0dE/haystash/blob/main/docs/db/CONCEPTS.md">CONCEPTS.md</a>.</p>
     <h3>Locked columns</h3>
     <p>The device encrypts locked values before sending and decrypts them on read; plaintext never leaves it. Only the row's <b>owner</b> can read them, on any of their devices, so these tables need an <code>owner</code> column holding a user id.</p>
     <p>Locked columns are stored as nullable <code>text</code>. Ten types can be locked: <code>text integer bigint numeric boolean timestamptz date jsonb uuid double precision</code>. The device checks the type on write and restores it on read.</p>
@@ -136,7 +137,7 @@ ERROR:  new row for relation "notes" violates check constraint "hs_lock_body"</c
         <tr><td>Lost every device, every passkey and the recovery code</td><td>The locked values are gone for good, for you too.</td></tr>
       </tbody>
     </table>
-    <p>A <b>passkey</b> can replace the recovery code where browsers support it: one fingerprint or face check. It shifts trust to the provider (Apple, Google, a password manager) and works only on your site's address. An optional <b>Keeper</b>, off by default, opens a new device's keys with only a Google or Apple sign-in. That is a much weaker promise; read <code>docs/db/SECURITY.md</code> first.</p>
+    <p>A <b>passkey</b> can replace the recovery code where browsers support it: one fingerprint or face check. It shifts trust to the provider (Apple, Google, a password manager) and works only on your site's address. An optional <b>Keeper</b>, off by default, opens a new device's keys with only a Google or Apple sign-in. That is a much weaker promise; read <a href="https://github.com/m0dE/haystash/blob/main/docs/db/SECURITY.md#the-keeper-a-weaker-promise-off-by-default">the Keeper's section of SECURITY.md</a> first.</p>
 
     <h3>Access modes</h3>
     <p>Postgres enforces each table's mode through server-written row-level security.</p>
@@ -248,6 +249,7 @@ await svc.from('entries').update({ body: 'from the backend' }).eq('title', 'Tues
     <p>The service key reaches every row regardless of access mode, but sees only ciphertext in locked columns and can write only <code>null</code> there. Never put it in a browser.</p>
 
     <h2 id="own-sign-in">Your app's own sign-in</h2>
+    <p>The short version; the full one is in <a href="https://github.com/m0dE/haystash/blob/main/docs/db/README.md#your-app-keeps-its-own-sign-in">README.md</a> and <a href="https://github.com/m0dE/haystash/blob/main/docs/db/CONCEPTS.md#sign-in-by-your-app-tickets">CONCEPTS.md</a>.</p>
     <p>Keep your own sign-in (Google, Discord, passwords). After your login check, your backend uses the service key to mint a <b>ticket</b>, and the browser passes it to the client. A ticket proves identity only: it works once, for 60 seconds, and opens no key. Keys still come from the device, an approval, a passkey or the recovery code.</p>
     <h3>On your backend</h3>
 <pre><code>import { createServiceClient } from '@haystash/db'
@@ -284,6 +286,7 @@ await db.auth.signOut()</code></pre>
     <p>Example: <code>apps/own-signin</code>. With <code>scripts/db-dev.sh</code> running, start it with <code>scripts/own-signin-demo.sh</code>.</p>
 
     <h2 id="migrating">Migrating an existing app</h2>
+    <p>The short version; <a href="https://github.com/m0dE/haystash/blob/main/docs/db/MIGRATING.md">MIGRATING.md</a> has every step with its output and every blocker with its fix.</p>
     <h3>What fits</h3>
     <p>A column fits if <b>only the row's owner reads it</b> and your server never filters, sorts, searches, joins or processes it. Every row needs an owner who can sign in.</p>
     <table>
@@ -331,7 +334,7 @@ Locking memos.body (text)
 No blockers.
 
 $ haystash lock memos.body</code></pre>
-    <p>The dry run changes nothing and lists <b>blockers</b> with fixes: no primary key or <code>owner</code> column, a <code>public_read</code> table, rows without a known owner, an index, default, foreign key or view on the column, an unsupported type, values not storable exactly, or values over 1 MiB.</p>
+    <p>The dry run changes nothing and lists <b>blockers</b> with fixes (<a href="https://github.com/m0dE/haystash/blob/main/docs/db/MIGRATING.md#the-dry-run-blocker-by-blocker">every blocker</a>).</p>
     <h3>Waiting values</h3>
     <p>Once locking starts, devices encrypt all new values, and values whose owners have keys are sealed within about a minute. Imported users who haven't signed in keep <b>waiting</b> cells (readable, marked, counted in the console) until their first sign-in. The column turns <code>locked</code> when none remain. Track it in the console or with <code>haystash status</code>.</p>
     <h3>Purge and scrub</h3>
@@ -353,7 +356,7 @@ db.sync.on('status', s => showPill(s))                                     // on
       <li><b>The copy on the device is encrypted</b> under a key kept on that device. It protects the browser's storage files, not a device with malware on it.</li>
       <li><b>Sign-out and a revoked device wipe it.</b> Conflicts are per column, last writer wins.</li>
     </ul>
-    <p>The full contract and limits: <code>docs/db/SPEC.md</code> §6.4 and §8.1, and <code>docs/db/SECURITY.md</code>.</p>
+    <p>More: <a href="https://github.com/m0dE/haystash/blob/main/docs/db/CONCEPTS.md#offline-tables">CONCEPTS.md</a>; the full contract and limits: <a href="https://github.com/m0dE/haystash/blob/main/docs/db/SPEC.md">SPEC.md</a> §6.4 and §8.1, and <a href="https://github.com/m0dE/haystash/blob/main/docs/db/SECURITY.md">SECURITY.md</a>.</p>
 
     <h2 id="console">The console and keys</h2>
     <p>Admin console at <code>/console/</code>: static files, no build step, light and dark.</p>
@@ -395,7 +398,7 @@ db.sync.on('status', s => showPill(s))                                     // on
         <tr><td>Admin token</td><td><code>x-admin-token: &lt;token&gt;</code></td></tr>
       </tbody>
     </table>
-    <p>Main data routes: <code>GET /v1/manifest</code>, <code>GET /v1/schema</code>, <code>GET</code>/<code>POST</code>/<code>PATCH</code>/<code>DELETE /v1/rows/{table}</code>, <code>POST /v1/settle/{table}</code>, and <code>POST /v1/auth/ticket</code> (service key only). Errors are JSON, <code>{"error": "&lt;code&gt;", "message": "…"}</code>; branch on <code>error</code>. Use the JavaScript client for Key Gate routes; they carry signed, wrapped key material. Full reference: <code>docs/db/API.md</code>; exact contract: <code>docs/db/SPEC.md</code>.</p>
+    <p>Main data routes: <code>GET /v1/manifest</code>, <code>GET /v1/schema</code>, <code>GET</code>/<code>POST</code>/<code>PATCH</code>/<code>DELETE /v1/rows/{table}</code>, <code>POST /v1/settle/{table}</code>, and <code>POST /v1/auth/ticket</code> (service key only). Errors are JSON, <code>{"error": "&lt;code&gt;", "message": "…"}</code>; branch on <code>error</code>. Use the JavaScript client for Key Gate routes; they carry signed, wrapped key material. Full reference: <a href="https://github.com/m0dE/haystash/blob/main/docs/db/API.md">API.md</a>; exact contract: <a href="https://github.com/m0dE/haystash/blob/main/docs/db/SPEC.md">SPEC.md</a>.</p>
 
     <h2 id="security">Security and limits</h2>
     <h3>Threat model in brief</h3>
@@ -424,7 +427,7 @@ db.sync.on('status', s => showPill(s))                                     // on
       <li><b>One process, no failover,</b> shared by the Key Gate and the API.</li>
       <li><b>No email verification</b> at sign-up yet.</li>
     </ul>
-    <p>Full threat model, guarantees with tests, and all limits: <code>docs/db/SECURITY.md</code>. Report problems privately as described in the repository's <code>SECURITY.md</code>.</p>
+    <p>Full threat model, guarantees with tests, and all limits: <a href="https://github.com/m0dE/haystash/blob/main/docs/db/SECURITY.md">SECURITY.md</a>. Report problems privately as described in the repository's <code>SECURITY.md</code>.</p>
 
     <h2 id="whats-next">What's next</h2>
     <p>Not built yet, roughly in order of need:</p>

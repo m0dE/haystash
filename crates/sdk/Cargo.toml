@@ -7,7 +7,7 @@ license.workspace = true
 
 [features]
 default = ["native"]
-native = ["dep:reqwest", "dep:rustls", "dep:tokio"]
+native = ["dep:reqwest", "dep:tokio", "haystash-core/tls"]
 
 [dependencies]
 haystash-core.workspace = true
@@ -16,7 +16,6 @@ serde_json.workspace = true
 thiserror.workspace = true
 futures.workspace = true
 reqwest = { workspace = true, optional = true }
-rustls = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
 
 [dev-dependencies]
@@ -26,9 +25,3 @@ tokio.workspace = true
 # Tests only: an in-process Keeper (SPEC §13), and ES256 id tokens from a fake issuer.
 haystash-keeper = { path = "../keeper" }
 ring = "0.17"
-# tests/properties.rs: storage nodes in-process, their SQLite files, the gate's Postgres rows, TLS.
-haystash-node.workspace = true
-reqwest.workspace = true
-rusqlite.workspace = true
-rcgen.workspace = true
-tokio-postgres.workspace = true

@@ -1,5 +1,8 @@
 # Running a Keeper (`haystash-keeper`)
 
+> **Frozen (decided 2026-12-09).** The Keeper works and is tested, and stays off by default. No
+> new features until a user needs it; only fixes are accepted.
+
 > **This Keeper is not sealed, and it is a much weaker promise than passkeys or the recovery
 > code.** It runs as an ordinary program: whoever runs it (and anyone who gets onto its
 > machine, or reads its master key file) can work out the secret it would give any person,

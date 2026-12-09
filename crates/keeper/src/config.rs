@@ -274,7 +274,7 @@ pub fn load_or_create_master(path: &Path) -> Result<[u8; 32], String> {
         .and_then(|_| file.read_to_end(&mut rest))
         .map_err(|e| fail(&e))?;
     if !rest.is_empty() {
-        crate::wipe(&mut key);
+        haystash_core::crypto::wipe(&mut key);
         return Err(fail(&"must hold exactly 32 bytes"));
     }
     Ok(key)

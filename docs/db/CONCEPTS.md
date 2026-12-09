@@ -142,8 +142,7 @@ The root key leaves a device only wrapped, under two factors held by different p
 device's own secret plus the Key Gate's secret for that device, or the user's recovery code plus
 the Key Gate's recovery secret (passkeys and the Keeper work the same way; see
 [Ways into an account's keys](#ways-into-an-accounts-keys)). Neither the Key Gate nor a device
-alone can unwrap it. The mechanism is the one Haystash already uses; it is described in
-[`docs/THREAT_MODEL.md`](../THREAT_MODEL.md).
+alone can unwrap it. What each party can and cannot do is in [Security](SECURITY.md).
 
 | Situation | What happens |
 |---|---|
@@ -349,6 +348,9 @@ honest claim is "unreadable to the server since this date"; the manifest records
 | Trust it against the server | A server that can write the column can swap a user's cells or put in one of its own ([SPEC §2.6](SPEC.md#26-what-a-cell-does-not-protect)) | Treat locked values as confidential, not as tamper-proof |
 
 ## Offline tables
+
+> **Frozen (decided 2026-12-09).** Offline tables work and are tested. No new features until
+> a user needs them; only fixes are accepted.
 
 An app can ask to keep a user's rows of some tables on the device, so that they can be read and
 changed with no network and are synced when it is back. It is optional, per table, and only

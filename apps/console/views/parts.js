@@ -1,6 +1,6 @@
 // Pieces shared by several screens.
 import { api } from '../api.js';
-import { h, num, plural, counted, icon, toast, failed } from '../ui.js';
+import { h, num, plural, counted, icon, toast, failed, busy } from '../ui.js';
 
 export const ACCESS = {
   private: { title: 'Private', line: 'Only your backend, with the service key, can read or write. Signed-in users and visitors get nothing.' },
@@ -57,7 +57,7 @@ export function policiesWarning(t, done) {
   const missing = missingChecks(t);
   const err = h('p', { class: 'form-error', role: 'alert' });
   const btn = h('button', { class: 'btn secondary small', type: 'button', onclick: async () => {
-    btn.disabled = true; btn.classList.add('busy'); err.textContent = '';
+    busy(btn, err);
     try { await api.repair(t.name); toast(`Repaired ${t.name}`); await done(); }
     catch (x) {
       failed(btn, err, x);

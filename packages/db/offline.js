@@ -6,7 +6,7 @@
 // when they are not), and opens them; this file stores and moves the sealed bytes, keeps the
 // outbox, and runs the sync loop. No cryptography here.
 
-import { HaystashError, errorOf, ok } from './server.js';
+import { HaystashError, answerError, errorOf, ok } from './server.js';
 import { defaultLocalStore, memoryLocalStore } from './storage.js';
 
 /** Pull every 45 s, give or take a fifth (SPEC §6.4.5). */
@@ -138,6 +138,9 @@ export function query(rows, { where, search, order, limit, offset } = {}, pk = '
   return structuredClone(out);
 }
 
+/** Outbox order: by key, which is the order the operations were made in. */
+const byKey = (a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0);
+
 /** An operation of the outbox as the app sees it in an `error` event: no values. */
 const shown = op => ({ id: op.id, table: op.table, kind: op.kind, pk: op.pk });
 
@@ -146,14 +149,6 @@ const RETRY = new Set(['busy', 'gate_unavailable', 'rate_limited', 'network']);
 const retryable = e => e.code === 'network' || e.status >= 500 || e.status === 429 || RETRY.has(e.code);
 /** Codes after which syncing stops and everything is kept. */
 const stops = e => e.status === 401 || e.code === 'account_not_active';
-
-function answerError(r) {
-  return new HaystashError({
-    code: typeof r.json?.error === 'string' ? r.json.error : `http_${r.status}`,
-    message: typeof r.json?.message === 'string' ? r.json.message : `the server answered ${r.status}`,
-    status: r.status,
-  });
-}
 
 /** One offline table on this device: the server's rows (`base`, as the server sent them) and
  * what the app sees (the base with the pending outbox on top, locked values opened). */
@@ -354,6 +349,16 @@ export class Sync {
     if (!this.leader) throw new Aborted();
   }
 
+  /** One request while syncing: the answer, with its manifest header observed, as long as
+   * this tab still syncs for the same user before and after observing it. */
+  async request(gen, method, url, headers, body) {
+    const r = await this.conn.send(method, url, headers, body);
+    this.syncCheck(gen);
+    await this.conn.observe(r.header);
+    this.syncCheck(gen);
+    return r;
+  }
+
   /** At `createClient`: open the local copy of the signed-in user, or (offline, strict) of the
    * user of the stored session, and start syncing. */
   async start() {
@@ -483,7 +488,7 @@ export class Sync {
     }
     const listed = new Set(this.outbox.map(o => o.key));
     this.outbox.push(...added.filter(o => !listed.has(o.key)));
-    this.outbox.sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+    this.outbox.sort(byKey);
     if (unreadable.length) {
       await this.write(gen, unreadable);
       for (const _ of unreadable) this.emit('error', { op: null, code: 'storage_unreadable', message: 'a local write could not be read back and was dropped', status: 0 });
@@ -1081,11 +1086,7 @@ export class Sync {
     const url = op.kind === 'insert' ? path : `${path}?${enc(pk)}=eq.${enc(op.pk)}`;
     const method = { insert: 'POST', update: 'PATCH', delete: 'DELETE' }[op.kind];
     const headers = { ...this.conn.writeHeaders(), 'x-haystash-op': op.id };
-    const r = await this.conn.send(method, url, headers, op.kind === 'delete' ? undefined : op.values);
-    this.syncCheck(gen);
-    await this.conn.observe(r.header);
-    this.syncCheck(gen);
-    return r;
+    return this.request(gen, method, url, headers, op.kind === 'delete' ? undefined : op.values);
   }
 
   /** Rows the server sent that may be stored: those whose locked values are all cells (the
@@ -1137,10 +1138,7 @@ export class Sync {
     const rows = [];
     const gone = [];
     for (const key of pks) {
-      const r = await this.conn.send('GET', `${this.base}/v1/rows/${enc(name)}?${enc(pk)}=eq.${enc(key)}`, this.conn.headers());
-      this.syncCheck(gen);
-      await this.conn.observe(r.header);
-      this.syncCheck(gen);
+      const r = await this.request(gen, 'GET', `${this.base}/v1/rows/${enc(name)}?${enc(pk)}=eq.${enc(key)}`, this.conn.headers());
       if (r.status !== 200 || !Array.isArray(r.json?.rows)) throw answerError(r);
       const row = r.json.rows.find(x => x && typeof x === 'object' && String(x[pk]) === key);
       if (row) rows.push({ ...row, [pk]: key });
@@ -1190,10 +1188,7 @@ export class Sync {
     let seen = cur.cursor === null ? new Set() : null;
     for (let resyncs = 0; ;) {
       const since = cur.cursor === null ? '' : `&since=${enc(cur.cursor)}`;
-      const r = await this.conn.send('GET', `${this.base}/v1/changes/${enc(name)}?limit=${PAGE}${since}`, this.conn.headers());
-      this.syncCheck(gen);
-      await this.conn.observe(r.header);
-      this.syncCheck(gen);
+      const r = await this.request(gen, 'GET', `${this.base}/v1/changes/${enc(name)}?limit=${PAGE}${since}`, this.conn.headers());
       if (r.status === 410 && resyncs++ < 2) {
         cur = { cursor: null };
         seen = new Set();
@@ -1411,7 +1406,7 @@ export class Sync {
           const op = this.unseal('outbox', key, bytes);
           if (op) this.outbox.push(op);
         }
-        this.outbox.sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+        this.outbox.sort(byKey);
         this.kick(50);
       } else if (!this.leader) {
         // The leader changed the outbox or the rows: read them again.

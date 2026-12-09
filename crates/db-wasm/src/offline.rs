@@ -8,11 +8,13 @@
 //! client's `storage` to keep (encrypted under the non-extractable WebCrypto key in browsers),
 //! and takes it back at the next start.
 
-use crate::{local, rows_of, Client, DbError, Inner};
+use crate::error::local;
+use crate::rows::rows_of;
+use crate::{Client, DbError, Inner};
 use haystash_core::crypto;
 use haystash_core::encoding::{b64, unb64};
 use haystash_core::local::{local_open, local_seal, storage_key, LocalCtx};
-use haystash_core::locked::{self, CellCtx, ManifestBody};
+use haystash_core::locked::{self, ManifestBody};
 use serde_json::{json, Map, Value};
 
 /// The local copy open on this device: whose it is, its storage key, and the user's box public
@@ -25,8 +27,7 @@ pub(crate) struct Local {
 
 impl Drop for Local {
     fn drop(&mut self) {
-        self.key.fill(0);
-        std::hint::black_box(&mut self.key);
+        crypto::wipe(&mut self.key);
     }
 }
 
@@ -51,7 +52,8 @@ fn placeholder() -> Value {
 
 /// [`locked::lock_row`] with Offline cells (§2.4): every non-null `locking`/`locked` manifest
 /// column of `table` in `row` is sealed to `own_box_public`; a value that does not fit its
-/// column's logical type, or any value for a `dropped` column, is refused.
+/// column's logical type, or any value for a `dropped` column, is refused (`invalid_value`).
+/// The checks are core's own ([`locked::lock_row_with`]).
 fn lock_row_for_self(
     own_box_public: &[u8],
     m: &ManifestBody,
@@ -59,63 +61,15 @@ fn lock_row_for_self(
     owner: &str,
     row: &mut Map<String, Value>,
 ) -> Result<(), DbError> {
-    let mut cells = Vec::new();
-    for c in m.columns.iter().filter(|c| c.table == table) {
-        let Some(value) = row.get(&c.column) else {
-            continue;
-        };
-        let name = format!("{table}.{}", c.column);
-        let bad = |m: String| local("invalid_value", m);
-        match c.state.as_str() {
-            "dropped" => return Err(bad(format!("{name} was dropped and takes no value"))),
-            "locking" | "locked" => {}
-            _ => return Err(bad(format!("{name}: unknown state"))),
-        }
-        if value.is_null() {
-            continue;
-        }
-        if !fits(&c.logical_type, value) {
-            return Err(bad(format!("{name} needs a {} value", c.logical_type)));
-        }
-        let ctx = CellCtx {
-            project: &m.project,
-            table,
-            column: &c.column,
-            owner,
-        };
-        let cell =
-            locked::seal_for_self(own_box_public, &ctx, value).map_err(|e| bad(e.to_string()))?;
-        cells.push((c.column.clone(), cell));
-    }
-    for (column, cell) in cells {
-        row.insert(column, Value::String(cell));
-    }
-    Ok(())
-}
-
-/// Does `value` (not null) have the JSON shape of `logical_type` (§2.2)? The same check as
-/// `core::locked` makes before a Device cell (kept private there).
-fn fits(logical_type: &str, value: &Value) -> bool {
-    let decimal = |s: &str, fraction: bool| {
-        let digits = |d: &str| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit());
-        let s = s.strip_prefix(['+', '-']).unwrap_or(s);
-        match s.split_once('.') {
-            Some((int, frac)) => fraction && digits(int) && digits(frac),
-            None => digits(s),
-        }
-    };
-    match logical_type {
-        "text" | "uuid" | "date" | "timestamptz" => value.is_string(),
-        "integer" => value.as_i64().is_some_and(|n| i32::try_from(n).is_ok()),
-        "double precision" => value.is_number(),
-        "bigint" => value
-            .as_str()
-            .is_some_and(|s| decimal(s, false) && s.parse::<i64>().is_ok()),
-        "numeric" => value.as_str().is_some_and(|s| decimal(s, true)),
-        "boolean" => value.is_boolean(),
-        "jsonb" => true,
-        _ => false,
-    }
+    locked::lock_row_with(m, table, owner, row, |ctx, value| {
+        // The sealing error's whole sentence becomes the message, as the checks' do.
+        locked::seal_for_self(own_box_public, ctx, value)
+            .map_err(|e| haystash_core::Error::Invalid(e.to_string()))
+    })
+    .map_err(|e| match e {
+        haystash_core::Error::Invalid(m) => local("invalid_value", m),
+        e => local("invalid_value", e.to_string()),
+    })
 }
 
 impl Inner {

@@ -1,5 +1,5 @@
 import { api, href } from '../api.js';
-import { h, mount, num, sheet, sheetHead, icon, toastMade, failed } from '../ui.js';
+import { h, mount, num, sheet, sheetHead, icon, toastMade, failed, busy } from '../ui.js';
 import { ACCESS, TYPES, lockSummary, missingChecks } from './parts.js';
 
 export async function tablesList(main, _r, ctx) {
@@ -73,7 +73,7 @@ export function createTable(ctx) {
         })).filter(c => c.name);
         if (!name.value.trim()) { err.textContent = 'Give the table a name.'; name.focus(); return; }
         if (access === 'public_read' && columns.some(c => c.locked)) { err.textContent = 'A public read table cannot have locked columns.'; return; }
-        submit.disabled = true; submit.classList.add('busy');
+        busy(submit);
         try {
           const created = name.value.trim();
           const t = await api.createTable({ name: created, access, columns });

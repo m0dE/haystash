@@ -2,9 +2,8 @@
 // lock itself, then progress until the column is `locked` or only users who have not signed in
 // yet are left.
 
-import { ApiError } from './client.js';
-
-const sleep = ms => new Promise(r => setTimeout(r, ms));
+import { ApiError, sleep } from './client.js';
+import { lockCounts } from './output.js';
 
 /**
  * @param {object} a
@@ -69,8 +68,7 @@ export async function lockColumn({ client, table, column, opts, confirm, io }) {
     result.progress = lock;
     result.state = lock?.state ?? result.state;
     if (!lock || lock.state === 'locked') break;
-    const sealed = lock.sealed_rows === null || lock.device_rows === null ? 'not counted' : lock.sealed_rows + lock.device_rows;
-    io.progress(`${target}: ${sealed} sealed, ${lock.waiting_rows ?? 'not counted'} waiting`);
+    io.progress(`${target}: ${lockCounts(lock)}`);
     // A count is null when the server could not count in time (SPEC §6.3): keep polling.
     // Values of imported users who have not signed in wait for them; values whose owner has an
     // account without keys (a Key Gate anomaly the server logs) wait too.

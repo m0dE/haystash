@@ -86,7 +86,7 @@ impl TestDb {
     }
 
     /// A gate configuration on this database: a fresh pool, schema `hs_gate`, a random master
-    /// key, admin token [`ADMIN_TOKEN`], no services or witnesses, no rate limit, this
+    /// key, admin token [`ADMIN_TOKEN`], no rate limit, this
     /// database's manifest anchor.
     pub fn config(&self) -> GateConfig {
         GateConfig {
@@ -94,8 +94,6 @@ impl TestDb {
             schema: store::DEFAULT_SCHEMA.into(),
             master_key: crypto::random::<32>(),
             admin_token: ADMIN_TOKEN.into(),
-            services: vec![],
-            witnesses: vec![],
             rate_per_sec: 0.0,
             trust_forwarded: false,
             max_deletes_ceiling: 20,
@@ -120,14 +118,19 @@ impl TestDb {
 
 impl Drop for TestDb {
     fn drop(&mut self) {
-        on_cluster(format!("DROP DATABASE IF EXISTS {} WITH (FORCE)", self.name));
+        on_cluster(format!(
+            "DROP DATABASE IF EXISTS {} WITH (FORCE)",
+            self.name
+        ));
     }
 }
 
 /// A gate opened with `opts` on a fresh test database ([`TestDb::config`]).
 pub async fn test_gate(opts: GateOptions) -> (Arc<Gate>, TestDb) {
     let db = TestDb::create();
-    let gate = Gate::open_with(db.config(), opts).await.expect("open the gate");
+    let gate = Gate::open_with(db.config(), opts)
+        .await
+        .expect("open the gate");
     (gate, db)
 }
 

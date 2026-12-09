@@ -7,7 +7,7 @@ import { importTables, nextSteps, DEFAULT_BATCH_BYTES, MAX_BATCH_ROWS } from './
 import { importUsers } from './users.js';
 import { lockColumn } from './lock.js';
 
-export const ACCESS_MODES = ['private', 'owner', 'public_read'];
+const ACCESS_MODES = ['private', 'owner', 'public_read'];
 
 export async function status({ client }) {
   const o = await client.overview();
@@ -20,7 +20,7 @@ export async function access({ client, table, mode }) {
   return { command: 'access', table, access: t.access, policies_intact: t.policies_intact };
 }
 
-export function sourceKind(url) {
+function sourceKind(url) {
   if (/^postgres(ql)?:\/\//i.test(url ?? '')) return 'postgres';
   if (/^mongodb(\+srv)?:\/\//i.test(url ?? '')) return 'mongodb';
   throw new Error('the source must be a postgres:// or mongodb:// URL');

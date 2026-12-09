@@ -26,17 +26,21 @@ fn id() -> String {
     )
 }
 
+/// `PATCH /admin/tables/{table}` `{"offline": on}`.
+async fn set_offline(s: &Server, table: &str, on: bool) -> Response {
+    s.admin(
+        "PATCH",
+        &format!("/admin/tables/{table}"),
+        Some(json!({ "offline": on })),
+    )
+    .await
+}
+
 /// A server with `notes` (owner, `body` locked) made offline.
 async fn offline_notes() -> Server {
     let s = start().await;
     s.notes().await;
-    let r = s
-        .admin(
-            "PATCH",
-            "/admin/tables/notes",
-            Some(json!({ "offline": true })),
-        )
-        .await;
+    let r = set_offline(&s, "notes", true).await;
     assert_eq!(r.status, 200, "{}", r.body);
     assert_eq!(
         r.body["offline"], true,
@@ -46,13 +50,23 @@ async fn offline_notes() -> Server {
     s
 }
 
-/// One page of the change feed.
-async fn page(s: &Server, who: &Account, table: &str, since: Option<&str>) -> Response {
-    let mut path = format!("/v1/changes/{table}?limit=1000");
+/// `/v1/changes/{table}`, from cursor `since` (from the start without one).
+fn feed_path(table: &str, since: Option<&str>, limit: usize) -> String {
+    let mut path = format!("/v1/changes/{table}?limit={limit}");
     if let Some(c) = since {
         path.push_str(&format!("&since={}", urlencode(c)));
     }
-    s.get(&path, As::User(who)).await
+    path
+}
+
+/// One page of the change feed.
+async fn page(s: &Server, who: &Account, table: &str, since: Option<&str>) -> Response {
+    s.get(&feed_path(table, since, 1000), As::User(who)).await
+}
+
+/// The answer of a cursor that must not be used: `410 resync_required`.
+fn resync_required(r: &Response) -> bool {
+    (r.status, r.code()) == (410, "resync_required")
 }
 
 fn urlencode(s: &str) -> String {
@@ -76,10 +90,7 @@ async fn sync_all(
     let (mut rows, mut deleted) = (Vec::new(), Vec::new());
     let mut cursor = since.map(str::to_string);
     for _ in 0..1000 {
-        let mut path = format!("/v1/changes/{table}?limit={limit}");
-        if let Some(c) = &cursor {
-            path.push_str(&format!("&since={}", urlencode(c)));
-        }
+        let path = feed_path(table, cursor.as_deref(), limit);
         let r = s.get(&path, As::User(who)).await;
         assert_eq!(r.status, 200, "{path}: {}", r.body);
         rows.extend(r.body["rows"].as_array().unwrap().iter().cloned());
@@ -127,6 +138,30 @@ async fn insert(s: &Server, who: &Account, row: Value) -> Response {
         .await
 }
 
+/// `who` deletes their row `id` of `notes`.
+async fn delete(s: &Server, who: &Account, id: &str) -> Response {
+    s.write(
+        "DELETE",
+        &format!("/v1/rows/notes?id=eq.{id}"),
+        As::User(who),
+        None,
+    )
+    .await
+}
+
+/// In `tx`, act as the user role with user id `uid` (none: no id set), as `/v1` does for a
+/// session.
+async fn as_user_role(s: &Server, tx: &tokio_postgres::Transaction<'_>, uid: Option<&str>) {
+    tx.batch_execute(&format!("SET LOCAL ROLE {}", s.st().roles.user))
+        .await
+        .unwrap();
+    if let Some(uid) = uid {
+        tx.execute("SELECT set_config('hs.uid', $1, true)", &[&uid])
+            .await
+            .unwrap();
+    }
+}
+
 fn ids(rows: &[Value]) -> Vec<String> {
     let mut v: Vec<String> = rows
         .iter()
@@ -163,14 +198,7 @@ async fn constraint_def(s: &Server, table: &str, column: &str) -> String {
 async fn enabling_and_disabling_follow_the_rules() {
     let s = start().await;
     s.notes().await;
-    let patch = |t: &str, on: bool| {
-        let path = format!("/admin/tables/{t}");
-        let s = &s;
-        async move {
-            s.admin("PATCH", &path, Some(json!({ "offline": on })))
-                .await
-        }
-    };
+    let patch = |t: &'static str, on: bool| set_offline(&s, t, on);
     // Not owner access, no uuid key, a reserved column, the name `stream`.
     create_table(s.st(), "priv", Access::Private, &[col("x", "text")], false)
         .await
@@ -231,7 +259,12 @@ async fn enabling_and_disabling_follow_the_rules() {
         .unwrap();
     for t in ["parted", "parted_0"] {
         let r = patch(t, true).await;
-        assert_eq!((r.status, r.code()), (400, "offline_partitioned"), "{t}: {}", r.body);
+        assert_eq!(
+            (r.status, r.code()),
+            (400, "offline_partitioned"),
+            "{t}: {}",
+            r.body
+        );
     }
     let r = s
         .admin(
@@ -240,7 +273,7 @@ async fn enabling_and_disabling_follow_the_rules() {
             Some(json!({ "offline": "yes" })),
         )
         .await;
-    assert_eq!((r.status, r.code()), (400, "invalid_body"));
+    assert_eq!((r.status, r.code()), (400, "invalid_body"), "not a boolean");
 
     // On: the column, the triggers, the index, the wider constraint and policies.
     let (a, _) = s.sign_up("a@example.com").await;
@@ -282,12 +315,18 @@ async fn enabling_and_disabling_follow_the_rules() {
         .unwrap();
     let t = s.admin("GET", "/admin/tables/notes", None).await;
     assert_eq!(
-        (t.body["offline"].clone(), t.body["offline_building"].clone()),
+        (
+            t.body["offline"].clone(),
+            t.body["offline_building"].clone()
+        ),
         (json!(false), json!(true)),
         "{}",
         t.body
     );
-    assert_eq!(s.get("/v1/schema", As::User(&a)).await.body["tables"]["notes"]["offline"], false);
+    assert_eq!(
+        s.get("/v1/schema", As::User(&a)).await.body["tables"]["notes"]["offline"],
+        false
+    );
     let r = s.get("/v1/rows/notes", As::User(&a)).await;
     assert_eq!(r.status, 200, "still served: {}", r.body);
     assert_eq!(patch("notes", true).await.body["offline"], true);
@@ -446,14 +485,7 @@ async fn reserved_names_never_reach_the_api() {
     assert_eq!((r.status, r.code()), (400, "unknown_column"));
     let r = s.admin("GET", "/admin/tables/notes/rows", None).await;
     assert!(!r.body.to_string().contains("_hs_xid"), "{}", r.body);
-    let r = s
-        .write(
-            "DELETE",
-            &format!("/v1/rows/notes?id=eq.{row_id}"),
-            As::User(&a),
-            None,
-        )
-        .await;
+    let r = delete(&s, &a, &row_id).await;
     assert_eq!(r.rows().len(), 1);
     assert!(r.rows()[0].get("_hs_xid").is_none());
 }
@@ -473,51 +505,28 @@ async fn o1_the_feed_holds_only_the_callers_rows() {
         }
     }
     for (who, gone) in [(&a, &a2), (&b, &b2)] {
-        let r = s
-            .write(
-                "DELETE",
-                &format!("/v1/rows/notes?id=eq.{gone}"),
-                As::User(who),
-                None,
-            )
-            .await;
-        assert_eq!(r.rows().len(), 1);
+        assert_eq!(delete(&s, who, gone).await.rows().len(), 1);
     }
     let (rows, _, cursor) = sync_all(&s, &a, "notes", None, 1000).await;
     assert_eq!(ids(&rows), vec![a1.clone()]);
     assert!(rows.iter().all(|r| r["owner"] == json!(a.user_id)));
     // An incremental range after more deletes: only A's tombstone.
     for (who, gone) in [(&a, &a1), (&b, &b1)] {
-        s.write(
-            "DELETE",
-            &format!("/v1/rows/notes?id=eq.{gone}"),
-            As::User(who),
-            None,
-        )
-        .await;
+        delete(&s, who, gone).await;
     }
     let (rows, deleted, _) = sync_until(&s, &a, "notes", &cursor, |_, d| d.contains(&a1)).await;
     assert!(rows.is_empty());
     // (A tombstone from before the first sync may come again: the range starts at its `h`.)
     assert!(deleted.iter().all(|d| *d == a1 || *d == a2), "{deleted:?}");
-    let (_, deleted_b, _) = {
-        let (_, _, c) = sync_all(&s, &b, "notes", None, 1000).await;
-        // B's feed from the start is empty now (its rows are gone); its tombstones are B's.
-        let r = sync_all(&s, &b, "notes", Some(&c), 1000).await;
-        r
-    };
+    // B's feed from the start is empty now (its rows are gone); its tombstones are B's.
+    let (_, _, c) = sync_all(&s, &b, "notes", None, 1000).await;
+    let (_, deleted_b, _) = sync_all(&s, &b, "notes", Some(&c), 1000).await;
     assert!(!deleted_b.contains(&a1));
 
     // As the user role directly, with A's id set: only A's tombstones; nothing written.
     let mut pg = s.pg().await;
-    let role = s.st().roles.user.clone();
     let tx = pg.transaction().await.unwrap();
-    tx.batch_execute(&format!("SET LOCAL ROLE {role}"))
-        .await
-        .unwrap();
-    tx.execute("SELECT set_config('hs.uid', $1, true)", &[&a.user_id])
-        .await
-        .unwrap();
+    as_user_role(&s, &tx, Some(&a.user_id)).await;
     let owners: Vec<String> = tx
         .query("SELECT DISTINCT owner FROM haystash_sync.tombstones", &[])
         .await
@@ -556,9 +565,7 @@ async fn o1_the_feed_holds_only_the_callers_rows() {
     drop(tx);
     // With no user id, nothing at all.
     let tx = pg.transaction().await.unwrap();
-    tx.batch_execute(&format!("SET LOCAL ROLE {role}"))
-        .await
-        .unwrap();
+    as_user_role(&s, &tx, None).await;
     let n: i64 = tx
         .query_one("SELECT count(*) FROM haystash_sync.tombstones", &[])
         .await
@@ -632,13 +639,7 @@ async fn o3_deletes_reach_the_device_and_a_purge_answers_410() {
     // A delete, and a delete followed by the same key again.
     let (gone, back) = (made[0].clone(), made[1].clone());
     for k in [&gone, &back] {
-        s.write(
-            "DELETE",
-            &format!("/v1/rows/notes?id=eq.{k}"),
-            As::User(&a),
-            None,
-        )
-        .await;
+        delete(&s, &a, k).await;
     }
     insert(&s, &a, json!({ "id": back, "n": 99 })).await;
     // The service key moves a row to B: a delete for A, a row for B.
@@ -682,25 +683,11 @@ async fn o3_deletes_reach_the_device_and_a_purge_answers_410() {
     // The full sync converges on the table as it is.
     let (rows, deleted, _) = sync_all(&s, &a, "notes", None, 3).await;
     assert!(deleted.is_empty(), "a full sync sends no tombstones");
-    let live: Vec<String> = s
-        .get("/v1/rows/notes", As::User(&a))
-        .await
-        .rows()
-        .iter()
-        .map(|r| r["id"].as_str().unwrap().to_string())
-        .collect();
-    let mut live = live;
-    live.sort();
+    let live = ids(s.get("/v1/rows/notes", As::User(&a)).await.rows());
     assert_eq!(ids(&rows), live);
 
     // Account deletion purges that account's tombstones.
-    s.write(
-        "DELETE",
-        &format!("/v1/rows/notes?id=eq.{moved}"),
-        As::User(&b),
-        None,
-    )
-    .await;
+    delete(&s, &b, &moved).await;
     let r = send(
         s.http
             .delete(format!("{}/gate/admin/users/{}", s.base, b.user_id))
@@ -744,16 +731,8 @@ async fn o12_the_cursor_survives_nothing_it_should_not() {
     create_table(s.st(), "other", Access::Owner, &[col("x", "text")], false)
         .await
         .unwrap();
-    let r = s
-        .admin(
-            "PATCH",
-            "/admin/tables/other",
-            Some(json!({ "offline": true })),
-        )
-        .await;
-    assert_eq!(r.status, 200);
+    assert_eq!(set_offline(&s, "other", true).await.status, 200);
     let fresh = || async { sync_all(&s, &a, "notes", None, 1000).await.2 };
-    let gone = |r: &Response| (r.status, r.code().to_string()) == (410, "resync_required".into());
 
     let c = fresh().await;
     assert_eq!(page(&s, &a, "notes", Some(&c)).await.status, 200);
@@ -762,25 +741,28 @@ async fn o12_the_cursor_survives_nothing_it_should_not() {
     let i = bytes.len() / 2;
     bytes[i] = if bytes[i] == b'A' { b'B' } else { b'A' };
     let tampered = String::from_utf8(bytes).unwrap();
-    assert!(gone(&page(&s, &a, "notes", Some(&tampered)).await));
-    assert!(gone(&page(&s, &a, "notes", Some("not-a-cursor")).await));
-    assert!(gone(&page(&s, &b, "notes", Some(&c)).await));
-    assert!(gone(&page(&s, &a, "other", Some(&c)).await));
+    assert!(resync_required(
+        &page(&s, &a, "notes", Some(&tampered)).await
+    ));
+    assert!(resync_required(
+        &page(&s, &a, "notes", Some("not-a-cursor")).await
+    ));
+    assert!(resync_required(&page(&s, &b, "notes", Some(&c)).await));
+    assert!(resync_required(&page(&s, &a, "other", Some(&c)).await));
 
     // A restore (another cluster): another system_identifier. The table's state is reset for
     // that cluster, so back on this one the old cursor is gone too.
     *s.st().sync.fake_system_identifier.lock().unwrap() = Some("42".into());
-    assert!(gone(&page(&s, &a, "notes", Some(&c)).await));
+    assert!(resync_required(&page(&s, &a, "notes", Some(&c)).await));
     let on_42 = fresh().await;
     assert_eq!(page(&s, &a, "notes", Some(&on_42)).await.status, 200);
     *s.st().sync.fake_system_identifier.lock().unwrap() = None;
-    assert!(gone(&page(&s, &a, "notes", Some(&c)).await));
-    assert!(gone(&page(&s, &a, "notes", Some(&on_42)).await));
+    assert!(resync_required(&page(&s, &a, "notes", Some(&c)).await));
+    assert!(resync_required(&page(&s, &a, "notes", Some(&on_42)).await));
     let c = fresh().await;
     assert_eq!(page(&s, &a, "notes", Some(&c)).await.status, 200);
-    // A database that went back in time: a cursor above the current xmax.
-    // (Simulated by a cursor from a later generation of the same table is not possible to
-    // forge; the generation and identity checks cover restores.)
+    // A database that went back in time (a cursor above the current xmax) is not simulated
+    // here: a cursor cannot be forged, and the generation and identity checks cover restores.
 
     // Generation changes: TRUNCATE, a schema change, offline off and on.
     s.pg()
@@ -788,7 +770,7 @@ async fn o12_the_cursor_survives_nothing_it_should_not() {
         .batch_execute("TRUNCATE public.notes")
         .await
         .unwrap();
-    assert!(gone(&page(&s, &a, "notes", Some(&c)).await));
+    assert!(resync_required(&page(&s, &a, "notes", Some(&c)).await));
     let c = fresh().await;
     let r = s
         .admin(
@@ -798,31 +780,18 @@ async fn o12_the_cursor_survives_nothing_it_should_not() {
         )
         .await;
     assert_eq!(r.status, 201, "{}", r.body);
-    assert!(gone(&page(&s, &a, "notes", Some(&c)).await));
+    assert!(resync_required(&page(&s, &a, "notes", Some(&c)).await));
     let c = fresh().await;
     for on in [false, true] {
-        let r = s
-            .admin(
-                "PATCH",
-                "/admin/tables/notes",
-                Some(json!({ "offline": on })),
-            )
-            .await;
+        let r = set_offline(&s, "notes", on).await;
         assert_eq!(r.status, 200, "{}", r.body);
     }
-    assert!(gone(&page(&s, &a, "notes", Some(&c)).await));
+    assert!(resync_required(&page(&s, &a, "notes", Some(&c)).await));
     // The feed itself: sessions only; not for tables that are not offline.
     let r = s.get("/v1/changes/notes", As::Service).await;
     assert_eq!((r.status, r.code()), (403, "session_required"));
     assert_eq!(s.get("/v1/changes/notes", As::Anon).await.status, 401);
-    let r = s
-        .admin(
-            "PATCH",
-            "/admin/tables/other",
-            Some(json!({ "offline": false })),
-        )
-        .await;
-    assert_eq!(r.status, 200);
+    assert_eq!(set_offline(&s, "other", false).await.status, 200);
     assert_eq!(page(&s, &a, "other", None).await.status, 404);
     let r = s.get("/v1/changes/notes?limit=0", As::User(&a)).await;
     assert_eq!((r.status, r.code()), (400, "invalid_query"));
@@ -837,14 +806,7 @@ async fn a_restored_watermark_resets_the_table_once() {
     let (a, _) = s.sign_up("a@example.com").await;
     let row_id = id();
     insert(&s, &a, json!({ "id": row_id, "title": "x" })).await;
-    s.write(
-        "DELETE",
-        &format!("/v1/rows/notes?id=eq.{row_id}"),
-        As::User(&a),
-        None,
-    )
-    .await;
-    let gone = |r: &Response| (r.status, r.code().to_string()) == (410, "resync_required".into());
+    delete(&s, &a, &row_id).await;
     let state = || async {
         let r = s
             .pg()
@@ -875,13 +837,20 @@ async fn a_restored_watermark_resets_the_table_once() {
         let (_, _, c) = sync_all(&s, &a, "notes", None, 1000).await;
         let (g_before, ..) = state().await;
         s.pg().await.batch_execute(restore).await.unwrap();
-        assert!(gone(&page(&s, &a, "notes", Some(&c)).await), "{restore}");
+        assert!(
+            resync_required(&page(&s, &a, "notes", Some(&c)).await),
+            "{restore}"
+        );
         let (g, w, same, tombs) = state().await;
         assert!(g > g_before && g > g0, "{restore}: a new generation");
         assert_eq!((w.as_str(), same, tombs), ("0", true, 0), "{restore}");
         // Once: a full sync, then its cursor goes on.
         let (_, _, c) = sync_all(&s, &a, "notes", None, 1000).await;
-        assert_eq!(page(&s, &a, "notes", Some(&c)).await.status, 200, "{restore}");
+        assert_eq!(
+            page(&s, &a, "notes", Some(&c)).await.status,
+            200,
+            "{restore}"
+        );
         assert_eq!(state().await.0, g, "{restore}: reset only once");
     }
     // A state from before `sid` was recorded just records it.
@@ -949,12 +918,7 @@ async fn o9_pings_reach_only_the_owners_streams() {
     })
     .await;
     s.notes().await;
-    s.admin(
-        "PATCH",
-        "/admin/tables/notes",
-        Some(json!({ "offline": true })),
-    )
-    .await;
+    set_offline(&s, "notes", true).await;
     let (a, _) = s.sign_up("a@example.com").await;
     let (b, _) = s.sign_up("b@example.com").await;
     let ra = open_stream(&s, &a, "notes").await;
@@ -1155,12 +1119,7 @@ async fn o10_offline_cells_only_from_the_owner_on_offline_tables() {
     // As the user role directly with B's id: A's row cannot be changed.
     let mut pg = s.pg().await;
     let tx = pg.transaction().await.unwrap();
-    tx.batch_execute(&format!("SET LOCAL ROLE {}", s.st().roles.user))
-        .await
-        .unwrap();
-    tx.execute("SELECT set_config('hs.uid', $1, true)", &[&b.user_id])
-        .await
-        .unwrap();
+    as_user_role(&s, &tx, Some(&b.user_id)).await;
     let n = tx
         .execute(
             "UPDATE public.notes SET body = $1 WHERE id = $2::text::uuid",
@@ -1307,7 +1266,11 @@ async fn o13_a_replayed_operation_is_applied_once() {
     let again = with_op("POST", "/v1/rows/notes", "op-1", Some(body.clone())).await;
     assert_eq!(again.status, 201);
     assert_eq!(again.header("x-haystash-replayed"), Some("1"));
-    assert_eq!(again.body, json!({ "rows": [] }), "no row data is kept for replays");
+    assert_eq!(
+        again.body,
+        json!({ "rows": [] }),
+        "no row data is kept for replays"
+    );
     assert_eq!(s.cells("notes", "body").await.len(), 1, "applied once");
     // Made against an older manifest: a recorded operation still gets its recorded answer
     // (not manifest_stale, which would have the device rewrite it into op_reused); a new one is
@@ -1321,7 +1284,12 @@ async fn o13_a_replayed_operation_is_applied_once() {
         )
     };
     let r = stale("op-1", body.clone()).await;
-    assert_eq!((r.status, r.header("x-haystash-replayed")), (201, Some("1")), "{}", r.body);
+    assert_eq!(
+        (r.status, r.header("x-haystash-replayed")),
+        (201, Some("1")),
+        "{}",
+        r.body
+    );
     let r = stale("op-new", json!({ "id": id(), "title": "new" })).await;
     assert_eq!((r.status, r.code()), (409, "manifest_stale"));
     // The same id for another request.
@@ -1335,7 +1303,10 @@ async fn o13_a_replayed_operation_is_applied_once() {
     s.write("PATCH", &path, As::User(&a), Some(json!({ "n": 5 })))
         .await;
     let r = with_op("PATCH", &path, "op-2", Some(json!({ "n": 1 }))).await;
-    assert_eq!((r.status, r.header("x-haystash-replayed")), (200, Some("1")));
+    assert_eq!(
+        (r.status, r.header("x-haystash-replayed")),
+        (200, Some("1"))
+    );
     assert_eq!(
         s.get(&path, As::User(&a)).await.rows()[0]["n"],
         5,
@@ -1345,7 +1316,10 @@ async fn o13_a_replayed_operation_is_applied_once() {
     let r = with_op("DELETE", &path, "op-3", None).await;
     assert_eq!(r.rows().len(), 1);
     let r = with_op("DELETE", &path, "op-3", None).await;
-    assert_eq!((r.status, r.header("x-haystash-replayed")), (200, Some("1")));
+    assert_eq!(
+        (r.status, r.header("x-haystash-replayed")),
+        (200, Some("1"))
+    );
     // An operation on a row that is gone: row_gone, recorded too.
     let r = with_op("PATCH", &path, "op-4", Some(json!({ "n": 2 }))).await;
     assert_eq!((r.status, r.code()), (404, "row_gone"));
@@ -1400,7 +1374,11 @@ async fn connections_end_idle_transactions_and_the_overview_shows_the_lag() {
         .get(0);
     assert_eq!(v, "1min");
     // Set after connecting (PgBouncer refuses it as a startup option), and again after a reset.
-    let pid: i32 = conn.query_one("SELECT pg_backend_pid()", &[]).await.unwrap().get(0);
+    let pid: i32 = conn
+        .query_one("SELECT pg_backend_pid()", &[])
+        .await
+        .unwrap()
+        .get(0);
     drop(conn);
     let conn = s.st().pool.get().await.unwrap();
     let (again, v): (i32, String) = {
@@ -1413,7 +1391,11 @@ async fn connections_end_idle_transactions_and_the_overview_shows_the_lag() {
             .unwrap();
         (r.get(0), r.get(1))
     };
-    assert_eq!((again, v.as_str()), (pid, "1min"), "the same connection, reset");
+    assert_eq!(
+        (again, v.as_str()),
+        (pid, "1min"),
+        "the same connection, reset"
+    );
     drop(conn);
     let r = s.admin("GET", "/admin/overview", None).await;
     assert_eq!(r.status, 200, "{}", r.body);

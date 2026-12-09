@@ -5,11 +5,12 @@
 //! never enters the database. On the way, what the Postgres schema keeps differently is made so
 //! (`integrity`): password hashes are sealed, token hashes and invite codes keyed, and the rows
 //! that grant power and the access-log entries get their MACs. NUL characters, which Postgres
-//! cannot store, are dropped from names; anywhere else they stop the move, naming the row. The whole copy is one Postgres transaction, made under
-//! the gate's hold of the database, and checked row count by row count before it commits, so a
-//! migration that stops for any reason leaves the schema as it was. It refuses to copy into a
-//! schema that already holds gate data.
+//! cannot store, are dropped from names; anywhere else they stop the move, naming the row. The
+//! whole copy is one Postgres transaction, made under the gate's hold of the database, and
+//! checked row count by row count before it commits, so a migration that stops for any reason
+//! leaves the schema as it was. It refuses to copy into a schema that already holds gate data.
 
+use crate::integrity::F;
 use crate::store::{self, DbError, GenericClient, DATA_TABLES};
 use crate::Gate;
 use anyhow::{bail, Context};
@@ -65,8 +66,8 @@ struct Column {
 /// Copy every row of the SQLite gate at `path` into `gate`'s schema, in one transaction under
 /// the gate's hold of the database. Refuses if the schema already holds gate data, if the file
 /// is not a gate database this build knows, or if any value does not fit its column; then
-/// nothing is changed. Afterwards the gate's in-memory state (the key-transparency leaves, the
-/// password dummy) follows the copied rows.
+/// nothing is changed. Afterwards the gate's in-memory state (the password dummy) follows the
+/// copied rows.
 pub async fn from_sqlite(path: &Path, gate: &Gate) -> anyhow::Result<MigrateReport> {
     let (conn, digest) = open_source(path).await?;
     copy(conn, &digest, gate).await
@@ -157,125 +158,172 @@ fn set_aside(path: &Path) -> anyhow::Result<()> {
 
 /// Run `f` on the SQLite connection on the blocking pool, and hand the connection back.
 async fn on_source<T: Send + 'static>(
-    conn: rusqlite::Connection,
-    f: impl FnOnce(&rusqlite::Connection) -> anyhow::Result<T> + Send + 'static,
-) -> anyhow::Result<(rusqlite::Connection, T)> {
+    conn: Source,
+    f: impl FnOnce(&Source) -> anyhow::Result<T> + Send + 'static,
+) -> anyhow::Result<(Source, T)> {
     tokio::task::spawn_blocking(move || f(&conn).map(|t| (conn, t))).await?
 }
 
-async fn copy(
-    conn: rusqlite::Connection,
-    digest: &str,
-    gate: &Gate,
-) -> anyhow::Result<MigrateReport> {
+/// The SQLite connection, handed to and back from the blocking pool between steps.
+type Source = rusqlite::Connection;
+
+async fn copy(conn: Source, digest: &str, gate: &Gate) -> anyhow::Result<MigrateReport> {
     let mut db = gate.db().await?;
     let tx = db.transaction().await.map_err(DbError::from)?;
     // A large file's copy may take longer than one ordinary statement is allowed (`store`).
     tx.batch_execute("SET LOCAL statement_timeout = 0")
         .await
         .map_err(DbError::from)?;
+    refuse_unless_empty(&tx).await?;
+    let mut report = MigrateReport::default();
+    let mut conn = conn;
     for table in DATA_TABLES {
-        if store::count(&tx, table).await? > 0 {
+        let (back, copied) = copy_table(&tx, conn, gate, table).await?;
+        conn = back;
+        match copied {
+            Copied::Rows(n) => report.rows.push((table.to_string(), n)),
+            Copied::Absent => report.rows.push((table.to_string(), 0)),
+            Copied::SessionsDropped => {
+                report.sessions_dropped = true;
+                report.rows.push((table.to_string(), 0));
+            }
+        }
+    }
+    check_key_opens(&tx, gate).await?;
+    let conn = continue_sequences(&tx, conn).await?;
+    tx.execute(
+        "INSERT INTO meta(k, v) VALUES($1, $2) ON CONFLICT (k) DO UPDATE SET v=excluded.v",
+        &[&MIGRATED_FROM, &digest],
+    )
+    .await
+    .map_err(DbError::from)?;
+    tx.commit().await.map_err(DbError::from)?;
+    drop(db);
+    drop(conn);
+    // The moved manifest is anchored (`anchor`) from now on.
+    gate.check_manifest_anchor().await?;
+    gate.refresh_dummy().await;
+    Ok(report)
+}
+
+/// A gate.db is moved only into a schema without gate data.
+async fn refuse_unless_empty(tx: &impl GenericClient) -> anyhow::Result<()> {
+    for table in DATA_TABLES {
+        if store::count(tx, table).await? > 0 {
             bail!(
                 "the Key Gate's Postgres schema already holds data (table {table}); a gate.db \
                  is moved only into an empty one. Move gate.db aside if its data is already there."
             );
         }
     }
-    let mut report = MigrateReport::default();
-    let mut conn = conn;
-    for table in DATA_TABLES {
-        let pg_columns = columns_of(&tx, table).await?;
-        let (back, present) = on_source(conn, {
-            let table = table.to_string();
-            move |c| sqlite_columns(c, &table)
+    Ok(())
+}
+
+/// What [`copy_table`] did with one table.
+enum Copied {
+    Rows(u64),
+    /// A table the file's release did not have yet.
+    Absent,
+    /// Sessions from before device-bound sessions ([`MigrateReport::sessions_dropped`]).
+    SessionsDropped,
+}
+
+/// Copy every row of `table`, shaped for the Postgres schema (`shape_row`), with `COPY`, and
+/// check the count.
+async fn copy_table(
+    tx: &deadpool_postgres::Transaction<'_>,
+    conn: Source,
+    gate: &Gate,
+    table: &str,
+) -> anyhow::Result<(Source, Copied)> {
+    let pg_columns = columns_of(tx, table).await?;
+    let (mut conn, present) = on_source(conn, {
+        let table = table.to_string();
+        move |c| sqlite_columns(c, &table)
+    })
+    .await?;
+    let Some(present) = present else {
+        return Ok((conn, Copied::Absent));
+    };
+    if table == "sessions" && !present.iter().any(|c| c == "device_id") {
+        return Ok((conn, Copied::SessionsDropped));
+    }
+    let mut cols = vec![];
+    for col in &pg_columns {
+        if present.iter().any(|c| c == &col.name) {
+            cols.push(col.clone());
+        } else if !col_defaults(tx, table, &col.name).await? {
+            bail!("gate.db table {table} has no column {}", col.name);
+        }
+    }
+    let names = cols
+        .iter()
+        .map(|c| c.name.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    // The rows' MACs go in a column of their own, made here.
+    let with_mac = MAC_TABLES.contains(&table);
+    let mut types: Vec<Type> = cols.iter().map(|c| c.ty.clone()).collect();
+    let mut copy_names = names.clone();
+    if with_mac {
+        types.push(Type::BYTEA);
+        copy_names.push_str(", mac");
+    }
+    let sink = tx
+        .copy_in(&format!("COPY {table} ({copy_names}) FROM STDIN BINARY"))
+        .await
+        .map_err(DbError::from)?;
+    let writer = BinaryCopyInWriter::new(sink, &types);
+    pin_mut!(writer);
+    let mut after = i64::MIN;
+    let mut copied = 0u64;
+    loop {
+        let (back, batch) = on_source(conn, {
+            let (table, names) = (table.to_string(), names.clone());
+            let width = cols.len();
+            move |c| read_batch(c, &table, &names, width, after)
         })
         .await?;
         conn = back;
-        let Some(present) = present else {
-            // A table the file's release did not have yet.
-            report.rows.push((table.to_string(), 0));
-            continue;
-        };
-        if table == "sessions" && !present.iter().any(|c| c == "device_id") {
-            report.sessions_dropped = true;
-            report.rows.push((table.to_string(), 0));
-            continue;
+        if batch.is_empty() {
+            break;
         }
-        let mut cols = vec![];
-        for col in &pg_columns {
-            if present.iter().any(|c| c == &col.name) {
-                cols.push(col.clone());
-            } else if !col_defaults(&tx, table, &col.name).await? {
-                bail!("gate.db table {table} has no column {}", col.name);
+        for (rowid, mut values) in batch {
+            after = rowid;
+            let mac = shape_row(gate, table, &cols, &mut values, rowid)?;
+            let mut boxed = values
+                .into_iter()
+                .zip(&cols)
+                .map(|(v, col)| to_param(v, col, table))
+                .collect::<anyhow::Result<Vec<_>>>()?;
+            if with_mac {
+                boxed.push(Box::new(mac));
             }
+            let refs: Vec<&(dyn ToSql + Sync)> = boxed
+                .iter()
+                .map(|b| b.as_ref() as &(dyn ToSql + Sync))
+                .collect();
+            writer
+                .as_mut()
+                .write(&refs)
+                .await
+                .map_err(DbError::from)
+                .with_context(|| format!("copying table {table}"))?;
+            copied += 1;
         }
-        let names = cols
-            .iter()
-            .map(|c| c.name.as_str())
-            .collect::<Vec<_>>()
-            .join(", ");
-        // The rows' MACs go in a column of their own, made here.
-        let with_mac = MAC_TABLES.contains(&table);
-        let mut types: Vec<Type> = cols.iter().map(|c| c.ty.clone()).collect();
-        let mut copy_names = names.clone();
-        if with_mac {
-            types.push(Type::BYTEA);
-            copy_names.push_str(", mac");
-        }
-        let sink = tx
-            .copy_in(&format!("COPY {table} ({copy_names}) FROM STDIN BINARY"))
-            .await
-            .map_err(DbError::from)?;
-        let writer = BinaryCopyInWriter::new(sink, &types);
-        pin_mut!(writer);
-        let mut after = i64::MIN;
-        let mut copied = 0u64;
-        loop {
-            let (back, batch) = on_source(conn, {
-                let (table, names) = (table.to_string(), names.clone());
-                let width = cols.len();
-                move |c| read_batch(c, &table, &names, width, after)
-            })
-            .await?;
-            conn = back;
-            if batch.is_empty() {
-                break;
-            }
-            for (rowid, mut values) in batch {
-                after = rowid;
-                let mac = shape_row(gate, table, &cols, &mut values, rowid)?;
-                let mut boxed = values
-                    .into_iter()
-                    .zip(&cols)
-                    .map(|(v, col)| to_param(v, col, table))
-                    .collect::<anyhow::Result<Vec<_>>>()?;
-                if with_mac {
-                    boxed.push(Box::new(mac));
-                }
-                let refs: Vec<&(dyn ToSql + Sync)> = boxed
-                    .iter()
-                    .map(|b| b.as_ref() as &(dyn ToSql + Sync))
-                    .collect();
-                writer
-                    .as_mut()
-                    .write(&refs)
-                    .await
-                    .map_err(DbError::from)
-                    .with_context(|| format!("copying table {table}"))?;
-                copied += 1;
-            }
-        }
-        writer.finish().await.map_err(DbError::from)?;
-        let counted = store::count(&tx, table).await?;
-        if counted as u64 != copied {
-            bail!("table {table}: {copied} rows read, {counted} in Postgres; nothing was moved");
-        }
-        report.rows.push((table.to_string(), copied));
     }
-    // The master key must be the one the file's secrets were sealed under: one device secret,
-    // one recovery secret and one wrap's gate half, if there are any, must open, and every
-    // manifest must carry the gate's signature (the master key's signing key).
+    writer.finish().await.map_err(DbError::from)?;
+    let counted = store::count(tx, table).await?;
+    if counted as u64 != copied {
+        bail!("table {table}: {copied} rows read, {counted} in Postgres; nothing was moved");
+    }
+    Ok((conn, Copied::Rows(copied)))
+}
+
+/// The master key must be the one the file's secrets were sealed under: one device secret, one
+/// recovery secret and one wrap's gate half, if there are any, must open, and every manifest
+/// must carry the gate's signature (the master key's signing key).
+async fn check_key_opens(tx: &impl GenericClient, gate: &Gate) -> anyhow::Result<()> {
     let wrap = tx
         .query_opt("SELECT user_id, secret FROM wraps LIMIT 1", &[])
         .await
@@ -286,7 +334,10 @@ async fn copy(
         .map_err(DbError::from)?;
     let signed = manifests.iter().all(|r| gate.signed_manifest(r.get(0)));
     let device = tx
-        .query_opt("SELECT id, secret FROM devices WHERE secret IS NOT NULL LIMIT 1", &[])
+        .query_opt(
+            "SELECT id, secret FROM devices WHERE secret IS NOT NULL LIMIT 1",
+            &[],
+        )
         .await
         .map_err(DbError::from)?;
     let recovery = tx
@@ -297,7 +348,7 @@ async fn copy(
         .await
         .map_err(DbError::from)?;
     let opens = device.is_none_or(|r| gate.opens(r.get(0), r.get(1)))
-        && recovery.is_none_or(|r| gate.opens(&format!("{}/recovery", r.get::<_, String>(0)), r.get(1)))
+        && recovery.is_none_or(|r| gate.opens(&crate::recovery::secret_id(r.get(0)), r.get(1)))
         && wrap.is_none_or(|r| gate.opens(&crate::wraps::context(r.get(0)), r.get(1)))
         && signed;
     if !opens {
@@ -309,9 +360,14 @@ async fn copy(
              Nothing was moved."
         );
     }
-    // The access log and mailbox numbers go on from the highest SQLite ever handed out
-    // (AUTOINCREMENT never reuses one; clients keep the mailbox's as a cursor).
-    for table in ["events", "mailbox"] {
+    Ok(())
+}
+
+/// The access log's numbers (and those of the old `mailbox` table) go on from the highest
+/// SQLite ever handed out: `AUTOINCREMENT` never reuses one.
+async fn continue_sequences(tx: &impl GenericClient, conn: Source) -> anyhow::Result<Source> {
+    let mut conn = conn;
+    for table in IDENTITY_TABLES {
         let (back, used) = on_source(conn, {
             let table = table.to_string();
             move |c| sqlite_sequence(c, &table)
@@ -333,27 +389,19 @@ async fn copy(
             .map_err(DbError::from)?;
         }
     }
-    tx.execute(
-        "INSERT INTO meta(k, v) VALUES($1, $2) ON CONFLICT (k) DO UPDATE SET v=excluded.v",
-        &[&MIGRATED_FROM, &digest],
-    )
-    .await
-    .map_err(DbError::from)?;
-    tx.commit().await.map_err(DbError::from)?;
-    drop(db);
-    drop(conn);
-    gate.load_kt_leaves().await?;
-    // The moved manifest is anchored (`anchor`) from now on.
-    gate.check_manifest_anchor().await?;
-    gate.refresh_dummy().await;
-    Ok(report)
+    Ok(conn)
 }
 
+/// The tables whose primary key `seq` is an identity that the copy keeps as it was.
+const IDENTITY_TABLES: [&str; 2] = ["events", "mailbox"];
+
 /// The tables whose rows get a MAC on the way (`integrity`).
-const MAC_TABLES: [&str; 7] = ["users", "devices", "sessions", "tickets", "policy", "wraps", "events"];
+const MAC_TABLES: [&str; 7] = [
+    "users", "devices", "sessions", "tickets", "policy", "wraps", "events",
+];
 
 /// Columns that are display text only: a NUL character in them is dropped rather than stopping
-/// the move.
+/// the move. (`grants` belonged to the removed network product; an old file may still hold rows.)
 const DISPLAY: [(&str, &str); 7] = [
     ("users", "name"),
     ("devices", "name"),
@@ -375,12 +423,13 @@ fn shape_row(
 ) -> anyhow::Result<Option<Vec<u8>>> {
     let at = |name: &str| cols.iter().position(|c| c.name == name);
     for (i, c) in cols.iter().enumerate() {
-        let shown = row_name(cols, v, rowid);
-        if let Val::Text(t) = &mut v[i] {
+        if let Val::Text(t) = &v[i] {
             if t.contains('\0') {
                 if DISPLAY.contains(&(table, c.name.as_str())) {
-                    *t = t.replace('\0', "");
+                    let cleaned = t.replace('\0', "");
+                    v[i] = Val::Text(cleaned);
                 } else {
+                    let shown = row_name(cols, v, rowid);
                     bail!(
                         "gate.db table {table}, column {}, {shown}: holds a NUL character, which \
                          Postgres cannot store; nothing was moved. Remove it in gate.db first, for \
@@ -415,19 +464,20 @@ fn shape_row(
             v[i] = to;
         }
     };
-    let keyed = |v: &mut [Val], set: &mut dyn FnMut(&mut [Val], &str, Val)| -> anyhow::Result<Vec<u8>> {
-        let old = match at("hash").map(|i| &v[i]) {
-            Some(Val::Blob(b)) => b.clone(),
-            _ => bail!("gate.db table {table}, column hash: a value of an unexpected kind"),
+    let keyed =
+        |v: &mut [Val], set: &mut dyn FnMut(&mut [Val], &str, Val)| -> anyhow::Result<Vec<u8>> {
+            let old = match at("hash").map(|i| &v[i]) {
+                Some(Val::Blob(b)) => b.clone(),
+                _ => bail!("gate.db table {table}, column hash: a value of an unexpected kind"),
+            };
+            let hash = gate.keyed_token_hash(&old);
+            set(v, "hash", Val::Blob(hash.clone()));
+            Ok(hash)
         };
-        let hash = gate.keyed_token_hash(&old);
-        set(v, "hash", Val::Blob(hash.clone()));
-        Ok(hash)
-    };
     Ok(match table {
         "users" => {
             let id = need(v, "id")?;
-            let row = crate::UserRow {
+            let row = crate::rows::UserRow {
                 pw: gate.seal_pw("users", &id, &need(v, "pw")?),
                 status: need(v, "status")?,
                 sign_pub: need(v, "sign_pub")?,
@@ -451,7 +501,12 @@ fn shape_row(
         "sessions" => {
             let hash = keyed(v, &mut set)?;
             let device = text(v, "device_id")?;
-            Some(gate.session_mac(&hash, &need(v, "user_id")?, device.as_deref(), int(v, "expires")?))
+            Some(gate.session_mac(
+                &hash,
+                &need(v, "user_id")?,
+                device.as_deref(),
+                int(v, "expires")?,
+            ))
         }
         "tickets" => {
             let hash = keyed(v, &mut set)?;
@@ -471,11 +526,14 @@ fn shape_row(
         )),
         "policy" => {
             let (k, val) = (need(v, "k")?, need(v, "v")?);
-            Some(gate.row_mac("policy", &[crate::F::S(&k), crate::F::S(&val)]))
+            Some(gate.row_mac("policy", &[F::S(&k), F::S(&val)]))
         }
         "wraps" => {
             let (user, kind, reference) = (need(v, "user_id")?, need(v, "kind")?, need(v, "ref")?);
-            Some(gate.row_mac("wraps", &crate::wraps::wrap_fields(&user, &kind, &reference)))
+            Some(gate.row_mac(
+                "wraps",
+                &crate::wraps::wrap_fields(&user, &kind, &reference),
+            ))
         }
         "events" => Some(gate.event_mac(&need(v, "user_id")?, &need(v, "hash")?)),
         _ => None,
@@ -514,16 +572,14 @@ async fn columns_of(db: &impl GenericClient, table: &str) -> anyhow::Result<Vec<
     }
     // Identity columns that are also the primary key (`events.seq`, `mailbox.seq`) are copied
     // as they were.
-    for (t, c) in [("events", "seq"), ("mailbox", "seq")] {
-        if t == table {
-            out.insert(
-                0,
-                Column {
-                    name: c.into(),
-                    ty: Type::INT8,
-                },
-            );
-        }
+    if IDENTITY_TABLES.contains(&table) {
+        out.insert(
+            0,
+            Column {
+                name: "seq".into(),
+                ty: Type::INT8,
+            },
+        );
     }
     Ok(out)
 }

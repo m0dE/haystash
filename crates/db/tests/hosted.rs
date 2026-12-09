@@ -4,12 +4,11 @@
 mod common;
 
 use async_trait::async_trait;
-use common::{psql_in, TestDb, PW};
+use common::{platform, psql_in, send, Response, TestDb, PW};
 use haystash_db::hosted::{
     Compartments, HostMode, Lookup, ProjectDirectory, ProjectSettings, ProjectSpec,
 };
-use haystash_sdk::transport::native::Native;
-use haystash_sdk::{Account, Platform};
+use haystash_sdk::Account;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -107,8 +106,8 @@ struct Host {
     base: String,
     http: reqwest::Client,
     server: tokio::task::JoinHandle<()>,
-    // Last: dropped after the server.
-    _dbs: Vec<TestDb>,
+    /// `aaaa`'s and `bbbb`'s. Last: dropped after the server.
+    dbs: Vec<TestDb>,
 }
 
 impl Drop for Host {
@@ -117,8 +116,16 @@ impl Drop for Host {
     }
 }
 
+/// Long enough that no test sees an idle compartment unloaded.
+const STAY_LOADED: Duration = Duration::from_secs(600);
+
 /// Projects `aaaa` and `bbbb` on fresh databases (not loaded yet), served in `mode`.
-async fn host(mode: HostMode, idle: Duration) -> Host {
+async fn host(mode: HostMode) -> Host {
+    host_idle(mode, STAY_LOADED).await
+}
+
+/// As [`host`], with compartments unloaded after `idle`.
+async fn host_idle(mode: HostMode, idle: Duration) -> Host {
     let dir = Arc::new(Dir::default());
     let (a, b) = (TestDb::create(), TestDb::create());
     dir.set("aaaa", Some(State::Active(spec("aaaa", &a))));
@@ -141,28 +148,7 @@ async fn host(mode: HostMode, idle: Duration) -> Host {
         base,
         http: haystash_db::tls::http_client(),
         server,
-        _dbs: vec![a, b],
-    }
-}
-
-struct Resp {
-    status: u16,
-    body: Value,
-}
-
-impl Resp {
-    fn code(&self) -> &str {
-        self.body["error"].as_str().unwrap_or("")
-    }
-}
-
-async fn send(rb: reqwest::RequestBuilder) -> Resp {
-    let r = rb.send().await.expect("request");
-    let status = r.status().as_u16();
-    let text = r.text().await.unwrap();
-    Resp {
-        status,
-        body: serde_json::from_str(&text).unwrap_or(Value::String(text)),
+        dbs: vec![a, b],
     }
 }
 
@@ -175,7 +161,13 @@ impl Host {
     }
 
     /// An in-process admin call.
-    async fn admin(&self, reference: &str, method: &str, path: &str, body: Option<Value>) -> Resp {
+    async fn admin(
+        &self,
+        reference: &str,
+        method: &str,
+        path: &str,
+        body: Option<Value>,
+    ) -> Response {
         let req = axum::extract::Request::builder()
             .method(method)
             .uri(path)
@@ -186,16 +178,30 @@ impl Host {
             .unwrap();
         let resp = self.comps.admin(reference, req).await;
         let status = resp.status().as_u16();
-        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
-        Resp {
+        let headers = resp.headers().clone();
+        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        Response {
             status,
+            headers,
             body: serde_json::from_slice(&bytes).unwrap_or(Value::Null),
         }
     }
 
+    /// Change `reference`'s settings in the directory (a loaded compartment keeps its own until
+    /// it is unloaded).
+    fn change_settings(&self, reference: &str, change: impl FnOnce(&mut ProjectSettings)) {
+        let mut spec = self.dir.spec(reference);
+        change(&mut spec.settings);
+        self.dir.set(reference, Some(State::Active(spec)));
+    }
+
     /// A new service key for `reference` (through the admin call).
     async fn service_key(&self, reference: &str) -> String {
-        let r = self.admin(reference, "POST", "/admin/keys/rotate", None).await;
+        let r = self
+            .admin(reference, "POST", "/admin/keys/rotate", None)
+            .await;
         assert_eq!(r.status, 200, "{}", r.body);
         r.body["key"].as_str().unwrap().to_string()
     }
@@ -218,14 +224,22 @@ impl Host {
 async fn wait_for(what: &str, mut f: impl FnMut() -> bool) {
     let start = Instant::now();
     while !f() {
-        assert!(start.elapsed() < Duration::from_secs(10), "waited too long: {what}");
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "waited too long: {what}"
+        );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
 
 /// A `POST` whose body is sent only in part: the request holds its place in the project until
 /// [`finish`] sends the rest. Returns the connection and the rest of the body.
-async fn slow_post(h: &Host, path: &str, key: &str, body: &Value) -> (tokio::net::TcpStream, String) {
+async fn slow_post(
+    h: &Host,
+    path: &str,
+    key: &str,
+    body: &Value,
+) -> (tokio::net::TcpStream, String) {
     use tokio::io::AsyncWriteExt;
     let body = body.to_string();
     let (first, rest) = body.split_at(5);
@@ -251,7 +265,7 @@ async fn finish(mut tcp: tokio::net::TcpStream, rest: String) -> String {
 
 #[tokio::test]
 async fn each_host_reaches_only_its_project() {
-    let h = host(HostMode::Path, Duration::from_secs(600)).await;
+    let h = host(HostMode::Path).await;
     h.notes("aaaa").await;
     h.notes("bbbb").await;
     let key_a = h.service_key("aaaa").await;
@@ -264,24 +278,41 @@ async fn each_host_reaches_only_its_project() {
     )
     .await;
     assert_eq!(r.status, 201, "{}", r.body);
-    let r = send(h.req("GET", "/p/bbbb/v1/rows/notes").header("apikey", &key_b)).await;
+    let r = send(
+        h.req("GET", "/p/bbbb/v1/rows/notes")
+            .header("apikey", &key_b),
+    )
+    .await;
     assert_eq!((r.status, r.body["rows"].clone()), (200, json!([])));
-    let r = send(h.req("GET", "/p/aaaa/v1/rows/notes").header("apikey", &key_a)).await;
+    let r = send(
+        h.req("GET", "/p/aaaa/v1/rows/notes")
+            .header("apikey", &key_a),
+    )
+    .await;
     assert_eq!(r.body["rows"][0]["title"], "only in a");
 
     // A's service key on B, and A's user session on B: refused.
-    let r = send(h.req("GET", "/p/bbbb/v1/rows/notes").header("apikey", &key_a)).await;
+    let r = send(
+        h.req("GET", "/p/bbbb/v1/rows/notes")
+            .header("apikey", &key_a),
+    )
+    .await;
     assert_eq!(r.status, 401, "{}", r.body);
-    let platform = Platform::new(
-        &format!("{}/p/aaaa", h.base),
-        Native::new(Duration::from_secs(30)),
-    );
+    let platform = platform(&format!("{}/p/aaaa", h.base));
     let (user, _) = Account::sign_up(&platform, "a@example.com", "A", PW, "device")
         .await
         .expect("sign up at A");
-    let r = send(h.req("GET", "/p/aaaa/v1/rows/notes").bearer_auth(&user.session)).await;
+    let r = send(
+        h.req("GET", "/p/aaaa/v1/rows/notes")
+            .bearer_auth(&user.session),
+    )
+    .await;
     assert_eq!(r.status, 200, "{}", r.body);
-    let r = send(h.req("GET", "/p/bbbb/v1/rows/notes").bearer_auth(&user.session)).await;
+    let r = send(
+        h.req("GET", "/p/bbbb/v1/rows/notes")
+            .bearer_auth(&user.session),
+    )
+    .await;
     assert_eq!(r.status, 401, "{}", r.body);
     // Every served request was reported to the directory.
     assert!(h.dir.touched.load(Ordering::SeqCst) >= 6);
@@ -289,12 +320,9 @@ async fn each_host_reaches_only_its_project() {
 
 #[tokio::test]
 async fn host_a_with_path_or_forwarded_b_stays_a() {
-    let h = host(
-        HostMode::Subdomain {
-            domain: "example.test".into(),
-        },
-        Duration::from_secs(600),
-    )
+    let h = host(HostMode::Subdomain {
+        domain: "example.test".into(),
+    })
     .await;
     h.notes("aaaa").await;
     h.notes("bbbb").await;
@@ -318,12 +346,10 @@ async fn host_a_with_path_or_forwarded_b_stays_a() {
     .await;
     assert_eq!((r.status, r.code()), (404, "not_found"), "{}", r.body);
     // A forwarded host naming B is ignored: A serves, so B's key is refused and A's works.
-    for forwarded in ["x-forwarded-host", "forwarded"] {
-        let value = if forwarded == "forwarded" {
-            "host=bbbb.example.test"
-        } else {
-            "bbbb.example.test"
-        };
+    for (forwarded, value) in [
+        ("x-forwarded-host", "bbbb.example.test"),
+        ("forwarded", "host=bbbb.example.test"),
+    ] {
         let r = send(
             h.req("GET", "/v1/rows/notes")
                 .header("host", "aaaa.example.test")
@@ -350,7 +376,12 @@ async fn host_a_with_path_or_forwarded_b_stays_a() {
     .await;
     assert_eq!((r.status, r.body["rows"].clone()), (200, json!([])));
     // Hosts that are not a project address.
-    for host in ["example.test", "x.aaaa.example.test", "aaaa.other.test", "zzzz.example.test"] {
+    for host in [
+        "example.test",
+        "x.aaaa.example.test",
+        "aaaa.other.test",
+        "zzzz.example.test",
+    ] {
         let r = send(h.req("GET", "/health").header("host", host)).await;
         assert_eq!(r.status, 404, "{host}");
     }
@@ -358,7 +389,7 @@ async fn host_a_with_path_or_forwarded_b_stays_a() {
 
 #[tokio::test]
 async fn path_mode_routes_by_prefix_and_strips_it() {
-    let h = host(HostMode::Path, Duration::from_secs(600)).await;
+    let h = host(HostMode::Path).await;
     h.notes("aaaa").await;
     let key_a = h.service_key("aaaa").await;
     for title in ["one", "two", "three"] {
@@ -381,7 +412,13 @@ async fn path_mode_routes_by_prefix_and_strips_it() {
     assert_eq!(r.body["rows"].as_array().unwrap().len(), 1, "{}", r.body);
     let r = send(h.req("GET", "/p/aaaa/health")).await;
     assert_eq!((r.status, r.body["ok"].clone()), (200, json!(true)));
-    for path in ["/p/zzzz/health", "/p/aaaa", "/health", "/v1/rows/notes", "/p//health"] {
+    for path in [
+        "/p/zzzz/health",
+        "/p/aaaa",
+        "/health",
+        "/v1/rows/notes",
+        "/p//health",
+    ] {
         let r = send(h.req("GET", path)).await;
         assert_eq!(r.status, 404, "{path}");
     }
@@ -389,7 +426,7 @@ async fn path_mode_routes_by_prefix_and_strips_it() {
 
 #[tokio::test]
 async fn admin_and_console_are_not_public() {
-    let h = host(HostMode::Path, Duration::from_secs(600)).await;
+    let h = host(HostMode::Path).await;
     let token = h.dir.spec("aaaa").admin_token;
     // Loaded, so these are refused by the router, not by a failed load.
     assert_eq!(send(h.req("GET", "/p/aaaa/health")).await.status, 200);
@@ -414,7 +451,12 @@ async fn admin_and_console_are_not_public() {
     let r = h.admin("aaaa", "GET", "/gate/admin/users", None).await;
     assert_eq!(r.status, 200, "{}", r.body);
     // Anything else is not an admin call.
-    for path in ["/v1/rows/notes", "/gate/v1/me", "/admin/../v1/manifest", "/console/"] {
+    for path in [
+        "/v1/rows/notes",
+        "/gate/v1/me",
+        "/admin/../v1/manifest",
+        "/console/",
+    ] {
         let r = h.admin("aaaa", "GET", path, None).await;
         assert_eq!(r.status, 404, "{path}");
     }
@@ -422,7 +464,7 @@ async fn admin_and_console_are_not_public() {
 
 #[tokio::test]
 async fn paused_is_503_project_paused_and_unknown_is_404() {
-    let h = host(HostMode::Path, Duration::from_secs(600)).await;
+    let h = host(HostMode::Path).await;
     assert_eq!(send(h.req("GET", "/p/aaaa/health")).await.status, 200);
     h.dir.set("aaaa", Some(State::Paused));
     h.comps.unload("aaaa").await;
@@ -441,7 +483,7 @@ async fn paused_is_503_project_paused_and_unknown_is_404() {
 
 #[tokio::test]
 async fn unreachable_database_is_503_and_recovers() {
-    let h = host(HostMode::Path, Duration::from_secs(600)).await;
+    let h = host(HostMode::Path).await;
     h.comps.set_load_timeout(Duration::from_secs(2));
     let good = h.dir.spec("aaaa");
     // A port nothing listens on.
@@ -454,8 +496,17 @@ async fn unreachable_database_is_503_and_recovers() {
     h.dir.set("aaaa", Some(State::Active(bad)));
     let start = Instant::now();
     let r = send(h.req("GET", "/p/aaaa/v1/manifest")).await;
-    assert_eq!((r.status, r.code()), (503, "project_unavailable"), "{}", r.body);
-    assert!(start.elapsed() < Duration::from_secs(5), "{:?}", start.elapsed());
+    assert_eq!(
+        (r.status, r.code()),
+        (503, "project_unavailable"),
+        "{}",
+        r.body
+    );
+    assert!(
+        start.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        start.elapsed()
+    );
     assert!(h.comps.loaded().await.is_empty(), "nothing half-loaded");
     // Several waiting at once all get the answer of one load.
     let (r1, r2) = tokio::join!(
@@ -483,8 +534,8 @@ fn connections(db: &str) -> usize {
 
 #[tokio::test]
 async fn idle_compartment_unloads_and_reloads() {
-    let h = host(HostMode::Path, Duration::from_millis(200)).await;
-    let db = h._dbs[0].name.clone();
+    let h = host_idle(HostMode::Path, Duration::from_millis(200)).await;
+    let db = h.dbs[0].name.clone();
     h.notes("aaaa").await;
     let key = h.service_key("aaaa").await;
     assert_eq!(h.comps.loaded().await, vec!["aaaa".to_string()]);
@@ -502,10 +553,8 @@ async fn idle_compartment_unloads_and_reloads() {
 
 #[tokio::test]
 async fn per_project_rate_limit_isolated() {
-    let h = host(HostMode::Path, Duration::from_secs(600)).await;
-    let mut slow = h.dir.spec("aaaa");
-    slow.settings.rate_per_sec = 1.0;
-    h.dir.set("aaaa", Some(State::Active(slow)));
+    let h = host(HostMode::Path).await;
+    h.change_settings("aaaa", |s| s.rate_per_sec = 1.0);
     let mut limited = 0;
     for _ in 0..10 {
         let r = send(h.req("GET", "/p/aaaa/v1/manifest")).await;
@@ -527,11 +576,9 @@ async fn per_project_rate_limit_isolated() {
 #[tokio::test]
 async fn per_address_limits_count_the_forwarded_client_when_trusted() {
     for trusted in [true, false] {
-        let h = host(HostMode::Path, Duration::from_secs(600)).await;
+        let h = host(HostMode::Path).await;
         h.comps.set_trust_proxy(trusted);
-        let mut slow = h.dir.spec("aaaa");
-        slow.settings.rate_per_sec = 1.0;
-        h.dir.set("aaaa", Some(State::Active(slow)));
+        h.change_settings("aaaa", |s| s.rate_per_sec = 1.0);
         let from = |ip: &str| {
             h.req("GET", "/p/aaaa/v1/manifest")
                 .header("x-forwarded-for", ip)
@@ -554,10 +601,8 @@ async fn per_address_limits_count_the_forwarded_client_when_trusted() {
 
 #[tokio::test]
 async fn in_flight_and_body_limits_per_project() {
-    let h = host(HostMode::Path, Duration::from_secs(600)).await;
-    let mut small = h.dir.spec("aaaa");
-    small.settings.max_body_bytes = 100;
-    h.dir.set("aaaa", Some(State::Active(small)));
+    let h = host(HostMode::Path).await;
+    h.change_settings("aaaa", |s| s.max_body_bytes = 100);
     h.notes("aaaa").await;
     let key = h.service_key("aaaa").await;
     let r = send(
@@ -576,9 +621,7 @@ async fn in_flight_and_body_limits_per_project() {
     assert_eq!(r.status, 201, "{}", r.body);
 
     // One request at a time for A: a second one meanwhile is refused; B is not affected.
-    let mut one = h.dir.spec("aaaa");
-    one.settings.max_in_flight = 1;
-    h.dir.set("aaaa", Some(State::Active(one)));
+    h.change_settings("aaaa", |s| s.max_in_flight = 1);
     h.comps.unload("aaaa").await;
     let row = json!({ "title": "slow", "owner": "u1" });
     let (tcp, rest) = slow_post(&h, "/p/aaaa/v1/rows/notes", &key, &row).await;
@@ -592,8 +635,8 @@ async fn in_flight_and_body_limits_per_project() {
 
 #[tokio::test]
 async fn admin_call_rotates_service_key() {
-    let h = host(HostMode::Path, Duration::from_secs(600)).await;
-    let db = h._dbs[0].name.clone();
+    let h = host(HostMode::Path).await;
+    let db = h.dbs[0].name.clone();
     h.notes("aaaa").await;
     let first = h.service_key("aaaa").await;
     assert!(first.starts_with("hsk_"));
@@ -614,7 +657,7 @@ async fn admin_call_rotates_service_key() {
 
 #[tokio::test]
 async fn concurrent_first_requests_load_once() {
-    let h = host(HostMode::Path, Duration::from_secs(600)).await;
+    let h = host(HostMode::Path).await;
     let rs = futures::future::join_all((0..8).map(|_| send(h.req("GET", "/p/aaaa/health")))).await;
     assert!(rs.iter().all(|r| r.status == 200));
     // One lookup to load, one to check the project is still active before registering it.
@@ -626,7 +669,7 @@ async fn concurrent_first_requests_load_once() {
 /// (and even re-checks it with a stale answer) must not register afterwards.
 #[tokio::test]
 async fn delete_while_loading_never_registers() {
-    let h = host(HostMode::Path, Duration::from_secs(600)).await;
+    let h = host(HostMode::Path).await;
     let (reached, resume) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
     *h.dir.stall.lock().unwrap() = Some(Stall {
         skip: 1,
@@ -640,7 +683,10 @@ async fn delete_while_loading_never_registers() {
     let comps = h.comps.clone();
     let unload = tokio::spawn(async move { comps.unload("aaaa").await });
     tokio::time::sleep(Duration::from_millis(100)).await;
-    assert!(!unload.is_finished(), "unload waits for the load in progress");
+    assert!(
+        !unload.is_finished(),
+        "unload waits for the load in progress"
+    );
     resume.notify_one();
     unload.await.unwrap();
     assert!(h.comps.loaded().await.is_empty());
@@ -653,7 +699,7 @@ async fn delete_while_loading_never_registers() {
 /// cleanly, and the next request sees the project gone.
 #[tokio::test]
 async fn unload_waits_for_requests_in_flight() {
-    let h = host(HostMode::Path, Duration::from_secs(600)).await;
+    let h = host(HostMode::Path).await;
     h.notes("aaaa").await;
     let key = h.service_key("aaaa").await;
     let row = json!({ "title": "in flight", "owner": "u1" });
@@ -663,7 +709,10 @@ async fn unload_waits_for_requests_in_flight() {
     let comps = h.comps.clone();
     let unload = tokio::spawn(async move { comps.unload("aaaa").await });
     tokio::time::sleep(Duration::from_millis(200)).await;
-    assert!(!unload.is_finished(), "unload waits for the request in flight");
+    assert!(
+        !unload.is_finished(),
+        "unload waits for the request in flight"
+    );
     // New requests wait for the unload, then see the project gone.
     let later = tokio::spawn(send(h.req("GET", "/p/aaaa/health")));
     tokio::time::sleep(Duration::from_millis(100)).await;

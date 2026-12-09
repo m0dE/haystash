@@ -6,7 +6,6 @@
 //! `tests/fixtures/make_fixture.rs.txt`; `gate-v3.json` holds what its users know (passwords,
 //! device keys, sessions) and the gate secrets it handed out, to check against after the move.
 
-
 mod common;
 
 use common::*;
@@ -34,8 +33,7 @@ async fn signup_signin_device_session_round_trip_on_postgres() {
     assert_eq!(t.gate.account_state(&user).await, AccountState::Active);
 
     // Everything is in Postgres: a gate opened again on the same database (another pool, the
-    // same master key) knows the session, the device and the transparency log.
-    let sth = t.gate.sth();
+    // same master key) knows the session and the device.
     drop(t);
     let again = serve(Gate::open(cfg).await.unwrap()).await;
     let (st, me) = again.call("GET", "/me", Some(&session), None).await;
@@ -43,8 +41,6 @@ async fn signup_signin_device_session_round_trip_on_postgres() {
     let (st, u) = again.unlock(&user, &device, &key, &session).await;
     assert_eq!(st, 200, "{u}");
     assert_eq!(u["gate_secret"], signup["device_gate_secret"]);
-    let (before, after) = (head(&again.gate, &sth), head(&again.gate, &again.gate.sth()));
-    assert_eq!((before.size, before.root), (after.size, after.root), "the same tree");
     let (st, ev) = again.call("GET", "/events", Some(&session), None).await;
     assert_eq!(st, 200, "{ev}");
     let kinds: Vec<&str> = ev["events"]
@@ -64,7 +60,12 @@ async fn api_roles_cannot_read_hs_gate() {
     let db = TestDb::create();
     let t = serve(Gate::open(db.config()).await.unwrap()).await;
     t.account("ada@x.com").await;
-    let role = format!("hs_test_api_{}", b64(&crypto::random::<6>()).to_lowercase().replace(['-', '_'], "x"));
+    let role = format!(
+        "hs_test_api_{}",
+        b64(&crypto::random::<6>())
+            .to_lowercase()
+            .replace(['-', '_'], "x")
+    );
     let c = db.client().await;
     // A role as the server makes its API roles: it may use the public schema, nothing else.
     c.batch_execute(&format!(
@@ -87,9 +88,11 @@ async fn api_roles_cannot_read_hs_gate() {
         refused.push(e.as_db_error().unwrap().message().to_string());
         c.batch_execute("ROLLBACK").await.unwrap();
     }
-    c.batch_execute(&format!("REVOKE {role} FROM CURRENT_USER; DROP OWNED BY {role}; DROP ROLE {role};"))
-        .await
-        .unwrap();
+    c.batch_execute(&format!(
+        "REVOKE {role} FROM CURRENT_USER; DROP OWNED BY {role}; DROP ROLE {role};"
+    ))
+    .await
+    .unwrap();
     for m in refused {
         assert!(m.contains("permission denied"), "{m}");
     }
@@ -102,7 +105,11 @@ async fn api_roles_cannot_read_hs_gate() {
         .await
         .unwrap();
     let (acl, owner): (String, String) = (row.get(0), row.get(1));
-    for entry in acl.trim_matches(['{', '}']).split(',').filter(|e| !e.is_empty()) {
+    for entry in acl
+        .trim_matches(['{', '}'])
+        .split(',')
+        .filter(|e| !e.is_empty())
+    {
         let grantee = entry.split('=').next().unwrap();
         assert_eq!(grantee, owner, "{acl}");
     }
@@ -143,9 +150,16 @@ async fn dump_holds_no_key_half_without_master_key() {
         .arg(&db.url)
         .output()
         .expect("pg_dump");
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let dump = String::from_utf8_lossy(&out.stdout).into_owned();
-    assert!(dump.contains("hs_gate.users"), "the dump has the gate's tables");
+    assert!(
+        dump.contains("hs_gate.users"),
+        "the dump has the gate's tables"
+    );
     assert!(dump.contains("ada@x.com"), "and its rows");
     for (what, secret) in [
         ("device key half", device_half.as_slice()),
@@ -168,7 +182,12 @@ async fn gate_db_from_before_level_5_is_refused() {
     let mut cfg = db.config();
     cfg.master_key = f.master();
     let gate = Gate::open(cfg).await.unwrap();
-    let e = format!("{:#}", migrate::upgrade_from_file(&f.db(), &gate).await.unwrap_err());
+    let e = format!(
+        "{:#}",
+        migrate::upgrade_from_file(&f.db(), &gate)
+            .await
+            .unwrap_err()
+    );
     assert!(e.contains("before Haystash moved to ML-KEM-1024"), "{e}");
     assert!(f.db().exists(), "gate.db is left where it was");
     assert_eq!(count(&db, "SELECT COUNT(*) FROM hs_gate.users").await, 0);
@@ -188,7 +207,8 @@ async fn migrate_refuses_when_hs_gate_has_users() {
     assert!(migrate::upgrade_from_file(&f.db(), &t.gate).await.is_err());
     assert!(f.db().exists());
     assert_eq!(count(&db, "SELECT COUNT(*) FROM hs_gate.users").await, 1);
-    assert_eq!(count(&db, "SELECT COUNT(*) FROM hs_gate.kt").await, 1);
+    // None of the file's rows were moved (sign-ups no longer add to its `kt` table).
+    assert_eq!(count(&db, "SELECT COUNT(*) FROM hs_gate.kt").await, 0);
 }
 
 /// A file that cannot be moved whole is not moved at all: one bad value in the last rows of
@@ -204,10 +224,14 @@ async fn a_migration_that_fails_leaves_nothing_behind() {
     let mut cfg = db.config();
     cfg.master_key = f.master();
     let gate = Gate::open(cfg).await.unwrap();
-    let e = migrate::upgrade_from_file(&f.db(), &gate).await.unwrap_err();
+    let e = migrate::upgrade_from_file(&f.db(), &gate)
+        .await
+        .unwrap_err();
     assert!(format!("{e:#}").contains("tickets"), "{e:#}");
     assert!(f.db().exists(), "the file stays");
-    for table in ["users", "devices", "sessions", "events", "kt", "manifest", "tickets", "imports"] {
+    for table in [
+        "users", "devices", "sessions", "events", "kt", "manifest", "tickets", "imports",
+    ] {
         assert_eq!(
             count(&db, &format!("SELECT COUNT(*) FROM hs_gate.{table}")).await,
             0,
@@ -230,13 +254,21 @@ async fn another_master_key_is_refused() {
     other.master_key = crypto::random::<32>();
     let e = Gate::open(other).await.err().expect("refused");
     assert!(e.to_string().contains("master key does not match"), "{e}");
-    assert!(Gate::open(cfg).await.is_ok(), "the right key still opens it");
+    assert!(
+        Gate::open(cfg).await.is_ok(),
+        "the right key still opens it"
+    );
 
     let f = Fixture::copy();
     let fresh = TestDb::create();
     let gate = Gate::open(fresh.config()).await.unwrap(); // a random master key
-    let e = migrate::upgrade_from_file(&f.db(), &gate).await.unwrap_err();
-    assert!(format!("{e:#}").contains("not the one gate.db's secrets are sealed under"), "{e:#}");
+    let e = migrate::upgrade_from_file(&f.db(), &gate)
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{e:#}").contains("not the one gate.db's secrets are sealed under"),
+        "{e:#}"
+    );
     assert!(f.db().exists());
     assert_eq!(count(&fresh, "SELECT COUNT(*) FROM hs_gate.users").await, 0);
 }

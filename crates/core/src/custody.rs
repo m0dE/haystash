@@ -1,15 +1,14 @@
 //! M3: custody. A user's root exists outside a device only wrapped under two factors held by
-//! different parties. This module also defines the claim bodies of the gate protocol, so the
-//! gate and every client share one definition.
+//! different parties. This module also defines the recovery and device-approval codes, and the
+//! claim bodies of the Key Gate protocol, so the gate and every client share one definition.
 
 use crate::claim::Claim;
 use crate::crypto::{self, BoxKey, Secret, SigningKey};
 use crate::encoding::{b64, base32, unb64, unbase32, Transcript};
 use crate::error::{invalid, Error, Result};
-use crate::stream::StreamKeys;
 use serde::{Deserialize, Serialize};
 
-/// A user's identity, derived from the root: signing key, sealing key, home (keyring) stream.
+/// A user's identity, derived from the root: signing key and sealing key.
 /// Dropping it wipes the root and both seeds (each field wipes itself: see `crypto::wipe`).
 #[derive(Clone)]
 pub struct UserKeys {
@@ -38,9 +37,6 @@ impl UserKeys {
             .field(&epoch.to_be_bytes());
         self.root
             .derive(&format!("locked/v1/{}", b64(&t.into_bytes())))
-    }
-    pub fn home_stream(&self) -> StreamKeys {
-        StreamKeys::from_secret(self.root.derive_secret("user/home"))
     }
     pub fn sign_public_b64(&self) -> String {
         b64(self.signing.public())
@@ -71,11 +67,6 @@ pub enum Wrap<'a> {
         gate_secret: &'a Secret,
         user: &'a str,
     },
-    Escape {
-        code: &'a RecoveryCode,
-        password_factor: &'a [u8; 32],
-        email: &'a str,
-    },
     /// Opened by the 32 bytes a passkey's PRF extension gives for the fixed salt, with the gate's
     /// half. The credential id (base64url, case-sensitive) is in the context.
     Passkey {
@@ -93,6 +84,8 @@ pub enum Wrap<'a> {
 }
 
 impl Wrap<'_> {
+    /// The key-encryption key (from the purpose and both factors) and the additional data (the
+    /// purpose, the user, and the slot the wrap fills).
     fn key_and_aad(&self) -> ([u8; 32], Vec<u8>) {
         let (purpose, a, b, who, slot): (&str, &[u8], &[u8], &str, &str) = match self {
             Wrap::Device {
@@ -112,11 +105,6 @@ impl Wrap<'_> {
                 gate_secret,
                 user,
             } => ("recovery", &code.0, gate_secret.bytes(), user, "recovery"),
-            Wrap::Escape {
-                code,
-                password_factor,
-                email,
-            } => ("escape", &code.0, &password_factor[..], email, "escape"),
             Wrap::Passkey {
                 prf,
                 gate_secret,
@@ -182,46 +170,17 @@ impl RecoveryCode {
         })?))
     }
     pub fn display(&self) -> String {
-        base32(&self.0)
-            .as_bytes()
-            .chunks(4)
-            .map(|c| std::str::from_utf8(c).unwrap())
-            .collect::<Vec<_>>()
-            .join("-")
+        grouped(&base32(&self.0))
     }
 }
 
-/// Vault mode (no platform at all): every named stream's key is derived from one vault code.
-/// Whoever holds the code holds the data; nodes still see only ciphertext.
-pub fn vault_stream(code: &RecoveryCode, name: &str) -> StreamKeys {
-    let mut t = Transcript::new("haystash-vault-stream:v3");
-    t.field(&code.0).str(name);
-    StreamKeys::from_secret(Secret::from_bytes(crypto::hkdf32(&t.into_bytes(), "vault")))
-}
-
-/// Memory-hard password factor for the escape wrap (Argon2id, 19 MiB, 2 passes).
-pub fn password_factor(password: &str, email: &str) -> Result<[u8; 32]> {
-    use argon2::{Algorithm, Argon2, Params, Version};
-    let params = Params::new(19 * 1024, 2, 1, Some(32))
-        .map_err(|_| Error::Invalid("bad argon2 params".into()))?;
-    let salt = crypto::sha256(
-        format!("haystash-escape-salt:v3|{}", email.trim().to_lowercase()).as_bytes(),
-    );
-    let mut out = [0u8; 32];
-    Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
-        .hash_password_into(password.as_bytes(), &salt, &mut out)
-        .map_err(|_| Error::Invalid("argon2 failed".into()))?;
-    Ok(out)
-}
-
-/// The stream holding a user's escape wrap (unguessable without the recovery code).
-pub fn escape_stream(code: &RecoveryCode, email: &str) -> StreamKeys {
-    let mut t = Transcript::new("haystash-escape-stream:v3");
-    t.field(&code.0).str(&email.trim().to_lowercase());
-    StreamKeys::from_secret(Secret::from_bytes(crypto::hkdf32(
-        &t.into_bytes(),
-        "escape",
-    )))
+/// Four characters per group, dash-separated (a recovery or an approval code as shown).
+fn grouped(code: &str) -> String {
+    code.as_bytes()
+        .chunks(4)
+        .map(|x| std::str::from_utf8(x).unwrap())
+        .collect::<Vec<_>>()
+        .join("-")
 }
 
 // ---- the device approval code (docs/db/SPEC.md §8) ------------------------------------------
@@ -246,7 +205,7 @@ pub struct ApprovalSecret([u8; APPROVAL_SECRET_BYTES]);
 
 impl Drop for ApprovalSecret {
     fn drop(&mut self) {
-        crate::crypto::wipe(&mut self.0);
+        crypto::wipe(&mut self.0);
     }
 }
 
@@ -254,15 +213,6 @@ impl ApprovalSecret {
     pub fn random() -> Self {
         ApprovalSecret(crypto::random())
     }
-}
-
-/// Four characters per group, dash-separated.
-fn grouped(code: &str) -> String {
-    code.as_bytes()
-        .chunks(4)
-        .map(|x| std::str::from_utf8(x).unwrap())
-        .collect::<Vec<_>>()
-        .join("-")
 }
 
 fn approval_hash(sign_pub: &[u8], box_pub: &[u8]) -> [u8; APPROVAL_KEYS_BYTES] {
@@ -508,30 +458,6 @@ mod tests {
             code: &code,
             gate_secret: &g2,
             user: "u1"
-        }
-        .open(&w)
-        .is_err());
-        let pf = password_factor("correct horse battery", "A@x.com").unwrap();
-        let w = Wrap::Escape {
-            code: &code,
-            password_factor: &pf,
-            email: "a@x.com",
-        }
-        .seal(&u);
-        assert!(
-            Wrap::Escape {
-                code: &code,
-                password_factor: &pf,
-                email: "a@x.com "
-            }
-            .open(&w)
-            .is_ok(),
-            "email normalised"
-        );
-        assert!(Wrap::Escape {
-            code: &code,
-            password_factor: &password_factor("wrong!!!!!!!", "a@x.com").unwrap(),
-            email: "a@x.com"
         }
         .open(&w)
         .is_err());

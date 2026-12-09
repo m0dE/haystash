@@ -48,17 +48,11 @@ pub fn url_as(url: &str, user: &str) -> String {
     url.replacen("://haystash@", &format!("://{user}@"), 1)
 }
 
+/// Run `sql` as the cluster's superuser in the cluster's own database; it must succeed.
 pub fn psql(sql: &str) {
-    let out = Command::new("psql")
-        .arg(url_for("haystash"))
-        .args(["-v", "ON_ERROR_STOP=1", "-qAtc", sql])
-        .output()
-        .expect("psql");
-    assert!(
-        out.status.success(),
-        "psql failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    if let Err(e) = psql_in("haystash", sql) {
+        panic!("psql failed: {e}");
+    }
 }
 
 /// `CREATE DATABASE hs_test_<random>`, dropped (with its connections) when this is dropped.
@@ -162,6 +156,7 @@ pub fn temp_dir() -> PathBuf {
     dir
 }
 
+/// A response: its status, headers and JSON body (`null` when empty, a string when not JSON).
 pub struct Response {
     pub status: u16,
     pub headers: reqwest::header::HeaderMap,
@@ -201,6 +196,7 @@ impl Drop for Server {
     }
 }
 
+/// The test configuration: `db`, data directory `dir`, a free port, and `origins`.
 pub fn config(db: &TestDb, dir: &Path, origins: &[&str]) -> Config {
     let mut cfg = Config::new(db.url.clone());
     cfg.data_dir = dir.to_path_buf();
@@ -240,16 +236,18 @@ pub async fn start_configured(db: TestDb, adjust: impl FnOnce(&mut Config)) -> S
     Server {
         base: run.base_url.clone(),
         admin_token: run.admin_token.clone(),
-        platform: Platform::new(
-            &run.base_url,
-            Native::new(std::time::Duration::from_secs(30)),
-        ),
+        platform: platform(&run.base_url),
         http: haystash_db::tls::http_client(),
         run: Some(run),
         dir,
         service_key,
         db,
     }
+}
+
+/// The SDK's view of the server at `base`.
+pub fn platform(base: &str) -> Platform {
+    Platform::new(base, Native::new(std::time::Duration::from_secs(30)))
 }
 
 pub async fn send(rb: reqwest::RequestBuilder) -> Response {
@@ -292,11 +290,16 @@ impl Server {
             .expect("sign up")
     }
 
-    pub fn req(&self, method: &str, path: &str, who: As) -> reqwest::RequestBuilder {
-        let rb = self.http.request(
+    /// A request to `path`, with no credentials.
+    fn request(&self, method: &str, path: &str) -> reqwest::RequestBuilder {
+        self.http.request(
             reqwest::Method::from_bytes(method.as_bytes()).unwrap(),
             format!("{}{path}", self.base),
-        );
+        )
+    }
+
+    pub fn req(&self, method: &str, path: &str, who: As) -> reqwest::RequestBuilder {
+        let rb = self.request(method, path);
         match who {
             As::Anon => rb,
             As::User(a) => rb.bearer_auth(&a.session),
@@ -395,13 +398,7 @@ impl Server {
         tx.commit().await.unwrap();
         advance_manifest(
             self.st(),
-            &[ManifestColumn {
-                table: "letters".into(),
-                column: "body".into(),
-                logical_type: "text".into(),
-                state: "locking".into(),
-                since: 0,
-            }],
+            &[manifest_column("letters", "body", "text", "locking")],
         )
         .await
         .unwrap();
@@ -410,11 +407,7 @@ impl Server {
     /// An admin API call with the admin token.
     pub async fn admin(&self, method: &str, path: &str, body: Option<Value>) -> Response {
         let mut rb = self
-            .http
-            .request(
-                reqwest::Method::from_bytes(method.as_bytes()).unwrap(),
-                format!("{}{path}", self.base),
-            )
+            .request(method, path)
             .header("x-admin-token", &self.admin_token);
         if let Some(b) = body {
             rb = rb.json(&b);
@@ -463,10 +456,7 @@ impl Server {
         let run = haystash_db::start(cfg).await.expect("server restarts");
         run.state.gate.set_failure_floor_ms(0);
         self.base = run.base_url.clone();
-        self.platform = Platform::new(
-            &run.base_url,
-            Native::new(std::time::Duration::from_secs(30)),
-        );
+        self.platform = platform(&run.base_url);
         self.run = Some(run);
     }
 
@@ -500,14 +490,9 @@ impl Server {
             .collect()
     }
 
+    /// `POST path {}` with the admin token.
     pub async fn admin_post(&self, path: &str) -> Response {
-        send(
-            self.http
-                .post(format!("{}{path}", self.base))
-                .header("x-admin-token", &self.admin_token)
-                .json(&json!({})),
-        )
-        .await
+        self.admin("POST", path, Some(json!({}))).await
     }
 }
 
@@ -518,5 +503,39 @@ pub fn col(name: &str, ty: &str) -> ColumnSpec {
         nullable: true,
         locked: false,
         primary_key: false,
+    }
+}
+
+/// [`col`], locked.
+pub fn locked_col(name: &str, ty: &str) -> ColumnSpec {
+    ColumnSpec {
+        locked: true,
+        ..col(name, ty)
+    }
+}
+
+impl Server {
+    /// Make table `name` with `columns` (and the server's own `id`, `owner` and `created_at`),
+    /// as `POST /admin/tables` would.
+    pub async fn table(&self, name: &str, access: Access, columns: &[ColumnSpec]) {
+        create_table(self.st(), name, access, columns, false)
+            .await
+            .unwrap();
+    }
+
+    /// Run `sql` on the test database as the cluster's superuser.
+    pub async fn sql(&self, sql: &str) {
+        self.pg().await.batch_execute(sql).await.unwrap();
+    }
+}
+
+/// A manifest entry for `table.column` (its `since` is set when the manifest advances).
+pub fn manifest_column(table: &str, column: &str, logical: &str, state: &str) -> ManifestColumn {
+    ManifestColumn {
+        table: table.into(),
+        column: column.into(),
+        logical_type: logical.into(),
+        state: state.into(),
+        since: 0,
     }
 }

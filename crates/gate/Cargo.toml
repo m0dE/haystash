@@ -1,12 +1,12 @@
 [package]
 name = "haystash-gate"
-description = "Key Gate: the platform's share of the split key, policy + risk checks, device management, consent grants, verifiable access log."
+description = "Key Gate: the platform's share of the split key, sign-up and sign-in, device management, policy and risk checks, the manifest of locked columns, verifiable access log."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [dependencies]
-haystash-core.workspace = true
+haystash-core = { workspace = true, features = ["tls"] }
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
@@ -16,7 +16,6 @@ argon2.workspace = true
 bcrypt.workspace = true
 tracing.workspace = true
 reqwest.workspace = true
-rustls.workspace = true
 tokio-postgres.workspace = true
 deadpool-postgres.workspace = true
 anyhow.workspace = true

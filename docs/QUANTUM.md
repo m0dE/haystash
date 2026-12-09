@@ -7,7 +7,7 @@ Updated the same day, after the gaps below were closed in code.
 
 **Yes for locked data, and yes in transit once this release is deployed.**
 
-- Locked data (locked columns, streams, keys) is encrypted end to end with hybrid post-quantum
+- Locked data (locked columns and users' keys) is encrypted end to end with hybrid post-quantum
   cryptography.
 - Every TLS connection Haystash serves or makes now offers and prefers the hybrid post-quantum
   key exchange X25519MLKEM768. haystash.com gets it with the next deploy, which upgrades Caddy
@@ -22,10 +22,10 @@ Some things are outside Haystash's control or are a deliberate choice. Those are
 |---|---|
 | Encryption of data | AES-256-GCM. A quantum computer only halves its strength, to 128 bits, which is still out of reach. |
 | Sealing keys to a person or device (`box_seal`, `seal_secret`) | Hybrid X25519 + ML-KEM-1024 (FIPS 203, NIST level 5). The key is derived from both shared secrets, so an attacker must break both. |
-| Signatures (ops, receipts, device proofs, manifests, key log) | Hybrid Ed25519 + ML-DSA-87 (FIPS 204, NIST level 5). A signature counts only if both halves verify. |
+| Signatures (device proofs, manifests, access log heads) | Hybrid Ed25519 + ML-DSA-87 (FIPS 204, NIST level 5). A signature counts only if both halves verify. |
 | Locked cells in the hosted database | Device cells: AES-256 under the user's key. Sealed cells: hybrid `box_seal`. Reads return ciphertext, and the device opens it. |
 | TLS: haystash.com | Caddy 2.10+ from Caddy's own repository, which offers X25519MLKEM768 by default. The production server's setup installs it, and every deploy runs `scripts/pq-tls-check.py` after it. |
-| TLS: Haystash's own servers and clients | rustls with the `aws-lc-rs` provider and `prefer-post-quantum`, so X25519MLKEM768 comes first. This covers the node, TLS to Postgres, and every outgoing HTTPS client (gate, keeper, node, sdk, cloud, Stripe, Neon, SMTP). The `ring` TLS provider is gone, so nothing falls back to classical TLS without anyone noticing. Tests: `crates/node/tests/pq_tls.rs`, which runs a real handshake offering only X25519MLKEM768, and `postgres_tls_prefers_x25519mlkem768` in `crates/db/src/tls.rs`. |
+| TLS: Haystash's own servers and clients | rustls with the `aws-lc-rs` provider and `prefer-post-quantum`, so X25519MLKEM768 comes first. This covers TLS to Postgres and every outgoing HTTPS client (gate, keeper, sdk, cloud, Stripe, Neon, SMTP). The `ring` TLS provider is gone, so nothing falls back to classical TLS without anyone noticing. Tests: `crates/db/tests/pq_tls.rs`, which runs real handshakes offering only X25519MLKEM768, and `postgres_tls_prefers_post_quantum_key_exchange` in `crates/db/src/tls.rs`. |
 | Key Gate secrets, integrity MACs, master keys | Symmetric: 256-bit keys, HMAC-SHA256, HKDF. |
 | Passwords and recovery codes at rest | Argon2id / bcrypt. A quantum computer adds little against these. |
 | Passkeys | The server never checks a passkey signature, which would be classical ECDSA. It uses only the passkey's PRF output, which is a symmetric secret. |

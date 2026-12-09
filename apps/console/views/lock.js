@@ -1,6 +1,6 @@
 // The lock flow: dry-run report, deliberate confirmation, then honest progress (SPEC §5).
 import { api } from '../api.js';
-import { h, mount, num, plural, sheet, sheetHead, icon, confirmTyped, toast, failed } from '../ui.js';
+import { h, mount, num, plural, sheet, sheetHead, icon, confirmTyped, toast, failed, busy } from '../ui.js';
 import { progressBar } from './parts.js';
 
 // Every blocker code the server reports (SPEC §6.3): what it means, and what to do about it.
@@ -30,6 +30,11 @@ const blockerCount = b => {
   return unit && b.count ? ` (${plural(b.count, ...[].concat(unit))})` : '';
 };
 const sentence = s => s ? s.charAt(0).toUpperCase() + s.slice(1) + (/[.?!]$/.test(s) ? '' : '.') : '';
+
+/** One line of what happens to a column's values: its colour swatch, how many, and why. */
+const outcome = (cls, n, title, line) => h('li', { class: ['outcome', cls] },
+  h('span', { class: 'outcome-n' }, h('span', { class: 'swatch', 'aria-hidden': 'true' }), num(n)),
+  h('span', { class: 'outcome-text' }, h('strong', null, title), ' ', line));
 
 /** Opens the lock sheet for table.column. `onChange` runs after the lock starts and when it completes. */
 export function openLock(table, column, { onChange } = {}) {
@@ -64,10 +69,6 @@ export function openLock(table, column, { onChange } = {}) {
         const parts = [[sealable, 'sealed now'], [waiting, 'waiting'], [removed, 'removed'], [nokeys, 'left readable'], [stuck, 'without an owner'], [empty, 'empty']].filter(([n]) => n);
         const partition = h('div', { class: 'partition', role: 'img', 'aria-label': `${parts.map(([n, l]) => `${num(n)} ${l}`).join(', ')}, of ${num(r.rows_total)} rows` },
           seg('cipher', sealable), seg('waiting', waiting), seg('removed', removed), seg('blocked', nokeys), seg('blocked', stuck), seg('empty', empty));
-
-        const outcome = (cls, n, title, line) => h('li', { class: ['outcome', cls] },
-          h('span', { class: 'outcome-n' }, h('span', { class: 'swatch', 'aria-hidden': 'true' }), num(n)),
-          h('span', { class: 'outcome-text' }, h('strong', null, title), ' ', line));
 
         mount(body,
           blocked ? h('section', { class: 'blockers', 'aria-labelledby': 'blk-h' },
@@ -104,7 +105,7 @@ export function openLock(table, column, { onChange } = {}) {
           h('form', { class: 'confirm', novalidate: true, onsubmit: async e => {
             e.preventDefault();
             if (blocked || input.value !== name) return;
-            go.disabled = true; go.classList.add('busy'); err.textContent = '';
+            busy(go, err);
             try {
               const started = await api.lock(table, column);
               onChange?.();
@@ -193,9 +194,6 @@ export async function purgeColumn(table, column) {
   try { plan = await api.purgeDryRun(table, column); }
   catch (e) { toast(e.message, 'error'); return; }
   const { to_seal: sealing, to_remove: removed, kept_for_active_users: kept } = plan;
-  const outcome = (cls, n, title, line) => h('li', { class: ['outcome', cls] },
-    h('span', { class: 'outcome-n' }, h('span', { class: 'swatch', 'aria-hidden': 'true' }), num(n)),
-    h('span', { class: 'outcome-text' }, h('strong', null, title), ' ', line));
   return confirmTyped({
     title: 'Purge waiting values',
     phrase: name,

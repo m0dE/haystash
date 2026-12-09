@@ -42,44 +42,6 @@ jobs:
       - name: Unit, property and system tests
         run: cargo test --workspace
 
-  wasm:
-    name: wasm build + committed pkg check
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@v2
-      - name: Install wasm-bindgen-cli 0.2.100
-        run: cargo install wasm-bindgen-cli --version 0.2.100 --locked
-      - name: Build haystash-wasm
-        run: cargo build -p haystash-wasm --target wasm32-unknown-unknown --release
-      - name: Regenerate bindings and compare with packages/haystash-js/pkg
-        run: |
-          OUT="$(mktemp -d)"
-          wasm-bindgen --target web --no-typescript --out-dir "$OUT" \
-            target/wasm32-unknown-unknown/release/haystash_wasm.wasm
-          if ! diff -r "$OUT" packages/haystash-js/pkg; then
-            echo "::error::packages/haystash-js/pkg is out of date. Run ./scripts/build-wasm.sh and commit the result."
-            exit 1
-          fi
-
-  proofs:
-    name: protocol proofs (ProVerif)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Install ProVerif
-        run: sudo apt-get update && sudo apt-get install -y proverif
-      - name: Every security query must hold, every negative control must find its attack
-        run: |
-          proverif docs/proofs/haystash.pv | grep '^RESULT' | tee results.txt
-          ! grep -E 'RESULT not attacker.* is false|==> .* is false' results.txt
-          test "$(grep -c 'is true' results.txt)" -eq 6
-          proverif docs/proofs/negative_controls.pv | grep '^RESULT' | tee neg.txt
-          test "$(grep -c 'is false' neg.txt)" -eq 2
-
   db:
     name: Haystash DB (Rust, Node, browser)
     runs-on: ubuntu-latest

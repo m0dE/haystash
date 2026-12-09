@@ -3,11 +3,10 @@
 //! to the streams of the users whose rows were written. The device then pulls
 //! (`GET /v1/changes/{table}`), so row-level security stays the only path to data.
 
-use crate::access::Access;
 use crate::auth::{caller, Caller};
-use crate::data::{self, RequestConn};
-use crate::error::ApiError;
-use crate::AppState;
+use crate::data::RequestConn;
+use crate::error::{respond, ApiError};
+use crate::{sync, AppState};
 use axum::extract::{Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -149,9 +148,7 @@ pub(crate) async fn stream(
     req: Request,
 ) -> Response {
     let ip = ratelimit::client_key(ratelimit::request_ip(&req, st.cfg.trust_proxy));
-    open_stream(st, ip, req.headers().clone(), &params)
-        .await
-        .unwrap_or_else(IntoResponse::into_response)
+    respond(open_stream(st, ip, req.headers().clone(), &params).await)
 }
 
 /// The tables of `?tables=a,b`.
@@ -184,30 +181,19 @@ async fn open_stream(
     params: &[(String, String)],
 ) -> Result<Response, ApiError> {
     let who = caller(&st, &headers).await?;
-    let user = crate::sync::session_user(&who)?.to_string();
+    let user = sync::session_user(&who)?.to_string();
     let tables = tables_param(params)?;
     // Each table must be one this user can reach and that is offline. A short transaction:
     // the stream holds no connection while it is open.
-    {
-        let mut guard = RequestConn::get(&st).await?;
-        let checked = async {
-            let conn = guard.conn();
-            let tx = conn.transaction().await?;
-            for name in &tables {
-                let t = data::reachable(&st, &tx, &who, name, false).await?;
-                if !t.offline_ready() || t.access != Access::Owner {
-                    return Err(ApiError::not_found(format!(
-                        "no offline table named {name:?}"
-                    )));
-                }
-            }
-            tx.commit().await?;
-            Ok::<_, ApiError>(())
+    RequestConn::with(&st, async |conn| {
+        let tx = conn.transaction().await?;
+        for name in &tables {
+            sync::reachable_offline(&st, &tx, &who, name).await?;
         }
-        .await;
-        drop(guard.done());
-        checked?;
-    }
+        tx.commit().await?;
+        Ok(())
+    })
+    .await?;
     let token = headers
         .get("authorization")
         .map(|v| v.as_bytes().to_vec())

@@ -40,6 +40,41 @@ export function icon(name, cls = '') {
     h('path', { ns: 'svg', d: PATHS[name] }));
 }
 
+// ---- Shell pieces (the console and the dashboard) ----------------------------------------
+/** The Haystash mark beside the product name. */
+export function mark() {
+  return h('span', { class: 'mark', 'aria-hidden': 'true' }, h('span'), h('span'));
+}
+
+/** The dot beside a table in the rail: it has locked columns, or one is locking. */
+export function lockBadge(t) {
+  const cols = t.columns.filter(c => c.lock && c.lock.state !== 'dropped');
+  if (!cols.length) return null;
+  const locking = cols.some(c => c.lock.state === 'locking');
+  return h('span', { class: ['rail-dot', locking ? 'locking' : 'locked'], title: locking ? 'A column is locking' : 'Has locked columns' });
+}
+
+/**
+ * The theme follows the system unless the developer picks one, kept in localStorage under
+ * `key`. Applies the stored choice now; returns a function that builds the System / Light /
+ * Dark switch.
+ */
+export function theme(key) {
+  const apply = t => {
+    if (t === 'light' || t === 'dark') document.documentElement.dataset.theme = t;
+    else delete document.documentElement.dataset.theme;
+  };
+  apply(localStorage.getItem(key));
+  return () => {
+    const current = localStorage.getItem(key) || 'system';
+    return h('fieldset', { class: 'theme-switch' },
+      h('legend', { class: 'sr-only' }, 'Theme'),
+      [['system', 'System'], ['light', 'Light'], ['dark', 'Dark']].map(([v, label]) => h('label', null,
+        h('input', { type: 'radio', name: 'theme', value: v, checked: v === current, onchange: () => { if (v === 'system') localStorage.removeItem(key); else localStorage.setItem(key, v); apply(v); } }),
+        h('span', null, label))));
+  };
+}
+
 // ---- Formatting --------------------------------------------------------------------------
 const NF = new Intl.NumberFormat('en-US');
 export const num = n => NF.format(n ?? 0);
@@ -127,7 +162,7 @@ export function confirmTyped({ title, body, phrase, action, run, tone = 'danger'
       const form = h('form', { class: 'sheet-body', novalidate: true, onsubmit: async e => {
         e.preventDefault();
         if (input.value !== phrase) return;
-        btn.disabled = true; btn.classList.add('busy'); err.textContent = '';
+        busy(btn, err);
         try { close(await run()); } catch (x) { failed(btn, err, x); }
       } },
         h('div', { class: 'prose' }, body),
@@ -142,13 +177,23 @@ export function confirmTyped({ title, body, phrase, action, run, tone = 'danger'
   });
 }
 
+/** A button whose request is under way: disabled and spinning; `err` (if given) is cleared. */
+export function busy(btn, err) {
+  btn.disabled = true; btn.classList.add('busy');
+  if (err) err.textContent = '';
+}
+/** The button can be used again. */
+export function idle(btn) {
+  btn.disabled = false; btn.classList.remove('busy');
+}
+
 /**
  * Shows a failed request under a form and re-enables its button. When the same request can
  * simply be sent again (the server was busy), the button says so.
  */
 export function failed(btn, err, x) {
   err.textContent = x.message;
-  btn.disabled = false; btn.classList.remove('busy');
+  idle(btn);
   if (x.retryable) {
     if (!btn.dataset.label) btn.dataset.label = btn.textContent;
     btn.textContent = 'Try again';

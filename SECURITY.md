@@ -1,13 +1,8 @@
 # Security policy
 
 > **Status: not yet independently audited.** Haystash has had no external security audit. Do not
-> use it for production data until an external audit is complete. The design and its known
-> limits are described in [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md).
-
-> **Haystash DB** (Postgres with locked columns: `crates/db`, `crates/db-wasm`, `packages/db`,
-> `packages/cli`, `apps/console`, the journal in `apps/site/demo`) is in scope too, reported the same way. Its
-> threat model, guarantees with their tests, and known limits are in
-> [`docs/db/SECURITY.md`](docs/db/SECURITY.md).
+> use it for production data until an external audit is complete. The threat model,
+> guarantees with their tests, and known limits are in [`docs/db/SECURITY.md`](docs/db/SECURITY.md).
 
 ## Reporting a vulnerability
 
@@ -37,22 +32,23 @@ within **10 business days**.
 
 | In scope | Path |
 |---|---|
-| Core cryptography and protocol: keys, encryption, signatures, op envelopes, encoding, CRDT, replica state | `crates/core` |
-| Storage/relay node: op verification, receipts, read authentication, gossip, storage | `crates/node` |
-| Key Gate: split-key custody, policy and risk checks, devices, recovery, mailbox, consent grants, access log | `crates/gate` |
-| Client SDK: the one implementation of the client protocol (native and WASM) | `crates/sdk`, `crates/wasm` |
-| Browser bindings | `crates/wasm`, `crates/db-wasm` |
-| Haystash DB: server, data and admin APIs, client, console | `crates/db`, `packages/db`, `apps/console` |
+| Core cryptography: keys, encryption, signatures, custody, encoding | `crates/core` |
+| Key Gate: split-key custody, policy and risk checks, devices, recovery, approvals, access log | `crates/gate` |
+| Client SDK: the one implementation of the client protocol (native and WASM) | `crates/sdk` |
+| Browser bindings | `crates/db-wasm` |
+| Haystash DB: server, data and admin APIs, client, console, importer, the journal example | `crates/db`, `packages/db`, `packages/cli`, `apps/console`, `apps/site/demo` |
+| The Keeper (off by default) | `crates/keeper` |
 
-Especially interesting: anything that lets a node, a peer, the platform or a network attacker
-read plaintext, forge or silently drop data, substitute keys, bypass the Key Gate, unlock
+Especially interesting: anything that lets the server, its operator, the platform or a network
+attacker read plaintext from a locked column, substitute keys, bypass the Key Gate, unlock
 without all required factors, or edit the access log without detection.
 
 **Out of scope:**
 
-- Limits already documented in [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md) under
-  "Out of scope / cannot be prevented" (for example metadata such as timing and size buckets,
-  or malware on the user's device). New ways to make those worse are in scope.
+- Limits already documented under "Known limits" in
+  [`docs/db/SECURITY.md`](docs/db/SECURITY.md#known-limits) (for example metadata such as
+  timing and size ranges, or malware on the user's device). New ways to make those worse are
+  in scope.
 - Volumetric denial of service, spam, social engineering of maintainers, and physical attacks.
 - Vulnerabilities in third-party dependencies with no demonstrated impact on Haystash (report those
   upstream; we track them with `cargo audit`).

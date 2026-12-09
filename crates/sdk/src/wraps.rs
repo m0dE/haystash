@@ -6,7 +6,7 @@
 //! Nothing here keeps a PRF output, a Keeper secret or an id token, and none of them appears in
 //! an error.
 
-use crate::session::s;
+use crate::platform::s;
 use crate::{Error, Platform};
 use haystash_core::crypto::{self, BoxKey, Secret};
 use haystash_core::custody::{UserKeys, Wrap};
@@ -128,7 +128,7 @@ pub async fn keeper_set(p: &Platform, session: &str) -> Result<bool, Error> {
 }
 
 /// `{gate_secret, wrap}` from a `/passkeys/open` or `/keeper/open` answer.
-pub(crate) fn opened(r: &Value) -> Result<(Secret, String), Error> {
+fn gate_half_and_wrap(r: &Value) -> Result<(Secret, String), Error> {
     Ok((Secret::from_b64(&s(r, "gate_secret")?)?, s(r, "wrap")?))
 }
 
@@ -154,7 +154,7 @@ pub(crate) async fn passkey_keys(
             Some("no_such_passkey") => coded("no_passkey", "this account has no such passkey"),
             _ => e,
         })?;
-    let (gate, wrap) = opened(&r)?;
+    let (gate, wrap) = gate_half_and_wrap(&r)?;
     Wrap::Passkey {
         prf: &prf_secret(prf),
         gate_secret: &gate,
@@ -191,7 +191,7 @@ pub(crate) async fn keeper_keys(
     }
     let secret = keeper_secret(p, keeper_url, id_token, one_time).await?;
     let r = p.gate("POST", "/keeper/open", Some(session), None).await?;
-    let (gate, wrap) = opened(&r)?;
+    let (gate, wrap) = gate_half_and_wrap(&r)?;
     Wrap::Keeper {
         keeper_secret: &secret,
         gate_secret: &gate,

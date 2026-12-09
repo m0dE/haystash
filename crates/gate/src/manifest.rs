@@ -3,13 +3,13 @@
 //! `core::locked::skip` applied to the manifest it stored last, so no version is reused and no
 //! column is ever lost (L9).
 
+use crate::store::{DbError, GenericClient};
 use crate::Gate;
 use haystash_core::claim::Claim;
 use haystash_core::crypto::{self, VerifyKey};
 use haystash_core::encoding::b64;
 use haystash_core::hlc::now_ms;
 use haystash_core::locked::{advance, skip, ManifestBody, ManifestColumn, KIND_MANIFEST};
-use crate::store::{DbError, GenericClient};
 use serde_json::json;
 
 /// The access-log stream for manifest events. Not a valid user or import id.
@@ -40,7 +40,11 @@ impl Gate {
     /// newest the gate signed, none at all after one was signed, or another claim at the same
     /// version. A stored manifest ahead of the anchor (the anchor was not written after the last
     /// version, a crash in between) is fine; `catch_up` then moves the anchor on.
-    async fn behind_anchor(&self, stored: Option<&(u64, String)>, catch_up: bool) -> Result<(), String> {
+    async fn behind_anchor(
+        &self,
+        stored: Option<&(u64, String)>,
+        catch_up: bool,
+    ) -> Result<(), String> {
         let anchor = self
             .anchor
             .load()
@@ -71,14 +75,20 @@ impl Gate {
         }
     }
 
+    /// The body of `text` if it is a manifest claim this gate signed, with the claim.
+    fn open_manifest(&self, text: &str) -> Result<(Claim, ManifestBody), String> {
+        let key = VerifyKey::from_bytes(self.sign.public()).map_err(|e| e.to_string())?;
+        let claim: Claim =
+            serde_json::from_str(text).map_err(|_| "the stored manifest is not a claim")?;
+        let body = claim
+            .open(KIND_MANIFEST, &key)
+            .map_err(|_| "the stored manifest does not verify")?;
+        Ok((claim, body))
+    }
+
     /// Whether `text` is a manifest claim this gate signed (the migration's master-key check).
     pub(crate) fn signed_manifest(&self, text: &str) -> bool {
-        let Ok(key) = VerifyKey::from_bytes(self.sign.public()) else {
-            return false;
-        };
-        serde_json::from_str::<Claim>(text)
-            .ok()
-            .is_some_and(|c| c.open::<ManifestBody>(KIND_MANIFEST, &key).is_ok())
+        self.open_manifest(text).is_ok()
     }
 
     /// At start: the stored manifest is not behind the anchor (moving the anchor up to it when
@@ -102,12 +112,9 @@ impl Gate {
         let Some((_, text)) = stored else {
             return Ok(None);
         };
-        let claim: Claim = serde_json::from_str(&text)
-            .map_err(|_| anyhow::anyhow!("the stored manifest is not a claim"))?;
-        let key = VerifyKey::from_bytes(self.sign.public()).map_err(|e| anyhow::anyhow!("{e}"))?;
-        claim
-            .open::<ManifestBody>(KIND_MANIFEST, &key)
-            .map_err(|_| anyhow::anyhow!("the stored manifest does not verify"))?;
+        let (claim, _) = self
+            .open_manifest(&text)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
         Ok(Some(claim))
     }
 
@@ -186,11 +193,10 @@ impl Gate {
         let Some((_, text)) = stored else {
             return Ok(None);
         };
-        let key = VerifyKey::from_bytes(self.sign.public()).map_err(|e| e.to_string())?;
-        let body = serde_json::from_str::<Claim>(&text)
-            .ok()
-            .and_then(|c| c.open(KIND_MANIFEST, &key).ok())
-            .ok_or("the stored manifest does not verify")?;
+        // Even a stored text that is not a claim answers as one that does not verify.
+        let (_, body) = self
+            .open_manifest(&text)
+            .map_err(|_| "the stored manifest does not verify")?;
         Ok(Some(body))
     }
 
@@ -205,6 +211,7 @@ impl Gate {
             .map_err(|e| format!("the manifest anchor cannot be written: {e:#}"))
     }
 
+    /// Sign `next` and store it as the newest version, in the caller's transaction.
     async fn store_manifest(
         &self,
         tx: &impl GenericClient,

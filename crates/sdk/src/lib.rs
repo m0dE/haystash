@@ -1,26 +1,19 @@
 //! # haystash-sdk
 //!
-//! The one implementation of the Haystash client protocol. Native apps call it directly; browsers
-//! call the very same code compiled to WebAssembly (`crates/wasm`). Only the transport
-//! differs. See `docs/DESIGN.md` for the rules it follows.
+//! The one implementation of the Haystash client protocol with the Key Gate. Native apps call it
+//! directly; browsers call the very same code compiled to WebAssembly (`crates/db-wasm`). Only
+//! the transport differs. See `docs/db/SPEC.md` §7 and §8 for the rules it follows.
 
 pub mod account;
-pub mod net;
+mod platform;
 pub mod session;
-#[cfg(feature = "native")]
-pub mod tls;
 pub mod transport;
-pub mod vault;
 pub mod wraps;
 
 pub use account::Account;
-pub use net::{wait_converged, Audit, Network, Node, PullOutcome, PushOutcome};
-pub use session::{
-    DeviceCreds, Escaped, KeyEntry, NewRecoveryCode, Pending, Platform, Session, SignIn,
-    Unconfirmed,
-};
+pub use platform::Platform;
+pub use session::{end_session, DeviceCreds, Pending, Unconfirmed};
 pub use transport::{Http, Response, Transport};
-pub use vault::Vault;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {

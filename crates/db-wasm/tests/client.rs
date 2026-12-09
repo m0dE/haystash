@@ -89,11 +89,25 @@ impl TestGate {
     async fn current(&self) -> ManifestBody {
         let key = crypto::VerifyKey::from_bytes(self.sign.public()).unwrap();
         self.gate
-            .manifest().await
+            .manifest()
+            .await
             .unwrap()
             .open(KIND_MANIFEST, &key)
             .unwrap()
     }
+}
+
+/// A client on `http` for `base`, with no stored state and default options.
+fn plain_client(base: &str, http: haystash_sdk::Http) -> Client {
+    Client::new(
+        Platform::new(base, http),
+        ManifestState::default(),
+        Options::default(),
+    )
+}
+
+fn native(secs: u64) -> haystash_sdk::Http {
+    Native::new(std::time::Duration::from_secs(secs))
 }
 
 fn cols(changes: &[(&str, &str, &str, &str)]) -> Vec<ManifestColumn> {
@@ -129,10 +143,12 @@ async fn lock_rows_then_open_rows_with_a_gate_signed_manifest() {
         .await
         .unwrap();
     let me = up.user.id.clone();
-    let v1 = t.advance(&[
-        ("notes", "body", "text", "locked"),
-        ("notes", "score", "integer", "locking"),
-    ]).await;
+    let v1 = t
+        .advance(&[
+            ("notes", "body", "text", "locked"),
+            ("notes", "score", "integer", "locking"),
+        ])
+        .await;
     assert_eq!(c.apply_manifest(&t.response(Some(&v1))).unwrap(), 1);
     assert_eq!(c.manifest_version(), 1);
 
@@ -184,8 +200,15 @@ async fn lock_rows_then_open_rows_with_a_gate_signed_manifest() {
     let (key, set) = &opened.settle[0];
     assert_eq!(*key, json!("r2"), "named by its key as the server sent it");
     for col in ["body", "score"] {
-        assert_eq!(form(set[col]["cell"].as_str().unwrap()), Some(Origin::Device));
-        assert_eq!(set[col]["was"].as_str().unwrap().len(), 64, "the digest of the cell opened");
+        assert_eq!(
+            form(set[col]["cell"].as_str().unwrap()),
+            Some(Origin::Device)
+        );
+        assert_eq!(
+            set[col]["was"].as_str().unwrap().len(),
+            64,
+            "the digest of the cell opened"
+        );
     }
     let back = c
         .open_rows(
@@ -222,8 +245,10 @@ async fn owner_is_the_rows_own_owner() {
         .unwrap()
         .user
         .id;
-    c.apply_manifest(&t.response(Some(&t.advance(&[("notes", "body", "text", "locked")]).await)))
-        .unwrap();
+    c.apply_manifest(&t.response(Some(
+        &t.advance(&[("notes", "body", "text", "locked")]).await,
+    )))
+    .unwrap();
 
     // Writing a row for someone else would make a cell its owner can never open.
     for owner in [json!("someone-else"), json!(7)] {
@@ -292,10 +317,15 @@ async fn nothing_locked_yet_and_not_signed_in() {
 async fn locked_columns_cannot_be_filtered_or_ordered() {
     let t = start().await;
     let c = t.client();
-    c.apply_manifest(&t.response(Some(&t.advance(&[
-        ("notes", "body", "text", "locked"),
-        ("notes", "mood", "text", "locking"),
-    ]).await)))
+    c.apply_manifest(
+        &t.response(Some(
+            &t.advance(&[
+                ("notes", "body", "text", "locked"),
+                ("notes", "mood", "text", "locking"),
+            ])
+            .await,
+        )),
+    )
     .unwrap();
     let cols = |c: &[&str]| c.iter().map(|s| s.to_string()).collect::<Vec<_>>();
     assert!(c
@@ -313,8 +343,10 @@ async fn locked_columns_cannot_be_filtered_or_ordered() {
 async fn freshness_header() {
     let t = start().await;
     let c = t.client();
-    c.apply_manifest(&t.response(Some(&t.advance(&[("notes", "body", "text", "locked")]).await)))
-        .unwrap();
+    c.apply_manifest(&t.response(Some(
+        &t.advance(&[("notes", "body", "text", "locked")]).await,
+    )))
+    .unwrap();
     assert!(!c.is_stale("1"));
     assert!(!c.is_stale("0"));
     assert!(!c.is_stale("not a number"));
@@ -326,10 +358,12 @@ async fn freshness_header() {
 #[tokio::test]
 async fn l5_refusals_are_distinct_and_final() {
     let t = start().await;
-    let v1 = t.advance(&[
-        ("notes", "body", "text", "locked"),
-        ("notes", "title", "text", "locking"),
-    ]).await;
+    let v1 = t
+        .advance(&[
+            ("notes", "body", "text", "locked"),
+            ("notes", "title", "text", "locking"),
+        ])
+        .await;
     let v2 = t.advance(&[("notes", "title", "text", "locked")]).await;
     let body = t.current().await;
     let sign = |b: &ManifestBody| Claim::sign(&t.sign, KIND_MANIFEST, b);
@@ -567,13 +601,16 @@ async fn imported_user_gets_a_recovery_code_on_first_sign_in() {
     let t = start().await;
     // bcrypt (cost 4) of "an imported password", as another system would have stored it.
     let hash = "$2b$04$29K3EsX8yZLgC9y8j57vJ.tG8GIC5EwnNiYwwx3Dp4OTnAMcg6LVW";
-    let report = t.gate.import_users(vec![ImportUser {
-        id: "u_old_1".into(),
-        email: Some("old@x.com".into()),
-        name: Some("Old".into()),
-        password_hash: Some(hash.into()),
-        ..Default::default()
-    }]).await;
+    let report = t
+        .gate
+        .import_users(vec![ImportUser {
+            id: "u_old_1".into(),
+            email: Some("old@x.com".into()),
+            name: Some("Old".into()),
+            password_hash: Some(hash.into()),
+            ..Default::default()
+        }])
+        .await;
     assert_eq!(report.imported, 1);
     let c = t.client();
     let e = signed_in(
@@ -614,14 +651,7 @@ async fn auth_errors_carry_codes_and_no_secrets() {
 
 #[test]
 fn rows_must_be_an_array_of_objects() {
-    let c = Client::new(
-        Platform::new(
-            "http://127.0.0.1:9",
-            Native::new(std::time::Duration::from_secs(1)),
-        ),
-        ManifestState::default(),
-        Options::default(),
-    );
+    let c = plain_client("http://127.0.0.1:9", native(1));
     for bad in [json!({}), json!([1]), json!("x"), Value::Null] {
         assert_eq!(code(c.lock_rows("t", &bad)), "invalid_rows");
         assert_eq!(code(c.open_rows("t", &bad)), "invalid_rows");
@@ -645,8 +675,10 @@ fn pins_must_name_a_table_and_a_column() {
 async fn names_differing_only_in_case_are_refused() {
     let t = start().await;
     let c = t.client();
-    c.apply_manifest(&t.response(Some(&t.advance(&[("notes", "body", "text", "locked")]).await)))
-        .unwrap();
+    c.apply_manifest(&t.response(Some(
+        &t.advance(&[("notes", "body", "text", "locked")]).await,
+    )))
+    .unwrap();
     let e = c.check_columns("notes", &["Body".into()]).err().unwrap();
     assert_eq!(e.code, "locked_column");
     assert!(e.message.contains("notes.body"));
@@ -741,14 +773,7 @@ async fn resume_with_a_stored_session() {
     assert_eq!(e.code, "session_refused");
     assert!(c.user().is_none());
     // Unreachable: a network error, not a refusal.
-    let gone = Client::new(
-        Platform::new(
-            "http://127.0.0.1:9",
-            Native::new(std::time::Duration::from_secs(1)),
-        ),
-        ManifestState::default(),
-        Options::default(),
-    );
+    let gone = plain_client("http://127.0.0.1:9", native(1));
     assert_eq!(
         code(
             gone.resume("ada@x.com", &session, up.creds, gone.generation())
@@ -843,14 +868,7 @@ async fn resume_refuses_only_on_401_or_403() {
     let a = t.client();
     let up = a.sign_up("ada@x.com", PW, "Ada", 0).await.unwrap();
     let session = a.session().unwrap();
-    let lost = Client::new(
-        Platform::new(
-            &format!("{}/elsewhere", t.base),
-            Native::new(std::time::Duration::from_secs(5)),
-        ),
-        ManifestState::default(),
-        Options::default(),
-    );
+    let lost = plain_client(&format!("{}/elsewhere", t.base), native(5));
     assert_eq!(
         code(lost.resume("ada@x.com", &session, up.creds, 0).await),
         "resume_failed"
@@ -888,16 +906,7 @@ impl haystash_sdk::Transport for LosesCompletion {
 #[tokio::test]
 async fn an_unconfirmed_sign_up_signs_nobody_in() {
     let t = start().await;
-    let flaky = Client::new(
-        Platform::new(
-            &t.base,
-            Arc::new(LosesCompletion(Native::new(
-                std::time::Duration::from_secs(5),
-            ))),
-        ),
-        ManifestState::default(),
-        Options::default(),
-    );
+    let flaky = plain_client(&t.base, Arc::new(LosesCompletion(native(5))));
     let e = flaky.sign_up(" Ada@X.com", PW, "Ada", 0).await.unwrap();
     assert_eq!(e.unconfirmed.as_ref().map(|u| u.code), Some("unconfirmed"));
     assert!(!e.cancelled);
@@ -917,13 +926,17 @@ async fn an_unconfirmed_sign_up_signs_nobody_in() {
     assert!(back.unconfirmed.is_none());
 
     // A claim: the same outcome from sign_in.
-    t.gate.import_users(vec![ImportUser {
-        id: "legacy-1".into(),
-        email: Some("old@x.com".into()),
-        name: None,
-        password_hash: Some("$2b$04$29K3EsX8yZLgC9y8j57vJ.tG8GIC5EwnNiYwwx3Dp4OTnAMcg6LVW".into()),
-        ..Default::default()
-    }]).await;
+    t.gate
+        .import_users(vec![ImportUser {
+            id: "legacy-1".into(),
+            email: Some("old@x.com".into()),
+            name: None,
+            password_hash: Some(
+                "$2b$04$29K3EsX8yZLgC9y8j57vJ.tG8GIC5EwnNiYwwx3Dp4OTnAMcg6LVW".into(),
+            ),
+            ..Default::default()
+        }])
+        .await;
     match flaky
         .sign_in("old@x.com", "an imported password", None, 0)
         .await
@@ -962,7 +975,8 @@ fn stored_state_must_be_one_a_device_could_write() {
     }
 }
 
-/// Never delivers `/signup/complete`; everything else goes through.
+/// Never delivers `/signup/complete` (the gate never finishes the account); everything else
+/// goes through.
 struct DropsCompletion(haystash_sdk::Http);
 
 impl haystash_sdk::Transport for DropsCompletion {
@@ -1067,16 +1081,7 @@ async fn a_revoked_device_signs_in_again_as_a_new_device() {
 
     // A sign-up whose last step never reached the gate cannot be finished by a sign-in: `/login`
     // answers as for a wrong password (SPEC §7 item 14).
-    let flaky = Client::new(
-        Platform::new(
-            &t.base,
-            Arc::new(DropsCompletion(Native::new(
-                std::time::Duration::from_secs(5),
-            ))),
-        ),
-        ManifestState::default(),
-        Options::default(),
-    );
+    let flaky = plain_client(&t.base, Arc::new(DropsCompletion(native(5))));
     let e = flaky.sign_up("bo@x.com", PW, "Bo", 0).await.unwrap();
     assert!(e.unconfirmed.is_some());
     let refused = t
@@ -1106,7 +1111,8 @@ async fn settle_key_is_the_primary_key_as_received() {
         ("notes", "body", "text", "locked"),
         ("notes", "title", "text", "locking"),
         ("notes", "old", "text", "locked"),
-    ]).await;
+    ])
+    .await;
     let v2 = t.advance(&[("notes", "old", "text", "dropped")]).await;
     c.apply_manifest(&t.response(Some(&v2))).unwrap();
     let cell = c
@@ -1465,9 +1471,15 @@ async fn sign_in_with_a_ticket() {
     };
     let a = t.client();
     let first = signed_in(
-        a.sign_in_ticket("app_U1", &ticket("app_U1").await, vec![], &[], a.generation())
-            .await
-            .unwrap(),
+        a.sign_in_ticket(
+            "app_U1",
+            &ticket("app_U1").await,
+            vec![],
+            &[],
+            a.generation(),
+        )
+        .await
+        .unwrap(),
     );
     let code_a = first
         .recovery_code
@@ -1514,7 +1526,13 @@ async fn sign_in_with_a_ticket() {
     // A new device recovers with the code, through the same ticket's session.
     let b = t.client();
     match b
-        .sign_in_ticket("app_U1", &ticket("app_U1").await, vec![], &[], b.generation())
+        .sign_in_ticket(
+            "app_U1",
+            &ticket("app_U1").await,
+            vec![],
+            &[],
+            b.generation(),
+        )
         .await
         .unwrap()
     {
@@ -1536,8 +1554,14 @@ async fn sign_in_with_a_ticket() {
     let c = t.client();
     assert_eq!(
         code(
-            c.sign_in_ticket("app_U1", &ticket("other").await, vec![], &[], c.generation())
-                .await
+            c.sign_in_ticket(
+                "app_U1",
+                &ticket("other").await,
+                vec![],
+                &[],
+                c.generation()
+            )
+            .await
         ),
         "wrong_user"
     );
@@ -1545,7 +1569,10 @@ async fn sign_in_with_a_ticket() {
 
     // A new recovery code with a ticket; the old one stops working.
     assert_eq!(
-        code(a.new_recovery_code_with_ticket(&ticket("other").await).await),
+        code(
+            a.new_recovery_code_with_ticket(&ticket("other").await)
+                .await
+        ),
         "wrong_user"
     );
     let fresh = a
@@ -1553,38 +1580,20 @@ async fn sign_in_with_a_ticket() {
         .await
         .unwrap();
     let d = t.client();
-    d.sign_in_ticket("app_U1", &ticket("app_U1").await, vec![], &[], d.generation())
-        .await
-        .unwrap();
+    d.sign_in_ticket(
+        "app_U1",
+        &ticket("app_U1").await,
+        vec![],
+        &[],
+        d.generation(),
+    )
+    .await
+    .unwrap();
     assert_eq!(
         code(d.recover(&code_a, d.generation()).await),
         "recovery_failed"
     );
     assert!(d.recover(&fresh, d.generation()).await.is_ok());
-}
-
-/// Never delivers a `/signup/complete`: the gate never finishes the account.
-struct NeverCompletes(haystash_sdk::Http);
-
-impl haystash_sdk::Transport for NeverCompletes {
-    fn request(
-        &self,
-        method: &str,
-        url: &str,
-        headers: Vec<(String, String)>,
-        body: Option<Vec<u8>>,
-    ) -> haystash_sdk::transport::Fut<Result<haystash_sdk::Response, String>> {
-        if url.ends_with("/signup/complete") {
-            return Box::pin(async { Err("connection reset".into()) });
-        }
-        self.0.request(method, url, headers, body)
-    }
-    fn sleep(&self, ms: u64) -> haystash_sdk::transport::Fut<()> {
-        self.0.sleep(ms)
-    }
-    fn now(&self) -> u64 {
-        self.0.now()
-    }
 }
 
 #[tokio::test]
@@ -1594,16 +1603,7 @@ async fn a_ticket_enrols_again_over_unconfirmed_factors_and_they_are_replaced() 
         let (gate, id) = (t.gate.clone(), id.to_string());
         async move { gate.mint_ticket(&id, None, None).await.unwrap().ticket }
     };
-    let lossy = Client::new(
-        Platform::new(
-            &t.base,
-            Arc::new(NeverCompletes(Native::new(std::time::Duration::from_secs(
-                5,
-            )))),
-        ),
-        ManifestState::default(),
-        Options::default(),
-    );
+    let lossy = plain_client(&t.base, Arc::new(DropsCompletion(native(5))));
     let first = match lossy
         .sign_in_ticket("u1", &ticket("u1").await, vec![], &[], 0)
         .await
