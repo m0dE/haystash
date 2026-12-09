@@ -2,7 +2,7 @@
 //! service key mints (§7 item 17).
 
 use crate::data::read_json;
-use crate::error::ApiError;
+use crate::error::{respond, ApiError};
 use crate::AppState;
 use axum::extract::{Request, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -97,6 +97,13 @@ const KEY_TABLE: &str = "CREATE TABLE IF NOT EXISTS hs_gate.service_key (
     id smallint PRIMARY KEY CHECK (id = 1),
     record jsonb NOT NULL)";
 
+/// A connection on which table `hs_gate.service_key` exists.
+async fn key_table(pool: &deadpool_postgres::Pool) -> anyhow::Result<deadpool_postgres::Object> {
+    let c = pool.get().await?;
+    c.batch_execute(KEY_TABLE).await?;
+    Ok(c)
+}
+
 impl KeyStore {
     /// The stored record, or a new key and its record (stored) when there is none. The key is
     /// returned only when it was made here.
@@ -114,8 +121,7 @@ impl KeyStore {
                 }
             },
             KeyStore::Postgres => {
-                let c = pool.get().await?;
-                c.batch_execute(KEY_TABLE).await?;
+                let c = key_table(pool).await?;
                 let (key, record) = ServiceKey::generate();
                 let made = c
                     .execute(
@@ -149,8 +155,7 @@ impl KeyStore {
         match self {
             KeyStore::File(path) => record.save(path),
             KeyStore::Postgres => {
-                let c = pool.get().await?;
-                c.batch_execute(KEY_TABLE).await?;
+                let c = key_table(pool).await?;
                 c.execute(
                     "INSERT INTO hs_gate.service_key (id, record) VALUES (1, $1)
                      ON CONFLICT (id) DO UPDATE SET record = EXCLUDED.record",
@@ -213,10 +218,7 @@ pub fn router(st: Arc<AppState>) -> Router {
 /// `POST /v1/auth/ticket {id, email?, name?}` (§7 item 17), service key only: `201 {ticket,
 /// expires_in}`. The ticket is in the answer and nowhere else: never logged, never in an error.
 async fn mint_ticket(State(st): State<Arc<AppState>>, req: Request) -> Response {
-    match mint(&st, req).await {
-        Ok(r) => r,
-        Err(e) => e.into_response(),
-    }
+    respond(mint(&st, req).await)
 }
 
 async fn mint(st: &AppState, req: Request) -> Result<Response, ApiError> {

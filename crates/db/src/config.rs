@@ -1,7 +1,10 @@
 //! Configuration (`docs/db/SPEC.md` §1) and the secret files in the data directory.
 
 use anyhow::{bail, Context};
+use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
+use std::time::Duration;
 
 #[derive(Clone)]
 pub struct Config {
@@ -38,25 +41,25 @@ pub struct Config {
     /// `/gate/v1/keeper` route answers `403 keeper_off` (§7 item 19, §13).
     pub keeper: bool,
     /// How often the sealer runs while a column is `locking` (§5): 60 s. Tests shorten it.
-    pub sealer_interval: std::time::Duration,
+    pub sealer_interval: Duration,
     /// How long startup waits for Postgres to accept connections (§1): 60 s.
-    pub startup_wait: std::time::Duration,
+    pub startup_wait: Duration,
     /// How long the row counts of one admin response may take in all before they are shown as
     /// `null` (§6.3): 10 s. Tests shorten it.
-    pub admin_count_budget: std::time::Duration,
+    pub admin_count_budget: Duration,
     /// Serve the console at `/console/` (`HAYSTASH_CONSOLE`, `1` or `0`): on. Off, `/console/`
     /// (and `/`, which leads there) answer 404; the admin API stays.
     pub console: bool,
     /// The most any `/v1` statement may run, below the per-caller timeouts (§4.1). Set for a
     /// hosted project from its settings; `None` (self-hosted): those timeouts only.
-    pub statement_timeout: Option<std::time::Duration>,
+    pub statement_timeout: Option<Duration>,
     /// How long tombstones of offline tables are kept (`HAYSTASH_TOMBSTONE_DAYS`, 1 to 3650):
     /// 30 days (§6.4.3).
-    pub tombstone_retention: std::time::Duration,
+    pub tombstone_retention: Duration,
     /// How often an open ping stream gets a keep-alive comment (§6.4.5): 25 s. Tests shorten it.
-    pub stream_keepalive: std::time::Duration,
+    pub stream_keepalive: Duration,
     /// How often an open ping stream checks its session again (§6.4.5): 60 s. Tests shorten it.
-    pub stream_recheck: std::time::Duration,
+    pub stream_recheck: Duration,
 }
 
 /// Never prints the database URL, only what `describe_database` allows.
@@ -83,6 +86,9 @@ impl std::fmt::Debug for Config {
             .field("admin_count_budget", &self.admin_count_budget)
             .field("console", &self.console)
             .field("statement_timeout", &self.statement_timeout)
+            .field("tombstone_retention", &self.tombstone_retention)
+            .field("stream_keepalive", &self.stream_keepalive)
+            .field("stream_recheck", &self.stream_recheck)
             .finish()
     }
 }
@@ -97,7 +103,7 @@ pub fn describe_database(url: &str) -> Option<String> {
     let (_, url) = crate::tls::split(url).ok()?;
     let url = url.as_str();
     let cfg: tokio_postgres::Config = url.parse().ok()?;
-    let is_url = url.starts_with("postgres://") || url.starts_with("postgresql://");
+    let is_url = crate::tls::is_url(url);
     let hosts: Vec<String> = cfg
         .get_hosts()
         .iter()
@@ -143,10 +149,15 @@ pub fn describe_database(url: &str) -> Option<String> {
 }
 
 /// The values `HAYSTASH_RATE_PER_SEC` accepts: the limit can be raised, not switched off.
-const RATE_PER_SEC: std::ops::RangeInclusive<f64> = 1.0..=10_000.0;
+const RATE_PER_SEC: RangeInclusive<f64> = 1.0..=10_000.0;
 
 /// The values `HAYSTASH_SIGNUPS_PER_HOUR` accepts (§1).
-const SIGNUPS_PER_HOUR: std::ops::RangeInclusive<f64> = 1.0..=100_000.0;
+const SIGNUPS_PER_HOUR: RangeInclusive<f64> = 1.0..=100_000.0;
+
+/// The values `HAYSTASH_TOMBSTONE_DAYS` accepts (§6.4.3).
+const TOMBSTONE_DAYS: RangeInclusive<u64> = 1..=3650;
+
+const DAY: Duration = Duration::from_secs(24 * 3600);
 
 /// Flags and environment variables, flag first: `--database-url`/`DATABASE_URL` and so on.
 const SETTINGS: [(&str, &str); 14] = [
@@ -182,14 +193,14 @@ impl Config {
             signups_per_hour: haystash_gate::SIGNUPS_PER_HOUR,
             password_signin: true,
             keeper: false,
-            sealer_interval: std::time::Duration::from_secs(60),
-            startup_wait: std::time::Duration::from_secs(60),
-            admin_count_budget: std::time::Duration::from_secs(10),
+            sealer_interval: Duration::from_secs(60),
+            startup_wait: Duration::from_secs(60),
+            admin_count_budget: Duration::from_secs(10),
             console: true,
             statement_timeout: None,
-            tombstone_retention: std::time::Duration::from_secs(30 * 24 * 3600),
-            stream_keepalive: std::time::Duration::from_secs(25),
-            stream_recheck: std::time::Duration::from_secs(60),
+            tombstone_retention: DAY * 30,
+            stream_keepalive: Duration::from_secs(25),
+            stream_recheck: Duration::from_secs(60),
         }
     }
 
@@ -198,26 +209,8 @@ impl Config {
         args: impl IntoIterator<Item = String>,
         env: impl Fn(&str) -> Option<String>,
     ) -> anyhow::Result<Config> {
-        let mut flags: Vec<(String, String)> = Vec::new();
-        let mut args = args.into_iter();
-        while let Some(arg) = args.next() {
-            let (name, value) = match arg.split_once('=') {
-                Some((n, v)) => (n.to_string(), v.to_string()),
-                None => {
-                    let v = args
-                        .next()
-                        .with_context(|| format!("{arg} needs a value"))?;
-                    (arg, v)
-                }
-            };
-            if !SETTINGS.iter().any(|(f, _)| *f == name) {
-                bail!(
-                    "unknown option {name}; options: {}",
-                    SETTINGS.map(|(f, _)| f).join(", ")
-                );
-            }
-            flags.push((name, value));
-        }
+        let flags = parse_flags(args)?;
+        // The last flag given wins over earlier ones and over the variable; empty is unset.
         let get = |flag: &str, var: &str| {
             flags
                 .iter()
@@ -261,20 +254,16 @@ impl Config {
             cfg.examples = switch("HAYSTASH_EXAMPLES", &e)?;
         }
         if let Some(r) = get("--rate-per-sec", "HAYSTASH_RATE_PER_SEC") {
-            let rate = r.parse::<f64>().ok().filter(|v| RATE_PER_SEC.contains(v));
-            cfg.rate_per_sec = Some(rate.with_context(|| {
+            let rate = within(&r, RATE_PER_SEC).with_context(|| {
                 format!(
                     "HAYSTASH_RATE_PER_SEC {r:?} must be a number from 1 to 10000 (requests per \
                      second per client address)"
                 )
-            })?);
+            })?;
+            cfg.rate_per_sec = Some(rate);
         }
         if let Some(n) = get("--signups-per-hour", "HAYSTASH_SIGNUPS_PER_HOUR") {
-            let per_hour = n
-                .parse::<f64>()
-                .ok()
-                .filter(|v| SIGNUPS_PER_HOUR.contains(v));
-            cfg.signups_per_hour = per_hour.with_context(|| {
+            cfg.signups_per_hour = within(&n, SIGNUPS_PER_HOUR).with_context(|| {
                 format!(
                     "HAYSTASH_SIGNUPS_PER_HOUR {n:?} must be a number from 1 to 100000 (sign-ups \
                      one client address may start per hour)"
@@ -282,36 +271,27 @@ impl Config {
             })?;
         }
         if let Some(p) = get("--password-signin", "HAYSTASH_PASSWORD_SIGNIN") {
-            cfg.password_signin = match p.to_ascii_lowercase().as_str() {
-                "on" => true,
-                "off" => false,
-                _ => bail!(
-                    "HAYSTASH_PASSWORD_SIGNIN {p:?} must be on or off (off when the app signs its \
-                     users in itself and uses tickets)"
-                ),
-            };
+            cfg.password_signin = on_off(
+                "HAYSTASH_PASSWORD_SIGNIN",
+                &p,
+                "off when the app signs its users in itself and uses tickets",
+            )?;
         }
         if let Some(k) = get("--keeper", "HAYSTASH_KEEPER") {
-            cfg.keeper = match k.to_ascii_lowercase().as_str() {
-                "on" => true,
-                "off" => false,
-                _ => bail!(
-                    "HAYSTASH_KEEPER {k:?} must be on or off (on lets accounts keep a way into \
-                     their keys with a Keeper)"
-                ),
-            };
+            cfg.keeper = on_off(
+                "HAYSTASH_KEEPER",
+                &k,
+                "on lets accounts keep a way into their keys with a Keeper",
+            )?;
         }
         if let Some(d) = get("--tombstone-days", "HAYSTASH_TOMBSTONE_DAYS") {
-            let days = d.parse::<u64>().ok().filter(|v| (1..=3650).contains(v));
-            cfg.tombstone_retention = std::time::Duration::from_secs(
-                days.with_context(|| {
-                    format!(
-                        "HAYSTASH_TOMBSTONE_DAYS {d:?} must be a whole number of days from 1 to \
-                         3650 (how long deletions of offline tables are kept for devices)"
-                    )
-                })? * 24
-                    * 3600,
-            );
+            let days: u64 = within(&d, TOMBSTONE_DAYS).with_context(|| {
+                format!(
+                    "HAYSTASH_TOMBSTONE_DAYS {d:?} must be a whole number of days from 1 to \
+                     3650 (how long deletions of offline tables are kept for devices)"
+                )
+            })?;
+            cfg.tombstone_retention = DAY * days as u32;
         }
         Ok(cfg)
     }
@@ -321,12 +301,52 @@ impl Config {
     }
 }
 
+/// The command-line flags as `(name, value)`, in order: `--name value` or `--name=value`, each
+/// name one of `SETTINGS`.
+fn parse_flags(args: impl IntoIterator<Item = String>) -> anyhow::Result<Vec<(String, String)>> {
+    let mut flags = Vec::new();
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
+        let (name, value) = match arg.split_once('=') {
+            Some((n, v)) => (n.to_string(), v.to_string()),
+            None => {
+                let v = args
+                    .next()
+                    .with_context(|| format!("{arg} needs a value"))?;
+                (arg, v)
+            }
+        };
+        if !SETTINGS.iter().any(|(f, _)| *f == name) {
+            bail!(
+                "unknown option {name}; options: {}",
+                SETTINGS.map(|(f, _)| f).join(", ")
+            );
+        }
+        flags.push((name, value));
+    }
+    Ok(flags)
+}
+
+/// `value` as a number within `range`, if it is one.
+fn within<T: FromStr + PartialOrd>(value: &str, range: RangeInclusive<T>) -> Option<T> {
+    value.parse::<T>().ok().filter(|v| range.contains(v))
+}
+
 /// An on/off setting: `1`, `true`, `yes`, `on` or `0`, `false`, `no`, `off`.
 fn switch(name: &str, value: &str) -> anyhow::Result<bool> {
     match value.to_ascii_lowercase().as_str() {
         "1" | "true" | "yes" | "on" => Ok(true),
         "0" | "false" | "no" | "off" => Ok(false),
         _ => bail!("{name} {value:?} must be 1 or 0"),
+    }
+}
+
+/// A setting that is exactly `on` or `off` (in any case); `hint` says what it is for.
+fn on_off(name: &str, value: &str, hint: &str) -> anyhow::Result<bool> {
+    match value.to_ascii_lowercase().as_str() {
+        "on" => Ok(true),
+        "off" => Ok(false),
+        _ => bail!("{name} {value:?} must be on or off ({hint})"),
     }
 }
 
@@ -686,6 +706,26 @@ mod tests {
                 format!("{err}").contains("must be on or off"),
                 "{bad}: {err}"
             );
+        }
+    }
+
+    #[test]
+    fn tombstones_are_kept_30_days_unless_set_from_1_to_3650() {
+        let e = |v: &'static str| {
+            env(&[
+                ("DATABASE_URL", "postgres://x/y"),
+                ("HAYSTASH_TOMBSTONE_DAYS", v),
+            ])
+        };
+        let days = |d: u64| Duration::from_secs(d * 24 * 3600);
+        assert_eq!(Config::new("x").tombstone_retention, days(30));
+        let c = Config::from_args_and_env(args(&[]), e("7")).unwrap();
+        assert_eq!(c.tombstone_retention, days(7));
+        let c = Config::from_args_and_env(args(&["--tombstone-days=3650"]), e("7")).unwrap();
+        assert_eq!(c.tombstone_retention, days(3650));
+        for bad in ["0", "3651", "1.5", "-1", "week"] {
+            let err = Config::from_args_and_env(args(&[]), e(bad)).unwrap_err();
+            assert!(format!("{err}").contains("1 to 3650"), "{bad}: {err}");
         }
     }
 

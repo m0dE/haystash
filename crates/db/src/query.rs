@@ -10,8 +10,9 @@ pub const DEFAULT_LIMIT: i64 = 100;
 pub const MAX_LIMIT: i64 = 1000;
 /// Largest `offset`: far from any overflow of `offset + limit` in Postgres's `int8`.
 pub const MAX_OFFSET: i64 = 1_000_000_000_000;
-/// Filters per request and values in one `in` list (§6).
+/// Filters per request (§6).
 pub const MAX_FILTERS: usize = 50;
+/// Values in one `in` list (§6).
 pub const MAX_IN_VALUES: usize = 500;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -67,45 +68,41 @@ fn parse_list(column: &str, s: &str) -> Result<Vec<String>, ApiError> {
         .and_then(|s| s.strip_suffix(')'))
         .ok_or_else(|| bad_filter(column))?;
     let mut out = Vec::new();
-    let mut chars = inner.chars().peekable();
     if inner.is_empty() {
         return Ok(out);
     }
+    let mut chars = inner.chars().peekable();
     loop {
-        let mut item = String::new();
-        if chars.peek() == Some(&'"') {
-            chars.next();
-            loop {
-                match chars.next() {
-                    Some('\\') => item.push(chars.next().ok_or_else(|| bad_filter(column))?),
-                    Some('"') => break,
-                    Some(c) => item.push(c),
-                    None => return Err(bad_filter(column)),
-                }
+        let item = if chars.next_if_eq(&'"').is_some() {
+            quoted_item(&mut chars).ok_or_else(|| bad_filter(column))?
+        } else {
+            let mut item = String::new();
+            while let Some(c) = chars.next_if(|c| *c != ',') {
+                item.push(c);
             }
-            match chars.next() {
-                Some(',') => {
-                    out.push(item);
-                    continue;
-                }
-                None => {
-                    out.push(item);
-                    return Ok(out);
-                }
-                Some(_) => return Err(bad_filter(column)),
-            }
-        }
-        loop {
-            match chars.next() {
-                Some(',') => break,
-                Some(c) => item.push(c),
-                None => {
-                    out.push(item);
-                    return Ok(out);
-                }
-            }
-        }
+            item
+        };
         out.push(item);
+        // An item ends the list or is followed by a comma (only a quoted one can be followed
+        // by anything else).
+        match chars.next() {
+            None => return Ok(out),
+            Some(',') => {}
+            Some(_) => return Err(bad_filter(column)),
+        }
+    }
+}
+
+/// The rest of a quoted list item, after its opening `"`: up to the closing `"`, with `\`
+/// escaping the next character. `None` when it never closes.
+fn quoted_item(chars: &mut impl Iterator<Item = char>) -> Option<String> {
+    let mut item = String::new();
+    loop {
+        match chars.next()? {
+            '\\' => item.push(chars.next()?),
+            '"' => return Some(item),
+            c => item.push(c),
+        }
     }
 }
 
@@ -146,11 +143,57 @@ fn too_many_filters() -> ApiError {
     )
 }
 
-fn parse_int(name: &str, v: &str) -> Result<i64, ApiError> {
+/// `v` as a whole number (`0` or more), or `400 invalid_query` naming parameter `name`.
+pub(crate) fn whole_number(name: &str, v: &str) -> Result<i64, ApiError> {
     v.parse::<i64>()
         .ok()
         .filter(|n| *n >= 0)
         .ok_or_else(|| ApiError::bad("invalid_query", format!("{name} must be a whole number")))
+}
+
+/// `select=a,b`: the columns once each, in order; `None` for `*`, every column.
+fn parse_select(v: &str) -> Result<Option<Vec<String>>, ApiError> {
+    let v = v.trim();
+    if v == "*" {
+        return Ok(None);
+    }
+    let mut cols: Vec<String> = Vec::new();
+    for c in v.split(',').map(str::trim) {
+        if c.is_empty() {
+            return Err(ApiError::bad(
+                "invalid_query",
+                "select lists an empty column name",
+            ));
+        }
+        if !cols.iter().any(|x| x == c) {
+            cols.push(c.into());
+        }
+    }
+    Ok(Some(cols))
+}
+
+/// `order=a.desc,b`: each column, ascending unless it ends in `.desc`.
+fn parse_order(v: &str) -> Result<Vec<Order>, ApiError> {
+    v.split(',')
+        .map(str::trim)
+        .map(|part| {
+            let (column, desc) = match part.rsplit_once('.') {
+                Some((c, "asc")) => (c, false),
+                Some((c, "desc")) => (c, true),
+                _ => (part, false),
+            };
+            if column.is_empty() {
+                return Err(ApiError::bad(
+                    "invalid_query",
+                    "order lists an empty column name",
+                ));
+            }
+            Ok(Order {
+                column: column.into(),
+                desc,
+            })
+        })
+        .collect()
 }
 
 impl RowQuery {
@@ -167,45 +210,15 @@ impl RowQuery {
         for (k, v) in params {
             match k.as_str() {
                 "select" => {
-                    let v = v.trim();
-                    if v != "*" {
-                        let mut cols: Vec<String> = Vec::new();
-                        for c in v.split(',').map(str::trim) {
-                            if c.is_empty() {
-                                return Err(ApiError::bad(
-                                    "invalid_query",
-                                    "select lists an empty column name",
-                                ));
-                            }
-                            if !cols.iter().any(|x| x == c) {
-                                cols.push(c.into());
-                            }
-                        }
+                    // `*` leaves an earlier `select` as it was.
+                    if let Some(cols) = parse_select(v)? {
                         q.select = Some(cols);
                     }
                 }
-                "order" => {
-                    for part in v.split(',').map(str::trim) {
-                        let (column, desc) = match part.rsplit_once('.') {
-                            Some((c, "asc")) => (c, false),
-                            Some((c, "desc")) => (c, true),
-                            _ => (part, false),
-                        };
-                        if column.is_empty() {
-                            return Err(ApiError::bad(
-                                "invalid_query",
-                                "order lists an empty column name",
-                            ));
-                        }
-                        q.order.push(Order {
-                            column: column.into(),
-                            desc,
-                        });
-                    }
-                }
-                "limit" => q.limit = parse_int("limit", v)?.min(MAX_LIMIT),
+                "order" => q.order.extend(parse_order(v)?),
+                "limit" => q.limit = whole_number("limit", v)?.min(MAX_LIMIT),
                 "offset" => {
-                    q.offset = parse_int("offset", v)?;
+                    q.offset = whole_number("offset", v)?;
                     if q.offset > MAX_OFFSET {
                         return Err(ApiError::bad(
                             "invalid_query",

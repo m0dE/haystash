@@ -9,6 +9,7 @@ use haystash_db::{
     set_access_locked, Access, ColumnSpec,
 };
 use serde_json::{json, Value};
+use std::time::{Duration, Instant};
 
 fn titles(r: &Response) -> Vec<String> {
     let mut t: Vec<String> = r
@@ -411,15 +412,8 @@ async fn owner_column_is_defaulted_and_cannot_change() {
 #[tokio::test]
 async fn private_table_is_unreachable_for_users_and_anon() {
     let s = start().await;
-    create_table(
-        s.st(),
-        "secrets",
-        Access::Private,
-        &[col("v", "text")],
-        false,
-    )
-    .await
-    .unwrap();
+    s.table("secrets", Access::Private, &[col("v", "text")])
+        .await;
     let (a, _) = s.sign_up("a@example.com").await;
     let r = s
         .write(
@@ -465,15 +459,8 @@ async fn private_table_is_unreachable_for_users_and_anon() {
 #[tokio::test]
 async fn public_read_is_readable_by_anon() {
     let s = start().await;
-    create_table(
-        s.st(),
-        "posts",
-        Access::PublicRead,
-        &[col("title", "text")],
-        false,
-    )
-    .await
-    .unwrap();
+    s.table("posts", Access::PublicRead, &[col("title", "text")])
+        .await;
     let (a, _) = s.sign_up("a@example.com").await;
     let (b, _) = s.sign_up("b@example.com").await;
     let r = s
@@ -920,20 +907,14 @@ async fn postgres_errors_map_to_codes_without_sql_or_values() {
     let s = start().await;
     let mut nick = col("nick", "text");
     nick.nullable = false;
-    create_table(
-        s.st(),
+    s.table(
         "people",
         Access::Owner,
         &[col("email", "text"), col("age", "integer"), nick],
-        false,
     )
-    .await
-    .unwrap();
-    s.pg()
-        .await
-        .batch_execute("CREATE UNIQUE INDEX people_email ON people(email)")
-        .await
-        .unwrap();
+    .await;
+    s.sql("CREATE UNIQUE INDEX people_email ON people(email)")
+        .await;
     let (a, _) = s.sign_up("a@example.com").await;
     let row = json!({ "email": "secret-value@example.com", "age": 3, "nick": "n" });
     let r = s
@@ -997,26 +978,20 @@ async fn postgres_errors_map_to_codes_without_sql_or_values() {
 async fn conflicts_are_generic_for_users_and_detailed_for_the_service_key() {
     let s = start().await;
     for name in ["parents", "kids"] {
-        create_table(
-            s.st(),
+        s.table(
             name,
             Access::Owner,
             &[col("handle", "text"), col("parent", "uuid")],
-            false,
         )
-        .await
-        .unwrap();
+        .await;
     }
-    s.pg()
-        .await
-        .batch_execute(
-            "CREATE UNIQUE INDEX parents_handle_key ON parents (handle);
-             ALTER TABLE kids ADD CONSTRAINT kids_parent_fk FOREIGN KEY (parent) REFERENCES parents (id);
-             ALTER TABLE parents ADD COLUMN span int4range,
-               ADD CONSTRAINT parents_span_excl EXCLUDE USING gist (span WITH &&);",
-        )
-        .await
-        .unwrap();
+    s.sql(
+        "CREATE UNIQUE INDEX parents_handle_key ON parents (handle);
+         ALTER TABLE kids ADD CONSTRAINT kids_parent_fk FOREIGN KEY (parent) REFERENCES parents (id);
+         ALTER TABLE parents ADD COLUMN span int4range,
+           ADD CONSTRAINT parents_span_excl EXCLUDE USING gist (span WITH &&);",
+    )
+    .await;
     let (a, _) = s.sign_up("a@example.com").await;
     let r = s
         .write(
@@ -1149,27 +1124,16 @@ async fn conflicts_are_generic_for_users_and_detailed_for_the_service_key() {
 #[tokio::test]
 async fn startup_reconciles_constraints_with_the_manifest() {
     let mut s = start().await;
-    create_table(
-        s.st(),
-        "t",
-        Access::Owner,
-        &[col("c", "text"), col("d", "text")],
-        false,
-    )
-    .await
-    .unwrap();
+    s.table("t", Access::Owner, &[col("c", "text"), col("d", "text")])
+        .await;
     // A lock interrupted between its two steps (§5): constraint present, manifest not advanced.
-    s.pg()
-        .await
-        .batch_execute(&format!(
-            "ALTER TABLE t ADD CONSTRAINT hs_lock_c CHECK (c IS NULL OR c ~ '{}');
+    s.sql(&format!(
+        "ALTER TABLE t ADD CONSTRAINT hs_lock_c CHECK (c IS NULL OR c ~ '{}');
              COMMENT ON CONSTRAINT hs_lock_c ON t IS 'integer';",
-            haystash_core::locked::CHECK_LOCKING
-        ))
-        .await
-        .unwrap();
-    let cfg = config(&s.db, &s.dir, &[]);
-    s.run.take().unwrap().stop().await;
+        haystash_core::locked::CHECK_LOCKING
+    ))
+    .await;
+    let cfg = s.stop().await;
     // Files restored with wider permissions are tightened again at start.
     #[cfg(unix)]
     {
@@ -1202,11 +1166,7 @@ async fn startup_reconciles_constraints_with_the_manifest() {
     run.stop().await;
 
     // A locked column whose constraint has gone is a hard error, naming the column.
-    s.pg()
-        .await
-        .batch_execute("ALTER TABLE t DROP CONSTRAINT hs_lock_c")
-        .await
-        .unwrap();
+    s.sql("ALTER TABLE t DROP CONSTRAINT hs_lock_c").await;
     let err = haystash_db::start(cfg)
         .await
         .err()
@@ -1259,15 +1219,8 @@ async fn bulk_insert_with_one_plaintext_row_is_refused_whole() {
 #[tokio::test]
 async fn admin_token_grants_nothing_on_v1() {
     let s = start().await;
-    create_table(
-        s.st(),
-        "secrets",
-        Access::Private,
-        &[col("v", "text")],
-        false,
-    )
-    .await
-    .unwrap();
+    s.table("secrets", Access::Private, &[col("v", "text")])
+        .await;
     s.notes().await;
     let admin = |method: &str, path: &str| {
         s.req(method, path, As::Anon)
@@ -1341,18 +1294,18 @@ async fn busy_when_no_connection_frees_up() {
         held.push(pool.get().await.unwrap());
     }
     // The admin API has connections of its own (§6).
-    let started = std::time::Instant::now();
+    let started = Instant::now();
     let admin = s.admin("GET", "/admin/tables/notes/rows", None).await;
     assert_eq!(admin.status, 200, "{}", admin.body);
     assert!(
-        started.elapsed() < std::time::Duration::from_secs(1),
+        started.elapsed() < Duration::from_secs(1),
         "the admin API waited {:?} for a connection",
         started.elapsed()
     );
-    let started = std::time::Instant::now();
+    let started = Instant::now();
     let r = s.get("/v1/rows/notes", As::Service).await;
     assert_eq!((r.status, r.code()), (503, "busy"));
-    assert!(started.elapsed() >= std::time::Duration::from_secs(5));
+    assert!(started.elapsed() >= Duration::from_secs(5));
     drop(held);
     assert_eq!(s.get("/v1/rows/notes", As::Service).await.status, 200);
 }
@@ -1364,30 +1317,20 @@ async fn busy_when_no_connection_frees_up() {
 async fn one_address_cannot_take_every_connection() {
     let s = start_configured(TestDb::create(), |c| c.trust_proxy = true).await;
     for name in ["posts", "news"] {
-        create_table(
-            s.st(),
-            name,
-            Access::PublicRead,
-            &[col("title", "text")],
-            false,
-        )
-        .await
-        .unwrap();
+        s.table(name, Access::PublicRead, &[col("title", "text")])
+            .await;
     }
     let mut pg = s.pg().await;
     let hold = pg.transaction().await.unwrap();
     hold.batch_execute("LOCK TABLE posts IN ACCESS EXCLUSIVE MODE")
         .await
         .unwrap();
-    let from = |ip: &str, path: &str| {
-        s.req("GET", path, As::Anon)
-            .header("x-forwarded-for", ip.to_string())
-    };
+    let from = |ip: &str, path: &str| from_address(&s, ip, path);
     let attack: Vec<_> = (0..20)
         .map(|_| tokio::spawn(send(from("203.0.113.1", "/v1/rows/posts"))))
         .collect();
-    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-    let started = std::time::Instant::now();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let started = Instant::now();
     let other = send(from("203.0.113.2", "/v1/rows/news")).await;
     assert_eq!(other.status, 200, "{}", other.body);
     let admin = s.admin("GET", "/admin/tables/news", None).await;
@@ -1395,7 +1338,7 @@ async fn one_address_cannot_take_every_connection() {
     let rows = s.admin("GET", "/admin/tables/news/rows", None).await;
     assert_eq!(rows.status, 200, "{}", rows.body);
     assert!(
-        started.elapsed() < std::time::Duration::from_secs(1),
+        started.elapsed() < Duration::from_secs(1),
         "took {:?}",
         started.elapsed()
     );
@@ -1415,6 +1358,12 @@ async fn one_address_cannot_take_every_connection() {
         "8 in flight, the rest refused: {statuses:?}"
     );
     assert!(statuses[..8].iter().all(|s| *s == 200), "{statuses:?}");
+}
+
+/// An anonymous `GET path` from client address `ip`, as a trusted proxy forwards it.
+fn from_address(s: &Server, ip: &str, path: &str) -> reqwest::RequestBuilder {
+    s.req("GET", path, As::Anon)
+        .header("x-forwarded-for", ip.to_string())
 }
 
 /// The indexes of `table`, as `name: definition`.
@@ -1449,9 +1398,7 @@ async fn owner_and_public_read_tables_get_an_owner_index() {
         indexes(&s, "notes").await
     );
     let long = "p".repeat(55);
-    create_table(s.st(), &long, Access::PublicRead, &[], false)
-        .await
-        .unwrap();
+    s.table(&long, Access::PublicRead, &[]).await;
     let found = indexes(&s, &long).await;
     let named: Vec<&String> = found
         .iter()
@@ -1461,9 +1408,7 @@ async fn owner_and_public_read_tables_get_an_owner_index() {
     let name = named[0].split(':').next().unwrap();
     assert!(name.len() <= 63, "{name}");
 
-    create_table(s.st(), "plain", Access::Private, &[], false)
-        .await
-        .unwrap();
+    s.table("plain", Access::Private, &[]).await;
     assert!(!indexes(&s, "plain")
         .await
         .iter()
@@ -1471,14 +1416,9 @@ async fn owner_and_public_read_tables_get_an_owner_index() {
     set_access(s.st(), "plain", Access::Owner).await.unwrap();
     assert!(indexes(&s, "plain").await.contains(&owner_index("plain")));
 
-    create_table(s.st(), "keyed", Access::Private, &[col("k", "text")], false)
-        .await
-        .unwrap();
-    s.pg()
-        .await
-        .batch_execute("CREATE INDEX keyed_by_owner ON keyed (owner, k)")
-        .await
-        .unwrap();
+    s.table("keyed", Access::Private, &[col("k", "text")]).await;
+    s.sql("CREATE INDEX keyed_by_owner ON keyed (owner, k)")
+        .await;
     set_access(s.st(), "keyed", Access::PublicRead)
         .await
         .unwrap();
@@ -1489,17 +1429,10 @@ async fn owner_and_public_read_tables_get_an_owner_index() {
     );
 
     // A relation that already has the index's name is left alone (and said in the log).
-    s.pg()
-        .await
-        .batch_execute("CREATE TABLE public.hs_owner_clash (n int); CREATE TABLE public.hs_owner_later (n int)")
-        .await
-        .unwrap();
-    create_table(s.st(), "clash", Access::Owner, &[], false)
-        .await
-        .unwrap();
-    create_table(s.st(), "later", Access::Private, &[], false)
-        .await
-        .unwrap();
+    s.sql("CREATE TABLE public.hs_owner_clash (n int); CREATE TABLE public.hs_owner_later (n int)")
+        .await;
+    s.table("clash", Access::Owner, &[]).await;
+    s.table("later", Access::Private, &[]).await;
     set_access(s.st(), "later", Access::Owner).await.unwrap();
     for t in ["clash", "later"] {
         let found = indexes(&s, t).await;
@@ -1516,11 +1449,7 @@ async fn owner_and_public_read_tables_get_an_owner_index() {
     }
 
     // Startup leaves missing indexes to the background builder, which adds them shortly.
-    s.pg()
-        .await
-        .batch_execute("DROP INDEX hs_owner_notes")
-        .await
-        .unwrap();
+    s.sql("DROP INDEX hs_owner_notes").await;
     s.restart().await;
     wait_for_index(&s, "notes").await;
     assert!(indexes(&s, "notes").await.contains(&owner_index("notes")));
@@ -1547,7 +1476,7 @@ async fn wait_for_index(s: &Server, table: &str) {
         if owner_index_valid(s, table).await {
             return;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
     panic!(
         "no valid index on owner after 30 s: {:?}",
@@ -1563,11 +1492,8 @@ async fn wait_for_index(s: &Server, table: &str) {
 async fn startup_never_waits_for_an_owner_index() {
     let mut s = start().await;
     s.notes().await;
-    s.pg()
-        .await
-        .batch_execute("DROP INDEX hs_owner_notes; CREATE TABLE public.scratch (n int)")
-        .await
-        .unwrap();
+    s.sql("DROP INDEX hs_owner_notes; CREATE TABLE public.scratch (n int)")
+        .await;
     let cfg = s.stop().await;
     let mut pg = s.pg().await;
     let old = pg
@@ -1579,28 +1505,26 @@ async fn startup_never_waits_for_an_owner_index() {
     old.batch_execute("SELECT count(*) FROM public.scratch")
         .await
         .unwrap();
-    let started = std::time::Instant::now();
-    tokio::time::timeout(std::time::Duration::from_secs(20), s.resume(cfg))
+    let started = Instant::now();
+    tokio::time::timeout(Duration::from_secs(20), s.resume(cfg))
         .await
         .expect("the server starts while an old transaction is open");
     let r = s.get("/v1/rows/notes", As::Service).await;
     assert_eq!(r.status, 200, "{}", r.body);
     assert!(
-        started.elapsed() < std::time::Duration::from_secs(10),
+        started.elapsed() < Duration::from_secs(10),
         "start and first answer took {:?}",
         started.elapsed()
     );
-    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
     assert!(
         !owner_index_valid(&s, "notes").await,
         "not built while the old transaction is open"
     );
     // Schema changes do not wait for the builder either.
-    let started = std::time::Instant::now();
-    create_table(s.st(), "other", Access::Owner, &[], false)
-        .await
-        .unwrap();
-    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    let started = Instant::now();
+    s.table("other", Access::Owner, &[]).await;
+    assert!(started.elapsed() < Duration::from_secs(5));
     old.rollback().await.unwrap();
     wait_for_index(&s, "notes").await;
 }
@@ -1660,16 +1584,12 @@ async fn v1_is_rate_limited_per_address() {
 async fn tables_the_server_does_not_manage_are_left_alone() {
     let other = TestRole::create("NOLOGIN");
     let mut s = start().await;
-    s.pg()
-        .await
-        .batch_execute(&format!(
-            "CREATE TABLE public.legacy (id int, v text); GRANT SELECT ON public.legacy TO {}",
-            other.name
-        ))
-        .await
-        .unwrap();
-    let cfg = config(&s.db, &s.dir, &[]);
-    s.run.take().unwrap().stop().await;
+    s.sql(&format!(
+        "CREATE TABLE public.legacy (id int, v text); GRANT SELECT ON public.legacy TO {}",
+        other.name
+    ))
+    .await;
+    let cfg = s.stop().await;
     let run = haystash_db::start(cfg).await.unwrap();
     let row = s
         .pg()
@@ -1694,15 +1614,8 @@ async fn tables_the_server_does_not_manage_are_left_alone() {
 async fn row_level_security_switched_off_by_hand_fails_closed() {
     let s = start().await;
     s.notes().await;
-    create_table(
-        s.st(),
-        "posts",
-        Access::PublicRead,
-        &[col("title", "text")],
-        false,
-    )
-    .await
-    .unwrap();
+    s.table("posts", Access::PublicRead, &[col("title", "text")])
+        .await;
     let (a, _) = s.sign_up("a@example.com").await;
     for t in ["notes", "posts"] {
         let r = s
@@ -1715,13 +1628,8 @@ async fn row_level_security_switched_off_by_hand_fails_closed() {
             .await;
         assert_eq!(r.status, 201, "{}", r.body);
     }
-    s.pg()
-        .await
-        .batch_execute(
-            "ALTER TABLE notes DISABLE ROW LEVEL SECURITY; ALTER TABLE posts DISABLE ROW LEVEL SECURITY",
-        )
-        .await
-        .unwrap();
+    s.sql("ALTER TABLE notes DISABLE ROW LEVEL SECURITY; ALTER TABLE posts DISABLE ROW LEVEL SECURITY")
+        .await;
     for t in ["notes", "posts"] {
         let p = format!("/v1/rows/{t}");
         assert_eq!(s.get(&p, As::User(&a)).await.status, 404, "{t}");
@@ -1751,8 +1659,7 @@ async fn schema_changes_wait_at_most_5_s_for_a_table() {
     assert_eq!((e.status.as_u16(), e.code.as_str()), (409, "busy"));
 
     // At startup, a managed table held too long stops the server with its name.
-    let cfg = config(&s.db, &s.dir, &[]);
-    s.run.take().unwrap().stop().await;
+    let cfg = s.stop().await;
     let err = haystash_db::start(cfg.clone())
         .await
         .err()
@@ -1766,18 +1673,8 @@ async fn schema_changes_wait_at_most_5_s_for_a_table() {
 async fn reconcile_drops_missing_columns_and_refuses_altered_constraints() {
     let s = start().await;
     s.notes().await;
-    create_table(
-        s.st(),
-        "diary",
-        Access::Owner,
-        &[ColumnSpec {
-            locked: true,
-            ..col("entry", "text")
-        }],
-        false,
-    )
-    .await
-    .unwrap();
+    s.table("diary", Access::Owner, &[locked_col("entry", "text")])
+        .await;
     let pg = s.pg().await;
     pg.batch_execute("DROP TABLE diary").await.unwrap();
     reconcile(s.st()).await.unwrap();
@@ -1973,9 +1870,7 @@ async fn columns_named_like_row_aliases_round_trip() {
     let s = start().await;
     let names = ["r", "t", "row", "rows", "x", "s"];
     let columns: Vec<ColumnSpec> = names.iter().map(|n| col(n, "text")).collect();
-    create_table(s.st(), "odd", Access::Owner, &columns, false)
-        .await
-        .unwrap();
+    s.table("odd", Access::Owner, &columns).await;
     let (a, _) = s.sign_up("a@example.com").await;
     let row = json!({ "r": "1", "t": "2", "row": "3", "rows": "4", "x": "5", "s": "6" });
     let fields = |v: &Value| -> Vec<Value> { names.iter().map(|n| v[*n].clone()).collect() };
@@ -2074,7 +1969,7 @@ async fn the_server_lock_is_taken_again_or_the_server_stops() {
             retaken = true;
             break;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
     assert!(retaken, "the lock is taken again");
     assert_eq!(s.get("/health", As::Anon).await.status, 200);
@@ -2090,7 +1985,7 @@ async fn the_server_lock_is_taken_again_or_the_server_stops() {
     )
     .await
     .unwrap();
-    tokio::time::timeout(std::time::Duration::from_secs(10), run.stopped())
+    tokio::time::timeout(Duration::from_secs(10), run.stopped())
         .await
         .expect("the server stops serving");
     assert!(run.lock_lost());
@@ -2123,18 +2018,13 @@ async fn usable(s: &Server, seq: &str) -> bool {
 #[tokio::test]
 async fn api_roles_use_only_the_sequences_their_tables_need() {
     let mut s = start().await;
-    create_table(s.st(), "tally", Access::Private, &[], false)
-        .await
-        .unwrap();
-    s.pg()
-        .await
-        .batch_execute(
-            "ALTER TABLE tally ADD COLUMN n serial;
+    s.table("tally", Access::Private, &[]).await;
+    s.sql(
+        "ALTER TABLE tally ADD COLUMN n serial;
              CREATE SEQUENCE public.stray;
              CREATE TABLE public.loose (n serial);",
-        )
-        .await
-        .unwrap();
+    )
+    .await;
     assert!(!usable(&s, "public.tally_n_seq").await);
     set_access(s.st(), "tally", Access::Owner).await.unwrap();
     assert!(
@@ -2148,14 +2038,11 @@ async fn api_roles_use_only_the_sequences_their_tables_need() {
     );
 
     set_access(s.st(), "tally", Access::Owner).await.unwrap();
-    s.pg()
-        .await
-        .batch_execute(&format!(
-            "GRANT USAGE ON SEQUENCE public.stray, public.loose_n_seq TO {}",
-            s.st().roles.user
-        ))
-        .await
-        .unwrap();
+    s.sql(&format!(
+        "GRANT USAGE ON SEQUENCE public.stray, public.loose_n_seq TO {}",
+        s.st().roles.user
+    ))
+    .await;
     s.restart().await;
     assert!(usable(&s, "public.tally_n_seq").await);
     assert!(
@@ -2189,10 +2076,7 @@ async fn reconcile_racing_create_table_never_retires_a_live_column() {
             &st,
             &format!("race_{i}"),
             Access::Owner,
-            &[ColumnSpec {
-                locked: true,
-                ..col("secret", "text")
-            }],
+            &[locked_col("secret", "text")],
             false,
         )
         .await
@@ -2216,18 +2100,8 @@ async fn reconcile_racing_create_table_never_retires_a_live_column() {
 #[tokio::test]
 async fn a_dropped_column_back_with_its_constraint_stops_reconcile_with_advice() {
     let s = start().await;
-    create_table(
-        s.st(),
-        "diary",
-        Access::Owner,
-        &[ColumnSpec {
-            locked: true,
-            ..col("entry", "text")
-        }],
-        false,
-    )
-    .await
-    .unwrap();
+    s.table("diary", Access::Owner, &[locked_col("entry", "text")])
+        .await;
     let pg = s.pg().await;
     pg.batch_execute("DROP TABLE diary").await.unwrap();
     reconcile(s.st()).await.unwrap();
@@ -2326,13 +2200,13 @@ async fn response_cap_cancels_the_query(s: &Server) {
         .unwrap()
         .get::<_, i64>(0)
     };
-    let started = std::time::Instant::now();
+    let started = Instant::now();
     while running().await > 0 {
         assert!(
-            started.elapsed() < std::time::Duration::from_secs(2),
+            started.elapsed() < Duration::from_secs(2),
             "the abandoned query is still running in Postgres"
         );
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
 
@@ -2523,12 +2397,12 @@ async fn v1_requests_wait_at_most_5_s_for_a_schema_change() {
     tx.batch_execute("LOCK TABLE notes IN ACCESS EXCLUSIVE MODE")
         .await
         .unwrap();
-    let started = std::time::Instant::now();
+    let started = Instant::now();
     let r = s.get("/v1/rows/notes", As::User(&a)).await;
     assert_eq!((r.status, r.code()), (409, "busy"), "{}", r.body);
     let waited = started.elapsed();
     assert!(
-        waited >= std::time::Duration::from_secs(5) && waited < std::time::Duration::from_secs(9),
+        waited >= Duration::from_secs(5) && waited < Duration::from_secs(9),
         "{waited:?}"
     );
     tx.rollback().await.unwrap();
@@ -2540,18 +2414,15 @@ async fn tables_without_the_restrictive_policies_are_unreachable() {
     let s = start().await;
     let (a, _) = s.sign_up("a@example.com").await;
     // Registered by hand, with only a permissive policy: no server restrictive policy.
-    s.pg()
-        .await
-        .batch_execute(&format!(
-            "CREATE TABLE public.hand (id serial PRIMARY KEY, owner text NOT NULL, v text);
+    s.sql(&format!(
+        "CREATE TABLE public.hand (id serial PRIMARY KEY, owner text NOT NULL, v text);
              INSERT INTO haystash.tables VALUES ('hand', 'owner');
              ALTER TABLE public.hand ENABLE ROW LEVEL SECURITY;
              GRANT SELECT, INSERT ON public.hand TO {user};
              CREATE POLICY wide ON public.hand FOR ALL TO {user} USING (true) WITH CHECK (true);",
-            user = s.st().roles.user
-        ))
-        .await
-        .unwrap();
+        user = s.st().roles.user
+    ))
+    .await;
     assert_eq!(s.get("/v1/rows/hand", As::User(&a)).await.status, 404);
     let schema = s.get("/v1/schema", As::User(&a)).await;
     assert_eq!(schema.body["tables"], json!({}));
@@ -2560,21 +2431,10 @@ async fn tables_without_the_restrictive_policies_are_unreachable() {
 
     // A public_read table missing one of its three is unreachable to users and anonymous
     // callers alike, and still served to the service key.
-    create_table(
-        s.st(),
-        "posts",
-        Access::PublicRead,
-        &[col("title", "text")],
-        false,
-    )
-    .await
-    .unwrap();
+    s.table("posts", Access::PublicRead, &[col("title", "text")])
+        .await;
     assert_eq!(s.get("/v1/rows/posts", As::Anon).await.status, 200);
-    s.pg()
-        .await
-        .batch_execute("DROP POLICY hs_update_only ON posts")
-        .await
-        .unwrap();
+    s.sql("DROP POLICY hs_update_only ON posts").await;
     assert_eq!(s.get("/v1/rows/posts", As::Anon).await.status, 404);
     assert_eq!(s.get("/v1/rows/posts", As::User(&a)).await.status, 404);
     assert_eq!(s.get("/v1/rows/posts", As::Service).await.status, 200);
@@ -2610,7 +2470,7 @@ async fn a_request_checks_the_table_definition_its_statement_runs_against() {
     .await
     .unwrap();
     let request = tokio::spawn(send(s.req("GET", "/v1/rows/notes", As::User(&a))));
-    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
     tx.commit().await.unwrap();
     let r = request.await.unwrap();
     // The request waited for the change and judged the table as it now is: not reachable.
@@ -2621,25 +2481,23 @@ async fn a_request_checks_the_table_definition_its_statement_runs_against() {
 #[tokio::test]
 async fn a_caller_who_cannot_reach_a_table_is_not_kept_waiting_on_its_lock() {
     let s = start().await;
-    create_table(s.st(), "vault", Access::Private, &[col("v", "text")], false)
-        .await
-        .unwrap();
+    s.table("vault", Access::Private, &[col("v", "text")]).await;
     let mut holder = s.pg().await;
     let tx = holder.transaction().await.unwrap();
     tx.batch_execute("LOCK TABLE vault IN ACCESS EXCLUSIVE MODE")
         .await
         .unwrap();
-    let started = std::time::Instant::now();
+    let started = Instant::now();
     let r = s.get("/v1/rows/vault", As::Anon).await;
     assert_eq!(r.status, 404, "{}", r.body);
     assert!(
-        started.elapsed() < std::time::Duration::from_secs(2),
+        started.elapsed() < Duration::from_secs(2),
         "waited {:?} on a table it can never reach",
         started.elapsed()
     );
     let (a, _) = s.sign_up("a@example.com").await;
     assert_eq!(s.get("/v1/rows/vault", As::User(&a)).await.status, 404);
-    assert!(started.elapsed() < std::time::Duration::from_secs(4));
+    assert!(started.elapsed() < Duration::from_secs(4));
     tx.rollback().await.unwrap();
 }
 
@@ -2650,30 +2508,24 @@ async fn a_restrictive_policy_altered_by_hand_does_not_count() {
     let (a, _) = s.sign_up("a@example.com").await;
     assert_eq!(s.get("/v1/rows/notes", As::User(&a)).await.status, 200);
     // Same name, same kind, but it lets every row through.
-    s.pg()
-        .await
-        .batch_execute(&format!(
-            "DROP POLICY hs_owner_only ON notes;
+    s.sql(&format!(
+        "DROP POLICY hs_owner_only ON notes;
              CREATE POLICY hs_owner_only ON notes AS RESTRICTIVE FOR ALL TO {}
                USING (true) WITH CHECK (true);",
-            s.st().roles.user
-        ))
-        .await
-        .unwrap();
+        s.st().roles.user
+    ))
+    .await;
     assert_eq!(s.get("/v1/rows/notes", As::User(&a)).await.status, 404);
     set_access(s.st(), "notes", Access::Owner).await.unwrap();
     assert_eq!(s.get("/v1/rows/notes", As::User(&a)).await.status, 200);
     // Same expression for the wrong roles does not count either.
-    s.pg()
-        .await
-        .batch_execute(&format!(
-            "DROP POLICY hs_owner_only ON notes;
+    s.sql(&format!(
+        "DROP POLICY hs_owner_only ON notes;
              CREATE POLICY hs_owner_only ON notes AS RESTRICTIVE FOR SELECT TO {}
                USING (owner = nullif(current_setting('hs.uid', true), ''));",
-            s.st().roles.anon
-        ))
-        .await
-        .unwrap();
+        s.st().roles.anon
+    ))
+    .await;
     assert_eq!(s.get("/v1/rows/notes", As::User(&a)).await.status, 404);
 }
 
@@ -2697,20 +2549,18 @@ async fn the_schema_lock_waits_at_most_5_s_and_has_locked_variants() {
         .unwrap();
     reconcile_locked(s.st(), &guard).await.unwrap();
     // Anyone else waits at most 5 s, then gets 409 busy.
-    let started = std::time::Instant::now();
+    let started = Instant::now();
     let e = create_table(s.st(), "t2", Access::Owner, &[col("v", "text")], false)
         .await
         .unwrap_err();
     assert_eq!((e.status.as_u16(), e.code.as_str()), (409, "busy"));
     let waited = started.elapsed();
     assert!(
-        waited >= std::time::Duration::from_secs(5) && waited < std::time::Duration::from_secs(8),
+        waited >= Duration::from_secs(5) && waited < Duration::from_secs(8),
         "{waited:?}"
     );
     drop(guard);
-    create_table(s.st(), "t2", Access::Owner, &[col("v", "text")], false)
-        .await
-        .unwrap();
+    s.table("t2", Access::Owner, &[col("v", "text")]).await;
 }
 
 /// H1 (§6), review Important 2: a request's place counts until its database work has ended.
@@ -2724,15 +2574,8 @@ async fn a_client_that_goes_away_keeps_its_places_until_postgres_is_done() {
     use std::sync::Arc;
     let s = start_configured(TestDb::create(), |c| c.trust_proxy = true).await;
     for name in ["posts", "news"] {
-        create_table(
-            s.st(),
-            name,
-            Access::PublicRead,
-            &[col("title", "text")],
-            false,
-        )
-        .await
-        .unwrap();
+        s.table(name, Access::PublicRead, &[col("title", "text")])
+            .await;
     }
     let mut pg = s.pg().await;
     let hold = pg.transaction().await.unwrap();
@@ -2767,34 +2610,31 @@ async fn a_client_that_goes_away_keeps_its_places_until_postgres_is_done() {
         tokio::spawn(async move {
             while !done.load(Ordering::SeqCst) {
                 most.fetch_max(waiting().await, Ordering::SeqCst);
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                tokio::time::sleep(Duration::from_millis(20)).await;
             }
         })
     };
-    let from = |ip: &str, path: &str| {
-        s.req("GET", path, As::Anon)
-            .header("x-forwarded-for", ip.to_string())
-    };
+    let from = |ip: &str, path: &str| from_address(&s, ip, path);
     for _ in 0..4 {
         let sent: Vec<_> = (0..8)
             .map(|_| tokio::spawn(send(from("203.0.113.1", "/v1/rows/posts"))))
             .collect();
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
         for t in sent {
             t.abort();
         }
     }
-    let started = std::time::Instant::now();
+    let started = Instant::now();
     let other = send(from("203.0.113.2", "/v1/rows/news")).await;
     assert_eq!(other.status, 200, "{}", other.body);
-    assert!(started.elapsed() < std::time::Duration::from_secs(1));
+    assert!(started.elapsed() < Duration::from_secs(1));
     // Well before the 5 s lock timeout: the abandoned queries were cancelled.
     let mut left = waiting().await;
     for _ in 0..40 {
         if left == 0 {
             break;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
         left = waiting().await;
     }
     done.store(true, Ordering::SeqCst);
@@ -2814,26 +2654,19 @@ async fn a_client_that_goes_away_keeps_its_places_until_postgres_is_done() {
 #[tokio::test]
 async fn the_server_lock_is_released_only_after_draining() {
     let mut s = start().await;
-    create_table(
-        s.st(),
-        "posts",
-        Access::PublicRead,
-        &[col("title", "text")],
-        false,
-    )
-    .await
-    .unwrap();
+    s.table("posts", Access::PublicRead, &[col("title", "text")])
+        .await;
     let mut pg = s.pg().await;
     let hold = pg.transaction().await.unwrap();
     hold.batch_execute("LOCK TABLE posts IN ACCESS EXCLUSIVE MODE")
         .await
         .unwrap();
     let slow = tokio::spawn(send(s.req("GET", "/v1/rows/posts", As::Anon)));
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
     let run = s.run.take().unwrap();
     let cfg = run.state.cfg.clone();
     let stopping = tokio::spawn(run.stop());
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(
         !stopping.is_finished(),
         "the first server is still draining"
@@ -2853,7 +2686,7 @@ async fn the_server_lock_is_released_only_after_draining() {
         "the request in flight is answered: {}",
         r.body
     );
-    tokio::time::timeout(std::time::Duration::from_secs(10), stopping)
+    tokio::time::timeout(Duration::from_secs(10), stopping)
         .await
         .expect("the first server stops")
         .unwrap();

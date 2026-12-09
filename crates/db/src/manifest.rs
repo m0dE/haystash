@@ -8,7 +8,7 @@
 //! take it once at the top, keep it until they have answered, and call only the `_locked`
 //! functions (`reconcile_locked`, `create_table_locked`, `set_access_locked`) meanwhile.
 
-use crate::catalog::{self, LockState};
+use crate::catalog::{self, LockState, Table};
 use crate::error::ApiError;
 use crate::AppState;
 use anyhow::{anyhow, bail, Context};
@@ -66,6 +66,17 @@ pub(crate) async fn load(gate: &Gate, project: &str) -> anyhow::Result<Manifest>
     })
 }
 
+/// The entry manifest `m` has for `table.column`, if any.
+pub(crate) fn listed<'m>(
+    m: Option<&'m ManifestBody>,
+    table: &str,
+    column: &str,
+) -> Option<&'m ManifestColumn> {
+    m?.columns
+        .iter()
+        .find(|e| e.table == table && e.column == column)
+}
+
 impl AppState {
     /// A copy of the current manifest.
     pub fn manifest(&self) -> Manifest {
@@ -105,6 +116,12 @@ pub async fn advance_manifest(st: &AppState, changes: &[ManifestColumn]) -> Resu
         .manifest_advance(&st.project, &real)
         .await
         .map_err(|e| ApiError::conflict("manifest_refused", e))?;
+    adopt(st, claim)
+}
+
+/// Verify a claim the Key Gate just signed and make it the in-memory copy, unless a newer one
+/// is there already. Returns the claim's version.
+fn adopt(st: &AppState, claim: Claim) -> Result<u64, ApiError> {
     let body = open(&st.gate, &claim).map_err(ApiError::internal)?;
     let version = body.version;
     let mut cached = st.manifest.write().unwrap();
@@ -120,6 +137,14 @@ pub async fn advance_manifest(st: &AppState, changes: &[ManifestColumn]) -> Resu
 /// The steps `skip` accepts (§3, `core::locked::skip`).
 pub const SKIP_RANGE: std::ops::RangeInclusive<u64> = 1..=1_000_000;
 
+/// `400 invalid_skip`: a step outside [`SKIP_RANGE`], or none.
+pub(crate) fn invalid_skip() -> ApiError {
+    ApiError::bad(
+        "invalid_skip",
+        "by must be a whole number from 1 to 1000000",
+    )
+}
+
 /// After restoring a backup (§3): ask the Key Gate to sign the same list, unchanged, at the
 /// current version plus `by`, and refresh the in-memory copy, for a caller holding the
 /// schema-change lock. Returns the new version. `400 invalid_skip` outside 1 to 1,000,000,
@@ -130,10 +155,7 @@ pub async fn skip_manifest(
     by: u64,
 ) -> Result<u64, ApiError> {
     if !SKIP_RANGE.contains(&by) {
-        return Err(ApiError::bad(
-            "invalid_skip",
-            "by must be a whole number from 1 to 1000000",
-        ));
+        return Err(invalid_skip());
     }
     let from = st.manifest_version();
     if from == 0 {
@@ -147,17 +169,7 @@ pub async fn skip_manifest(
         .manifest_skip(&st.project, by)
         .await
         .map_err(|e| ApiError::conflict("manifest_refused", e))?;
-    let body = open(&st.gate, &claim).map_err(ApiError::internal)?;
-    let version = body.version;
-    {
-        let mut cached = st.manifest.write().unwrap();
-        if version > cached.version() {
-            *cached = Manifest {
-                claim: Some(claim),
-                body: Some(body),
-            };
-        }
-    }
+    let version = adopt(st, claim)?;
     tracing::warn!(
         "the manifest was skipped from version {from} to {version} (after restoring a backup); \
          the list of locked columns is unchanged"
@@ -225,28 +237,44 @@ pub async fn reconcile(st: &AppState) -> Result<(), ApiError> {
 pub async fn reconcile_locked(st: &AppState, _held: &SchemaGuard<'_>) -> Result<(), ApiError> {
     let current = st.manifest();
     let tables = catalog::tables_bounded(&st.admin_pool).await?;
-    let listed = |t: &str, c: &str| {
-        current.body.as_ref().and_then(|b| {
-            b.columns
-                .iter()
-                .find(|m| m.table == t && m.column == c)
-                .cloned()
-        })
-    };
-    let change = |m: &ManifestColumn, state: &str| ManifestColumn {
+    let m = current.body.as_ref();
+    let mut changes = constraint_changes(m, &tables)?;
+    changes.extend(vanished_columns(m, &tables)?);
+    if !changes.is_empty() {
+        for ch in &changes {
+            tracing::warn!(
+                "reconciling the manifest: {}.{} is now {}",
+                ch.table,
+                ch.column,
+                ch.state
+            );
+        }
+        advance_manifest(st, &changes).await?;
+    }
+    Ok(())
+}
+
+/// `m`'s entry in state `state`, from the start (`since: 0`).
+fn moved_to(m: &ManifestColumn, state: &str) -> ManifestColumn {
+    ManifestColumn {
         state: state.into(),
         since: 0,
         ..m.clone()
-    };
+    }
+}
+
+/// [`reconcile_locked`], from the constraints' side: the changes the `hs_lock_` constraints of
+/// the managed tables call for, or the mismatch that stops the server.
+fn constraint_changes(
+    m: Option<&ManifestBody>,
+    tables: &[Table],
+) -> Result<Vec<ManifestColumn>, ApiError> {
     let mut changes = Vec::new();
-    for t in &tables {
+    for t in tables {
         // L4: only tables the server manages (a row in `haystash.tables`), or holding a column
         // the manifest already lists. A constraint made by hand on any other table is logged
         // and left alone: Postgres cannot add entries to the signed manifest.
-        let listed_here = current
-            .body
-            .as_ref()
-            .is_some_and(|b| b.columns.iter().any(|m| m.table == t.name));
+        let listed_here = m.is_some_and(|b| b.columns.iter().any(|e| e.table == t.name));
         if !t.registered && !listed_here {
             for c in t.columns.iter().filter(|c| c.constraint.is_some()) {
                 tracing::warn!(
@@ -268,20 +296,19 @@ pub async fn reconcile_locked(st: &AppState, _held: &SchemaGuard<'_>) -> Result<
                      restore it with the server's definition"
                 )));
             }
-            let entry = listed(&t.name, &c.name);
-            match (entry.as_ref().map(|m| m.state.as_str()), state) {
-                (None, _) => changes.push(ManifestColumn {
+            match listed(m, &t.name, &c.name) {
+                None => changes.push(ManifestColumn {
                     table: t.name.clone(),
                     column: c.name.clone(),
                     logical_type: c.constraint_type.clone().unwrap_or_else(|| "text".into()),
                     state: state.as_str().into(),
                     since: 0,
                 }),
-                (Some("locking"), LockState::Locked) => {
-                    changes.push(change(entry.as_ref().unwrap(), "locked"))
+                Some(e) if e.state == "locking" && state == LockState::Locked => {
+                    changes.push(moved_to(e, "locked"))
                 }
-                (Some("locking"), LockState::Locking) | (Some("locked"), LockState::Locked) => {}
-                (Some("dropped"), _) => {
+                Some(e) if e.state == state.as_str() => {}
+                Some(e) if e.state == "dropped" => {
                     return Err(mismatch(format!(
                         "column {name} is dropped in the manifest but still has its hs_lock_ \
                          constraint; a dropped column name is retired and cannot be locked \
@@ -291,55 +318,55 @@ pub async fn reconcile_locked(st: &AppState, _held: &SchemaGuard<'_>) -> Result<
                         catalog::quote_ident(&c.name)
                     )))
                 }
-                (Some(m), s) => {
+                Some(e) => {
                     return Err(mismatch(format!(
-                        "column {name} is {m} in the manifest but its hs_lock_ constraint says {}; \
+                        "column {name} is {} in the manifest but its hs_lock_ constraint says {}; \
                          restore the constraint the manifest describes",
-                        s.as_str()
+                        e.state,
+                        state.as_str()
                     )))
                 }
             }
         }
     }
-    for m in current.body.iter().flat_map(|b| &b.columns) {
-        if m.state == "dropped" {
+    Ok(changes)
+}
+
+/// [`reconcile_locked`], from the manifest's side: `locking`/`locked` entries whose column is
+/// gone become `dropped`; one whose column has no constraint is a mismatch.
+fn vanished_columns(
+    m: Option<&ManifestBody>,
+    tables: &[Table],
+) -> Result<Vec<ManifestColumn>, ApiError> {
+    let mut changes = Vec::new();
+    for e in m.iter().flat_map(|b| &b.columns) {
+        if e.state == "dropped" {
             continue;
         }
         let column = tables
             .iter()
-            .find(|t| t.name == m.table)
-            .and_then(|t| t.column(&m.column));
+            .find(|t| t.name == e.table)
+            .and_then(|t| t.column(&e.column));
         match column {
             None => {
                 tracing::warn!(
                     "column {}.{} is {} in the manifest but no longer exists; marking it dropped",
-                    m.table,
-                    m.column,
-                    m.state
+                    e.table,
+                    e.column,
+                    e.state
                 );
-                changes.push(change(m, "dropped"));
+                changes.push(moved_to(e, "dropped"));
             }
             Some(c) if c.constraint.is_none() => {
                 return Err(mismatch(format!(
                     "column {}.{} is {} in the manifest but has no hs_lock_{} constraint in \
                      Postgres; the server will not treat a locked column as open. Restore the \
                      constraint (or the column from a backup)",
-                    m.table, m.column, m.state, m.column
+                    e.table, e.column, e.state, e.column
                 )))
             }
             Some(_) => {}
         }
     }
-    if !changes.is_empty() {
-        for ch in &changes {
-            tracing::warn!(
-                "reconciling the manifest: {}.{} is now {}",
-                ch.table,
-                ch.column,
-                ch.state
-            );
-        }
-        advance_manifest(st, &changes).await?;
-    }
-    Ok(())
+    Ok(changes)
 }

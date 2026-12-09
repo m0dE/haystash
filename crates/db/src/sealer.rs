@@ -24,7 +24,9 @@
 use crate::auth::{caller, Caller};
 use crate::catalog::{self, quote_ident, LockState, Table};
 use crate::error::ApiError;
-use crate::lock::{finish_locked, owner_fate, Finish, OwnerFate};
+use crate::lock::{
+    fates, finish_locked, has_waiting, is_waiting, waiting_by_owner, Finish, OwnerFate,
+};
 use crate::manifest::{reconcile, schema_guard};
 use crate::pg;
 use crate::schema::complete_pending;
@@ -307,6 +309,15 @@ fn remember(st: &AppState, c: &ManifestColumn, walk: &Walk) {
     }
 }
 
+/// `SET LOCAL`s for one of the sealer's transactions: the lock timeout, and `timeout` for each
+/// statement.
+fn statement_limits(timeout: &str) -> String {
+    format!(
+        "{}; SET LOCAL statement_timeout = '{timeout}'",
+        pg::LOCK_TIMEOUT
+    )
+}
+
 /// Whether the column holds any Waiting cell, by an ordinary read (no lock beyond `ACCESS SHARE`).
 async fn any_waiting(
     st: &AppState,
@@ -316,22 +327,8 @@ async fn any_waiting(
 ) -> Result<bool, ApiError> {
     let mut conn = pg::admin_conn(st).await?;
     let tx = conn.transaction().await?;
-    tx.batch_execute(&format!(
-        "{}; SET LOCAL statement_timeout = '{timeout}'",
-        pg::LOCK_TIMEOUT
-    ))
-    .await?;
-    let qc = quote_ident(column);
-    let found: bool = tx
-        .query_one(
-            &format!(
-                "SELECT EXISTS (SELECT 1 FROM {} WHERE left({qc}, 4) = 'hs0.')",
-                t.sql_name()
-            ),
-            &[],
-        )
-        .await?
-        .get(0);
+    tx.batch_execute(&statement_limits(timeout)).await?;
+    let found = has_waiting(&tx, t, column).await?;
     tx.commit().await?;
     Ok(found)
 }
@@ -379,19 +376,6 @@ struct Waiting {
     cell: String,
 }
 
-/// The fate of each owner, looked up in the Key Gate.
-pub(crate) async fn fates(
-    st: &AppState,
-    owners: Vec<String>,
-) -> Result<HashMap<String, OwnerFate>, ApiError> {
-    let mut out = HashMap::with_capacity(owners.len());
-    for o in owners {
-        let f = owner_fate(&st.gate, &o).await;
-        out.insert(o, f);
-    }
-    Ok(out)
-}
-
 /// Walk the column's Waiting cells (of one `owner`, or all) in primary-key order, `BATCH` at a
 /// time, and replace each whose owner has keys (Sealed) or was deleted (`NULL`).
 async fn walk(
@@ -420,54 +404,9 @@ async fn walk(
             .collect::<HashSet<_>>()
             .into_iter()
             .collect();
-        fate_of.extend(fates(st, new).await?);
+        fate_of.extend(fates(st, new).await);
         let salt = crypto::random::<16>();
-        let hash = |cell: &str| {
-            let mut salted = salt.to_vec();
-            salted.extend_from_slice(cell.as_bytes());
-            hex(&crypto::sha256(&salted))
-        };
-        let (mut seals, mut removals) = (Vec::new(), Vec::new());
-        let mut unreadable = 0;
-        for w in &batch {
-            let replacement = |new: Value| json!({ "k": { &pk: w.pk }, "o": w.owner, "h": hash(&w.cell), "n": new });
-            match &fate_of[&w.owner] {
-                OwnerFate::Seal(key) => {
-                    let ctx = CellCtx {
-                        project: &st.project,
-                        table: &t.name,
-                        column,
-                        owner: &w.owner,
-                    };
-                    let sealed = serde_json::from_str::<Value>(&w.cell[4..])
-                        .ok()
-                        .filter(|v| !v.is_null())
-                        .and_then(|v| seal_for(key, &ctx, &v).ok());
-                    match sealed {
-                        Some(s) => seals.push(replacement(Value::String(s))),
-                        None => unreadable += 1,
-                    }
-                }
-                OwnerFate::Remove => removals.push(replacement(Value::Null)),
-                OwnerFate::Wait => {
-                    out.left += 1;
-                    out.waiting_owners.insert(w.owner.clone());
-                }
-                OwnerFate::NoKeys => {
-                    out.left += 1;
-                    st.sealer.anomaly(&w.owner);
-                }
-                OwnerFate::Unknown => out.left += 1,
-            }
-        }
-        drop(batch);
-        if unreadable > 0 {
-            out.left += unreadable;
-            tracing::warn!(
-                "sealer: {}.{column}: {unreadable} Waiting cells do not hold a JSON value and were left; purge them",
-                t.name,
-            );
-        }
+        let (seals, removals) = replacements(st, t, column, &salt, batch, &fate_of, &mut out);
         let wanted = (seals.len() + removals.len()) as u64;
         let mut changed = 0;
         if !seals.is_empty() {
@@ -491,6 +430,71 @@ async fn walk(
     Ok(out)
 }
 
+/// The replacements for one batch, as [`apply`] takes them: Sealed cells for owners with keys,
+/// and `NULL`s for deleted owners. Every other cell is counted in `out` as left (and its owner
+/// remembered when they have no keys yet). The batch, and the plaintext it holds, ends here.
+fn replacements(
+    st: &AppState,
+    t: &Table,
+    column: &str,
+    salt: &[u8],
+    batch: Vec<Waiting>,
+    fate_of: &HashMap<String, OwnerFate>,
+    out: &mut Walk,
+) -> (Vec<Value>, Vec<Value>) {
+    let pk = t.single_pk().unwrap_or_default();
+    let (mut seals, mut removals) = (Vec::new(), Vec::new());
+    let mut unreadable = 0;
+    for w in &batch {
+        let replacement = |new: Value| json!({ "k": { pk: w.pk }, "o": w.owner, "h": salted_hash(salt, &w.cell), "n": new });
+        match &fate_of[&w.owner] {
+            OwnerFate::Seal(key) => {
+                let ctx = CellCtx {
+                    project: &st.project,
+                    table: &t.name,
+                    column,
+                    owner: &w.owner,
+                };
+                let sealed = serde_json::from_str::<Value>(&w.cell[4..])
+                    .ok()
+                    .filter(|v| !v.is_null())
+                    .and_then(|v| seal_for(key, &ctx, &v).ok());
+                match sealed {
+                    Some(s) => seals.push(replacement(Value::String(s))),
+                    None => unreadable += 1,
+                }
+            }
+            OwnerFate::Remove => removals.push(replacement(Value::Null)),
+            OwnerFate::Wait => {
+                out.left += 1;
+                out.waiting_owners.insert(w.owner.clone());
+            }
+            OwnerFate::NoKeys => {
+                out.left += 1;
+                st.sealer.anomaly(&w.owner);
+            }
+            OwnerFate::Unknown => out.left += 1,
+        }
+    }
+    drop(batch);
+    if unreadable > 0 {
+        out.left += unreadable;
+        tracing::warn!(
+            "sealer: {}.{column}: {unreadable} Waiting cells do not hold a JSON value and were left; purge them",
+            t.name,
+        );
+    }
+    (seals, removals)
+}
+
+/// Hex SHA-256 of `salt || cell`: how a replacement names the cell it read, without sending it
+/// (or a plain hash of it) back to Postgres.
+fn salted_hash(salt: &[u8], cell: &str) -> String {
+    let mut salted = salt.to_vec();
+    salted.extend_from_slice(cell.as_bytes());
+    hex(&crypto::sha256(&salted))
+}
+
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -508,17 +512,14 @@ async fn read_waiting(
     let (table, qpk, qc) = (t.sql_name(), quote_ident(pk), quote_ident(column));
     let mut conn = pg::admin_conn(st).await?;
     let tx = conn.transaction().await?;
-    tx.batch_execute(&format!(
-        "{}; SET LOCAL statement_timeout = '{timeout}'",
-        pg::LOCK_TIMEOUT
-    ))
-    .await?;
+    tx.batch_execute(&statement_limits(timeout)).await?;
     let after = after.map(|v| json!({ pk: v }));
+    let waiting = is_waiting(&format!("x.{qc}"));
     let rows = tx
         .query(
             &format!(
                 "SELECT to_jsonb(x.{qpk}), x.\"owner\", x.{qc} FROM {table} AS x
-                 WHERE left(x.{qc}, 4) = 'hs0.' AND x.\"owner\" IS NOT NULL
+                 WHERE {waiting} AND x.\"owner\" IS NOT NULL
                    AND ($1::text IS NULL OR x.\"owner\" = $1)
                    AND ($2::jsonb IS NULL OR x.{qpk} > (jsonb_populate_record(NULL::{table}, $2::jsonb)).{qpk})
                  ORDER BY x.{qpk} LIMIT {BATCH}"
@@ -552,11 +553,8 @@ async fn apply(
     let (table, qpk, qc) = (t.sql_name(), quote_ident(pk), quote_ident(column));
     let mut conn = pg::admin_conn(st).await?;
     let tx = conn.transaction().await?;
-    tx.batch_execute(&format!(
-        "{}; SET LOCAL statement_timeout = '{timeout}'",
-        pg::LOCK_TIMEOUT
-    ))
-    .await?;
+    tx.batch_execute(&statement_limits(timeout)).await?;
+    let waiting = is_waiting(&format!("x.{qc}"));
     let n = tx
         .execute(
             &format!(
@@ -564,7 +562,7 @@ async fn apply(
                  FROM (SELECT (jsonb_populate_record(NULL::{table}, e->'k')).{qpk} AS k,
                               e->>'o' AS o, e->>'h' AS h, e->>'n' AS n
                        FROM jsonb_array_elements($1::jsonb) AS e) AS u
-                 WHERE x.{qpk} = u.k AND x.\"owner\" = u.o AND left(x.{qc}, 4) = 'hs0.'
+                 WHERE x.{qpk} = u.k AND x.\"owner\" = u.o AND {waiting}
                    AND encode(sha256($2::bytea || convert_to(x.{qc}, 'UTF8')), 'hex') = u.h"
             ),
             &[&Value::Array(replacements), &salt],
@@ -591,9 +589,7 @@ pub async fn replace_waiting(
         .ok_or_else(|| ApiError::not_found("no such locking column"))?;
     let key = t.single_pk().unwrap_or_default().to_string();
     let salt = crypto::random::<16>();
-    let mut salted = salt.to_vec();
-    salted.extend_from_slice(old.as_bytes());
-    let r = json!({ "k": { &key: pk }, "o": owner, "h": hex(&crypto::sha256(&salted)), "n": new });
+    let r = json!({ "k": { &key: pk }, "o": owner, "h": salted_hash(&salt, old), "n": new });
     apply(st, &t, &key, column, &salt, vec![r], PASS_STATEMENT_TIMEOUT).await
 }
 
@@ -621,11 +617,7 @@ pub(crate) async fn on_v1_request(st: &Arc<AppState>, headers: &HeaderMap) {
         if columns.is_empty() {
             return;
         }
-        match fates(st, vec![uid.clone()])
-            .await
-            .ok()
-            .and_then(|mut f| f.remove(&uid))
-        {
+        match fates(st, vec![uid.clone()]).await.remove(&uid) {
             Some(OwnerFate::Seal(_)) => {}
             Some(OwnerFate::NoKeys) => return st.sealer.anomaly(&uid),
             _ => return,
@@ -635,38 +627,8 @@ pub(crate) async fn on_v1_request(st: &Arc<AppState>, headers: &HeaderMap) {
             // A pass already on this column covers the user.
             let Ok(_held) = lock.try_lock() else { continue };
             st.sealer.hook_scans.fetch_add(1, Ordering::SeqCst);
-            let result = async {
-                let Some(t) = locking_table(st, &table, &column).await? else {
-                    return Ok(());
-                };
-                let w = walk(st, &t, &column, Some(&uid), HOOK_STATEMENT_TIMEOUT).await?;
-                let nobody_left = {
-                    let mut waiting = st.sealer.waiting.lock().unwrap();
-                    let set = waiting.entry((table.clone(), column.clone())).or_default();
-                    set.remove(&uid);
-                    set.is_empty()
-                };
-                if w.done.sealed + w.done.removed == 0 {
-                    return Ok(());
-                }
-                // This user's cells were the last ones: finish the lock now, so this very
-                // response carries the new manifest version (§3.2) and the user's next write
-                // (a settle) is not refused as stale. Otherwise the background pass looks.
-                if nobody_left
-                    && w.left == 0
-                    && !any_waiting(st, &t, &column, HOOK_STATEMENT_TIMEOUT).await?
-                {
-                    st.sealer.finish_attempts.fetch_add(1, Ordering::SeqCst);
-                    try_finish(st, &table, &column).await
-                } else {
-                    st.sealer.wake.notify_one();
-                    Ok(())
-                }
-            }
-            .await;
-            match result {
-                Ok(()) => {}
-                Err(e) => tracing::warn!("sealer: {table}.{column}: {}", e.message),
+            if let Err(e) = seal_user_column(st, &table, &column, &uid).await {
+                tracing::warn!("sealer: {table}.{column}: {}", e.message);
             }
         }
     };
@@ -674,6 +636,41 @@ pub(crate) async fn on_v1_request(st: &Arc<AppState>, headers: &HeaderMap) {
         tracing::warn!(
             "sealer: sealing a user's cells took longer than 5 s; the next pass continues"
         );
+    }
+}
+
+/// For the `/v1` hook, under the column's mutex: seal user `uid`'s Waiting cells of
+/// `table.column`, and take the user out of the column's waiting set.
+async fn seal_user_column(
+    st: &AppState,
+    table: &str,
+    column: &str,
+    uid: &str,
+) -> Result<(), ApiError> {
+    let Some(t) = locking_table(st, table, column).await? else {
+        return Ok(());
+    };
+    let w = walk(st, &t, column, Some(uid), HOOK_STATEMENT_TIMEOUT).await?;
+    let nobody_left = {
+        let mut waiting = st.sealer.waiting.lock().unwrap();
+        let set = waiting
+            .entry((table.to_string(), column.to_string()))
+            .or_default();
+        set.remove(uid);
+        set.is_empty()
+    };
+    if w.done.sealed + w.done.removed == 0 {
+        return Ok(());
+    }
+    // This user's cells were the last ones: finish the lock now, so this very response carries
+    // the new manifest version (§3.2) and the user's next write (a settle) is not refused as
+    // stale. Otherwise the background pass looks.
+    if nobody_left && w.left == 0 && !any_waiting(st, &t, column, HOOK_STATEMENT_TIMEOUT).await? {
+        st.sealer.finish_attempts.fetch_add(1, Ordering::SeqCst);
+        try_finish(st, table, column).await
+    } else {
+        st.sealer.wake.notify_one();
+        Ok(())
     }
 }
 
@@ -693,33 +690,21 @@ pub async fn purge_plan(st: &AppState, table: &str, column: &str) -> Result<Purg
     let Some(t) = locking_table(st, table, column).await? else {
         return Err(not_locking(table, column));
     };
-    let rows = {
+    let counts = {
         let mut conn = pg::admin_conn(st).await?;
         let tx = conn.transaction().await?;
         tx.batch_execute(&format!(
-            "SET TRANSACTION READ ONLY; {}; SET LOCAL statement_timeout = '{PASS_STATEMENT_TIMEOUT}'",
-            pg::LOCK_TIMEOUT
+            "SET TRANSACTION READ ONLY; {}",
+            statement_limits(PASS_STATEMENT_TIMEOUT)
         ))
         .await?;
-        let qc = quote_ident(column);
-        let rows = tx
-            .query(
-                &format!(
-                    "SELECT \"owner\", count(*)::int8 FROM {} WHERE left({qc}, 4) = 'hs0.'
-                     GROUP BY \"owner\"",
-                    t.sql_name()
-                ),
-                &[],
-            )
-            .await?;
+        let counts = waiting_by_owner(&tx, &t, column).await?;
         tx.commit().await?;
-        rows
+        counts
     };
-    let counts: Vec<(Option<String>, i64)> = rows.iter().map(|r| (r.get(0), r.get(1))).collect();
-    let fate_of = fates(st, counts.iter().filter_map(|(o, _)| o.clone()).collect()).await?;
+    let fate_of = fates(st, counts.iter().filter_map(|(o, _)| o.clone()).collect()).await;
     let mut plan = PurgePlan::default();
     for (owner, n) in counts {
-        let n = n as u64;
         match owner.as_ref().and_then(|o| fate_of.get(o)) {
             Some(OwnerFate::Seal(_)) => plan.to_seal += n,
             Some(OwnerFate::NoKeys) => plan.kept_for_active_users += n,
