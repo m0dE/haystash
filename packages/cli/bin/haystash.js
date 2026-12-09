@@ -166,7 +166,8 @@ async function typedConfirmation(expected) {
   }
 }
 
-async function main(argv) {
+/** The arguments, checked: `{ help: true }`, or the command and its options. */
+function parse(argv) {
   let parsed;
   try {
     parsed = parseArgs({ args: argv, options: OPTIONS, allowPositionals: true, strict: true });
@@ -180,7 +181,12 @@ async function main(argv) {
   for (const k of Object.keys(o)) {
     if (!COMMON.includes(k) && !ALLOWED[command].includes(k)) throw new UsageError(`--${k} does not apply to haystash ${command}`);
   }
+  return { command, o, pos };
+}
 
+/** The source of an import, the output (hiding the token and the source's password) and the
+ * client of the server, with the warnings about how they were given. */
+function connect({ command, o, pos }) {
   const adminToken = o['admin-token'] ?? process.env.HAYSTASH_ADMIN_TOKEN;
   const cliToken = process.env.HAYSTASH_CLI_TOKEN;
   if (adminToken && cliToken) {
@@ -188,100 +194,112 @@ async function main(argv) {
   }
   const token = cliToken || adminToken;
   const kind = cliToken ? 'cli' : 'admin';
-  const url = o.url ?? process.env.HAYSTASH_URL;
   const source = sourceOf(command, o, pos);
-  const sourceUrl = source.url;
-  errIo.secrets.push(...urlSecrets(sourceUrl));
-  const io = createIo({ secrets: [token, ...urlSecrets(sourceUrl)].filter(Boolean) });
+  errIo.secrets.push(...urlSecrets(source.url));
+  const io = createIo({ secrets: [token, ...urlSecrets(source.url)].filter(Boolean) });
   if (o['admin-token']) io.warn('--admin-token puts the token in your shell history; prefer HAYSTASH_ADMIN_TOKEN');
-  if (source.inArgv && hasPassword(sourceUrl)) {
+  if (source.inArgv && hasPassword(source.url)) {
     io.warn('the source URL on the command line puts its password in your shell history and the process list; prefer HAYSTASH_SOURCE_URL or --source-url-file');
   }
-  const client = new AdminClient({ url, token, kind, onRetry: msg => io.progress(msg) });
+  const client = new AdminClient({ url: o.url ?? process.env.HAYSTASH_URL, token, kind, onRetry: msg => io.progress(msg) });
   if (client.insecure) io.warn(`${client.host} is reached over plain http: the ${kind === 'cli' ? 'CLI' : 'admin'} token crosses the network unencrypted`);
+  return { source, io, client };
+}
 
-  let result;
-  let code = 0;
-  switch (command) {
-    case 'status':
-      if (pos.length !== 1) throw new UsageError('haystash status takes no arguments');
-      result = await status({ client });
-      break;
-    case 'access':
-      if (pos.length !== 3) throw new UsageError('usage: haystash access <table> <private|owner|public_read>');
-      result = await access({ client, table: pos[1], mode: pos[2] });
-      break;
-    case 'import postgres':
-    case 'import mongodb': {
-      if (pos.length !== (source.inArgv ? 3 : 2)) throw new UsageError(`usage: haystash ${command} [<${command === 'import postgres' ? 'source-url' : 'uri'}>] …`);
-      const kind = command.split(' ')[1];
-      if (kind === 'postgres' && !/^postgres(ql)?:\/\//i.test(sourceUrl)) throw new UsageError('the source must be a postgres:// URL');
-      if (kind === 'mongodb' && !/^mongodb(\+srv)?:\/\//i.test(sourceUrl)) throw new UsageError('the source must be a mongodb:// URI');
-      if (o.access && o.access !== 'owner' && o.access !== 'private') throw new UsageError('--access takes owner or private');
-      const opts = {
-        only: list(kind === 'postgres' ? o.tables : o.collections),
-        owners: owners(o.owner),
-        skipColumns: new Set(list(o['skip-columns'])),
-        skipUnknownOwners: !!o['skip-unknown-owners'],
-        allowUnknownOwners: !!o['allow-unknown-owners'],
-        append: !!o.append,
-        dryRun: !!o['dry-run'],
-        access: o.access,
-        schema: o.schema ?? 'public',
-        db: o.db,
-      };
-      if (opts.skipUnknownOwners && opts.allowUnknownOwners) throw new UsageError('--allow-unknown-owners and --skip-unknown-owners cannot be used together');
-      if (opts.skipUnknownOwners && !opts.owners.size) throw new UsageError('--skip-unknown-owners needs --owner');
-      if (opts.allowUnknownOwners && !opts.owners.size) throw new UsageError('--allow-unknown-owners needs --owner');
-      if (opts.allowUnknownOwners) {
-        io.warn('--allow-unknown-owners: rows whose owner is not a user or imported user in the Key Gate are imported anyway; ' +
-          'each such row will block locking any column of its table until that user is imported or the row is deleted');
-      }
-      if (opts.access && !opts.owners.size) throw new UsageError('--access needs --owner: a table without an owner column can only be private');
-      const rows = positiveInt(o['batch-rows'], '--batch-rows', 5000);
-      const bytes = positiveInt(o['batch-bytes'], '--batch-bytes', 7 * 1024 * 1024);
-      if (rows) opts.batchRows = rows;
-      if (bytes) opts.batchBytes = bytes;
-      result = await importRows({ client, kind, url: sourceUrl, opts, io });
-      if (result.tables.some(t => t.status === 'refused' || t.status === 'failed')) code = 1;
-      break;
-    }
-    case 'import users': {
-      if (pos.length !== 2) throw new UsageError('haystash import users takes its source as --from <url>');
-      if (o.external && o.hash !== undefined) {
-        throw new UsageError('--external and --hash cannot be used together: choose one (--external when your app signs users in itself, --hash to import their passwords)');
-      }
-      for (const f of o.external ? ['source', 'id'] : ['source', 'id', 'email']) if (!o[f]) throw new UsageError(`haystash import users needs --${f}`);
-      if (!o.external && !o.hash) throw new UsageError('haystash import users needs --hash (or --external, if your app signs users in itself)');
-      result = await importUsersCommand({
-        client,
-        opts: {
-          from: sourceUrl, table: o.source, id: o.id, email: o.email, hash: o.hash, name: o.name,
-          where: o.where, filter: o.filter, db: o.db, schema: o.schema ?? 'public', dryRun: !!o['dry-run'],
-          external: !!o.external,
-        },
-        io,
-      });
-      break;
-    }
-    case 'lock': {
-      const m = pos.length === 2 ? /^([^.]+)\.(.+)$/.exec(pos[1]) : null;
-      if (!m) throw new UsageError('usage: haystash lock <table>.<column> [--dry-run]');
-      result = await lockColumn({
-        client,
-        table: m[1],
-        column: m[2],
-        opts: { dryRun: !!o['dry-run'], yes: !!o.yes, wait: !o['no-wait'] },
-        confirm: typedConfirmation,
-        io,
-      });
-      code = lockExitCode(result);
-      break;
-    }
-    default:
-      throw new UsageError(`unknown command: ${command}`);
+/** The import options of `import postgres` and `import mongodb`, checked. */
+function importOptions(o, kind, io) {
+  if (o.access && o.access !== 'owner' && o.access !== 'private') throw new UsageError('--access takes owner or private');
+  const opts = {
+    only: list(kind === 'postgres' ? o.tables : o.collections),
+    owners: owners(o.owner),
+    skipColumns: new Set(list(o['skip-columns'])),
+    skipUnknownOwners: !!o['skip-unknown-owners'],
+    allowUnknownOwners: !!o['allow-unknown-owners'],
+    append: !!o.append,
+    dryRun: !!o['dry-run'],
+    access: o.access,
+    schema: o.schema ?? 'public',
+    db: o.db,
+  };
+  if (opts.skipUnknownOwners && opts.allowUnknownOwners) throw new UsageError('--allow-unknown-owners and --skip-unknown-owners cannot be used together');
+  if (opts.skipUnknownOwners && !opts.owners.size) throw new UsageError('--skip-unknown-owners needs --owner');
+  if (opts.allowUnknownOwners && !opts.owners.size) throw new UsageError('--allow-unknown-owners needs --owner');
+  if (opts.allowUnknownOwners) {
+    io.warn('--allow-unknown-owners: rows whose owner is not a user or imported user in the Key Gate are imported anyway; ' +
+      'each such row will block locking any column of its table until that user is imported or the row is deleted');
   }
-  io.print(o.json ? JSON.stringify(result, null, 2) : render(result));
+  if (opts.access && !opts.owners.size) throw new UsageError('--access needs --owner: a table without an owner column can only be private');
+  const rows = positiveInt(o['batch-rows'], '--batch-rows', 5000);
+  const bytes = positiveInt(o['batch-bytes'], '--batch-bytes', 7 * 1024 * 1024);
+  if (rows) opts.batchRows = rows;
+  if (bytes) opts.batchBytes = bytes;
+  return opts;
+}
+
+async function importTablesCommand({ command, o, pos, source, client, io }) {
+  if (pos.length !== (source.inArgv ? 3 : 2)) throw new UsageError(`usage: haystash ${command} [<${command === 'import postgres' ? 'source-url' : 'uri'}>] …`);
+  const kind = command.split(' ')[1];
+  if (kind === 'postgres' && !/^postgres(ql)?:\/\//i.test(source.url)) throw new UsageError('the source must be a postgres:// URL');
+  if (kind === 'mongodb' && !/^mongodb(\+srv)?:\/\//i.test(source.url)) throw new UsageError('the source must be a mongodb:// URI');
+  const result = await importRows({ client, kind, url: source.url, opts: importOptions(o, kind, io), io });
+  return { result, code: result.tables.some(t => t.status === 'refused' || t.status === 'failed') ? 1 : 0 };
+}
+
+async function importUsers({ o, pos, source, client, io }) {
+  if (pos.length !== 2) throw new UsageError('haystash import users takes its source as --from <url>');
+  if (o.external && o.hash !== undefined) {
+    throw new UsageError('--external and --hash cannot be used together: choose one (--external when your app signs users in itself, --hash to import their passwords)');
+  }
+  for (const f of o.external ? ['source', 'id'] : ['source', 'id', 'email']) if (!o[f]) throw new UsageError(`haystash import users needs --${f}`);
+  if (!o.external && !o.hash) throw new UsageError('haystash import users needs --hash (or --external, if your app signs users in itself)');
+  const result = await importUsersCommand({
+    client,
+    opts: {
+      from: source.url, table: o.source, id: o.id, email: o.email, hash: o.hash, name: o.name,
+      where: o.where, filter: o.filter, db: o.db, schema: o.schema ?? 'public', dryRun: !!o['dry-run'],
+      external: !!o.external,
+    },
+    io,
+  });
+  return { result, code: 0 };
+}
+
+async function lock({ o, pos, client, io }) {
+  const m = pos.length === 2 ? /^([^.]+)\.(.+)$/.exec(pos[1]) : null;
+  if (!m) throw new UsageError('usage: haystash lock <table>.<column> [--dry-run]');
+  const result = await lockColumn({
+    client,
+    table: m[1],
+    column: m[2],
+    opts: { dryRun: !!o['dry-run'], yes: !!o.yes, wait: !o['no-wait'] },
+    confirm: typedConfirmation,
+    io,
+  });
+  return { result, code: lockExitCode(result) };
+}
+
+/** Each command: checks its arguments, runs, and resolves to `{ result, code }`. */
+const RUN = {
+  async status({ pos, client }) {
+    if (pos.length !== 1) throw new UsageError('haystash status takes no arguments');
+    return { result: await status({ client }), code: 0 };
+  },
+  async access({ pos, client }) {
+    if (pos.length !== 3) throw new UsageError('usage: haystash access <table> <private|owner|public_read>');
+    return { result: await access({ client, table: pos[1], mode: pos[2] }), code: 0 };
+  },
+  'import postgres': importTablesCommand,
+  'import mongodb': importTablesCommand,
+  'import users': importUsers,
+  lock,
+};
+
+async function main(argv) {
+  const args = parse(argv);
+  if (args.help) return args;
+  const { source, io, client } = connect(args);
+  const { result, code } = await RUN[args.command]({ ...args, source, client, io });
+  io.print(args.o.json ? JSON.stringify(result, null, 2) : render(result));
   return { code };
 }
 

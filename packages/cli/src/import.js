@@ -18,10 +18,10 @@ const MAX_BODY = 8 * 1024 * 1024;
 // ---- Names ---------------------------------------------------------------------------------------
 
 /** The server accepts letters, digits and `_`, not starting with a digit, at most 55 bytes. */
-export const MAX_NAME = 55;
+const MAX_NAME = 55;
 const VALID = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
-export const validName = n => VALID.test(n) && n.length <= MAX_NAME;
+const validName = n => VALID.test(n) && n.length <= MAX_NAME;
 
 function sanitize(name) {
   let s = Array.from(name, ch => (/[A-Za-z0-9_]/.test(ch) ? ch : '_')).join('');
@@ -93,7 +93,7 @@ export function idString(s) {
  * Add the owner column to a plan (SPEC §9: the mapped value, as text, goes to `owner`).
  * `field` is the source name of the mapped column. Returns an error message, or null.
  */
-export function applyOwner(plan, field, { notNull }) {
+function applyOwner(plan, field, { notNull }) {
   const mapped = plan.columns.find(c => c.source === field);
   const existing = plan.columns.find(c => c.name === 'owner');
   if (existing && existing.source !== field) {
@@ -121,9 +121,10 @@ export function applyOwner(plan, field, { notNull }) {
   return null;
 }
 
-/** Column names that usually hold password hashes. */
+/** Why the server left a row out with --skip-unknown-owners. */
 const UNKNOWN_OWNER = 'owner is not a user or imported user in the Key Gate (--skip-unknown-owners)';
 
+/** Column names that usually hold password hashes. */
 const HASHY = /^(password|passwd|pw|pwd|pass)(_?hash(ed)?)?$|^(password|pw)_?digest$|^hash(ed)?_?password$|^encrypted_?password$/i;
 
 // ---- Rows --------------------------------------------------------------------------------------
@@ -259,104 +260,7 @@ export async function importTables({ client, adapter, selected, opts, io }) {
     };
     results.push(result);
     try {
-      if (t.refused) {
-        result.status = 'refused';
-        result.error = t.refused;
-        continue;
-      }
-      const existing = await client.table(t.name);
-      result.existing_access = existing?.access ?? null;
-      if (existing && !opts.append) {
-        result.status = 'exists';
-        result.notes.push(`${t.name} already exists in Haystash DB: skipped (re-run with --append to add the rows it is missing)`);
-        continue;
-      }
-      const ownerField = opts.owners.get(t.source) ?? opts.owners.get(t.sourceName);
-      const plan = await adapter.describe(t, { ownerField });
-      result.notes.push(...(plan.notes ?? []));
-      if (!plan.refused && ownerField) {
-        const err = applyOwner(plan, ownerField, { notNull: opts.skipUnknownOwners || plan.ownerNulls === 0 });
-        if (err) plan.refused = err;
-        else if (plan.ownerNulls > 0 && !opts.skipUnknownOwners) {
-          result.notes.push(`${plan.ownerNulls} rows have no value in ${ownerField}: their owner stays empty, so "owner" is nullable and this table cannot be given access "owner" until they are fixed or deleted`);
-        }
-      }
-      const hashes = plan.columns.filter(c => HASHY.test(c.source)).map(c => c.source);
-      if (hashes.length) {
-        result.notes.push(`${hashes.join(', ')} ${hashes.length === 1 ? 'looks like a column' : 'look like columns'} of password hashes: imported rows are readable by your backend and the admin API. ` +
-          'Leave them out with --skip-columns, and use haystash import users for passwords');
-      }
-      result.columns = plan.columns.map(c => ({
-        source: c.source, name: c.name, type: c.type, nullable: c.nullable, primary_key: !!c.primary_key, note: c.note ?? null,
-      }));
-      if (plan.refused) {
-        result.status = 'refused';
-        result.error = plan.refused;
-        continue;
-      }
-      if (existing) {
-        const why = appendable(plan, existing);
-        if (why) {
-          result.status = 'refused';
-          result.error = `cannot append to ${t.name}: ${why}`;
-          continue;
-        }
-      }
-      if (opts.dryRun) {
-        result.status = existing ? 'would append' : 'planned';
-        continue;
-      }
-      if (!existing) {
-        await client.createTable({
-          name: t.name,
-          bare: true,
-          columns: plan.columns.map(c => ({ name: c.name, type: c.type, nullable: c.nullable, primary_key: !!c.primary_key })),
-        });
-        io.progress(`${t.name}: created`);
-      }
-      result.status = existing ? 'appended' : 'created';
-      const keys = plan.columns.map(c => JSON.stringify(c.name));
-      const batcher = new Batcher({
-        client,
-        table: t.name,
-        append: !!existing,
-        unknownOwners: !ownerField ? undefined : opts.skipUnknownOwners ? 'skip' : opts.allowUnknownOwners ? 'allow' : undefined,
-        maxRows: opts.batchRows, maxBytes: opts.batchBytes, io, result,
-      });
-      for await (const rec of adapter.rows(plan)) {
-        result.read++;
-        if (rec.error) {
-          skip(result, rec.error);
-          continue;
-        }
-        // Rows with no owner value at all are left out here; the server checks the others
-        // against the Key Gate (unknown_owners=skip) and counts them.
-        if (ownerField && opts.skipUnknownOwners && (rec.owner === null || rec.owner === undefined || rec.owner === '')) {
-          skip(result, `no owner in ${ownerField} (--skip-unknown-owners)`);
-          continue;
-        }
-        await batcher.add(rowJson(keys, plan, rec), result.read);
-      }
-      await batcher.flush(true);
-      if (batcher.allowed) {
-        result.notes.push(`${batcher.allowed} row${batcher.allowed === 1 ? ' has an owner' : 's have owners'} the Key Gate does not know (--allow-unknown-owners): no column of ${t.name} can be locked until those users are imported or the rows are deleted`);
-      }
-      if (plan.jsonNulls) {
-        result.notes.push(`${plan.jsonNulls} JSON null value${plan.jsonNulls === 1 ? ' in jsonb columns is' : 's in jsonb columns are'} stored as SQL NULL, as Haystash stores every JSON null`);
-      }
-      if (result.already_present) {
-        result.notes.push(`${result.already_present} rows were already there and were left as they are`);
-      }
-      if (opts.access && ownerField) {
-        try {
-          const after = await client.setAccess(t.name, opts.access);
-          result.access = after.access;
-        } catch (e) {
-          result.notes.push(`access could not be set to ${opts.access}: ${e.readable ?? e.message}`);
-          result.status = 'failed';
-          result.error = `rows imported, but access could not be set to ${opts.access}`;
-        }
-      }
+      await importTable({ client, adapter, t, opts, io, result });
     } catch (e) {
       if (e instanceof UnknownOwners) {
         stopped = e.info;
@@ -373,6 +277,110 @@ export async function importTables({ client, adapter, selected, opts, io }) {
     }
   }
   return { tables: results, stopped };
+}
+
+/** One table: plan it, then (unless refused or a dry run) create it and copy its rows. Its
+ * outcome goes into `result`; throws for a failure that stops the table. */
+async function importTable({ client, adapter, t, opts, io, result }) {
+  const refuse = error => {
+    result.status = 'refused';
+    result.error = error;
+  };
+  if (t.refused) return refuse(t.refused);
+  const existing = await client.table(t.name);
+  result.existing_access = existing?.access ?? null;
+  if (existing && !opts.append) {
+    result.status = 'exists';
+    result.notes.push(`${t.name} already exists in Haystash DB: skipped (re-run with --append to add the rows it is missing)`);
+    return;
+  }
+  const ownerField = opts.owners.get(t.source) ?? opts.owners.get(t.sourceName);
+  const plan = await planTable({ adapter, t, ownerField, opts, result });
+  if (plan.refused) return refuse(plan.refused);
+  const why = existing && appendable(plan, existing);
+  if (why) return refuse(`cannot append to ${t.name}: ${why}`);
+  if (opts.dryRun) {
+    result.status = existing ? 'would append' : 'planned';
+    return;
+  }
+  if (!existing) {
+    await client.createTable({
+      name: t.name,
+      bare: true,
+      columns: plan.columns.map(c => ({ name: c.name, type: c.type, nullable: c.nullable, primary_key: !!c.primary_key })),
+    });
+    io.progress(`${t.name}: created`);
+  }
+  result.status = existing ? 'appended' : 'created';
+  await copyRows({ client, adapter, t, plan, ownerField, append: !!existing, opts, io, result });
+  if (opts.access && ownerField) {
+    try {
+      const after = await client.setAccess(t.name, opts.access);
+      result.access = after.access;
+    } catch (e) {
+      result.notes.push(`access could not be set to ${opts.access}: ${e.readable ?? e.message}`);
+      result.status = 'failed';
+      result.error = `rows imported, but access could not be set to ${opts.access}`;
+    }
+  }
+}
+
+/** The adapter's plan of a table with the owner column added, its notes and columns in `result`. */
+async function planTable({ adapter, t, ownerField, opts, result }) {
+  const plan = await adapter.describe(t, { ownerField });
+  result.notes.push(...(plan.notes ?? []));
+  if (!plan.refused && ownerField) {
+    const err = applyOwner(plan, ownerField, { notNull: opts.skipUnknownOwners || plan.ownerNulls === 0 });
+    if (err) plan.refused = err;
+    else if (plan.ownerNulls > 0 && !opts.skipUnknownOwners) {
+      result.notes.push(`${plan.ownerNulls} rows have no value in ${ownerField}: their owner stays empty, so "owner" is nullable and this table cannot be given access "owner" until they are fixed or deleted`);
+    }
+  }
+  const hashes = plan.columns.filter(c => HASHY.test(c.source)).map(c => c.source);
+  if (hashes.length) {
+    result.notes.push(`${hashes.join(', ')} ${hashes.length === 1 ? 'looks like a column' : 'look like columns'} of password hashes: imported rows are readable by your backend and the admin API. ` +
+      'Leave them out with --skip-columns, and use haystash import users for passwords');
+  }
+  result.columns = plan.columns.map(c => ({
+    source: c.source, name: c.name, type: c.type, nullable: c.nullable, primary_key: !!c.primary_key, note: c.note ?? null,
+  }));
+  return plan;
+}
+
+/** Read the table's rows from the source and send them in batches, then note what to know. */
+async function copyRows({ client, adapter, t, plan, ownerField, append, opts, io, result }) {
+  const keys = plan.columns.map(c => JSON.stringify(c.name));
+  const batcher = new Batcher({
+    client,
+    table: t.name,
+    append,
+    unknownOwners: !ownerField ? undefined : opts.skipUnknownOwners ? 'skip' : opts.allowUnknownOwners ? 'allow' : undefined,
+    maxRows: opts.batchRows, maxBytes: opts.batchBytes, io, result,
+  });
+  for await (const rec of adapter.rows(plan)) {
+    result.read++;
+    if (rec.error) {
+      skip(result, rec.error);
+      continue;
+    }
+    // Rows with no owner value at all are left out here; the server checks the others
+    // against the Key Gate (unknown_owners=skip) and counts them.
+    if (ownerField && opts.skipUnknownOwners && (rec.owner === null || rec.owner === undefined || rec.owner === '')) {
+      skip(result, `no owner in ${ownerField} (--skip-unknown-owners)`);
+      continue;
+    }
+    await batcher.add(rowJson(keys, plan, rec), result.read);
+  }
+  await batcher.flush(true);
+  if (batcher.allowed) {
+    result.notes.push(`${batcher.allowed} row${batcher.allowed === 1 ? ' has an owner' : 's have owners'} the Key Gate does not know (--allow-unknown-owners): no column of ${t.name} can be locked until those users are imported or the rows are deleted`);
+  }
+  if (plan.jsonNulls) {
+    result.notes.push(`${plan.jsonNulls} JSON null value${plan.jsonNulls === 1 ? ' in jsonb columns is' : 's in jsonb columns are'} stored as SQL NULL, as Haystash stores every JSON null`);
+  }
+  if (result.already_present) {
+    result.notes.push(`${result.already_present} rows were already there and were left as they are`);
+  }
 }
 
 /** The commands to run next, from what was imported. */

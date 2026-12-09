@@ -7,7 +7,7 @@ import {
   Connection, HaystashError, Query, createServiceClient, errorOf, fail, isLocked, normalizeUrl, ok, timed,
 } from './server.js';
 import {
-  browserStorage, defaultStorage, deviceNameFor, fileStorage, indexedDbLocalStore, memoryLocalStore, memoryStorage,
+  browserStorage, defaultStorage, deviceNameFor, fileStorage, indexedDbLocalStore, memoryLocalStore, memoryStorage, unreadable,
 } from './storage.js';
 import { Sync, localTable, offlineOptions } from './offline.js';
 
@@ -60,16 +60,6 @@ function need(args, ...names) {
   }
 }
 
-/**
- * This device's two records for one server: the manifest state, and one account record
- * `{ devices: { [email]: factors }, refused: { [email]: true }, kept: { [email]: [factors] },
- * session: { email, token } | null }`, so no email appears in a key name. An account that
- * signs in with tickets is kept under `id:<user id>` in place of the email (`emailKey`). A
- * record whose sign-up this device could not confirm carries `unconfirmed: true`, set by Rust
- * and cleared once the record unlocks. `refused` marks
- * factors the server last refused (§8: kept all the same); `kept` holds the factors that were
- * replaced, newest first (the five most recent), offered again at sign-in. Storage failures become coded errors.
- */
 /** How many replaced records of factors are kept per email (§8). */
 const KEPT_FACTORS = 5;
 
@@ -111,6 +101,16 @@ function heldUsers(a) {
   return [...new Set(all.map(c => c?.user_id).filter(u => typeof u === 'string'))];
 }
 
+/**
+ * This device's two records for one server: the manifest state, and one account record
+ * `{ devices: { [email]: factors }, refused: { [email]: true }, kept: { [email]: [factors] },
+ * session: { email, token } | null }`, so no email appears in a key name. An account that
+ * signs in with tickets is kept under `id:<user id>` in place of the email (`emailKey`). A
+ * record whose sign-up this device could not confirm carries `unconfirmed: true`, set by Rust
+ * and cleared once the record unlocks. `refused` marks
+ * factors the server last refused (§8: kept all the same); `kept` holds the factors that were
+ * replaced, newest first (the five most recent), offered again at sign-in. Storage failures become coded errors.
+ */
 class Store {
   constructor(storage, base) {
     this.storage = storage;
@@ -154,7 +154,7 @@ class Store {
       const a = JSON.parse(raw);
       return { devices: a.devices ?? {}, refused: a.refused ?? {}, kept: a.kept ?? {}, session: a.session ?? null };
     } catch {
-      throw new HaystashError({ code: 'storage_unreadable', message: 'a value this device stored can no longer be read' });
+      throw unreadable();
     }
   }
 
@@ -489,17 +489,16 @@ class Auth {
   async enrolled(r, key) {
     try {
       await this.store.updateAccount(a => {
-        const email = key;
-        const old = a.devices[email];
+        const old = a.devices[key];
         if (r.replaces || !old) {
           // Factors replaced are set aside, never deleted (§8): every earlier record that
           // differs in any way, newest first, the five most recent.
-          const aside = [old, ...(a.kept[email] ?? [])].filter(k => k && !sameFactors(k, r.creds));
+          const aside = [old, ...(a.kept[key] ?? [])].filter(k => k && !sameFactors(k, r.creds));
           const unique = keepAside(aside.filter((k, i) => aside.findIndex(j => sameFactors(j, k)) === i));
-          if (unique.length) a.kept[email] = unique;
-          else delete a.kept[email];
-          a.devices[email] = r.creds;
-          delete a.refused[email];
+          if (unique.length) a.kept[key] = unique;
+          else delete a.kept[key];
+          a.devices[key] = r.creds;
+          delete a.refused[key];
         }
         const token = this.wasm.session();
         a.session = this.persist && token ? { email: key, token } : null;
@@ -509,6 +508,12 @@ class Auth {
     }
     if (r.cancelled) return cancelled();
     return r.unconfirmed ? new HaystashError(r.unconfirmed) : null;
+  }
+
+  /** `enrolled`, answered as a new device's sign-in: `{ user }` or the error. */
+  async enrolledAs(r, key) {
+    const error = await this.enrolled(r, key);
+    return error ? fail(error) : ok({ user: r.user });
   }
 
   /**
@@ -671,8 +676,7 @@ class Auth {
     return this.turn(async g => {
       const key = this.newDeviceKey;
       const r = await call(this.wasm, 'recover', recoveryCode, g);
-      const error = await this.enrolled(r, key);
-      return error ? fail(error) : ok({ user: r.user });
+      return this.enrolledAs(r, key);
     });
   }
 
@@ -783,8 +787,7 @@ class Auth {
       } finally {
         out.fill(0);
       }
-      const error = await this.enrolled(r, key);
-      return error ? fail(error) : ok({ user: r.user });
+      return this.enrolledAs(r, key);
     });
   }
 
@@ -823,8 +826,7 @@ class Auth {
     return this.turn(async g => {
       const key = this.newDeviceKey;
       const r = await call(this.wasm, 'useKeeper', args.idToken, g);
-      const error = await this.enrolled(r, key);
-      return error ? fail(error) : ok({ user: r.user });
+      return this.enrolledAs(r, key);
     });
   }
 
@@ -845,8 +847,7 @@ class Auth {
       const r = await this.turn(async () => {
         const e = await call(this.wasm, 'pollApproval', g, id);
         if (!e) return null;
-        const error = await this.enrolled(e, key);
-        return error ? fail(error) : ok({ user: e.user });
+        return this.enrolledAs(e, key);
       }, g);
       if (r) return r;
     }

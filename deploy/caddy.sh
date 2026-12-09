@@ -3,8 +3,7 @@
 # own apt repository, then reloads it. Caddy 2.10+ offers and prefers the hybrid post-quantum key
 # exchange X25519MLKEM768 by default; the distribution packages are older and offer only classical
 # key exchange. Idempotent: does nothing but the reload when Caddy is already there.
-# Keeps the existing /etc/caddy/Caddyfile. Shared by the deploy scripts (deploy/digitalocean/up.sh
-# for the storage network, and the production server's setup and deploy).
+# Keeps the existing /etc/caddy/Caddyfile. Used by the production server's setup and deploy.
 set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
 keyring=/usr/share/keyrings/caddy-stable-archive-keyring.gpg

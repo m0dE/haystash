@@ -21,10 +21,10 @@
 // → base64 string, anything else → its MongoDB Extended JSON (relaxed) form.
 
 import mongodb from 'mongodb';
+import { assignNames, idString } from './import.js';
 
 const { MongoClient } = mongodb;
 const { EJSON } = mongodb.BSON;
-import { assignNames, idString } from './import.js';
 
 const SAFE = 2 ** 53;
 
@@ -116,7 +116,7 @@ function decimalJson(d) {
 }
 
 /** A value as JSON text, by the documented rules for nested values. */
-export function toJson(v) {
+function toJson(v) {
   if (v === null || v === undefined) return 'null';
   switch (typeof v) {
     case 'string': return JSON.stringify(v);
@@ -141,7 +141,7 @@ export function toJson(v) {
 }
 
 /** A value as id text (SPEC §9), or null when it has no single text form. */
-export function idText(v) {
+function idText(v) {
   switch (kindOf(v)) {
     case 'string': return idString(v);
     case 'objectId': return v.toHexString();
@@ -213,17 +213,18 @@ export function mongoSource({ client, db }, { skipColumns = new Set() } = {}) {
   const isSkipped = (coll, field) => skipColumns.has(`${coll}.${field}`);
 
   return {
-    kind: 'mongodb',
-
     async tables() {
       const { list, map } = await load();
-      return list.map(c => ({
-        source: c.name,
-        sourceName: c.name,
-        name: map.get(c.name).name,
-        notes: map.get(c.name).why ? [`table ${map.get(c.name).why}`] : [],
-        refused: c.type === 'view' ? `${c.name} is a view; import the collections it reads from` : null,
-      }));
+      return list.map(c => {
+        const { name, why } = map.get(c.name);
+        return {
+          source: c.name,
+          sourceName: c.name,
+          name,
+          notes: why ? [`table ${why}`] : [],
+          refused: c.type === 'view' ? `${c.name} is a view; import the collections it reads from` : null,
+        };
+      });
     },
 
     /** Scan every document of the collection and plan its columns. */
@@ -245,7 +246,6 @@ export function mongoSource({ client, db }, { skipColumns = new Set() } = {}) {
           if (o === null || o === undefined || idText(o) === null) plan.ownerNulls++;
         }
       }
-      plan.rowsSeen = count;
       plan.scanned = new Set(fields.keys());
       plan.notes.push(`${count} documents scanned to choose column types`);
       if (ownerField && ownerField !== '_id' && !fields.has(ownerField) && count > 0) {
@@ -290,15 +290,13 @@ export function mongoSource({ client, db }, { skipColumns = new Set() } = {}) {
     async *rows(plan) {
       const native = plan.columns.filter(c => !c.added);
       const own = plan.ownerSource;
-      let n = 0;
       for await (const doc of db.collection(plan.sourceName).find({}, { sort: { _id: 1 } })) {
-        n++;
         // A document written between the two scans may not fit the columns chosen: skip it and
         // say so, rather than drop a field or fail the batch.
         const changed = Object.keys(doc).find(k => !plan.scanned.has(k))
           ?? native.find(c => c.kinds && c.type !== 'jsonb' && !c.kinds.has(kindOf(doc[c.field])) && kindOf(doc[c.field]) !== 'null')?.source;
         if (changed) {
-          yield { error: `the document changed after the type scan (field ${changed}); import again with --append to add it`, n };
+          yield { error: `the document changed after the type scan (field ${changed}); import again with --append to add it` };
           continue;
         }
         try {
@@ -306,7 +304,7 @@ export function mongoSource({ client, db }, { skipColumns = new Set() } = {}) {
           const o = own ? (own === '_id' ? doc._id : doc[own]) : null;
           yield { cells, owner: own ? idText(o) : null };
         } catch (e) {
-          yield { error: `a value could not be converted (${e.message})`, n };
+          yield { error: `a value could not be converted (${e.message})` };
         }
       }
     },

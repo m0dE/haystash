@@ -20,7 +20,9 @@ export class ApiError extends Error {
 }
 
 const RETRY_CODES = new Set(['busy', 'rate_limited', 'timeout']);
-const sleep = ms => new Promise(r => setTimeout(r, ms));
+export const sleep = ms => new Promise(r => setTimeout(r, ms));
+/** The admin path of a table, or of one of its columns. */
+const tablePath = (table, column) => `/admin/tables/${encodeURIComponent(table)}${column === undefined ? '' : `/columns/${encodeURIComponent(column)}`}`;
 
 /** Whether a failed request may be sent again unchanged. */
 function retryable(e) {
@@ -137,7 +139,7 @@ export class AdminClient {
   /** The table, or `null` when there is none. */
   async table(name) {
     try {
-      return await this.get(`/admin/tables/${encodeURIComponent(name)}`);
+      return await this.get(tablePath(name));
     } catch (e) {
       if (e.status === 404 && e.code === 'not_found') return null;
       throw e;
@@ -158,21 +160,21 @@ export class AdminClient {
     if (skipExisting) q.set('on_conflict', 'skip');
     if (unknownOwners) q.set('unknown_owners', unknownOwners);
     const query = q.size ? `?${q}` : '';
-    return this.request('POST', `/admin/tables/${encodeURIComponent(table)}/rows${query}`, rowsJson);
+    return this.request('POST', `${tablePath(table)}/rows${query}`, rowsJson);
   }
 
   setAccess(table, access) {
-    return this.request('PUT', `/admin/tables/${encodeURIComponent(table)}/access`, { access });
+    return this.request('PUT', `${tablePath(table)}/access`, { access });
   }
 
   /** The §5 dry-run report. */
   lockReport(table, column) {
-    return this.request('POST', `/admin/tables/${encodeURIComponent(table)}/columns/${encodeURIComponent(column)}/lock`, { dry_run: true });
+    return this.request('POST', `${tablePath(table, column)}/lock`, { dry_run: true });
   }
 
   /** Start a lock: `{state, manifest_version}`. Not retried: a repeat would answer `already_locked`. */
   lockStart(table, column) {
-    return this.request('POST', `/admin/tables/${encodeURIComponent(table)}/columns/${encodeURIComponent(column)}/lock`, {}, { retry: false });
+    return this.request('POST', `${tablePath(table, column)}/lock`, {}, { retry: false });
   }
 
   importUsers(users) { return this.request('POST', '/admin/import/users', users); }

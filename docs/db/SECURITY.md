@@ -173,8 +173,9 @@ table above). What the fixes left open, or what was not fixed, is in the known l
 28).
 
 **This is not an external audit.** The reviews were done inside the project, by reviewers who
-had the same repository and documents as the authors, and may share their blind spots. The
-formal models under `docs/proofs` predate the new approval flow and do not cover it.
+had the same repository and documents as the authors, and may share their blind spots. No
+formal model covers Haystash DB; the earlier design's protocol models were removed in December
+2026.
 
 ## Sign-in by your app (tickets)
 

@@ -272,18 +272,6 @@ pub(crate) fn routes(st: Arc<AppState>, with_admin: bool) -> Router {
     r.merge(web::router(st.clone()))
         .layer(middleware::from_fn_with_state(st, cors))
         .layer(middleware::from_fn(web::security_headers))
-        .layer(middleware::from_fn(no_gate_directory))
-}
-
-/// The Key Gate's user directory hands any signed-in user anyone's public sealing key, and
-/// nothing in this product uses it: not served, under either gate prefix (device review L9).
-async fn no_gate_directory(req: Request, next: Next) -> Response {
-    match req.uri().path() {
-        "/gate/directory" | "/gate/v1/directory" => {
-            ApiError::not_found("no such route").into_response()
-        }
-        _ => next.run(req).await,
-    }
 }
 
 /// §5: a signed-in user's first `/v1` request after a lock started seals that user's Waiting

@@ -65,8 +65,6 @@ pub(crate) async fn build(
             schema: haystash_gate::store::DEFAULT_SCHEMA.into(),
             master_key: secrets.master_key,
             admin_token: secrets.admin_token.clone(),
-            services: vec![],
-            witnesses: vec![],
             rate_per_sec: cfg.rate_per_sec.unwrap_or(GATE_RATE_PER_SEC),
             trust_forwarded: cfg.trust_proxy,
             max_deletes_ceiling: 20,

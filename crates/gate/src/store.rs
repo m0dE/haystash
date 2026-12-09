@@ -6,8 +6,8 @@
 //!
 //! Every read and write of the gate goes through [`Gate::db`], which hands out one connection
 //! at a time, in turn. That keeps the guarantees the gate was written with (one writer: the
-//! access-log hash chains, the key-transparency log's indexes, a session decided on and acted
-//! on under one hold); the server's lock on the database (§4.1) keeps a second server away.
+//! access-log hash chains, a session decided on and acted on under one hold); the server's lock
+//! on the database (§4.1) keeps a second server away.
 
 use crate::Gate;
 use anyhow::{bail, Context};

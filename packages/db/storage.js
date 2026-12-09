@@ -17,6 +17,9 @@ const td = new TextDecoder();
 const WRAP_KEY = 'wrap-key';
 const VALUE = 'value:';
 
+/** The error for a stored value that is there but cannot be read. */
+export const unreadable = () => new HaystashError({ code: 'storage_unreadable', message: 'a value this device stored can no longer be read' });
+
 /** Keeps values in memory: nothing survives a reload. The default outside browsers. */
 export function memoryStorage() {
   const m = new Map();
@@ -44,7 +47,6 @@ export function fileStorage(path) {
   if (typeof path !== 'string' || path === '') throw new TypeError('fileStorage needs a file path');
   let fs = null;
   let queue = Promise.resolve();
-  const unreadable = () => new HaystashError({ code: 'storage_unreadable', message: 'a value this device stored can no longer be read' });
   const load = async () => {
     fs ??= await import('node:fs/promises');
     let text;
@@ -128,7 +130,7 @@ export function encryptedStorage(backend) {
         const pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: box.iv, additionalData: te.encode(name) }, k, box.ct);
         return td.decode(pt);
       } catch {
-        throw new HaystashError({ code: 'storage_unreadable', message: 'a value this device stored can no longer be read' });
+        throw unreadable();
       }
     },
     async set(name, value) {
@@ -140,31 +142,45 @@ export function encryptedStorage(backend) {
   };
 }
 
-/** An IndexedDB object store as a backend for `encryptedStorage`. */
-export function indexedDbBackend(dbName = 'haystash-db') {
+/**
+ * One IndexedDB database `dbName` (version 1) holding one object store `name`, opened on first
+ * use. Gives `run(mode, fn)`, which runs `fn(store, done)` in one transaction and resolves to
+ * what `done` was given. `strict`: read-write transactions ask for strict durability.
+ * `yieldOnUpgrade`: the database is closed (and opened again on next use) when another tab
+ * wants to upgrade it.
+ */
+function indexedDbRunner(dbName, name, { strict = false, yieldOnUpgrade = false } = {}) {
   let db = null;
   const open = () => {
     db ??= new Promise((resolve, reject) => {
       const q = indexedDB.open(dbName, 1);
-      q.onupgradeneeded = () => q.result.createObjectStore('kv');
-      q.onsuccess = () => resolve(q.result);
+      q.onupgradeneeded = () => q.result.createObjectStore(name);
+      q.onsuccess = () => {
+        const d = q.result;
+        if (yieldOnUpgrade) d.onversionchange = () => { d.close(); db = null; };
+        resolve(d);
+      };
       q.onerror = () => reject(q.error);
       q.onblocked = () => reject(new Error('IndexedDB is blocked by another tab'));
     }).catch(e => { db = null; throw e; });
     return db;
   };
-  /** Runs `fn(store, done)` in one transaction; resolves to what `done` was given. */
-  const run = async (mode, fn) => {
+  return async (mode, fn) => {
     const d = await open();
     return new Promise((resolve, reject) => {
-      const t = d.transaction('kv', mode);
+      const t = strict && mode === 'readwrite' ? d.transaction(name, mode, { durability: 'strict' }) : d.transaction(name, mode);
       let out;
-      fn(t.objectStore('kv'), v => { out = v; });
+      fn(t.objectStore(name), v => { out = v; });
       t.oncomplete = () => resolve(out);
       t.onerror = () => reject(t.error);
       t.onabort = () => reject(t.error ?? new Error('IndexedDB transaction aborted'));
     });
   };
+}
+
+/** An IndexedDB object store (`kv`) as a backend for `encryptedStorage`. */
+function indexedDbBackend(dbName = 'haystash-db') {
+  const run = indexedDbRunner(dbName, 'kv');
   return {
     get: key => run('readonly', (s, done) => { s.get(key).onsuccess = e => done(e.target.result); }),
     set: (key, value) => run('readwrite', s => { s.put(value, key); }),
@@ -219,7 +235,8 @@ export function deviceNameFor(userAgent) {
 //
 // `store` is `row:<table>`, `outbox` or `meta`; keys are strings.
 
-const LOCAL_OP = op => {
+/** Throws unless `op` is a well-formed local write (see above). */
+const checkLocalOp = op => {
   if (op === null || typeof op !== 'object' || typeof op.store !== 'string') throw new TypeError('a local write names a store');
   if (!op.clear && typeof op.key !== 'string') throw new TypeError('a local write names a key');
   if (!op.clear && !op.delete && !(op.value instanceof Uint8Array)) throw new TypeError('a local record is bytes');
@@ -250,7 +267,7 @@ export function memoryLocalStore() {
           return [...m.keys()].sort().map(k => [k, m.get(k).slice()]);
         },
         async write(ops) {
-          ops.forEach(LOCAL_OP); // checked first: all or nothing
+          ops.forEach(checkLocalOp); // checked first: all or nothing
           for (const op of ops) {
             if (op.clear) store(op.store).clear();
             else if (op.delete) store(op.store).delete(op.key);
@@ -274,32 +291,7 @@ export function memoryLocalStore() {
  * `[ns, store, key]`): the default in browsers. Each `write` is one transaction.
  */
 export function indexedDbLocalStore(dbName = 'haystash-db-local') {
-  let db = null;
-  const open = () => {
-    db ??= new Promise((resolve, reject) => {
-      const q = indexedDB.open(dbName, 1);
-      q.onupgradeneeded = () => q.result.createObjectStore('records');
-      q.onsuccess = () => {
-        const d = q.result;
-        d.onversionchange = () => { d.close(); db = null; };
-        resolve(d);
-      };
-      q.onerror = () => reject(q.error);
-      q.onblocked = () => reject(new Error('IndexedDB is blocked by another tab'));
-    }).catch(e => { db = null; throw e; });
-    return db;
-  };
-  const run = async (mode, fn) => {
-    const d = await open();
-    return new Promise((resolve, reject) => {
-      const t = mode === 'readwrite' ? d.transaction('records', mode, { durability: 'strict' }) : d.transaction('records', mode);
-      let out;
-      fn(t.objectStore('records'), v => { out = v; });
-      t.oncomplete = () => resolve(out);
-      t.onerror = () => reject(t.error);
-      t.onabort = () => reject(t.error ?? new Error('IndexedDB transaction aborted'));
-    });
-  };
+  const run = indexedDbRunner(dbName, 'records', { strict: true, yieldOnUpgrade: true });
   // `[ns, store, …]` sorts below `[ns, store, []]`: an array sorts after every string.
   const range = (ns, name) => (name === undefined
     ? IDBKeyRange.bound([ns], [ns, []])
@@ -323,7 +315,7 @@ export function indexedDbLocalStore(dbName = 'haystash-db-local') {
           };
         }),
         write: ops => {
-          ops.forEach(LOCAL_OP);
+          ops.forEach(checkLocalOp);
           return run('readwrite', s => {
             for (const op of ops) {
               if (op.clear) s.delete(range(ns, op.store));

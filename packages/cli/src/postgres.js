@@ -124,8 +124,6 @@ export function postgresSource(client, { schema = 'public', skipColumns = new Se
   }
 
   return {
-    kind: 'postgres',
-
     async tables() {
       const { tables, names } = await load();
       return [...tables.keys()].map(name => {
@@ -206,25 +204,15 @@ export function postgresSource(client, { schema = 'public', skipColumns = new Se
       if (own) select.push(`${q(own)}::text`);
       const sqlText = `SELECT ${select.join(', ')} FROM ${q(schema)}.${q(plan.sourceName)} ORDER BY ${plan.order}`;
       const native = plan.columns.filter(c => !c.added);
-      await client.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
-      try {
-        await client.query(`DECLARE hs_import NO SCROLL CURSOR FOR ${sqlText}`);
-        for (;;) {
-          const r = await client.query({ text: `FETCH ${FETCH} FROM hs_import`, rowMode: 'array' });
-          for (const row of r.rows) {
-            const cells = native.map((c, i) => {
-              const v = row[i];
-              if (v === null) return 'null';
-              if (c.json && v === 'null') plan.jsonNulls = (plan.jsonNulls ?? 0) + 1;
-              return c.json ? v : JSON.stringify(v);
-            });
-            const ownerRaw = own ? row[row.length - 1] : null;
-            yield { cells, owner: ownerRaw === null ? null : idString(ownerRaw) };
-          }
-          if (r.rows.length < FETCH) break;
-        }
-      } finally {
-        await client.query('ROLLBACK').catch(() => {});
+      for await (const row of cursorRows(client, 'hs_import', `DECLARE hs_import NO SCROLL CURSOR FOR ${sqlText}`)) {
+        const cells = native.map((c, i) => {
+          const v = row[i];
+          if (v === null) return 'null';
+          if (c.json && v === 'null') plan.jsonNulls = (plan.jsonNulls ?? 0) + 1;
+          return c.json ? v : JSON.stringify(v);
+        });
+        const ownerRaw = own ? row[row.length - 1] : null;
+        yield { cells, owner: ownerRaw === null ? null : idString(ownerRaw) };
       }
     },
 
@@ -241,25 +229,36 @@ export function postgresSource(client, { schema = 'public', skipColumns = new Se
       // A --where clause can read, never change, the source: the transaction is READ ONLY, and
       // the query goes through the extended protocol, which refuses a second statement (with the
       // simple protocol `true); COMMIT; DELETE …` would end the transaction and then write).
-      await client.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
-      try {
-        try {
-          await client.query({ text: `DECLARE hs_users NO SCROLL CURSOR FOR ${sqlText}`, queryMode: 'extended' });
-        } catch (e) {
-          throw new Error(`the source refused the query${where ? ' (check --where)' : ''}: ${sourceMessage(e)}`);
-        }
-        for (;;) {
-          const r = await client.query({ text: `FETCH ${FETCH} FROM hs_users`, rowMode: 'array' });
-          for (const [i, e, h, n] of r.rows) yield { id: i, email: e, hash: h, name: n };
-          if (r.rows.length < FETCH) break;
-        }
-      } finally {
-        await client.query('ROLLBACK').catch(() => {});
-      }
+      const declare = { text: `DECLARE hs_users NO SCROLL CURSOR FOR ${sqlText}`, queryMode: 'extended' };
+      const refused = e => new Error(`the source refused the query${where ? ' (check --where)' : ''}: ${sourceMessage(e)}`);
+      for await (const [i, e, h, n] of cursorRows(client, 'hs_users', declare, refused)) yield { id: i, email: e, hash: h, name: n };
     },
 
     close: () => client.end().catch(() => {}),
   };
+}
+
+/**
+ * The rows (arrays) of cursor `name`, made by the query `declare`, read FETCH at a time inside a
+ * read-only snapshot that is rolled back at the end. `refused(e)` is the error to throw when the
+ * cursor cannot be declared.
+ */
+async function* cursorRows(client, name, declare, refused = e => e) {
+  await client.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
+  try {
+    try {
+      await client.query(declare);
+    } catch (e) {
+      throw refused(e);
+    }
+    for (;;) {
+      const r = await client.query({ text: `FETCH ${FETCH} FROM ${name}`, rowMode: 'array' });
+      yield* r.rows;
+      if (r.rows.length < FETCH) break;
+    }
+  } finally {
+    await client.query('ROLLBACK').catch(() => {});
+  }
 }
 
 /** `array_agg` comes back as Postgres array text, since every parser returns text. */

@@ -224,15 +224,19 @@ function codeScreen(person, code, error, why) {
 // ---- A browser this person has not used before ---------------------------------------------
 function newDevice(person, nd, passkey) {
   let waiting = false;
+  /** In by any of the ways below: the person has a way back, so the code counts as saved. */
+  const admitted = said => {
+    markCodeSaved(person.id);
+    toast(said);
+    notes(person);
+  };
   const pkErr = h('p', { class: 'form-error passkey-error', role: 'alert' });
   const pk = h('button', { class: 'btn primary', type: 'button', onclick: async () => {
     pkErr.textContent = '';
     const r = await busy(pk, 'Waiting for your passkey', () => nd.usePasskey());
     if (r.error) { pkErr.textContent = passkeyMessage(r.error); return; }
     waiting = false;
-    markCodeSaved(person.id); // a device that got in this way has a way back
-    toast('This browser can now open the notes');
-    notes(person);
+    admitted('This browser can now open the notes');
   } }, 'Use your passkey');
 
   const slot = h('div', { class: 'option-body' });
@@ -247,9 +251,7 @@ function newDevice(person, nd, passkey) {
     const done = await r.data.done;
     if (!waiting || done.error?.code === 'cancelled') return;
     if (done.error) { mount(slot, ask); approveErr.textContent = `The approval stopped (${done.error.code}). Try again.`; return; }
-    markCodeSaved(person.id); // approved from another device: the person has a way back
-    toast('This browser is approved');
-    notes(person);
+    admitted('This browser is approved');
   } }, 'Show the approval code');
   slot.append(ask);
 
@@ -264,9 +266,7 @@ function newDevice(person, nd, passkey) {
     const r = await busy(use, 'Checking', () => nd.recover(typed));
     if (r.error) { recErr.textContent = r.error.code === 'cancelled' ? '' : 'That recovery code was not accepted. Check it and try again.'; return; }
     waiting = false;
-    markCodeSaved(person.id); // a device that got in this way has a way back
-    toast('This browser can now open the notes');
-    notes(person);
+    admitted('This browser can now open the notes');
   } }, h('label', { class: 'label', for: 'recovery-code' }, 'Recovery code'), codeIn, recErr, use);
 
   page(

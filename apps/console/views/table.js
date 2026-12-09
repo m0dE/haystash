@@ -1,6 +1,6 @@
 // One table: columns (with lock, purge, scrub, drop), what the database holds, and access.
 import { api, href } from '../api.js';
-import { h, mount, num, plural, counted, date, ago, icon, toast, toastMade, failed, confirmTyped, sheet, sheetHead, copyButton, cellForm, cellParts, plain, FORM_TEXT } from '../ui.js';
+import { h, mount, num, plural, counted, date, ago, icon, toast, toastMade, failed, confirmTyped, sheet, sheetHead, copyButton, cellForm, cellParts, plain, FORM_TEXT, busy } from '../ui.js';
 import { ACCESS, TYPES, stateTag, progressBar, hasOwner, hasLocked, policiesWarning, checkFlag } from './parts.js';
 import { openLock, purgeColumn } from './lock.js';
 
@@ -24,7 +24,7 @@ export async function tableView(main, r, ctx) {
           h('span', null, counted(t.row_count, 'row')),
           h('span', null, t.pk ? ['Primary key ', h('code', null, t.pk)] : 'No primary key')),
         offline.el)),
-    policiesWarning(t, async () => { await ctx.refreshRail?.(); dispatchEvent(new HashChangeEvent('hashchange')); }),
+    policiesWarning(t, async () => { await ctx.refreshRail?.(); reloadView(); }),
     h('nav', { class: 'tabs', 'aria-label': 'Table sections' },
       TABS.map(([k, label]) => h('a', { href: href(`tables/${encodeURIComponent(t.name)}/${k}`), 'aria-current': k === tab ? 'page' : null }, label))),
     panel);
@@ -317,8 +317,8 @@ function accessTab(panel, t, reloadRail) {
   };
   mount(panel, h('form', { class: 'access-form', novalidate: true, onsubmit: async e => {
     e.preventDefault(); err.textContent = '';
-    save.disabled = true; save.classList.add('busy');
-    try { await api.setAccess(t.name, chosen); t.access = chosen; toast(`${t.name} is now ${ACCESS[chosen].title.toLowerCase()}`); await reloadRail(); location.hash = href(`tables/${encodeURIComponent(t.name)}/access`); dispatchEvent(new HashChangeEvent('hashchange')); }
+    busy(save);
+    try { await api.setAccess(t.name, chosen); t.access = chosen; toast(`${t.name} is now ${ACCESS[chosen].title.toLowerCase()}`); await reloadRail(); location.hash = href(`tables/${encodeURIComponent(t.name)}/access`); reloadView(); }
     catch (x) { failed(save, err, x); }
   } },
     h('fieldset', { class: 'choices' },

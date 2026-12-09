@@ -454,16 +454,6 @@ impl TestGate {
         .await
     }
 
-    /// Entries in the key-transparency log.
-    async fn kt_size(&self) -> i64 {
-        self.sql()
-            .await
-            .query_one("SELECT COUNT(*) FROM kt", &[])
-            .await
-            .unwrap()
-            .get(0)
-    }
-
     /// `/signup` as sent through a trusted proxy that saw the client at `client`.
     async fn signup_from(&self, client: &str, body: Value) -> u16 {
         self.http
@@ -510,37 +500,6 @@ async fn unfinished_signups_are_removed_after_24_hours() {
     assert_eq!(t.gate.account_state(&id(&young)).await, AccountState::Unknown);
     assert_eq!(t.leftovers(&id(&young)).await, 0);
     assert_eq!(t.gate.account_state(&id(&done)).await, AccountState::Active);
-}
-
-/// Nothing is added to the key-transparency log before `/signup/complete` (SPEC §7 item 16).
-#[tokio::test]
-async fn unfinished_signups_add_nothing_to_the_transparency_log() {
-    let t = start().await;
-    let (_, a) = t.signup("alice@x.com", PW).await;
-    let (_, b) = t.signup("bob@x.com", PW).await;
-    // A restart of an unfinished sign-up adds nothing either.
-    let (_, b2) = t.signup("bob@x.com", PW).await;
-    assert_ne!(b["user_id"], b2["user_id"]);
-    assert_eq!(t.kt_size().await, 0);
-    assert_eq!(t.complete(&a).await.0, 200);
-    assert_eq!(t.kt_size().await, 1);
-    // An identical repeat of the completion adds nothing.
-    assert_eq!(t.complete(&a).await.0, 200);
-    assert_eq!(t.kt_size().await, 1);
-    assert_eq!(t.complete(&b2).await.0, 200);
-    assert_eq!(t.kt_size().await, 2);
-    // Both finished accounts are in the directory, with a proof from the log.
-    let (st, dir) = t
-        .call(
-            "GET",
-            "/directory?email=bob@x.com",
-            a["session"].as_str(),
-            None,
-        )
-        .await;
-    assert_eq!(st, 200, "{dir}");
-    assert_eq!(dir["id"], b2["user_id"]);
-    assert!(dir["kt"]["index"].is_number(), "{dir}");
 }
 
 /// One client address may start at most 100 sign-ups an hour (SPEC §7 item 16), counted with
@@ -609,53 +568,6 @@ async fn login_refuses_an_unfinished_signup_like_a_wrong_password() {
     let (st, r) = t.login("alice@x.com", PW).await;
     assert_eq!(st, 200, "{r}");
     assert_eq!(r["user_id"], second["user_id"]);
-}
-
-/// The transparency-log entry is written in the transaction that completes the sign-up: if it
-/// cannot be written, the sign-up is not completed, and a retry completes it with its entry. A
-/// completed account always has its entry, also after an identical repeat (review M4).
-#[tokio::test]
-async fn a_completed_account_always_has_its_transparency_entry() {
-    let t = start().await;
-    let (_, r) = t.signup("alice@x.com", PW).await;
-    t.sql()
-        .await
-        .batch_execute(
-            "CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'refused'; END $$;
-             CREATE TRIGGER refuse_kt BEFORE INSERT ON kt FOR EACH ROW EXECUTE FUNCTION refuse();",
-        )
-        .await
-        .unwrap();
-    assert_eq!(t.complete(&r).await.0, 500);
-    assert_eq!(t.gate.account_state(&id(&r)).await, AccountState::Pending);
-    assert_eq!(t.kt_size().await, 0);
-    t.sql()
-        .await
-        .batch_execute("DROP TRIGGER refuse_kt ON kt")
-        .await
-        .unwrap();
-    assert_eq!(t.complete(&r).await, (200, json!({ "ok": true })));
-    assert_eq!(t.gate.account_state(&id(&r)).await, AccountState::Active);
-    assert_eq!(t.complete(&r).await.0, 200, "an identical repeat");
-    let leaves: i64 = t
-        .sql()
-        .await
-        .query_one("SELECT COUNT(*) FROM kt WHERE user_id=$1", &[&id(&r)])
-        .await
-        .unwrap()
-        .get(0);
-    assert_eq!(leaves, 1);
-    // The in-memory log agrees with the table: the directory proves the entry.
-    let (st, dir) = t
-        .call(
-            "GET",
-            "/directory?email=alice@x.com",
-            r["session"].as_str(),
-            None,
-        )
-        .await;
-    assert_eq!(st, 200, "{dir}");
-    assert_eq!(dir["kt"]["index"], 0, "{dir}");
 }
 
 /// The host sets the sign-ups per hour per address (`GateOptions::signups_per_hour`, 1 to

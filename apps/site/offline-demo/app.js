@@ -76,6 +76,10 @@ function brand() {
   return h('div', { class: 'brand' }, mark(), h('span', null, 'Offline notes'),
     DEMO && h('a', { class: 'demo-tag', href: '/', title: 'Haystash' }, 'Live demo'));
 }
+/** A `{ kind: 'ok' | 'warn', text }` notice above a form. */
+const noticeLine = notice => h('p', { class: ['notice', notice.kind] }, icon(notice.kind === 'ok' ? 'check' : 'alert'), h('span', null, notice.text));
+/** Both the browser and the sync loop say the server can be reached. */
+const isOnline = () => db.sync.status.online && navigator.onLine;
 
 let toastRegion;
 function toast(message, kind = 'ok') {
@@ -241,7 +245,7 @@ function authScreen({ mode, email = '', notice = null }) {
     h('section', { class: 'auth-side' }, brand(),
       h('h1', null, signup ? 'Notes that work offline' : 'Sign in to your notes'),
       h('p', { class: 'auth-lede' }, 'Write with or without a connection. Bodies are encrypted on this device before they are stored or sent; titles are ordinary columns.'),
-      notice && h('p', { class: ['notice', notice.kind] }, icon(notice.kind === 'ok' ? 'check' : 'alert'), h('span', null, notice.text)),
+      notice && noticeLine(notice),
       form,
       h('p', { class: 'switch' }, signup ? 'Already have an account? ' : 'New here? ',
         h('button', { class: 'link', type: 'button', onclick: () => authScreen({ mode: signup ? 'signin' : 'signup', email: emailIn.value.trim() }) },
@@ -353,7 +357,7 @@ function demoScreen({ notice = null } = {}) {
       h('h1', null, 'Try notes that work offline'),
       h('p', { class: 'auth-lede' }, 'A small app on a real Haystash project. Write with or without a connection: bodies are encrypted in this browser before they are stored or sent, and beside your notes you see what this browser and the server each hold.'),
       demoWarning(),
-      notice && h('p', { class: ['notice', notice.kind] }, icon(notice.kind === 'ok' ? 'check' : 'alert'), h('span', null, notice.text)),
+      notice && noticeLine(notice),
       go, err,
       h('p', { class: 'help demo-how' }, saved
         ? 'Your demo account is kept in this browser.'
@@ -575,7 +579,7 @@ async function signOut(opts) {
 
 function pendingSheet() {
   const n = db.sync.status.pending;
-  const online = db.sync.status.online && navigator.onLine;
+  const online = isOnline();
   sheet('Changes not synced', close => h('div', { class: 'sheet-body', id: 'pending-sheet' },
     h('h2', null, `${plural(n, 'change')} not synced yet`),
     h('p', null, `${n === 1 ? 'One change' : `${n} changes`} on this device ${n === 1 ? 'has' : 'have'} not reached the server. Signing out deletes this device’s copy of your notes, and ${n === 1 ? 'that change' : 'those changes'} with it.`),
@@ -663,7 +667,7 @@ const server = { rows: null, at: 0, error: null };
 let serverBusy = false;
 async function refreshServer() {
   if (!root.querySelector('#server')) return;
-  const online = db.sync.status.online && navigator.onLine;
+  const online = isOnline();
   if (!db.auth.user || !online || serverBusy) return renderServer();
   serverBusy = true;
   try {
@@ -686,7 +690,7 @@ function cellKind(v) {
 function renderServer() {
   const side = root.querySelector('#server');
   if (!side) return;
-  const online = db.sync.status.online && navigator.onLine;
+  const online = isOnline();
   const when = server.at
     ? (online && db.auth.user ? `As of ${CLOCK.format(server.at)}.` : `Last fetched ${CLOCK.format(server.at)}; you’re offline now.`)
     : (online ? '' : 'You’re offline: nothing fetched yet.');

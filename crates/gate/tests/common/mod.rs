@@ -130,12 +130,6 @@ impl Served {
     }
 }
 
-/// A tree head signed by `gate`'s log key, opened.
-pub fn head(gate: &Gate, c: &Claim) -> haystash_core::kt::TreeHead {
-    let key = crypto::VerifyKey::from_bytes(&unb64(&gate.public_key()).unwrap()).unwrap();
-    haystash_core::kt::open_head(c, &key).expect("signed by the gate")
-}
-
 pub async fn count(db: &TestDb, sql: &str) -> i64 {
     db.client().await.query_one(sql, &[]).await.unwrap().get(0)
 }

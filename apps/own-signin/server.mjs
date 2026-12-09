@@ -115,17 +115,17 @@ async function appRoute(req, res, path) {
   return send(res, 404, { code: 'not_found' });
 }
 
+/** `headers` without those in `drop` and those their own Connection header names (hop-by-hop). */
+function passOn(headers, drop) {
+  const named = new Set((headers.connection ?? '').toLowerCase().split(',').map(s => s.trim()));
+  return Object.fromEntries(Object.entries(headers).filter(([k]) => !drop.has(k) && !named.has(k)));
+}
+
 /** Pass the request to the Haystash DB server and stream the answer back, unchanged. */
 function forward(req, res, target) {
-  const named = new Set((req.headers.connection ?? '').toLowerCase().split(',').map(s => s.trim()));
-  const headers = {};
-  for (const [k, v] of Object.entries(req.headers)) if (!DROP_UP.has(k) && !named.has(k)) headers[k] = v;
   const open = upstream.protocol === 'https:' ? httpsRequest : httpRequest;
-  const up = open(new URL(target, upstream), { method: req.method, headers }, upRes => {
-    const namedDown = new Set((upRes.headers.connection ?? '').toLowerCase().split(',').map(s => s.trim()));
-    const down = {};
-    for (const [k, v] of Object.entries(upRes.headers)) if (!DROP_DOWN.has(k) && !namedDown.has(k)) down[k] = v;
-    res.writeHead(upRes.statusCode, down);
+  const up = open(new URL(target, upstream), { method: req.method, headers: passOn(req.headers, DROP_UP) }, upRes => {
+    res.writeHead(upRes.statusCode, passOn(upRes.headers, DROP_DOWN));
     upRes.pipe(res);
   });
   up.on('error', () => {

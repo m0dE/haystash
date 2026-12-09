@@ -1,14 +1,13 @@
-//! A gate-only account: the custody protocol of `Session` against the Key Gate, without the
-//! storage-node network (no home stream, no escape hatch). Haystash DB apps use it to hold the
-//! user's keys for locked columns (`docs/db/SPEC.md` §7, §8).
+//! A signed-in account: the custody protocol with the Key Gate. Haystash DB apps use it to hold
+//! the user's keys for locked columns (`docs/db/SPEC.md` §7, §8).
 
 use crate::session::{
     end_session, gate_approve, gate_approved_keys, gate_check_password, gate_enroll,
-    gate_finish_first_device, gate_recovery_keys, gate_signup, gate_unlock, s, FirstDevice,
-    NewAccount,
+    gate_finish_first_device, gate_recovery_keys, gate_request_approval, gate_signup, gate_unlock,
+    s, FirstDevice, NewAccount,
 };
 use crate::wraps::{self, keeper_keys, keeper_secret, passkey_keys, prf_secret, OneTimeKey};
-use crate::{DeviceCreds, Error, Pending, Platform, Session};
+use crate::{DeviceCreds, Error, Pending, Platform};
 use haystash_core::claim::Claim;
 use haystash_core::crypto::Secret;
 use haystash_core::custody::{
@@ -514,14 +513,14 @@ impl Account {
         ))
     }
 
-    /// New device, step 1: ask an existing device to approve. Show `code` to the user (made on
-    /// this device: see [`Session::request_approval`]).
+    /// New device, step 1: ask an existing device to approve. Show `code` to the user: it is made
+    /// on this device, from its own keys and a secret part, never taken from the server.
     pub async fn request_approval(
         p: &Platform,
         session: &str,
         device_name: &str,
     ) -> Result<Pending, Error> {
-        Session::request_approval(p, session, device_name).await
+        gate_request_approval(p, session, device_name).await
     }
 
     /// New device, step 2: `None` until approved; then this device is enrolled. A root that does

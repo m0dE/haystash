@@ -1,6 +1,6 @@
 // Haystash DB console: shell, routing and sign-in. Screens live in views/.
 import { api, token, whenUnauthorized } from './api.js';
-import { h, mount, icon, num } from './ui.js';
+import { h, mount, icon, num, busy, idle, mark, lockBadge, theme } from './ui.js';
 import { overview } from './views/overview.js';
 import { tablesList } from './views/tables.js';
 import { tableView } from './views/table.js';
@@ -8,23 +8,7 @@ import { usersView } from './views/users.js';
 import { connectView } from './views/connect.js';
 
 const root = document.getElementById('app');
-const THEME_KEY = 'haystash.console.theme';
-
-// ---- Theme: follows the system unless the developer picks one ---------------------------
-function applyTheme(t) {
-  if (t === 'light' || t === 'dark') document.documentElement.dataset.theme = t;
-  else delete document.documentElement.dataset.theme;
-}
-applyTheme(localStorage.getItem(THEME_KEY));
-function themeControl() {
-  const current = localStorage.getItem(THEME_KEY) || 'system';
-  const opts = [['system', 'System'], ['light', 'Light'], ['dark', 'Dark']];
-  return h('fieldset', { class: 'theme-switch' },
-    h('legend', { class: 'sr-only' }, 'Theme'),
-    opts.map(([v, label]) => h('label', null,
-      h('input', { type: 'radio', name: 'theme', value: v, checked: v === current, onchange: () => { if (v === 'system') localStorage.removeItem(THEME_KEY); else localStorage.setItem(THEME_KEY, v); applyTheme(v); } }),
-      h('span', null, label))));
-}
+const themeControl = theme('haystash.console.theme');
 
 // ---- Routing -----------------------------------------------------------------------------
 function route() {
@@ -33,22 +17,10 @@ function route() {
   if (['tables', 'users', 'connect'].includes(parts[0])) return { name: parts[0], nav: parts[0] };
   return { name: 'overview', nav: 'overview' };
 }
-export const go = path => { location.hash = '#/' + path; };
 
 // ---- Shell -------------------------------------------------------------------------------
 const ctx = { overview: null, tables: [], refreshRail: null };
 let cleanup = null;
-
-function mark() {
-  return h('span', { class: 'mark', 'aria-hidden': 'true' }, h('span'), h('span'));
-}
-
-function lockBadge(t) {
-  const cols = t.columns.filter(c => c.lock && c.lock.state !== 'dropped');
-  if (!cols.length) return null;
-  const locking = cols.some(c => c.lock.state === 'locking');
-  return h('span', { class: ['rail-dot', locking ? 'locking' : 'locked'], title: locking ? 'A column is locking' : 'Has locked columns' });
-}
 
 function rail(r) {
   const link = (href, label, key, extra) => h('a', { href: '#/' + href, class: 'rail-link', 'aria-current': r.nav === key && (key !== 'tables' || r.name === 'tables') ? 'page' : null }, label, extra);
@@ -117,7 +89,7 @@ function signIn(message) {
     e.preventDefault();
     const t = input.value.trim();
     if (!t) { err.textContent = 'Paste the admin token first.'; input.focus(); return; }
-    btn.disabled = true; btn.classList.add('busy'); err.textContent = '';
+    busy(btn, err);
     try {
       await api.check(t);
       token.set(t);
@@ -125,7 +97,7 @@ function signIn(message) {
       render();
     } catch (x) {
       err.textContent = x.status === 401 ? 'The server did not accept that token. Check for missing characters.' : x.message;
-      btn.disabled = false; btn.classList.remove('busy'); input.select();
+      idle(btn); input.select();
     }
   } },
     h('div', { class: 'brand' }, mark(), h('span', { class: 'brand-name' }, 'Haystash DB')),

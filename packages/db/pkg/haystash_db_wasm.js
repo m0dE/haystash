@@ -147,7 +147,7 @@ function __wbg_adapter_28(arg0, arg1, arg2) {
 }
 
 function __wbg_adapter_119(arg0, arg1, arg2, arg3) {
-    wasm.closure232_externref_shim(arg0, arg1, arg2, arg3);
+    wasm.closure231_externref_shim(arg0, arg1, arg2, arg3);
 }
 
 const DbClientFinalization = (typeof FinalizationRegistry === 'undefined')

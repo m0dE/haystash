@@ -1,5 +1,8 @@
 # Offline notes
 
+> **Frozen (decided 2026-12-09).** Offline tables work and are tested. No new features until
+> a user needs them; only fixes are accepted.
+
 A small notes app that shows Haystash DB's **offline tables**: a user's notes are kept on the
 device, can be read and changed with no network, and sync when the network is back. Each note
 has a `title` (an ordinary column) and a `body` (a locked column: encrypted on the device, the

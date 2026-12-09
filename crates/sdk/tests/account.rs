@@ -390,32 +390,6 @@ async fn revoked_device_cannot_unlock() {
     assert!(same_keys(&laptop, &still));
 }
 
-#[tokio::test]
-async fn session_sign_in_points_imported_users_to_account() {
-    let t = start().await;
-    let hash = "$2b$04$29K3EsX8yZLgC9y8j57vJ.tG8GIC5EwnNiYwwx3Dp4OTnAMcg6LVW";
-    t.gate.import_users(vec![ImportUser {
-        id: "legacy-7".into(),
-        email: Some("old@x.com".into()),
-        name: None,
-        password_hash: Some(hash.into()),
-        ..Default::default()
-    }]).await;
-    let net = haystash_sdk::Network::from_registry(
-        &serde_json::json!({ "nodes": [] }),
-        Native::new(std::time::Duration::from_secs(10)),
-    )
-    .unwrap();
-    let err = haystash_sdk::Session::sign_in(&t.p, &net, "old@x.com", "an imported password", None)
-        .await
-        .err()
-        .expect("an imported account can't sign in through Session");
-    match err {
-        haystash_sdk::Error::Protocol(m) => assert!(m.contains("Account::sign_in"), "{m}"),
-        other => panic!("expected a protocol error, got {other}"),
-    }
-}
-
 /// An admin call to the gate, as the console would make it.
 async fn admin(t: &TestGate, path: &str) {
     let r = haystash_sdk::tls::http_client()
@@ -627,23 +601,6 @@ async fn a_refused_signup_complete_is_not_retried() {
         panic!("expected Unconfirmed, got {err}");
     };
     assert_eq!(t.gate.account_state(&u.user_id).await, AccountState::Active);
-}
-
-#[tokio::test]
-async fn session_signup_reports_an_unconfirmed_signup_as_before() {
-    let t = start().await;
-    let net = haystash_sdk::Network::from_registry(
-        &serde_json::json!({ "nodes": [] }),
-        Native::new(std::time::Duration::from_secs(10)),
-    )
-    .unwrap();
-    let (p, completes) = t.flaky(|_| Fate::LoseAnswer);
-    let err = haystash_sdk::Session::signup(&p, &net, "alice@x.com", "Alice", PW, "laptop")
-        .await
-        .err()
-        .expect("no answer was ever heard");
-    assert_eq!(completes.load(Ordering::SeqCst), 3);
-    assert!(matches!(err, Error::Network(_)), "{err}");
 }
 
 /// What a malicious server does with one request on its way to the real gate.

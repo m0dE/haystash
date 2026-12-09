@@ -45,8 +45,6 @@ async fn start_with(opts: GateOptions) -> TestGate {
             schema: "hs_gate".into(),
             master_key: crypto::random::<32>(),
             admin_token: ADMIN.into(),
-            services: vec![],
-            witnesses: vec![],
             rate_per_sec: 0.0,
             trust_forwarded: false,
             max_deletes_ceiling: 20,
@@ -841,29 +839,7 @@ async fn redemptions_are_limited_per_address() {
 }
 
 #[tokio::test]
-async fn a_display_email_is_not_a_directory_key() {
-    let t = start().await;
-    t.mint_with("alice", Some("alice@corp.com"), None).await;
-    let alice = t.ticket_account("alice").await;
-    let (bob, _) = t.password_account("bob@x.com").await;
-    let session = alice.answer["session"].as_str().unwrap();
-    let t = &t;
-    let look = |q: String| async move {
-        t.call("GET", &format!("/directory?{q}"), Some(session), None)
-            .await
-    };
-    let unknown = look("email=nobody@x.com".into()).await;
-    assert_eq!(unknown.0, 404);
-    assert_eq!(look("email=alice@corp.com".into()).await, unknown);
-    assert_eq!(look("email=id:alice".into()).await, unknown);
-    let (st, r) = look("id=alice".into()).await;
-    assert_eq!((st, r["id"].as_str()), (200, Some("alice")), "{r}");
-    let (st, r) = look("email=bob@x.com".into()).await;
-    assert_eq!((st, r["id"].as_str()), (200, Some(bob.as_str())), "{r}");
-}
-
-#[tokio::test]
-async fn a_session_without_a_device_cannot_revoke_devices_or_grants_or_send_mail() {
+async fn a_session_without_a_device_cannot_revoke_devices() {
     let t = start().await;
     let required =
         json!({ "error": "finish signing in on this device first", "code": "device_required" });
@@ -879,55 +855,26 @@ async fn a_session_without_a_device_cannot_revoke_devices_or_grants_or_send_mail
         assert_eq!(st, 200, "{r}");
         r["session"].as_str().unwrap().to_string()
     };
-    for (user, other, device, session) in [
-        ("alice", bob.as_str(), &alice, &by_ticket),
-        (bob.as_str(), "alice", &bob_device, &by_password),
+    for (user, device, session) in [
+        ("alice", &alice, &by_ticket),
+        (bob.as_str(), &bob_device, &by_password),
     ] {
-        let grant = format!("g_{user}");
-        t.sql()
-            .await
-            .execute(
-                "INSERT INTO grants(id, user_id, grantee, label, stream, sealed, expires, created)
-                 VALUES($1, $2, 'support', 'help', 's', 'x', $3, 0)",
-                &[&grant, &user, &((now_ms() + 3_600_000) as i64)],
-            )
-            .await
-            .unwrap();
-        let mail = json!({ "to": other, "kind": "key", "blob": b64(b"sealed") });
         let revoke = format!("/devices/{}", device.device_id);
-        let grants = format!("/grants/{grant}");
-        let calls = |session: String| {
-            let (mail, revoke, grants) = (mail.clone(), revoke.clone(), grants.clone());
-            let t = &t;
-            async move {
-                [
-                    t.call("POST", "/mailbox", Some(&session), Some(mail)).await,
-                    t.call("DELETE", &grants, Some(&session), None).await,
-                    t.call("DELETE", &revoke, Some(&session), None).await,
-                ]
-            }
-        };
-        for answer in calls(session.clone()).await {
-            assert_eq!(answer, (403, required.clone()), "{user}");
-        }
+        let answer = t.call("DELETE", &revoke, Some(session), None).await;
+        assert_eq!(answer, (403, required.clone()), "{user}");
         // Nothing happened.
         assert_eq!(
-            t.count("SELECT COUNT(*) FROM mailbox WHERE from_user=$1", user).await,
-            0
-        );
-        assert_eq!(
             t.count(
-                "SELECT COUNT(*) FROM grants WHERE user_id=$1 AND revoked IS NULL",
+                "SELECT COUNT(*) FROM devices WHERE user_id=$1 AND status='active'",
                 user
             ).await,
             1
         );
-        // Once the session has unlocked its device, the same calls work.
+        // Once the session has unlocked its device, the same call works.
         let (st, r) = t.unlock(user, device, session).await;
         assert_eq!(st, 200, "{r}");
-        for (st, r) in calls(session.clone()).await {
-            assert_eq!(st, 200, "{user}: {r}");
-        }
+        let (st, r) = t.call("DELETE", &revoke, Some(session), None).await;
+        assert_eq!(st, 200, "{user}: {r}");
     }
 }
 

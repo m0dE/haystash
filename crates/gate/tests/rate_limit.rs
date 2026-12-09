@@ -25,8 +25,6 @@ async fn start(rate_per_sec: f64, trust_forwarded: bool) -> TestGate {
         schema: "hs_gate".into(),
         master_key: crypto::random::<32>(),
         admin_token: "admin-token".into(),
-        services: vec![],
-        witnesses: vec![],
         rate_per_sec,
         trust_forwarded,
         max_deletes_ceiling: 20,

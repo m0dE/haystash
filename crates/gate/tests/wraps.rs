@@ -38,8 +38,6 @@ async fn start_with(opts: GateOptions) -> TestGate {
         schema: "hs_gate".into(),
         master_key: [7; 32],
         admin_token: ADMIN.into(),
-        services: vec![],
-        witnesses: vec![],
         rate_per_sec: 0.0,
         trust_forwarded: false,
         max_deletes_ceiling: 20,

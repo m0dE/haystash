@@ -6,8 +6,8 @@
 //!
 //! Holds: user accounts (for sign-in), per-device gate secrets (encrypted at rest under the
 //! gate master key — an HSM/KMS in production), *wrapped* user roots (useless without the
-//! device secret or recovery code), public keys, sealed key shares, consent grants, and a
-//! hash-chained, signed access log per user.
+//! device secret or recovery code), public keys, and a hash-chained, signed access log per
+//! user.
 
 use argon2::password_hash::{PasswordHasher, SaltString};
 use argon2::Argon2;
@@ -19,7 +19,6 @@ use axum::{Json, Router};
 use haystash_core::claim::Claim;
 use haystash_core::custody::{event_hash, LogHead, KIND_LOG_HEAD};
 use haystash_core::encoding::{b64, unb64};
-use haystash_core::kt::{self, Hash};
 
 pub mod anchor;
 pub mod custody;
@@ -62,10 +61,6 @@ pub struct GateConfig {
     /// in an HSM / cloud KMS.
     pub master_key: [u8; 32],
     pub admin_token: String,
-    /// Hybrid box public keys of platform services users may grant access to (e.g. "support").
-    pub services: Vec<(String, Vec<u8>)>,
-    /// Haystash nodes that witness (cosign) the key-transparency log.
-    pub witnesses: Vec<String>,
     /// Per-IP requests per second (0 = no limit).
     pub rate_per_sec: f64,
     /// Behind a trusted reverse proxy: take the client IP from the last `x-forwarded-for`
@@ -140,17 +135,8 @@ pub struct Gate {
     anchor: Arc<dyn ManifestAnchor>,
     /// How long a request waits for the database before `503 gate_unavailable` (`store`).
     db_wait_ms: AtomicU64,
-    /// Set while the in-memory transparency log may lag the database (a sign-up's commit whose
-    /// request ended before its leaf was added); the next reader loads it again.
-    kt_dirty: AtomicBool,
     sign: crypto::SigningKey,
     admin_token: String,
-    services: Vec<(String, Vec<u8>)>,
-    kt_leaves: Mutex<Vec<Hash>>,
-    kt_sth: Mutex<Option<Claim>>,
-    witnesses: Vec<String>,
-    witness_lock: tokio::sync::Mutex<()>,
-    http: reqwest::Client,
     trust_forwarded: bool,
     /// `None` when `rate_per_sec` is 0 (no limit).
     limiter: Option<ratelimit::RateLimiter>,
@@ -477,7 +463,7 @@ async fn session_in(
 
 /// The live session of a request that belongs to a device, under the caller's hold of the
 /// database. A session that belongs to no device yet (after `/login` or `/ticket`, before an
-/// unlock or enrolment) cannot revoke devices or grants or send mail: `403 device_required`.
+/// unlock or enrolment) cannot revoke devices: `403 device_required`.
 async fn device_session_in(g: &Gate, db: &impl GenericClient, headers: &HeaderMap) -> ApiResult<Session> {
     let hash = g.session_hash(headers).ok_or_else(|| unauthorized("sign in required"))?;
     match session_in(g, db, &hash).await? {
@@ -577,16 +563,6 @@ pub struct Session {
     pub user: String,
 }
 
-pub struct GrantRow {
-    pub id: String,
-    pub user: String,
-    pub grantee: String,
-    pub label: String,
-    pub stream: String,
-    pub sealed: String,
-    pub expires: i64,
-}
-
 impl Gate {
     pub async fn open(cfg: GateConfig) -> anyhow::Result<Arc<Self>> {
         Gate::open_with(cfg, GateOptions::default()).await
@@ -612,18 +588,8 @@ impl Gate {
             keys: integrity::Keys::derive(&cfg.master_key),
             anchor: cfg.manifest_anchor,
             db_wait_ms: AtomicU64::new(store::DATABASE_WAIT_MS),
-            kt_dirty: AtomicBool::new(false),
             sign,
             admin_token: cfg.admin_token,
-            services: cfg.services,
-            kt_leaves: Mutex::new(vec![]),
-            kt_sth: Mutex::new(None),
-            witnesses: cfg.witnesses,
-            witness_lock: tokio::sync::Mutex::new(()),
-            http: tls::http_client_builder()
-                .timeout(std::time::Duration::from_secs(5))
-                .build()
-                .unwrap(),
             trust_forwarded: cfg.trust_forwarded,
             limiter: (cfg.rate_per_sec > 0.0).then(|| {
                 ratelimit::RateLimiter::new(
@@ -658,7 +624,6 @@ impl Gate {
         let _ = gate.me.set(Arc::downgrade(&gate));
         gate.check_master_key().await?;
         gate.check_manifest_anchor().await?;
-        gate.load_kt_leaves().await?;
         // Password checks wait until the dummy matches the costliest import on record, so the
         // first ones after a start are not checked against a cheaper one. `Ready` lets the
         // checks through even if building it fails.
@@ -702,24 +667,6 @@ impl Gate {
     /// Close the gate's connections (a server that stops). Calls after this fail.
     pub fn close(&self) {
         self.pool.close();
-    }
-
-    /// Read the key-transparency log's leaves into memory (at start, and after a migration).
-    pub(crate) async fn load_kt_leaves(&self) -> DbResult<()> {
-        let db = self.db().await?;
-        self.load_kt_leaves_in(&*db).await
-    }
-
-    /// [`Gate::load_kt_leaves`] under the caller's hold of the database.
-    async fn load_kt_leaves_in(&self, db: &impl GenericClient) -> DbResult<()> {
-        let rows = db.query("SELECT entry FROM kt ORDER BY idx", &[]).await?;
-        let leaves: Vec<Hash> = rows
-            .iter()
-            .map(|r| kt::leaf_hash(&r.get::<_, Vec<u8>>(0)))
-            .collect();
-        *self.kt_leaves.lock().unwrap() = leaves;
-        *self.kt_sth.lock().unwrap() = None;
-        Ok(())
     }
 
     /// Remove every account whose sign-up was never completed, with its devices and sessions,
@@ -809,71 +756,6 @@ impl Gate {
         });
     }
 
-    // ---- key transparency ---------------------------------------------------------------
-
-    /// Verify-then-parse a tree head signed by this gate's log key.
-    fn head_of(&self, c: &Claim) -> Option<kt::TreeHead> {
-        kt::open_head(c, &crypto::VerifyKey::from_bytes(self.sign.public()).ok()?).ok()
-    }
-
-    /// Current signed tree head (re-signed only when the log grows).
-    pub fn sth(&self) -> Claim {
-        let leaves = self.kt_leaves.lock().unwrap();
-        let mut cached = self.kt_sth.lock().unwrap();
-        if let Some(c) = cached.as_ref() {
-            if self
-                .head_of(c)
-                .is_some_and(|h| h.size == leaves.len() as u64)
-            {
-                return c.clone();
-            }
-        }
-        let c = Claim::sign(&self.sign, kt::KIND_STH, &kt::tree_head(&leaves, now_ms()));
-        *cached = Some(c.clone());
-        c
-    }
-
-    /// Write `user`'s key-transparency row in `db`'s transaction, at the next index the
-    /// database has (every append is made under the database hold, so it cannot change before
-    /// the commit); returns the index and the leaf hash to add once the transaction commits.
-    /// When the in-memory log does not match the database (a leaf that was never added because
-    /// its request ended right after its commit), it is read again first.
-    async fn kt_insert(
-        &self,
-        db: &impl GenericClient,
-        user: &str,
-        entry: &Claim,
-    ) -> DbResult<(usize, Hash)> {
-        let size = store::count(db, "kt").await? as usize;
-        if self.kt_leaves.lock().unwrap().len() != size {
-            self.load_kt_leaves_in(db).await?;
-        }
-        let leaf = kt::leaf(user, entry);
-        db.execute(
-            "INSERT INTO kt(idx, user_id, entry, at) VALUES($1, $2, $3, $4)",
-            &[&(size as i64), &user, &leaf, &(now_ms() as i64)],
-        )
-        .await?;
-        Ok((size, kt::leaf_hash(&leaf)))
-    }
-
-    /// Read the in-memory log again if a sign-up may have left it behind (`kt_dirty`).
-    async fn kt_fresh(&self) {
-        if self.kt_dirty.load(Ordering::Acquire) {
-            match self.load_kt_leaves().await {
-                Ok(()) => self.kt_dirty.store(false, Ordering::Release),
-                Err(e) => tracing::warn!("the transparency log could not be read again: {e}"),
-            }
-        }
-    }
-
-    /// Tests only: lose the newest in-memory leaf, as a sign-up whose request ended between its
-    /// commit and adding the leaf would.
-    #[doc(hidden)]
-    pub fn forget_last_kt_leaf(&self) {
-        self.kt_leaves.lock().unwrap().pop();
-    }
-
     /// Tests only: how long a request waits for the database before `503 gate_unavailable`.
     #[doc(hidden)]
     pub fn set_database_wait_ms(&self, ms: u64) {
@@ -902,83 +784,6 @@ impl Gate {
         db.execute("UPDATE users SET mac=$2 WHERE id=$1", &[&u.id, &self.user_mac(&u)])
             .await?;
         Ok(())
-    }
-
-    async fn kt_proof_for(&self, user: &str) -> Option<Value> {
-        self.kt_fresh().await;
-        let idx: i64 = self
-            .db()
-            .await
-            .ok()?
-            .query_opt(
-                "SELECT idx FROM kt WHERE user_id=$1 ORDER BY idx DESC LIMIT 1",
-                &[&user],
-            )
-            .await
-            .ok()??
-            .get(0);
-        let sth = self.sth();
-        let size = self.head_of(&sth)?.size as usize;
-        let leaves = self.kt_leaves.lock().unwrap();
-        if idx < 0 || idx as usize >= size || size > leaves.len() {
-            return None;
-        }
-        Some(
-            json!({ "index": idx, "sth": sth, "inclusion": kt::encode_proof(&kt::inclusion_proof(idx as usize, &leaves[..size])) }),
-        )
-    }
-
-    pub fn kt_consistency(&self, from: u64, to: u64) -> Option<Vec<String>> {
-        let leaves = self.kt_leaves.lock().unwrap();
-        if from == 0 || from > to || to as usize > leaves.len() {
-            return None;
-        }
-        Some(kt::encode_proof(&kt::consistency_proof(
-            from as usize,
-            &leaves[..to as usize],
-        )))
-    }
-
-    /// Hand the latest tree head to every witness with a consistency proof from what each saw.
-    pub async fn sync_witnesses(&self) -> usize {
-        self.kt_fresh().await;
-        let _g = self.witness_lock.lock().await;
-        let sth = self.sth();
-        let Some(head) = self.head_of(&sth) else {
-            return 0;
-        };
-        if head.size == 0 {
-            return 0;
-        }
-        let log = crypto::key_id(self.sign.public());
-        let mut ok = 0;
-        for w in &self.witnesses {
-            let prev = match self.http.get(format!("{w}/v1/witness/{log}")).send().await {
-                Ok(r) => r
-                    .json::<Value>()
-                    .await
-                    .ok()
-                    .and_then(|v| serde_json::from_value::<Claim>(v["sth"].clone()).ok())
-                    .and_then(|c| self.head_of(&c)),
-                Err(_) => continue,
-            };
-            let proof = prev
-                .filter(|p| p.size > 0 && p.size < head.size)
-                .and_then(|p| self.kt_consistency(p.size, head.size))
-                .unwrap_or_default();
-            let body = json!({ "key": self.public_key(), "sth": sth, "proof": proof });
-            if self
-                .http
-                .post(format!("{w}/v1/witness"))
-                .json(&body)
-                .send()
-                .await
-                .is_ok_and(|r| r.status().is_success())
-            {
-                ok += 1;
-            }
-        }
-        ok
     }
 
     #[doc(hidden)]
@@ -1289,36 +1094,6 @@ impl Gate {
         self.user_from(&r, 0).ok().map(|u| u.id)
     }
 
-    pub async fn active_grant(&self, id: &str) -> ApiResult<GrantRow> {
-        let mut db = self.db().await?;
-        let g = db
-            .query_opt("SELECT id, user_id, grantee, label, stream, sealed, expires, revoked FROM grants WHERE id=$1", &[&id])
-            .await?
-            .map(|r| {
-                (GrantRow { id: r.get(0), user: r.get(1), grantee: r.get(2), label: r.get(3), stream: r.get(4), sealed: r.get(5), expires: r.get(6) }, r.get::<_, Option<i64>>(7))
-            })
-            .ok_or_else(|| not_found("no such grant"))?;
-        if g.1.is_some() {
-            return Err(forbidden("the user revoked this grant"));
-        }
-        if g.0.expires as u64 <= now_ms() {
-            return Err(forbidden("this grant has expired"));
-        }
-        let tx = db.transaction().await?;
-        tx.execute("UPDATE grants SET uses = uses + 1 WHERE id=$1", &[&id])
-            .await?;
-        self.log_in(
-            &tx,
-            &g.0.user,
-            "grant_used",
-            "info",
-            json!({ "grant": id, "grantee": g.0.grantee, "label": g.0.label }),
-        )
-        .await?;
-        tx.commit().await?;
-        Ok(g.0)
-    }
-
     pub fn router(self: Arc<Self>) -> Router {
         Router::new()
             .route("/info", get(info))
@@ -1354,12 +1129,6 @@ impl Gate {
             .route("/pending/:id", get(get_pending))
             .route("/pending/:id/approve", post(approve_pending))
             .route("/events", get(my_events))
-            .route("/directory", get(directory))
-            .route("/kt/sth", get(kt_sth))
-            .route("/kt/consistency", get(kt_consistency_route))
-            .route("/mailbox", post(send_mail).get(read_mail))
-            .route("/grants", post(create_grant).get(my_grants))
-            .route("/grants/:id", delete(revoke_grant))
             .route("/admin/overview", get(admin_overview))
             .route("/admin/users", get(admin_users))
             .route(
@@ -1372,7 +1141,6 @@ impl Gate {
             .route("/admin/devices/:id/revoke", post(admin_revoke_device))
             .route("/admin/events", get(admin_events))
             .route("/admin/policy", get(admin_get_policy).put(admin_put_policy))
-            .route("/admin/grants", get(admin_grants))
             .route("/admin/invites", post(admin_invite).get(admin_invites))
             .route("/admin/imports", get(imports::admin_imports))
             .route("/admin/imports/:id", delete(imports::admin_delete_import))
@@ -1445,39 +1213,14 @@ fn has_nul(body: &[u8]) -> bool {
         && serde_json::from_slice::<Value>(body).is_ok_and(|v| in_value(&v))
 }
 
-async fn kt_sth(State(g): G) -> Json<Claim> {
-    g.kt_fresh().await;
-    Json(g.sth())
-}
-
-#[derive(Deserialize)]
-struct ConsistencyQuery {
-    from: u64,
-    to: u64,
-}
-
-async fn kt_consistency_route(
-    State(g): G,
-    Query(q): Query<ConsistencyQuery>,
-) -> ApiResult<Json<Value>> {
-    g.kt_fresh().await;
-    let proof = g
-        .kt_consistency(q.from, q.to)
-        .ok_or_else(|| bad("no such tree sizes"))?;
-    Ok(Json(json!({ "from": q.from, "to": q.to, "proof": proof })))
-}
-
 type G = State<Arc<Gate>>;
 
 async fn info(State(g): G) -> Json<Value> {
     let p = g.policy().await;
-    let services: serde_json::Map<String, Value> = g
-        .services
-        .iter()
-        .map(|(n, k)| (n.clone(), Value::String(b64(k))))
-        .collect();
+    // `kt_log`, `witnesses` and `services` are what the removed transparency log and grants
+    // answered with no witness or service configured, kept so the answer does not change.
     Json(
-        json!({ "gate_key": g.public_key(), "kt_log": crypto::key_id(g.sign.public()), "witnesses": g.witnesses.len(), "services": services, "invite_only": p.invite_only,
+        json!({ "gate_key": g.public_key(), "kt_log": crypto::key_id(g.sign.public()), "witnesses": 0, "services": {}, "invite_only": p.invite_only,
                  "offline_grace_minutes": p.offline_grace_minutes, "allow_escape_hatch": p.allow_escape_hatch }),
     )
 }
@@ -1583,7 +1326,6 @@ async fn discard_unfinished_signup(db: &impl GenericClient, id: &str) -> DbResul
             "DELETE FROM sessions WHERE user_id=$1",
             "DELETE FROM devices WHERE user_id=$1",
             "DELETE FROM pending WHERE user_id=$1",
-            "DELETE FROM grants WHERE user_id=$1",
             "DELETE FROM wraps WHERE user_id=$1",
             "DELETE FROM users WHERE id=$1",
         ] {
@@ -1731,8 +1473,7 @@ async fn signup_checked(
     .map_err(|e| bad(e.to_string()))?;
 
     // The account's rows go in one transaction, with the removal of any unfinished sign-up it
-    // replaces. Nothing goes to the key-transparency log or the access log until
-    // `/signup/complete` (SPEC §7 item 16).
+    // replaces. Nothing goes to the access log until `/signup/complete` (SPEC §7 item 16).
     let mut db = g.db().await?;
     let tx = db.transaction().await?;
     let policy = g.policy_in(&tx).await?;
@@ -1856,7 +1597,7 @@ struct CompleteReq {
 
 /// Finish a sign-up or claim. Only the session `/signup` issued for this device can (SPEC §7
 /// item 14): it is the only session tied to the device of an account still pending. The
-/// account then enters the key-transparency log and its access log (§7 item 16).
+/// account then enters the access log (§7 item 16).
 async fn signup_complete(
     State(g): G,
     h: HeaderMap,
@@ -1926,19 +1667,13 @@ async fn signup_complete(
         Some(r) => Some(g.open_pw("imports", &user, r.get(0))?),
         None => None,
     };
-    let (entry, device_name): (String, String) = tx
+    let device_name: String = tx
         .query_one(
-            "SELECT u.entry, d.name FROM users u JOIN devices d ON d.user_id=u.id WHERE u.id=$1 AND d.id=$2",
+            "SELECT name FROM devices WHERE user_id=$1 AND id=$2",
             &[&user, &r.device_id],
         )
-        .await
-        .map(|r| (r.get(0), r.get(1)))?;
-    let entry: Claim = serde_json::from_str(&entry).map_err(|_| internal("stored entry"))?;
-    // The account enters the key-transparency log in the transaction that completes it, so a
-    // completed account always has its entry; the in-memory leaf follows the commit, under the
-    // same database hold as every append. Should this request end between the two, `kt_dirty`
-    // stays set and the next reader loads the log again (and the next append checks it).
-    let (idx, leaf) = g.kt_insert(&tx, &user, &entry).await?;
+        .await?
+        .get(0);
     g.log_in(
         &tx,
         &user,
@@ -1952,20 +1687,7 @@ async fn signup_complete(
     if let Some(pw) = claimed {
         g.in_background(move |g| async move { g.dummy_after_removal(&pw).await });
     }
-    g.kt_dirty.store(true, Ordering::Release);
     tx.commit().await?;
-    {
-        let mut leaves = g.kt_leaves.lock().unwrap();
-        if leaves.len() == idx {
-            leaves.push(leaf);
-            g.kt_dirty.store(false, Ordering::Release);
-        }
-    }
-    drop(db);
-    let g2 = g.clone();
-    tokio::spawn(async move {
-        g2.sync_witnesses().await;
-    });
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -2671,200 +2393,12 @@ async fn my_events(State(g): G, h: HeaderMap) -> ApiResult<Json<Value>> {
     ))
 }
 
-// ---- Directory, mailbox, grants ------------------------------------------------------
-
-#[derive(Deserialize)]
-struct DirQuery {
-    email: Option<String>,
-    id: Option<String>,
-}
-
-async fn directory(State(g): G, h: HeaderMap, Query(q): Query<DirQuery>) -> ApiResult<Json<Value>> {
-    g.session(&h).await?;
-    let db = g.db().await?;
-    let (col, val) = match (&q.email, &q.id) {
-        (Some(e), _) => ("email", e.trim().to_lowercase()),
-        (_, Some(i)) => ("id", i.clone()),
-        _ => return Err(bad("email or id required")),
-    };
-    let r = db
-        // An email finds only an account that signs in with it: one without a password (made
-        // through tickets) shows an email for display only, which the app's backend sets, so
-        // it is found by id alone, the name its directory entry carries (SPEC §7 item 17).
-        .query_opt(&format!("SELECT {USER_COLS}, u.email, u.name FROM users u WHERE u.{col}=$1 AND u.status='active' AND ($2::bool OR u.pw!='')"), &[&val, &(col == "id")])
-        .await?
-        .ok_or_else(|| not_found("no active user with that address"))?;
-    let u = g.user_from(&r, 0)?;
-    let (email, name): (String, String) = (r.get(7), r.get(8));
-    let (id, sp, bp, entry) = (u.id, u.sign_pub, u.box_pub, u.entry);
-    drop(db);
-    let kt = g.kt_proof_for(&id).await;
-    Ok(Json(
-        json!({ "id": id, "email": email, "name": name, "sign_pub": sp, "box_pub": bp, "entry": serde_json::from_str::<Value>(&entry).unwrap_or_default(), "kt": kt }),
-    ))
-}
-
-#[derive(Deserialize)]
-struct MailReq {
-    to: String,
-    kind: String,
-    blob: String,
-}
-
-async fn send_mail(State(g): G, h: HeaderMap, Json(r): Json<MailReq>) -> ApiResult<Json<Value>> {
-    let db = g.db().await?;
-    let s = device_session_in(&g, &*db, &h).await?;
-    if r.blob.len() > 64 * 1024 || r.kind.len() > 40 {
-        return Err(bad("message too large"));
-    }
-    unb64(&r.blob).map_err(|_| bad("blob must be base64url (sealed)"))?;
-    if db
-        .query_opt(
-            "SELECT 1 FROM users WHERE id=$1 AND status='active'",
-            &[&r.to],
-        )
-        .await?
-        .is_none()
-    {
-        return Err(not_found("recipient not found"));
-    }
-    db.execute(
-        "INSERT INTO mailbox(to_user, from_user, kind, blob, created) VALUES($1, $2, $3, $4, $5)",
-        &[&r.to, &s.user, &r.kind, &r.blob, &(now_ms() as i64)],
-    )
-    .await?;
-    Ok(Json(json!({ "ok": true })))
-}
-
-#[derive(Deserialize)]
-struct SinceQuery {
-    #[serde(default)]
-    since: i64,
-}
-
-async fn read_mail(
-    State(g): G,
-    h: HeaderMap,
-    Query(q): Query<SinceQuery>,
-) -> ApiResult<Json<Value>> {
-    let s = g.session(&h).await?;
-    let db = g.db().await?;
-    let rows: Vec<Value> = db
-        .query(
-            "SELECT seq, from_user, kind, blob, created FROM mailbox WHERE to_user=$1 AND seq>$2 ORDER BY seq LIMIT 500",
-            &[&s.user, &q.since],
-        )
-        .await?
-        .iter()
-        .map(|r| json!({ "seq": r.get::<_, i64>(0), "from": r.get::<_, String>(1), "kind": r.get::<_, String>(2), "blob": r.get::<_, String>(3), "created": r.get::<_, i64>(4) }))
-        .collect();
-    Ok(Json(json!({ "messages": rows })))
-}
-
-#[derive(Deserialize)]
-struct GrantReq {
-    grantee: String,
-    label: String,
-    stream: String,
-    sealed: String,
-    minutes: u64,
-}
-
-async fn create_grant(
-    State(g): G,
-    h: HeaderMap,
-    Json(r): Json<GrantReq>,
-) -> ApiResult<Json<Value>> {
-    let s = g.session(&h).await?;
-    if !g.services.iter().any(|(n, _)| n == &r.grantee) {
-        return Err(bad("unknown service"));
-    }
-    if r.minutes == 0 || r.minutes > 7 * 24 * 60 {
-        return Err(bad("grant length must be between 1 minute and 7 days"));
-    }
-    if !haystash_core::stream::valid_stream_id(&r.stream) || r.label.len() > 120 {
-        return Err(bad("bad grant"));
-    }
-    unb64(&r.sealed).map_err(|_| bad("bad sealed key"))?;
-    let id = new_id("g");
-    let expires = now_ms() + r.minutes * 60_000;
-    let mut db = g.db().await?;
-    let tx = db.transaction().await?;
-    tx.execute(
-        "INSERT INTO grants(id, user_id, grantee, label, stream, sealed, expires, created) VALUES($1, $2, $3, $4, $5, $6, $7, $8)",
-        &[&id, &s.user, &r.grantee, &r.label, &r.stream, &r.sealed, &(expires as i64), &(now_ms() as i64)],
-    )
-    .await?;
-    g.log_in(
-        &tx,
-        &s.user,
-        "grant_created",
-        "info",
-        json!({ "grant": id, "grantee": r.grantee, "label": r.label, "minutes": r.minutes }),
-    )
-    .await?;
-    tx.commit().await?;
-    Ok(Json(json!({ "id": id, "expires": expires })))
-}
-
-async fn grants_json(db: &impl GenericClient, user: Option<&str>) -> DbResult<Vec<Value>> {
-    let sql = "SELECT g.id, g.user_id, u.name, u.email, g.grantee, g.label, g.stream, g.expires, g.revoked, g.created, g.uses FROM grants g JOIN users u ON u.id=g.user_id WHERE ($1::text IS NULL OR g.user_id=$1) ORDER BY g.created DESC LIMIT 500";
-    let now = now_ms() as i64;
-    Ok(db
-        .query(sql, &[&user])
-        .await?
-        .iter()
-        .map(|r| {
-            let expires: i64 = r.get(7);
-            let revoked: Option<i64> = r.get(8);
-            let state = if revoked.is_some() { "revoked" } else if expires <= now { "expired" } else { "active" };
-            json!({ "id": r.get::<_, String>(0), "user": r.get::<_, String>(1), "user_name": r.get::<_, String>(2), "user_email": r.get::<_, String>(3),
-                    "grantee": r.get::<_, String>(4), "label": r.get::<_, String>(5), "stream": r.get::<_, String>(6), "expires": expires,
-                    "state": state, "created": r.get::<_, i64>(9), "uses": r.get::<_, i64>(10) })
-        })
-        .collect())
-}
-
-async fn my_grants(State(g): G, h: HeaderMap) -> ApiResult<Json<Value>> {
-    let s = g.session(&h).await?;
-    let db = g.db().await?;
-    Ok(Json(
-        json!({ "grants": grants_json(&*db, Some(&s.user)).await? }),
-    ))
-}
-
-async fn revoke_grant(State(g): G, h: HeaderMap, Path(id): Path<String>) -> ApiResult<Json<Value>> {
-    let mut db = g.db().await?;
-    let s = device_session_in(&g, &*db, &h).await?;
-    let tx = db.transaction().await?;
-    let n = tx
-        .execute(
-            "UPDATE grants SET revoked=$3 WHERE id=$1 AND user_id=$2 AND revoked IS NULL",
-            &[&id, &s.user, &(now_ms() as i64)],
-        )
-        .await?;
-    if n != 1 {
-        return Err(not_found("no active grant with that id"));
-    }
-    g.log_in(
-        &tx,
-        &s.user,
-        "grant_revoked",
-        "info",
-        json!({ "grant": id }),
-    )
-    .await?;
-    tx.commit().await?;
-    Ok(Json(json!({ "ok": true })))
-}
-
 // ---- Platform admin: manage users without access to their data ------------------------
 
 async fn admin_overview(State(g): G, h: HeaderMap) -> ApiResult<Json<Value>> {
     g.require_admin(&h)?;
     let db = g.db().await?;
     let day = (now_ms() - 86_400_000) as i64;
-    let now = now_ms() as i64;
     let row = db
         .query_one(
             "SELECT (SELECT COUNT(*) FROM users WHERE status!='deleted'),
@@ -2872,9 +2406,8 @@ async fn admin_overview(State(g): G, h: HeaderMap) -> ApiResult<Json<Value>> {
                     (SELECT COUNT(*) FROM users WHERE status='suspended'),
                     (SELECT COUNT(*) FROM devices WHERE status='active'),
                     (SELECT COUNT(*) FROM events WHERE kind='unlock' AND at>$1),
-                    (SELECT COUNT(*) FROM events WHERE risk IN ('medium','high') AND at>$1),
-                    (SELECT COUNT(*) FROM grants WHERE revoked IS NULL AND expires>$2)",
-            &[&day, &now],
+                    (SELECT COUNT(*) FROM events WHERE risk IN ('medium','high') AND at>$1)",
+            &[&day],
         )
         .await?;
     Ok(Json(json!({
@@ -2884,7 +2417,8 @@ async fn admin_overview(State(g): G, h: HeaderMap) -> ApiResult<Json<Value>> {
         "devices": row.get::<_, i64>(3),
         "unlocks_24h": row.get::<_, i64>(4),
         "risk_events_24h": row.get::<_, i64>(5),
-        "active_grants": row.get::<_, i64>(6),
+        // What the removed grants always counted in this product (no service configured).
+        "active_grants": 0,
     })))
 }
 
@@ -2955,7 +2489,9 @@ async fn admin_user(State(g): G, h: HeaderMap, Path(id): Path<String>) -> ApiRes
         .get(0);
     Ok(Json(
         json!({ "id": id, "email": email, "name": name, "status": status, "created": created, "last_seen": last_seen, "sessions": sessions,
-                    "devices": devices_json(&*db, &id).await?, "events": events_json(&*db, &id, 200).await?, "grants": grants_json(&*db, Some(&id)).await? }),
+                    "devices": devices_json(&*db, &id).await?, "events": events_json(&*db, &id, 200).await?,
+                    // What the removed grants always listed in this product (no service configured).
+                    "grants": [] }),
     ))
 }
 
@@ -3117,11 +2653,6 @@ async fn admin_delete_user(
     // Passkey and Keeper wraps hold gate halves too.
     tx.execute("DELETE FROM wraps WHERE user_id=$1", &[&id])
         .await?;
-    tx.execute(
-        "UPDATE grants SET revoked=$2 WHERE user_id=$1 AND revoked IS NULL",
-        &[&id, &(now_ms() as i64)],
-    )
-    .await?;
     g.log_in(
         &tx,
         &id,
@@ -3261,12 +2792,6 @@ async fn admin_put_policy(
 
 /// The access-log stream for platform-wide events. Not a valid user or import id.
 const POLICY_LOG: &str = "gate:policy";
-
-async fn admin_grants(State(g): G, h: HeaderMap) -> ApiResult<Json<Value>> {
-    g.require_admin(&h)?;
-    let db = g.db().await?;
-    Ok(Json(json!({ "grants": grants_json(&*db, None).await? })))
-}
 
 #[derive(Deserialize)]
 struct InviteReq {

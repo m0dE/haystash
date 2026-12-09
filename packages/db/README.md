@@ -207,6 +207,9 @@ one later.
 
 ## The Keeper (optional)
 
+> **Frozen (decided 2026-12-09).** The Keeper works and is tested, and stays off by default. No
+> new features until a user needs it; only fixes are accepted.
+
 Only for apps that sign people in with Google or Apple, on a server with `HAYSTASH_KEEPER=on`
 and a Keeper running. **A much weaker promise than a passkey or the recovery code, and this
 version of the Keeper is not sealed.** For an account with a Keeper copy, each of these can
@@ -408,6 +411,9 @@ users.
 | `conflict`, `not_found`, `gate_error`, `bad_response`, `unexpected`, `http_<status>`, others | Anything else, with the server's own code when it sent one. | Show a generic failure; log the message. |
 
 ## Offline tables
+
+> **Frozen (decided 2026-12-09).** Offline tables work and are tested. No new features until
+> a user needs them; only fixes are accepted.
 
 Optional, per table: `createClient(url, { offline: { tables: ['notes'] } })` keeps the user's
 rows of those tables on the device. `db.local('notes')` reads and writes them with no network

@@ -3,7 +3,6 @@
 node_modules/
 *.log
 .DS_Store
-deploy/digitalocean/.state/
 
 # local dev state (contains keys)
 .data/

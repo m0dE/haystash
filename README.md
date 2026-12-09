@@ -98,13 +98,13 @@ below, on a real hosted project, with a throwaway account.
 | `crates/gate` | The Key Gate: the platform's half of every user's key, devices, recovery, approvals and the access log. |
 | `crates/sdk` | The one implementation of the client protocol, used natively and compiled to WebAssembly. |
 | `crates/db-wasm` | The client's WebAssembly build for browsers and Node. |
-| `crates/keeper` | The Keeper: an optional service that can hold the user's part of the key for accounts that sign in with Google or Apple. Built, off by default. |
+| `crates/keeper` | The Keeper: an optional service that can hold the user's part of the key for accounts that sign in with Google or Apple. Built, off by default, frozen (fixes only). |
 | `packages/db` | `@haystash/db`, the JavaScript client (browser and server). |
 | `packages/cli` | The importer for Postgres and MongoDB. |
 | `apps/console` | The project console. |
 | `apps/site` | The website and docs (haystash.com). After editing `docs.html`, run `node scripts/agent-docs.mjs` to refresh its Markdown copy for AI agents. |
 | `apps/site/demo`, `apps/site/offline-demo`, `apps/own-signin`, `apps/migrate-demo`, `apps/agent-demo`, `packages/create-haystash-app` | The examples above. |
-| `docs/` | Design, threat model, protocol proofs (`docs/proofs/`, ProVerif) and the Haystash DB docs (`docs/db/`). |
+| `docs/` | The Haystash DB docs (`docs/db/`), the algorithm list (`QUANTUM.md`) and internal plans and reviews. |
 
 ## Tests
 
@@ -112,7 +112,6 @@ below, on a real hosted project, with a throwaway account.
 scripts/test-db.sh                       # every Haystash DB suite: Rust, Node and browser
 scripts/test-db.sh --no-browser          # without the browser suites
 cargo test -p haystash-core              # one crate at a time
-proverif docs/proofs/haystash.pv         # machine-checked protocol properties (and negative_controls.pv)
 ```
 
 ## Limits, stated plainly
@@ -140,11 +139,8 @@ The full list, with the test behind each guarantee, is in
 
 Haystash started as a local-first, end-to-end encrypted sync network: apps kept data on the
 device and synced signed ciphertext through independent storage nodes. Haystash DB reuses its
-cryptography, custody and Key Gate. The network's own code is still here (`crates/node`,
-`crates/wasm`, `packages/haystash-js`, `deploy/digitalocean`), and its specification, proofs and
-measurements are in [`docs/DESIGN.md`](docs/DESIGN.md),
-[`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md), [`docs/proofs/`](docs/proofs/) and the stress
-reports in `docs/`. It is not what haystash.com offers, and its demo apps have been removed.
+cryptography, custody and Key Gate. The network itself, with its specification, protocol proofs
+and stress reports, was removed in December 2026 and remains in the repository's history.
 
 ## Contributing, security and license
 

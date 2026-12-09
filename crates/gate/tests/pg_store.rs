@@ -34,8 +34,7 @@ async fn signup_signin_device_session_round_trip_on_postgres() {
     assert_eq!(t.gate.account_state(&user).await, AccountState::Active);
 
     // Everything is in Postgres: a gate opened again on the same database (another pool, the
-    // same master key) knows the session, the device and the transparency log.
-    let sth = t.gate.sth();
+    // same master key) knows the session and the device.
     drop(t);
     let again = serve(Gate::open(cfg).await.unwrap()).await;
     let (st, me) = again.call("GET", "/me", Some(&session), None).await;
@@ -43,8 +42,6 @@ async fn signup_signin_device_session_round_trip_on_postgres() {
     let (st, u) = again.unlock(&user, &device, &key, &session).await;
     assert_eq!(st, 200, "{u}");
     assert_eq!(u["gate_secret"], signup["device_gate_secret"]);
-    let (before, after) = (head(&again.gate, &sth), head(&again.gate, &again.gate.sth()));
-    assert_eq!((before.size, before.root), (after.size, after.root), "the same tree");
     let (st, ev) = again.call("GET", "/events", Some(&session), None).await;
     assert_eq!(st, 200, "{ev}");
     let kinds: Vec<&str> = ev["events"]
@@ -188,7 +185,8 @@ async fn migrate_refuses_when_hs_gate_has_users() {
     assert!(migrate::upgrade_from_file(&f.db(), &t.gate).await.is_err());
     assert!(f.db().exists());
     assert_eq!(count(&db, "SELECT COUNT(*) FROM hs_gate.users").await, 1);
-    assert_eq!(count(&db, "SELECT COUNT(*) FROM hs_gate.kt").await, 1);
+    // None of the file's rows were moved (sign-ups no longer add to its `kt` table).
+    assert_eq!(count(&db, "SELECT COUNT(*) FROM hs_gate.kt").await, 0);
 }
 
 /// A file that cannot be moved whole is not moved at all: one bad value in the last rows of

@@ -17,8 +17,6 @@ aes-gcm.workspace = true
 ed25519-dalek.workspace = true
 x25519-dalek.workspace = true
 getrandom.workspace = true
-reed-solomon-erasure.workspace = true
-argon2.workspace = true
 
 # Post-quantum primitives from libcrux (Cryspen), developed with formal verification.
 # Portable code everywhere; AVX2 code on x86-64, chosen at runtime.

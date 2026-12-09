@@ -15,7 +15,7 @@ export function createIo({ stdout = process.stdout, stderr = process.stderr, sec
 }
 
 /** Replace every occurrence of each secret (and its URL-encoded form) with `***`. */
-export function redact(text, secrets) {
+function redact(text, secrets) {
   let out = text;
   for (const s of secrets) {
     if (!s || s.length < 4) continue;
@@ -33,7 +33,7 @@ const CONTROLS = /[\x00-\x09\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g;
  * like reach the terminal as text). The same spelling is a valid JSON escape, so `--json` output
  * still parses to the same value.
  */
-export function escapeControls(text) {
+function escapeControls(text) {
   return text.replace(CONTROLS, ch => `\\u${ch.charCodeAt(0).toString(16).padStart(4, '0')}`);
 }
 
@@ -140,12 +140,13 @@ function renderImport(r) {
     }
   }
   if (r.stopped) out.push('', renderStopped(r.stopped));
-  if (r.next?.length) {
-    out.push('');
-    out.push('Next:');
-    out.push(...r.next.map(n => `  ${n}`));
-  }
+  out.push(...nextSteps(r.next));
   return out.join('\n');
+}
+
+/** The "Next:" block of a result's next steps, after a blank line; none without any. */
+function nextSteps(next) {
+  return next?.length ? ['', 'Next:', ...next.map(n => `  ${n}`)] : [];
 }
 
 /** The import stopped at rows whose owner the Key Gate does not know: why, and the ways forward. */
@@ -173,11 +174,7 @@ function renderUsers(r) {
       ? '  Imported users get their keys when they first sign in through your app (with a ticket from your backend).'
       : '  Imported users get their keys when they first sign in with their old password.');
   }
-  if (r.next?.length) {
-    out.push('');
-    out.push('Next:');
-    out.push(...r.next.map(n => `  ${n}`));
-  }
+  out.push(...nextSteps(r.next));
   return out.join('\n');
 }
 
@@ -201,7 +198,7 @@ const BLOCKER_FIX = {
 };
 
 /** `sealed, waiting` counts of a lock state; a count the server did not finish is "not counted". */
-function lockCounts(lock) {
+export function lockCounts(lock) {
   const sealed = lock.sealed_rows === null || lock.device_rows === null ? 'not counted' : lock.sealed_rows + lock.device_rows;
   return `${sealed} sealed, ${lock.waiting_rows ?? 'not counted'} waiting`;
 }
@@ -214,7 +211,7 @@ function blockerFix(b, rep, current) {
   return (BLOCKER_FIX[b.code] ?? 'see the console').replace('<table>', rep.table);
 }
 
-export function renderReport(rep, current = null) {
+function renderReport(rep, current = null) {
   const out = [];
   out.push(`Locking ${rep.table}.${rep.column} (${rep.type})`);
   const values = rep.rows_total - rep.rows_null;

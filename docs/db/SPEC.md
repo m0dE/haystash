@@ -598,6 +598,9 @@ The Key Gate's own admin routes stay under `/gate/admin/*`.
 
 ### 6.4 Offline tables
 
+> **Frozen (decided 2026-12-09).** Offline tables work and are tested. No new features until
+> a user needs them; only fixes are accepted.
+
 An `owner` table can be made **offline**: a device keeps the user's rows locally, writes while
 offline, and syncs later. Row-level security stays the only access rule: the change feed runs
 as `hs_user` with `hs.uid` set, exactly like `GET /v1/rows`. Design and reasons:
@@ -1287,6 +1290,9 @@ await db.from('notes').delete().eq('id', id)
 
 ### 8.1 Offline tables (client)
 
+> **Frozen (decided 2026-12-09).** Offline tables work and are tested. No new features until
+> a user needs them; only fixes are accepted.
+
 The device half of §6.4. Design and reasons:
 the design notes (its last section wins). Strict
 mode only: locked values open only with the root key from a normal unlock, held in memory
@@ -1521,6 +1527,9 @@ Destructive actions need a typed confirmation. The console never offers "unlock"
 - Secrets never appear in logs, error messages or test output.
 
 ## 13. The Keeper (optional; not sealed in this version)
+
+> **Frozen (decided 2026-12-09).** The Keeper works and is tested, and stays off by default. No
+> new features until a user needs it; only fixes are accepted.
 
 A small separate service, `haystash-keeper` (`crates/keeper`), for §7 item 19. It holds one
 master key and no other state. It is meant to run inside sealed hardware (an enclave) operated

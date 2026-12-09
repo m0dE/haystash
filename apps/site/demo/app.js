@@ -65,6 +65,10 @@ function icon(name, cls) {
     h('path', { d: PATHS[name] }));
 }
 function mark() { return h('span', { class: 'mark', 'aria-hidden': 'true' }, h('span'), h('span')); }
+/** The journal's name with its mark, at the top of every screen. */
+const brand = () => h('div', { class: 'brand' }, mark(), h('span', null, 'Journal'));
+/** A `{ kind: 'ok' | 'warn', text }` notice above a form. */
+const noticeLine = notice => h('p', { class: ['notice', notice.kind] }, icon(notice.kind === 'ok' ? 'check' : 'alert'), h('span', null, notice.text));
 
 let toastRegion;
 function toast(message, kind = 'ok') {
@@ -183,7 +187,7 @@ async function signOut(notice) {
 
 function loading(what) {
   mount(root, h('main', { class: 'center-screen', 'aria-busy': 'true' },
-    h('div', { class: 'brand' }, mark(), h('span', null, 'Journal')),
+    brand(),
     h('p', { class: 'loading' }, what, h('span', { class: 'dots', 'aria-hidden': 'true' }))));
 }
 
@@ -191,7 +195,7 @@ function loading(what) {
 function problemScreen({ title, body, code, actions }) {
   stopPolling();
   mount(root, h('main', { class: 'problem' },
-    h('div', { class: 'brand' }, mark(), h('span', null, 'Journal')),
+    brand(),
     h('h1', null, title),
     h('div', { class: 'prose' }, body),
     code && h('p', { class: 'error-code' }, 'Error code ', h('code', null, code)),
@@ -275,12 +279,12 @@ function authScreen({ mode, email = '', notice = null }) {
 
   mount(root, h('main', { class: 'auth' },
     h('section', { class: 'auth-side' },
-      h('div', { class: 'brand' }, mark(), h('span', null, 'Journal')),
+      brand(),
       h('h1', null, signup ? 'Start a private journal' : 'Sign in to your journal'),
       h('p', { class: 'auth-lede' }, signup
         ? 'Your keys are made in this browser when you create the account. Entries are encrypted here before they leave.'
         : 'Your entries are opened in this browser with keys that never reach the server.'),
-      notice && h('p', { class: ['notice', notice.kind] }, icon(notice.kind === 'ok' ? 'check' : 'alert'), h('span', null, notice.text)),
+      notice && noticeLine(notice),
       form,
       h('p', { class: 'switch' }, signup ? 'Already have an account? ' : 'New here? ',
         h('button', { class: 'link', type: 'button', onclick: () => authScreen({ mode: signup ? 'signin' : 'signup', email: emailIn.value.trim() }) },
@@ -348,7 +352,7 @@ function demoScreen({ notice = null } = {}) {
       h('h1', null, 'Try a private journal'),
       h('p', { class: 'auth-lede' }, 'A small app on a real Haystash project. What you write in an entry is encrypted in this browser before it is sent; beside your entries you see exactly what the server stores.'),
       demoWarning(),
-      notice && h('p', { class: ['notice', notice.kind] }, icon(notice.kind === 'ok' ? 'check' : 'alert'), h('span', null, notice.text)),
+      notice && noticeLine(notice),
       go, err,
       h('p', { class: 'help demo-how' }, saved
         ? 'Your demo account is kept in this browser.'
@@ -455,7 +459,7 @@ async function protectScreen({ kind, code, email }) {
     err.textContent = r.error.code === 'passkey_cancelled' ? 'Nothing was set up. Try again, or use a recovery code instead.' : `The passkey was not added (${r.error.code}). Try again, or use a recovery code instead.`;
   } }, 'Use fingerprint, face or screen lock');
   mount(root, h('main', { class: 'code-screen' },
-    h('div', { class: 'brand' }, mark(), h('span', null, 'Journal')),
+    brand(),
     h('h1', null, 'Protect your journal'),
     kind === 'imported' && h('p', { class: 'lede' }, 'This is your first sign-in since your account moved here, so your keys were just made in this browser.'),
     !code && h('p', { class: 'lede' }, 'Your account has no passkey yet, and this browser has no record of a saved recovery code.'),
@@ -486,7 +490,7 @@ function codeScreen({ kind, code, email, why }) {
   saved.addEventListener('change', () => { next.disabled = !saved.checked; });
 
   mount(root, h('main', { class: 'code-screen' },
-    h('div', { class: 'brand' }, mark(), h('span', null, 'Journal')),
+    brand(),
     h('h1', null, title),
     why && h('p', { class: 'notice warn' }, icon('alert'), h('span', null, why)),
     kind === 'imported' && h('p', { class: 'lede' }, 'This is your first sign-in since your account moved here, so your keys were just made in this browser.'),
@@ -506,15 +510,19 @@ function codeScreen({ kind, code, email, why }) {
 function newDeviceScreen(nd, email, passkey) {
   stopPolling();
   let waiting = false;
+  /** In by any of the ways below: the person has a way back, so the code counts as saved. */
+  const admitted = said => {
+    markCodeSaved();
+    toast(said);
+    journal();
+  };
   const pkErr = h('p', { class: 'form-error passkey-error', role: 'alert' });
   const pk = h('button', { class: 'btn primary', type: 'button', onclick: async () => {
     pkErr.textContent = '';
     const r = await busy(pk, 'Waiting for your passkey', () => nd.usePasskey());
     if (r.error) { pkErr.textContent = passkeyMessage(r.error); return; }
     waiting = false;
-    markCodeSaved(); // a device that got in this way has a way back
-    toast('This browser can now open your journal');
-    journal();
+    admitted('This browser can now open your journal');
   } }, 'Use your passkey');
 
   const approveSlot = h('div', { class: 'option-body' });
@@ -535,9 +543,7 @@ function newDeviceScreen(nd, email, passkey) {
       approveErr.textContent = authMessage(done.error);
       return;
     }
-    markCodeSaved(); // approved from another device: the person has a way back
-    toast('This browser is approved');
-    journal();
+    admitted('This browser is approved');
   } }, 'Show the approval code');
   approveSlot.append(ask);
 
@@ -555,13 +561,11 @@ function newDeviceScreen(nd, email, passkey) {
       return;
     }
     waiting = false;
-    markCodeSaved(); // a device that got in this way has a way back
-    toast('This browser can now open your journal');
-    journal();
+    admitted('This browser can now open your journal');
   } }, h('label', { class: 'label', for: 'recovery-code' }, 'Recovery code'), codeIn, recErr, use);
 
   mount(root, h('main', { class: 'new-device' },
-    h('div', { class: 'brand' }, mark(), h('span', null, 'Journal')),
+    brand(),
     h('h1', null, 'This browser is new to your account'),
     h('p', { class: 'lede' }, `Your password is right. Your entries are encrypted with keys that live on your devices, so this browser needs them before it can open anything. Choose one way to give it them.`),
     h('div', { class: 'options' },

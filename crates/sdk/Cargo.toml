@@ -26,9 +26,3 @@ tokio.workspace = true
 # Tests only: an in-process Keeper (SPEC §13), and ES256 id tokens from a fake issuer.
 haystash-keeper = { path = "../keeper" }
 ring = "0.17"
-# tests/properties.rs: storage nodes in-process, their SQLite files, the gate's Postgres rows, TLS.
-haystash-node.workspace = true
-reqwest.workspace = true
-rusqlite.workspace = true
-rcgen.workspace = true
-tokio-postgres.workspace = true

@@ -3,7 +3,7 @@
 //! * AES-256-GCM  — content encryption and key wrapping
 //! * HKDF-SHA256  — key derivation
 //! * HMAC-SHA256  — opaque, keyed tokens
-//! * Ed25519      — signatures (stream write authority, users, nodes, gate)
+//! * Ed25519      — signatures (users, devices, gate)
 //! * X25519       — sealing keys to another party (sharing, device approval)
 
 use crate::error::{Error, Result};
@@ -20,12 +20,11 @@ pub fn random<const N: usize>() -> [u8; N] {
     b
 }
 
-/// A 32-byte secret (stream secret, user root, device or gate secret).
+/// A 32-byte secret (user root, device or gate secret).
 ///
 /// Rule M4: it has no `Serialize`, `Debug` or `Display`. The only ways out are `seal_secret`
-/// (to a recipient's public key), `wrap` (under two factors), the AEAD of a stream
-/// (`stream::Replica::write_secret`), and the one named exception for a device's own
-/// storage (`export_for_device`).
+/// (to a recipient's public key), `wrap` (under two factors), and the one named exception for a
+/// device's own storage (`export_factor`).
 #[derive(Clone, PartialEq, Eq)]
 #[repr(transparent)]
 pub struct Secret([u8; 32]);
@@ -37,9 +36,6 @@ impl Secret {
     pub fn derive(&self, label: &str) -> [u8; 32] {
         hkdf32(&self.0, label)
     }
-    pub fn derive_secret(&self, label: &str) -> Secret {
-        Secret(hkdf32(&self.0, label))
-    }
     pub(crate) fn bytes(&self) -> &[u8; 32] {
         &self.0
     }
@@ -47,7 +43,7 @@ impl Secret {
     pub fn from_bytes(b: [u8; 32]) -> Self {
         Secret(b)
     }
-    /// Named exception: a *factor* (a device secret, never a stream secret or root) persisted
+    /// Named exception: a *factor* (a device secret, never a root) persisted
     /// by the device that owns it.
     pub fn export_factor(&self) -> String {
         crate::encoding::b64(&self.0)

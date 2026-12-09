@@ -65,8 +65,8 @@ struct Column {
 /// Copy every row of the SQLite gate at `path` into `gate`'s schema, in one transaction under
 /// the gate's hold of the database. Refuses if the schema already holds gate data, if the file
 /// is not a gate database this build knows, or if any value does not fit its column; then
-/// nothing is changed. Afterwards the gate's in-memory state (the key-transparency leaves, the
-/// password dummy) follows the copied rows.
+/// nothing is changed. Afterwards the gate's in-memory state (the password dummy) follows the
+/// copied rows.
 pub async fn from_sqlite(path: &Path, gate: &Gate) -> anyhow::Result<MigrateReport> {
     let (conn, digest) = open_source(path).await?;
     copy(conn, &digest, gate).await
@@ -342,7 +342,6 @@ async fn copy(
     tx.commit().await.map_err(DbError::from)?;
     drop(db);
     drop(conn);
-    gate.load_kt_leaves().await?;
     // The moved manifest is anchored (`anchor`) from now on.
     gate.check_manifest_anchor().await?;
     gate.refresh_dummy().await;

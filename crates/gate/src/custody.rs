@@ -1,5 +1,5 @@
 //! The gate's security decisions, as pure functions. Everything else in the gate is storage
-//! and HTTP around these. (DESIGN.md P3/P4: the gate releases its factor only through here.)
+//! and HTTP around these. (The gate releases its factor only through here.)
 
 use haystash_core::claim::Claim;
 use haystash_core::crypto::VerifyKey;

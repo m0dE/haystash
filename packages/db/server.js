@@ -297,7 +297,7 @@ export class Connection {
 }
 
 /** The coded error for an error answer `{ status, json }` from `Connection.send`. */
-function answerError(r) {
+export function answerError(r) {
   return new HaystashError({
     code: typeof r.json?.error === 'string' ? r.json.error : `http_${r.status}`,
     message: typeof r.json?.message === 'string' ? r.json.message : `the server answered ${r.status}`,
@@ -327,8 +327,8 @@ class ServiceConnection extends Connection {
   headers() { return { apikey: this.key }; }
 }
 
-export const DEFAULT_TIMEOUT_MS = 30_000;
-export const MAX_TIMEOUT_MS = 600_000;
+const DEFAULT_TIMEOUT_MS = 30_000;
+const MAX_TIMEOUT_MS = 600_000;
 
 /**
  * `fetch` with a time limit (default 30 s) on each request: the request is aborted and the

@@ -421,6 +421,6 @@ Not built yet, in rough order of what a real app needs:
 - proof of work or fair queueing for sign-in, so that many addresses together cannot fill the
   password-check queue ([Security, limit 20](SECURITY.md#known-limits));
 - email verification at sign-up;
-- formal verification of the new device-approval flow (the models under `docs/proofs` predate
-  it);
+- formal verification of the device-approval flow (the earlier design's protocol models were
+  removed in December 2026 and never covered it);
 - an external security audit.

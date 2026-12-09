@@ -252,21 +252,6 @@ async fn passwords_and_invite_codes_are_not_stored_readable() {
     assert_eq!((st, r["claim_required"].as_bool()), (200, Some(true)), "{r}");
 }
 
-/// 3. A sign-up whose request ended after its transaction committed but before the in-memory
-/// transparency log caught up must not break every later sign-up.
-#[tokio::test]
-async fn a_missed_transparency_leaf_does_not_break_sign_ups() {
-    let db = TestDb::create();
-    let t = serve(Gate::open(db.config()).await.unwrap()).await;
-    t.account("ada@x.com").await;
-    t.gate.forget_last_kt_leaf();
-    t.account("bob@x.com").await;
-    t.account("cat@x.com").await;
-    let key = crypto::VerifyKey::from_bytes(&haystash_core::encoding::unb64(&t.gate.public_key()).unwrap()).unwrap();
-    let head = haystash_core::kt::open_head(&t.gate.sth(), &key).unwrap();
-    assert_eq!(head.size, 3);
-}
-
 /// 4. Postgres cannot store NUL in text: input that holds one is refused with 400, never 500.
 #[tokio::test]
 async fn nul_characters_are_refused_as_bad_input() {
