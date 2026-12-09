@@ -33,7 +33,7 @@ within **10 business days**.
 | In scope | Path |
 |---|---|
 | Core cryptography: keys, encryption, signatures, custody, encoding | `crates/core` |
-| Key Gate: split-key custody, policy and risk checks, devices, recovery, mailbox, consent grants, access log | `crates/gate` |
+| Key Gate: split-key custody, policy and risk checks, devices, recovery, approvals, access log | `crates/gate` |
 | Client SDK: the one implementation of the client protocol (native and WASM) | `crates/sdk` |
 | Browser bindings | `crates/db-wasm` |
 | Haystash DB: server, data and admin APIs, client, console, importer, the journal example | `crates/db`, `packages/db`, `packages/cli`, `apps/console`, `apps/site/demo` |

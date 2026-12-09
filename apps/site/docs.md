@@ -8,7 +8,7 @@ Haystash DB is Postgres with a data API, sign-in and a JavaScript client, like S
 
 **Try it first:** the [live demo](/demo/) is a small journal on a real hosted project, nothing to install. Each entry's body is encrypted in your browser, and a side panel shows the ciphertext the server stores.
 
-**Status: a prototype, not audited.** Don't store production data yet. Full docs: `docs/db/` in the repository.
+**Status: a prototype, not audited.** Don't store production data yet. Full docs: [`docs/db/`](https://github.com/m0dE/haystash/tree/main/docs/db) in the repository; this page is the short version.
 
 **AI agents:** use [/llms.txt](/llms.txt), or this page as Markdown at [/docs.md](/docs.md).
 
@@ -89,6 +89,8 @@ Postgres rejects plaintext in a locked column, even from the table's owner role.
 
 ## Concepts
 
+The short version; the full one is [CONCEPTS.md](https://github.com/m0dE/haystash/blob/main/docs/db/CONCEPTS.md).
+
 ### Locked columns
 
 The device encrypts locked values before sending and decrypts them on read; plaintext never leaves it. Only the row's **owner** can read them, on any of their devices, so these tables need an `owner` column holding a user id.
@@ -122,7 +124,7 @@ Each user's **root key** is made on their device at sign-up and never leaves it 
 | A device is revoked | Its sessions end at once; other devices stay signed in. |
 | Lost every device, every passkey and the recovery code | The locked values are gone for good, for you too. |
 
-A **passkey** can replace the recovery code where browsers support it: one fingerprint or face check. It shifts trust to the provider (Apple, Google, a password manager) and works only on your site's address. An optional **Keeper**, off by default, opens a new device's keys with only a Google or Apple sign-in. That is a much weaker promise; read `docs/db/SECURITY.md` first.
+A **passkey** can replace the recovery code where browsers support it: one fingerprint or face check. It shifts trust to the provider (Apple, Google, a password manager) and works only on your site's address. An optional **Keeper**, off by default, opens a new device's keys with only a Google or Apple sign-in. That is a much weaker promise; read [the Keeper's section of SECURITY.md](https://github.com/m0dE/haystash/blob/main/docs/db/SECURITY.md#the-keeper-a-weaker-promise-off-by-default) first.
 
 ### Access modes
 
@@ -266,6 +268,8 @@ The service key reaches every row regardless of access mode, but sees only ciphe
 
 ## Your app's own sign-in
 
+The short version; the full one is in [README.md](https://github.com/m0dE/haystash/blob/main/docs/db/README.md#your-app-keeps-its-own-sign-in) and [CONCEPTS.md](https://github.com/m0dE/haystash/blob/main/docs/db/CONCEPTS.md#sign-in-by-your-app-tickets).
+
 Keep your own sign-in (Google, Discord, passwords). After your login check, your backend uses the service key to mint a **ticket**, and the browser passes it to the client. A ticket proves identity only: it works once, for 60 seconds, and opens no key. Keys still come from the device, an approval, a passkey or the recovery code.
 
 ### On your backend
@@ -312,6 +316,8 @@ await db.auth.signOut()
 Example: `apps/own-signin`. With `scripts/db-dev.sh` running, start it with `scripts/own-signin-demo.sh`.
 
 ## Migrating an existing app
+
+The short version; [MIGRATING.md](https://github.com/m0dE/haystash/blob/main/docs/db/MIGRATING.md) has every step with its output and every blocker with its fix.
 
 ### What fits
 
@@ -387,7 +393,7 @@ No blockers.
 $ haystash lock memos.body
 ```
 
-The dry run changes nothing and lists **blockers** with fixes: no primary key or `owner` column, a `public_read` table, rows without a known owner, an index, default, foreign key or view on the column, an unsupported type, values not storable exactly, or values over 1 MiB.
+The dry run changes nothing and lists **blockers** with fixes ([every blocker](https://github.com/m0dE/haystash/blob/main/docs/db/MIGRATING.md#the-dry-run-blocker-by-blocker)).
 
 ### Waiting values
 
@@ -416,7 +422,7 @@ db.sync.on('status', s => showPill(s))                                     // on
 - **The copy on the device is encrypted** under a key kept on that device. It protects the browser's storage files, not a device with malware on it.
 - **Sign-out and a revoked device wipe it.** Conflicts are per column, last writer wins.
 
-The full contract and limits: `docs/db/SPEC.md` §6.4 and §8.1, and `docs/db/SECURITY.md`.
+More: [CONCEPTS.md](https://github.com/m0dE/haystash/blob/main/docs/db/CONCEPTS.md#offline-tables); the full contract and limits: [SPEC.md](https://github.com/m0dE/haystash/blob/main/docs/db/SPEC.md) §6.4 and §8.1, and [SECURITY.md](https://github.com/m0dE/haystash/blob/main/docs/db/SECURITY.md).
 
 ## The console and keys
 
@@ -460,7 +466,7 @@ A hosted project's address answers only `/v1`, `/gate`, `/sdk` and `/health`; it
 | Service key | `apikey: hsk_…` |
 | Admin token | `x-admin-token: <token>` |
 
-Main data routes: `GET /v1/manifest`, `GET /v1/schema`, `GET`/`POST`/`PATCH`/`DELETE /v1/rows/{table}`, `POST /v1/settle/{table}`, and `POST /v1/auth/ticket` (service key only). Errors are JSON, `{"error": "<code>", "message": "…"}`; branch on `error`. Use the JavaScript client for Key Gate routes; they carry signed, wrapped key material. Full reference: `docs/db/API.md`; exact contract: `docs/db/SPEC.md`.
+Main data routes: `GET /v1/manifest`, `GET /v1/schema`, `GET`/`POST`/`PATCH`/`DELETE /v1/rows/{table}`, `POST /v1/settle/{table}`, and `POST /v1/auth/ticket` (service key only). Errors are JSON, `{"error": "<code>", "message": "…"}`; branch on `error`. Use the JavaScript client for Key Gate routes; they carry signed, wrapped key material. Full reference: [API.md](https://github.com/m0dE/haystash/blob/main/docs/db/API.md); exact contract: [SPEC.md](https://github.com/m0dE/haystash/blob/main/docs/db/SPEC.md).
 
 ## Security and limits
 
@@ -490,7 +496,7 @@ The user's device is trusted: malware there sees what the user sees. When hosted
 - **One process, no failover,** shared by the Key Gate and the API.
 - **No email verification** at sign-up yet.
 
-Full threat model, guarantees with tests, and all limits: `docs/db/SECURITY.md`. Report problems privately as described in the repository's `SECURITY.md`.
+Full threat model, guarantees with tests, and all limits: [SECURITY.md](https://github.com/m0dE/haystash/blob/main/docs/db/SECURITY.md). Report problems privately as described in the repository's `SECURITY.md`.
 
 ## What's next
 

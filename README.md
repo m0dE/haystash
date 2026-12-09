@@ -93,12 +93,13 @@ below, on a real hosted project, with a throwaway account.
 
 | Path | What |
 |---|---|
-| `crates/db` | The Haystash DB server: data API, admin API, Key Gate, console and client files, in one binary. |
-| `crates/core` | The trusted core: primitives, signed claims, custody. No networking, no storage. |
+| `crates/core` | The trusted core: primitives, signed claims, custody, locked cells and the manifest rules. No networking, no storage; optional post-quantum TLS helpers (feature `tls`). |
+| `crates/sdk` | The one implementation of the client protocol with the Key Gate, used natively and compiled to WebAssembly. |
 | `crates/gate` | The Key Gate: the platform's half of every user's key, devices, recovery, approvals and the access log. |
-| `crates/sdk` | The one implementation of the client protocol, used natively and compiled to WebAssembly. |
+| `crates/db` | The Haystash DB server: data API, admin API, Key Gate, console and client files, in one binary. |
 | `crates/db-wasm` | The client's WebAssembly build for browsers and Node. |
 | `crates/keeper` | The Keeper: an optional service that can hold the user's part of the key for accounts that sign in with Google or Apple. Built, off by default, frozen (fixes only). |
+| the hosted service | Haystash Cloud, the hosted service: developer accounts, projects, billing. Private, not in the public repository. |
 | `packages/db` | `@haystash/db`, the JavaScript client (browser and server). |
 | `packages/cli` | The importer for Postgres and MongoDB. |
 | `apps/console` | The project console. |

@@ -25,12 +25,14 @@ or set `CHROME=/path/to/chrome`).
 
 | Path | What it is |
 |---|---|
-| `crates/core` (`haystash-core`) | Sans-IO protocol core: keys, encryption, signatures, op envelopes, CRDT document store, replica state. Shared by the server, native SDKs and the browser. |
-| `crates/gate` (`haystash-gate`) | Key Gate: the platform's key share, policy, devices, recovery, grants, access log. |
-| `crates/sdk` (`haystash-sdk`) | The one client-protocol implementation (native, and compiled to WASM for browsers). |
-| `apps/site` | Homepage and docs for Haystash DB. After editing `docs.html`, run `node scripts/agent-docs.mjs` to refresh its Markdown copy (`docs.md`) for AI agents (CI checks this). |
+| `crates/core` (`haystash-core`) | The trusted core, no I/O: keys, encryption, signatures, custody, locked cells and the manifest rules (`src/locked/`), sealed local records. Optional post-quantum TLS helpers (`src/tls.rs`, feature `tls`). |
+| `crates/sdk` (`haystash-sdk`) | The one client-protocol implementation with the Key Gate (native, and compiled to WASM for browsers). |
+| `crates/gate` (`haystash-gate`) | Key Gate: the platform's key share, policy, devices, recovery, approvals, access log. |
 | `crates/db` (`haystash-db`) | The Haystash DB server: data API, admin API, Key Gate, console. |
 | `crates/db-wasm`, `packages/db` | The Haystash DB client (`@haystash/db`) and its WebAssembly build. |
+| `crates/keeper` (`haystash-keeper`) | The Keeper: optional service holding the user's key factor for Google or Apple sign-in. Off by default, frozen (fixes only). |
+| the hosted service (`haystash-cloud`) | Haystash Cloud, the hosted service. Private, not in the public repository. |
+| `apps/site` | Homepage and docs for Haystash DB. After editing `docs.html`, run `node scripts/agent-docs.mjs` to refresh its Markdown copy (`docs.md`) for AI agents (CI checks this). |
 | `packages/cli` | The importer for Postgres and MongoDB. |
 | `apps/console` | The Haystash DB project console. |
 | `apps/site/demo` (the journal, also the website's live demo), `apps/site/offline-demo` (offline notes, also the website's offline live demo), `apps/own-signin`, `apps/migrate-demo`, `apps/agent-demo`, `packages/create-haystash-app` | Example apps for Haystash DB; each has a README. |

@@ -8,9 +8,9 @@ security rule that has a named test in §11.*
 
 | Path | What |
 |---|---|
-| `crates/core/src/locked.rs` | Cell format and cell cryptography (§2), manifest body and device rules (§3). No I/O. |
+| `crates/core/src/locked/` | Cell format and cell cryptography (`cell.rs`, §2), whole rows (`row.rs`), manifest body and device rules (`manifest.rs`, §3). No I/O. |
 | `crates/gate` | Key Gate. Gains imported users and the claim flow (§7). |
-| `crates/sdk/src/account.rs` | Gate-only account client (no storage-node network): sign up, claim, sign in, unlock, recover, device approval. |
+| `crates/sdk/src/account.rs` | Gate-only account client: sign up, claim, sign in, unlock, recover, device approval. |
 | `crates/db-wasm` → `packages/db/pkg` | Browser and Node bindings for `account` and `locked`. |
 | `crates/db` | The server: package `haystash-db`, library plus binary `haystash-db` (§4 to §6). |
 | `packages/db` | `@haystash/db`: the JavaScript client (§8). |
@@ -877,7 +877,8 @@ directory's `manifest.anchor`, or the host's store): it is written after each ne
 before the caller is answered, and the gate refuses to start, or to serve or extend the
 manifest, while the newest stored version is older than it, or the same version with another
 claim. Not covered: deleted rows, an old copy of a whole row put back, the attempt counters,
-and the pending, grants, mailbox and imports tables.
+and the pending and imports tables. (The `grants` and `mailbox` tables are left from the removed
+sharing features; nothing reads or writes them.)
 
 **Moving from `gate.db`.** A release before this one kept these tables in `gate.db` in the data
 directory. At start, if `gate.db` is there, the server copies all of it into `hs_gate` in one
@@ -974,8 +975,7 @@ email at `/login` and like an existing account at `/signup` (L7).
     moment a request's check starts, not from its arrival, so time spent queueing is the same
     for every kind of email. This is what keeps L7 true while someone is loading the server.
 16. **Unfinished sign-ups do not pile up.** An account whose sign-up was never completed is
-    removed after 24 hours with its device and sessions. Nothing is added to the transparency
-    log before `/signup/complete`. One client address may start at most 100 sign-ups per hour
+    removed after 24 hours with its device and sessions. One client address may start at most 100 sign-ups per hour
     (`429`; `HAYSTASH_SIGNUPS_PER_HOUR`, 1 to 100000, changes it: many people behind one
     shared address may need more). There is no email verification in this version; the docs say so.
 17. **Sign-in by the app (tickets).** An app that has its own sign-in keeps it. The Key Gate
@@ -1022,7 +1022,7 @@ email at `/login` and like an existing account at `/signup` (L7).
       unfinished enrolment is started again by a fresh ticket; an ordinary password sign-up
       that is still in progress is never replaced this way (`409`).
     - **A session that belongs to no device** (after a ticket or after `/login`, before the
-      device has unlocked or enrolled) cannot revoke a device, revoke a grant or send mail:
+      device has unlocked or enrolled) cannot revoke a device:
       `403 device_required`. So neither a ticket nor a password alone can lock a user's
       devices out.
     - **Where a password was asked again** (a new recovery code): a fresh ticket for the same

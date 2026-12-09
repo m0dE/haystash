@@ -31,8 +31,7 @@ Errors are JSON, `{"error": "<code>", "message": "<sentence>"}`, with a fitting 
 `error`; the message is for developers and logs. Key Gate errors are
 `{"error": "<sentence>", "code": "<code>"}`, with `code` only where a client must tell cases apart
 (`email_taken`, `device_revoked`, `device_incomplete`, `session_expired`, `password_signin_off`,
-`device_required`: the session does not belong to a device yet, so it cannot revoke a device or
-a grant or send mail). A ticket that is unknown, used or expired is a plain `401`; the client
+`device_required`: the session does not belong to a device yet, so it cannot revoke a device). A ticket that is unknown, used or expired is a plain `401`; the client
 reports it as `invalid_credentials`.
 
 ## Data API (`/v1`)
@@ -267,7 +266,9 @@ The Key Gate's admin routes, used by the console's **Users** screen, are under `
 `users`, `users/{id}` (`GET`, `DELETE`), `users/{id}/suspend`, `users/{id}/reactivate`,
 `users/{id}/signout`, `devices/{id}/revoke`, `imports`, `imports/{id}` (`DELETE`), `policy`.
 `GET /gate/admin/users?q&limit&offset` pages (`limit` up to 500, the default) and answers
-`{users, total}`, where `total` counts every user matching `q`.
+`{users, total}`, where `total` counts every user matching `q`. `GET /gate/admin/users/{id}` still
+answers `grants: []` and `GET /gate/admin/overview` `active_grants: 0`: kept for compatibility,
+always empty (the grants they counted were removed).
 
 ## Key Gate endpoints a client uses
 
@@ -277,7 +278,7 @@ language, and then you should read [SPEC §7](SPEC.md#7-key-gate-changes) and th
 
 | Endpoint | For |
 |---|---|
-| `GET /gate/v1/info` | The Key Gate's public key and policy |
+| `GET /gate/v1/info` | The Key Gate's public key and policy. `witnesses: 0` and `services: {}` are kept for compatibility, always empty, and so is `kt_log`, which only repeats the id of the Key Gate's key. |
 | `POST /gate/v1/signup`, `POST /gate/v1/signup/complete` | Sign-up, and claiming an imported account |
 | `POST /gate/v1/login`, `POST /gate/v1/logout`, `GET /gate/v1/me` | Sign-in, sign-out, the current user |
 | `POST /gate/v1/unlock` | Unlock on a device used before |

@@ -40,8 +40,9 @@ compromise.
 2. **Split the root across people instead of one phrase.** "Lose it and you're finished"
    creates the single point of failure the product exists to remove. Use, for example, any 2 of
    3 holders with hardware keys. Losing one is survivable, and stealing one is not enough.
-3. **Log every key change publicly.** Root-signed changes go into the key-transparency log, so
-   a stolen root can't be used silently.
+3. **Log every key change publicly.** Root-signed changes go into a public append-only log, so
+   a stolen root can't be used silently. (The earlier key-transparency log was deleted with the
+   network code; this would need a new one.)
 4. **Separate the jobs.** One key encrypts gate secrets, another signs. Keep both where they
    can be used but not copied (HSM or KMS, as the threat model already assumes).
 5. **Rotate gate secrets device by device.** After a suspected compromise, each device gets a
@@ -62,8 +63,8 @@ notices the compromise (§2.3).
 - It is authorised by the single admin token. Someone with that token, or with write access to
   the gate database, could delete every user, or wipe the database for ransom.
 - Users would then be locked out of both normal unlock and recovery-code recovery, since both
-  need the gate. Only the escape hatch (recovery code plus password) still works, and only for
-  users who kept both and where the platform left it enabled.
+  need the gate. Nothing works without the gate: the old escape hatch (recovery code plus
+  password, no gate needed) was deleted with the network code on 9 December 2026.
 
 **So the gate is a single point of failure for access, even though it is not one for secrecy.**
 That gap sits directly under the product's main claim.
@@ -76,7 +77,6 @@ Mitigations:
 - **Gate backups, done carefully.** A restored backup also brings back gate secrets for devices
   revoked since the backup, so revocations must be kept in a separate append-only record and
   replayed after a restore.
-- **Escape hatch on by default,** and tell users at sign-up why their recovery code matters.
 
 ### 2.2 Active takeover of the app
 
