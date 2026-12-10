@@ -145,8 +145,8 @@ scripts/net-dev.sh              # build, start everything, print the addresses; 
 scripts/net-dev.sh --smoke      # the same, make one booking, check it, print PASS or FAIL, stop
 ```
 
-The script builds into `$CARGO_TARGET_DIR`. Its built-in default is a folder on the machine it
-was written on, so set your own, for example `CARGO_TARGET_DIR=target scripts/net-dev.sh`.
+The script builds into `$CARGO_TARGET_DIR`, or the repository's `target/` folder if that is not
+set.
 It deletes and recreates `.net-dev/` in the repository, which holds every service's data and
 log. It assumes nothing else listens on ports 7700–7799.
 
