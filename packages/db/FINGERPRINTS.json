@@ -8,6 +8,6 @@
     "storage.js": "sha384-IyO8mhDnpGGEpelth7btiJMlrXbOT/0HTorXiUaNmLGcOsdKOzam99x7l+lqWVad",
     "offline.js": "sha384-qcrGX11Y+ZmFDl4zcsjnSAW+B1ve08iCBow3912jEi7d75g6eg0yhytQs9jL5wpp",
     "pkg/haystash_db_wasm.js": "sha384-DUVvvrVazRXXjCtpFsMzBo8t691MmERGajKIu3elzzyGrWU4P7ejSVP1W1xi9djd",
-    "pkg/haystash_db_wasm_bg.wasm": "sha384-yxrcJV/VQnkWuW0HQZmocuanOkyHKf8hz88LgYMbQzS8g6PN/9L88tHm4FL8oO16"
+    "pkg/haystash_db_wasm_bg.wasm": "sha384-IRAE3QdR5mwSlHE9/sEyAnqki8fC0Gkfe0c5zoc58NNkVnY3ITe8G/4kFkLTFj5P"
   }
 }
