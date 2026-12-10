@@ -268,7 +268,6 @@ input[type=checkbox] { accent-color: var(--ink); width: 17px; height: 17px; marg
 .form-name .icon { width: 12px; height: 12px; }
 .form-name.device, .form-name.sealed { color: var(--cipher); font-weight: 600; }
 .form-name.waiting { color: var(--ochre); font-weight: 600; }
-@media (prefers-reduced-motion: no-preference) {
 .breach { padding-top: 18px; border-top: 1px solid var(--steel-edge); display: grid; gap: 12px; }
 .breach h3 { font-size: 15px; }
 .breach-cols { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px; }
