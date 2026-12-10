@@ -21,13 +21,14 @@ use haystash_core::encoding::{b64, unb64};
 use haystash_core::local::{local_open, local_seal, LocalCtx};
 use haystash_core::Claim;
 use haystash_relay::{Authenticate, ClientError, RelayClient, SpaceSession};
-use haystash_space::chain::{DeviceStatus, MemberView};
+use haystash_space::chain::{Action, DeviceStatus, MemberView};
 use haystash_space::change::{verify_change, Payload, VerifiedChange};
 use haystash_space::hlc::Hlc;
 use haystash_space::inbox::{DeliveryRef, Quota};
-use haystash_space::member::{Device, DeviceKeys};
+use haystash_space::member::{Device, DeviceKeys, REKEY_PENDING};
 use haystash_space::order::{Base, OpenedChange, Replica};
 use haystash_space::records::{RecordOp, RecordStore};
+use haystash_space::secrets::Keyring;
 use haystash_space::store::{LocalStore, SqliteStore, StoredChange};
 use haystash_space::sync::{self, Batch, Ingress, Limits};
 use haystash_space::{resolve, ChangeId, DeviceId, Hash32, SenderId, SpaceId};
@@ -35,8 +36,26 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+/// A running device asks the gate again this often (by its clock); a freeze stops it within
+/// about this long (security review).
+pub const GATE_RECHECK_MS: u64 = 10 * 60_000;
+/// Largest batch this device takes from a relay in one round (a relay sends at most 1000).
+const MAX_BATCH_CHANGES: usize = 5_000;
+const MAX_BATCH_DELIVERIES: usize = 5_000;
+const MAX_BATCH_ENTRIES: usize = 2_000;
+/// Rounds with one relay in one sync, at most.
+const MAX_ROUNDS: usize = 10_000;
+/// Member-fork claims kept as evidence, at most.
+const MAX_FORKS_KEPT: usize = 64;
+
+/// Is this the space crate's "the line ends on a revoke without its rekey" refusal?
+pub(crate) fn is_rekey_pending(e: &DeviceError) -> bool {
+    matches!(e, DeviceError::Space(haystash_space::Error::NotAuthorised(m)) if *m == REKEY_PENDING)
+}
 
 /// The collection where opened inbox deliveries become records (id = `sender/delivery id`).
 pub const INBOX: &str = "_inbox";
@@ -75,6 +94,9 @@ pub struct NodeConfig {
     /// Pieces kept in this directory when no other cold tier is plugged in (command line).
     #[serde(default)]
     pub cold_dir: Option<PathBuf>,
+    /// Token for the escrow's enrolment route (a gate or escrow takes no enrolment without one).
+    #[serde(default)]
+    pub escrow_enroll_token: Option<String>,
 }
 
 impl Default for NodeConfig {
@@ -91,6 +113,7 @@ impl Default for NodeConfig {
             gc_grace_ms: haystash_space::snapshot::GC_GRACE_MS,
             long_poll_ms: 25_000,
             cold_dir: None,
+            escrow_enroll_token: None,
         }
     }
 }
@@ -133,8 +156,12 @@ pub(crate) struct Meta {
     pub segments: Vec<SegmentRecord>,
     /// The newest snapshot head this device made.
     pub snapshot: Option<Claim>,
-    /// Member entries that did not extend our line (evidence, kept).
+    /// Member entries that did not extend our line (evidence, kept; signed by a member, at most
+    /// 64).
     pub member_forks: Vec<Claim>,
+    /// The highest event number handed out, so numbers keep rising across restarts.
+    #[serde(default)]
+    pub events_last: u64,
 }
 
 pub(crate) struct State {
@@ -145,6 +172,14 @@ pub(crate) struct State {
     pub meta: Meta,
     pub storage_key: [u8; 32],
     pub warnings: BTreeMap<String, Warning>,
+    /// The gate refused this device while it ran: keys and state are gone from memory.
+    pub frozen: bool,
+}
+
+impl Drop for State {
+    fn drop(&mut self) {
+        haystash_core::crypto::wipe(&mut self.storage_key);
+    }
 }
 
 pub(crate) struct RelaySlot {
@@ -186,6 +221,10 @@ pub(crate) struct Shared {
     pub wake: tokio::sync::Notify,
     pub stop: tokio::sync::watch::Sender<bool>,
     pub escrow: Option<GateClient>,
+    /// Set once the gate refused this running device (see [`DeviceNode::recheck_gate`]).
+    pub frozen: AtomicBool,
+    /// Clock time of the last gate check.
+    pub gate_checked_ms: AtomicU64,
 }
 
 /// One member device of one space. Cheap to clone; all clones share one state.
@@ -299,6 +338,9 @@ pub(crate) fn put_sealed(
     key: &str,
     value: &impl Serialize,
 ) -> Result<()> {
+    if st.frozen {
+        return Err(DeviceError::Frozen);
+    }
     let bytes = local_seal(
         &st.storage_key,
         &ctx(space.as_str(), key),
@@ -403,6 +445,9 @@ impl State {
 
     /// A new member view: keep it, open any new secrets, recompute the state.
     fn set_view(&mut self, dir: &Path, view: MemberView, events: &Events) -> Result<()> {
+        if self.frozen {
+            return Err(DeviceError::Frozen);
+        }
         let changed = view.accepted != self.view.accepted;
         self.view = view.clone();
         let _ = self.device.absorb(&view);
@@ -422,7 +467,51 @@ impl State {
                 active: view.active_devices().count(),
             });
         }
+        self.view_warnings(events, 0);
         Ok(())
+    }
+
+    /// Warnings that follow from the member line itself: a revoke still waiting for its rekey,
+    /// and a recovery kit dropped because the device that registered it was revoked.
+    pub(crate) fn view_warnings(&mut self, events: &Events, now: u64) {
+        if self.view.rekey_pending() {
+            self.warn(
+                events,
+                "rekey-pending",
+                Warning {
+                    kind: "rekey-pending".into(),
+                    relay: None,
+                    detail: "the member list ends on a revoke whose rekey has not arrived: \
+                             writes wait until a sync brings it"
+                        .into(),
+                    at_ms: now,
+                },
+            );
+        } else {
+            self.clear_warning("rekey-pending");
+        }
+        let had_kit = self
+            .view
+            .entries
+            .iter()
+            .any(|e| e.accepted && matches!(e.body.action, Action::Recovery { .. }));
+        if had_kit && self.view.recovery.is_none() {
+            self.warn(
+                events,
+                "recovery-kit-dropped",
+                Warning {
+                    kind: "recovery-kit-dropped".into(),
+                    relay: None,
+                    detail: "the device that registered the recovery kit was revoked, so the kit \
+                             gets no new keys: register the recovery kit again (make a new one \
+                             if the revoked device may have been compromised)"
+                        .into(),
+                    at_ms: now,
+                },
+            );
+        } else {
+            self.clear_warning("recovery-kit-dropped");
+        }
     }
 }
 
@@ -536,11 +625,12 @@ impl DeviceNode {
             meta,
             storage_key,
             warnings: BTreeMap::new(),
+            frozen: false,
         };
         st.rebuild_replica(&space)?;
-        for f in &st.meta.member_forks {
+        if !st.meta.member_forks.is_empty() {
             st.warnings.insert(
-                format!("member-fork/{}", f.signer),
+                "member-fork".into(),
                 Warning {
                     kind: "member-fork".into(),
                     relay: None,
@@ -549,6 +639,13 @@ impl DeviceNode {
                 },
             );
         }
+        // Event numbers keep rising across restarts, so an app's `after` cursor stays valid.
+        let events = Events::starting_at(
+            st.meta
+                .events_last
+                .max(clock.now_ms().saturating_mul(1_000)),
+        );
+        st.view_warnings(&events, clock.now_ms());
         let relays = cfg.relays.iter().map(|u| RelaySlot::new(u)).collect();
         let escrow = cfg.escrow.as_deref().map(GateClient::new);
         Ok(DeviceNode {
@@ -561,12 +658,93 @@ impl DeviceNode {
                 me,
                 st: Mutex::new(st),
                 relays: Mutex::new(relays),
-                events: Events::new(),
+                events,
                 wake: tokio::sync::Notify::new(),
                 stop: tokio::sync::watch::channel(false).0,
                 escrow,
+                frozen: AtomicBool::new(false),
+                gate_checked_ms: AtomicU64::new(0),
             }),
         })
+    }
+
+    /// Has the gate refused this device while it ran? (Then nothing works until it is unfrozen
+    /// and opened again.)
+    pub fn is_frozen(&self) -> bool {
+        self.s.frozen.load(Ordering::SeqCst)
+    }
+
+    /// Ask the gate whether this running device may stay unlocked. On a freeze the device locks
+    /// itself: its keys and record state leave memory, the sync loop stops, and every call
+    /// answers `Err(Frozen)`. A gate that cannot be reached does not lock (offline use goes on).
+    pub async fn recheck_gate(&self) -> Result<()> {
+        if self.is_frozen() {
+            return Err(DeviceError::Frozen);
+        }
+        let gate = GateClient::new(&self.config().gate);
+        let now = self.now();
+        self.s.gate_checked_ms.store(now, Ordering::SeqCst);
+        match vault::recheck(&self.s.dir, &gate, now).await {
+            Err(DeviceError::Frozen) => {
+                self.lock_out();
+                Err(DeviceError::Frozen)
+            }
+            Err(e) => {
+                let mut st = self.s.st.lock().unwrap();
+                st.warn(
+                    &self.s.events,
+                    "gate-unreachable",
+                    Warning {
+                        kind: "gate-unreachable".into(),
+                        relay: None,
+                        detail: format!("the gate could not be asked: {e}"),
+                        at_ms: now,
+                    },
+                );
+                Ok(())
+            }
+            Ok(()) => {
+                self.s.st.lock().unwrap().clear_warning("gate-unreachable");
+                Ok(())
+            }
+        }
+    }
+
+    /// Frozen while running: drop the keys and the plaintext state from memory, stop syncing.
+    fn lock_out(&self) {
+        self.s.frozen.store(true, Ordering::SeqCst);
+        {
+            let mut st = self.s.st.lock().unwrap();
+            st.frozen = true;
+            st.replica = Replica::new(st.view.clone(), SCHEMA);
+            st.device = Device::from_parts(
+                DeviceKeys::generate(),
+                self.s.space.clone(),
+                Keyring::new(),
+                Hlc::ZERO,
+                None,
+            );
+            haystash_core::crypto::wipe(&mut st.storage_key);
+            st.warn(
+                &self.s.events,
+                "frozen",
+                Warning {
+                    kind: "frozen".into(),
+                    relay: None,
+                    detail: "the platform's gate froze this device: it is locked".into(),
+                    at_ms: self.now(),
+                },
+            );
+        }
+        self.shutdown();
+    }
+
+    fn check_not_frozen(&self) -> Result<()> {
+        if self.is_frozen() {
+            Err(DeviceError::Frozen)
+        } else {
+            Ok(())
+        }
     }
 
     pub fn space(&self) -> &SpaceId {
@@ -604,6 +782,7 @@ impl DeviceNode {
 
     pub(crate) fn save_meta(&self, st: &mut State) -> Result<()> {
         st.meta.clock_last = st.device.clock_last();
+        st.meta.events_last = st.meta.events_last.max(self.s.events.last());
         let meta = st.meta.clone();
         put_sealed(st, &self.s.space, "meta", &meta)
     }
@@ -625,11 +804,25 @@ impl DeviceNode {
     }
 
     pub(crate) fn write_locked(&self, st: &mut State, payload: &Payload) -> Result<ChangeId> {
+        if st.frozen {
+            return Err(DeviceError::Frozen);
+        }
         if !st.view.device(&self.s.me).is_some_and(|d| d.is_active()) {
             return invalid("this device is no longer an active member");
         }
         let now = self.now();
-        let vc = st.device.write(&st.view, payload, now)?;
+        let vc = match st.device.write(&st.view, payload, now) {
+            Ok(vc) => vc,
+            Err(e) => {
+                let e = DeviceError::from(e);
+                if is_rekey_pending(&e) {
+                    // The line ends on a revoke without its rekey: a sync should bring it.
+                    st.view_warnings(&self.s.events, now);
+                    self.s.wake.notify_one();
+                }
+                return Err(e);
+            }
+        };
         st.store.put_change(&StoredChange::from(&vc))?;
         let oc = st.device.open(&vc)?;
         st.insert(oc, &self.s.events);
@@ -791,16 +984,34 @@ impl DeviceNode {
         self.s.relays.lock().unwrap().len()
     }
 
+    /// Relay `i`'s URL (empty if the list changed under us and it is gone).
     pub(crate) fn relay_url(&self, i: usize) -> String {
-        self.s.relays.lock().unwrap()[i].url.clone()
+        self.s
+            .relays
+            .lock()
+            .unwrap()
+            .get(i)
+            .map(|r| r.url.clone())
+            .unwrap_or_default()
+    }
+
+    fn relay_client(&self, i: usize) -> Result<RelayClient> {
+        self.s
+            .relays
+            .lock()
+            .unwrap()
+            .get(i)
+            .map(|r| r.client.clone())
+            .ok_or(DeviceError::Offline)
     }
 
     /// A logged-in session with relay `i` (cached until shortly before it expires).
     pub(crate) async fn session(&self, i: usize) -> Result<SpaceSession> {
+        self.check_not_frozen()?;
         let now = self.now();
         let client = {
             let r = self.s.relays.lock().unwrap();
-            let slot = &r[i];
+            let slot = r.get(i).ok_or(DeviceError::Offline)?;
             if let Some(s) = &slot.session {
                 if s.expires_ms > now + 60_000 {
                     return Ok(s.clone());
@@ -824,10 +1035,11 @@ impl DeviceNode {
     async fn relay_key_id(&self, i: usize) -> Option<String> {
         let client = {
             let r = self.s.relays.lock().unwrap();
-            if let Some(k) = &r[i].key_id {
+            let slot = r.get(i)?;
+            if let Some(k) = &slot.key_id {
                 return Some(k.clone());
             }
-            r[i].client.clone()
+            slot.client.clone()
         };
         let id = client.info().await.ok()?.id;
         if let Some(slot) = self.s.relays.lock().unwrap().get_mut(i) {
@@ -878,6 +1090,7 @@ impl DeviceNode {
     /// one relay answered; `Err(Offline)` (or the first refusal) otherwise. Local writes never
     /// wait for this: offline, they stay in the local chain and go out on the next success.
     pub async fn sync(&self) -> Result<SyncReport> {
+        self.check_not_frozen()?;
         let mut report = SyncReport::default();
         let mut first_err = None;
         for i in 0..self.relay_count() {
@@ -904,27 +1117,45 @@ impl DeviceNode {
         Ok(report)
     }
 
-    /// A recovery announced at the escrow is shown to members as a warning.
+    /// A recovery announced at the escrow, or a kit opened through the platform's gate, is
+    /// shown to members as a warning (`recovery-announced`, `recovery-used`).
     async fn check_announcements(&self) {
-        let Some(e) = &self.s.escrow else { return };
-        let Ok(list) = e.announcements(self.s.space.as_str()).await else {
-            return;
-        };
-        let mut st = self.s.st.lock().unwrap();
-        for a in list {
-            st.warn(
-                &self.s.events,
-                &format!("recovery-announced/{}", a.device),
-                Warning {
-                    kind: "recovery-announced".into(),
-                    relay: None,
-                    detail: format!(
-                        "a recovery with the kit was announced; the escrow releases at {} ms",
-                        a.release_at_ms
-                    ),
-                    at_ms: a.at_ms,
-                },
-            );
+        if let Some(e) = &self.s.escrow {
+            if let Ok(list) = e.announcements(self.s.space.as_str()).await {
+                let mut st = self.s.st.lock().unwrap();
+                for a in list {
+                    st.warn(
+                        &self.s.events,
+                        &format!("recovery-announced/{}", a.device),
+                        Warning {
+                            kind: "recovery-announced".into(),
+                            relay: None,
+                            detail: format!(
+                                "a recovery with the kit was announced; the escrow releases at \
+                                 {} ms",
+                                a.release_at_ms
+                            ),
+                            at_ms: a.at_ms,
+                        },
+                    );
+                }
+            }
+        }
+        let gate = GateClient::new(&self.config().gate);
+        if let Ok(list) = gate.announcements(self.s.space.as_str()).await {
+            let mut st = self.s.st.lock().unwrap();
+            for a in list {
+                st.warn(
+                    &self.s.events,
+                    &format!("recovery-used/{}", a.device),
+                    Warning {
+                        kind: "recovery-used".into(),
+                        relay: None,
+                        detail: "the recovery kit was opened through the platform's gate".into(),
+                        at_ms: a.at_ms,
+                    },
+                );
+            }
         }
     }
 
@@ -933,7 +1164,7 @@ impl DeviceNode {
         let key_id = self.relay_key_id(i).await;
         let url = self.relay_url(i);
         let mut relogged = false;
-        loop {
+        for _ in 0..MAX_ROUNDS {
             let s = self.session(i).await?;
             let (heads, cursor) = {
                 let st = self.s.st.lock().unwrap();
@@ -950,9 +1181,18 @@ impl DeviceNode {
                 Err(e) => return Err(e.into()),
             };
             let now = self.now();
-            let (out, acks) = {
+            if hello.batch.changes.len() > MAX_BATCH_CHANGES
+                || hello.batch.deliveries.len() > MAX_BATCH_DELIVERIES
+                || hello.batch.member_entries.len() > MAX_BATCH_ENTRIES
+            {
+                return invalid("the relay sent an oversized batch: not taken");
+            }
+            let (out, acks, progress) = {
                 let mut st = self.s.st.lock().unwrap();
                 let st = &mut *st;
+                if st.frozen {
+                    return Err(DeviceError::Frozen);
+                }
                 self.check_relay_heads(st, &url, key_id.as_deref(), &hello.have, &heads, now);
                 let applied = sync::apply(
                     &mut st.store,
@@ -963,6 +1203,10 @@ impl DeviceNode {
                 )?;
                 report.new_changes += applied.new_changes.len();
                 report.new_deliveries += applied.new_deliveries.len();
+                let progress = !applied.new_changes.is_empty()
+                    || !applied.new_deliveries.is_empty()
+                    || !applied.new_entries.is_empty()
+                    || applied.inbox_cursor > cursor;
                 st.meta
                     .inbox_cursors
                     .insert(url.clone(), applied.inbox_cursor);
@@ -972,7 +1216,7 @@ impl DeviceNode {
                 out.deliveries.clear();
                 out.genesis = None;
                 self.save_meta(st)?;
-                (out, acks)
+                (out, acks, progress)
             };
             if !out.is_empty() {
                 let my_tip = out
@@ -1022,10 +1266,12 @@ impl DeviceNode {
                     st.store.remove_delivery(d)?;
                 }
             }
-            if !hello.more {
+            // A relay that keeps saying "more" but sends nothing new is not followed for ever.
+            if !hello.more || !progress {
                 return Ok(());
             }
         }
+        Ok(())
     }
 
     /// Rollback (the relay shows less of this device's chain than it showed or took before)
@@ -1125,12 +1371,17 @@ impl DeviceNode {
             );
         }
         for f in &applied.member_forks {
-            if !st.meta.member_forks.contains(&f.claim) {
+            // Keep as evidence only what a member signed, and only so much: a relay must not be
+            // able to fill the disk with made-up entries.
+            if f.signed_by_member
+                && st.meta.member_forks.len() < MAX_FORKS_KEPT
+                && !st.meta.member_forks.contains(&f.claim)
+            {
                 st.meta.member_forks.push(f.claim.clone());
             }
             st.warn(
                 &self.s.events,
-                &format!("member-fork/{}", f.id),
+                &format!("member-fork/{from}"),
                 Warning {
                     kind: "member-fork".into(),
                     relay: Some(from.into()),
@@ -1148,6 +1399,10 @@ impl DeviceNode {
     fn process_inbox(&self, st: &mut State) -> Result<Vec<DeliveryRef>> {
         let now = self.now();
         let mut done = vec![];
+        if st.view.rekey_pending() {
+            // No change can be written until the rekey arrives; the deliveries wait.
+            return Ok(done);
+        }
         let waiting = st.store.deliveries_after(0, usize::MAX)?;
         if waiting.is_empty() {
             return Ok(done);
@@ -1204,6 +1459,13 @@ impl DeviceNode {
                 if *stop.borrow() {
                     break;
                 }
+                // A freeze reaches a running device within GATE_RECHECK_MS (by its clock).
+                let checked = node.s.gate_checked_ms.load(Ordering::SeqCst);
+                if (checked == 0 || node.now().saturating_sub(checked) >= GATE_RECHECK_MS)
+                    && matches!(node.recheck_gate().await, Err(DeviceError::Frozen))
+                {
+                    break;
+                }
                 let ok = node.sync().await.is_ok();
                 let poll = node.config().long_poll_ms;
                 let wait = async {
@@ -1229,13 +1491,17 @@ impl DeviceNode {
     }
 
     async fn long_poll(&self, timeout_ms: u64) {
-        let Some(i) = (0..self.relay_count()).find(|i| self.s.relays.lock().unwrap()[*i].up) else {
+        let Some(i) = (0..self.relay_count())
+            .find(|i| self.s.relays.lock().unwrap().get(*i).is_some_and(|r| r.up))
+        else {
             return;
         };
         let Ok(s) = self.session(i).await else { return };
         let url = self.relay_url(i);
         let (after, inbox) = {
-            let after = self.s.relays.lock().unwrap()[i].log_cursor;
+            let Some(after) = self.s.relays.lock().unwrap().get(i).map(|r| r.log_cursor) else {
+                return;
+            };
             let st = self.s.st.lock().unwrap();
             (after, st.meta.inbox_cursors.get(&url).copied().unwrap_or(0))
         };
@@ -1305,8 +1571,12 @@ impl DeviceNode {
         if !approval_code_matches(&sign, &boxk, &first) {
             return Err(DeviceError::WrongCode);
         }
+        // The code's secret half (never seen by the relay or the platform) is bound into the
+        // sealing of every secret: the new device accepts only an add made with its code.
         self.commit_member(|st, now| {
-            Ok(vec![st.device.add_device(&st.view, &sign, &boxk, now)?])
+            Ok(vec![st.device.add_device_approved(
+                &st.view, &sign, &boxk, typed_code, now,
+            )?])
         })
         .await?;
         Ok(DeviceId::of_key(&sign))
@@ -1447,13 +1717,18 @@ impl Joining {
         let ident =
             vault::create(dir, space, &keys, false, &gate, cfg.enroll_token.as_deref()).await?;
         cfg.save(dir)?;
+        let secret = ApprovalSecret::random();
+        // Kept (sealed under this device's root) so a restart shows the same code and can
+        // still check an add made with it.
+        let code = vault::device_keys(&keys).approval_code(&secret);
+        vault::save_approval_code(dir, &keys, space.as_str(), &code)?;
         Ok(Joining {
             dir: dir.into(),
             cfg,
             clock,
             keys,
             ident,
-            secret: ApprovalSecret::random(),
+            secret,
         })
     }
 
@@ -1464,13 +1739,22 @@ impl Joining {
         if ident.member {
             return invalid("this device has already joined");
         }
+        let secret = match vault::load_approval_code(dir, &keys, &ident.space)? {
+            Some((_, s)) => s,
+            None => {
+                let s = ApprovalSecret::random();
+                let code = vault::device_keys(&keys).approval_code(&s);
+                vault::save_approval_code(dir, &keys, &ident.space, &code)?;
+                s
+            }
+        };
         Ok(Joining {
             dir: dir.into(),
             cfg,
             clock,
             keys,
             ident,
-            secret: ApprovalSecret::random(),
+            secret,
         })
     }
 
@@ -1534,7 +1818,9 @@ impl Joining {
         if !view.device(&keys.id()).is_some_and(|d| d.is_active()) {
             return Err(DeviceError::NotApproved);
         }
-        let device = Device::join(keys, &view)?;
+        // Only an add made by someone who typed this device's code opens (security review): a
+        // relay, or a revoked device that still holds the root key, cannot fake one.
+        let device = Device::join_approved(keys, &view, &self.secret)?;
         let store = SqliteStore::open(&self.dir.join(DB_FILE), space.as_str())?;
         let mut ident = self.ident.clone();
         ident.member = true;
@@ -1573,6 +1859,7 @@ impl Joining {
             return invalid("the member list does not list this device as active");
         }
         vault::save_identity(&self.dir, &ident)?;
+        vault::drop_approval_code(&self.dir);
         Ok(node)
     }
 }
@@ -1590,7 +1877,7 @@ impl DeviceNode {
     pub async fn load_members(&self) -> Result<()> {
         let mut last = DeviceError::Offline;
         for i in 0..self.relay_count() {
-            let client = self.s.relays.lock().unwrap()[i].client.clone();
+            let client = self.relay_client(i)?;
             match client.members(&self.s.space).await {
                 Ok(m) => {
                     let now = self.now();
@@ -1630,6 +1917,55 @@ mod tests {
             box_pub: "b".into(),
         };
         assert_eq!(JoinRequest::from_text(&r.to_text()).unwrap(), r);
+    }
+
+    /// Security review: a line that ends on a revoke without its rekey (a relay withholding the
+    /// rekey) holds writes with a warning, and a sync that brings the rekey lets them go on.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_revoke_without_its_rekey_holds_writes_until_it_arrives() {
+        let net = crate::test_util::TestNet::start().await;
+        let d = net.space(3).await;
+        let (a, b, c) = (&d[0], &d[1], &d[2]);
+        let now = a.now();
+        let entries = {
+            let mut st = a.s.st.lock().unwrap();
+            let st = &mut *st;
+            let last_ok = st.store.tips().unwrap().get(c.device_id()).copied();
+            st.device
+                .revoke(&st.view, c.device_id(), last_ok, now)
+                .unwrap()
+        };
+        // b is handed the revoke alone.
+        {
+            let mut st = b.s.st.lock().unwrap();
+            let st = &mut *st;
+            let batch = Batch {
+                member_entries: vec![entries[0].clone()],
+                ..Default::default()
+            };
+            let applied = sync::apply(&mut st.store, &batch, Ingress::Replicated, 0, now).unwrap();
+            b.take_applied(st, applied, "test").unwrap();
+        }
+        let err = b.put("notes", "x", Map::new()).unwrap_err();
+        assert!(is_rekey_pending(&err), "{err}");
+        assert!(b.warnings().iter().any(|w| w.kind == "rekey-pending"));
+        assert!(b
+            .status()
+            .warnings
+            .iter()
+            .any(|w| w.kind == "rekey-pending"));
+        // Sealing a segment syncs first; the relay has no rekey either, so it still refuses.
+        let err = b.close_segment().await.unwrap_err();
+        assert!(is_rekey_pending(&err), "{err}");
+        // The revoke and its rekey go to the relay together; b's next sync brings the rekey.
+        let pushed = entries.to_vec();
+        a.commit_member(move |_, _| Ok(pushed.clone()))
+            .await
+            .unwrap();
+        b.sync().await.unwrap();
+        assert!(!b.warnings().iter().any(|w| w.kind == "rekey-pending"));
+        b.put("notes", "x", Map::new()).unwrap();
+        assert_eq!(b.members().epoch, 1);
     }
 
     #[test]

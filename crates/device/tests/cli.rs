@@ -41,6 +41,10 @@ async fn cli_init_put_join_approve_get_kit_export() {
         &net.escrow.url,
         "--cold-dir",
         cold.to_str().unwrap(),
+        "--enroll-token",
+        haystash_device::test_util::TEST_ENROLL_TOKEN,
+        "--escrow-enroll-token",
+        haystash_device::test_util::TEST_ENROLL_TOKEN,
     ];
     let mut init = vec!["init"];
     init.extend(common);
