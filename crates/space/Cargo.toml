@@ -1,0 +1,8 @@
+[package]
+name = "haystash-space"
+description = "Spaces: members, senders, changes, order, inbox, segments and snapshots. Pure protocol logic for the Haystash Network."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]

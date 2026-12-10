@@ -1,0 +1,8 @@
+[package]
+name = "haystash-coordinator"
+description = "Coordinator: node registry, placement, audits, repair and metering. Cannot read data."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]

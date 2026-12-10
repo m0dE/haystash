@@ -1,0 +1,8 @@
+[package]
+name = "haystash-pieces"
+description = "Erasure-coded pieces, manifests, audits, node registry and placement for the Haystash Network."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]

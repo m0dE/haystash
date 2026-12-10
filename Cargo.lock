@@ -961,6 +961,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "haystash-coordinator"
+version = "0.1.0"
+
+[[package]]
 name = "haystash-core"
 version = "0.1.0"
 dependencies = [
@@ -1033,6 +1037,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "haystash-demo-pms"
+version = "0.1.0"
+
+[[package]]
+name = "haystash-device"
+version = "0.1.0"
+
+[[package]]
+name = "haystash-devnet"
+version = "0.1.0"
+
+[[package]]
 name = "haystash-gate"
 version = "0.1.0"
 dependencies = [
@@ -1070,6 +1086,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "haystash-ledger"
+version = "0.1.0"
+
+[[package]]
+name = "haystash-node"
+version = "0.1.0"
+
+[[package]]
+name = "haystash-pieces"
+version = "0.1.0"
+
+[[package]]
+name = "haystash-relay"
+version = "0.1.0"
+
+[[package]]
 name = "haystash-sdk"
 version = "0.1.0"
 dependencies = [
@@ -1085,6 +1117,14 @@ dependencies = [
  "thiserror",
  "tokio",
 ]
+
+[[package]]
+name = "haystash-sim"
+version = "0.1.0"
+
+[[package]]
+name = "haystash-space"
+version = "0.1.0"
 
 [[package]]
 name = "hkdf"

@@ -1,0 +1,8 @@
+[package]
+name = "haystash-relay"
+description = "Relay server: live changes, inbox and the hot tier, for sealed data only."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]

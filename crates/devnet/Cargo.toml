@@ -1,0 +1,8 @@
+[package]
+name = "haystash-devnet"
+description = "Local network of relays, a coordinator, nodes and devices, with end-to-end tests."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]

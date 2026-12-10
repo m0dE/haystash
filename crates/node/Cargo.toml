@@ -1,0 +1,8 @@
+[package]
+name = "haystash-node"
+description = "Storage node (anchor or light): holds sealed pieces and answers audits."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]

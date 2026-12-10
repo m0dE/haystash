@@ -1,0 +1,8 @@
+[package]
+name = "haystash-device"
+description = "Member device runtime: local store, keys, sync, segments and restore, with a local API for apps."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]

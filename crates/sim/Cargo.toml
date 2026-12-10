@@ -1,0 +1,8 @@
+[package]
+name = "haystash-sim"
+description = "Durability and availability simulator for the Haystash Network."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
