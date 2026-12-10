@@ -280,8 +280,9 @@ proptest! {
         }
     }
 
-    /// Two devices revoking each other at the same time resolve the same way everywhere: the
-    /// first in `(at_hlc, signer)` order wins, whatever order the entries arrive in.
+    /// `resolve` (the last resort of a store with no line yet, handed a forked batch): two devices
+    /// revoking each other resolve the same way whatever the order: the first in
+    /// `(at_hlc, signer)` order wins. A store that holds a line never gets here (next property).
     #[test]
     fn mutual_revoke_resolves_the_same_everywhere(da in 1u64..50, db in 1u64..50, seeds in prop::collection::vec(any::<u64>(), 4)) {
         let mut fx = Fx::new();
@@ -309,6 +310,109 @@ proptest! {
         prop_assert!(views[0].device(winner).unwrap().is_active());
         let revoked = matches!(views[0].device(loser).unwrap().status, DeviceStatus::Revoked { .. });
         prop_assert!(revoked);
+    }
+
+    /// A store that holds a line: of two devices revoking each other on the same head, the
+    /// first applied wins whatever the stamps say; the other pair is reported as forks and the
+    /// store still holds one line. Duplicates and re-sends change nothing.
+    #[test]
+    fn mutual_revoke_at_a_store_first_applied_wins(da in 1u64..50, db in 1u64..50, a_first in any::<bool>(), resend in any::<bool>()) {
+        let mut fx = Fx::new();
+        let v = fx.view();
+        let (ida, idb) = (fx.a.id().clone(), fx.b.id().clone());
+        let ra = fx.a.revoke(&v, &idb, None, T0 + 1000 + da).unwrap();
+        let rb = fx.b.revoke(&v, &ida, None, T0 + 1000 + db).unwrap();
+        let mut s = MemStore::new();
+        s.put_genesis(&fx.genesis).unwrap();
+        for e in &fx.entries { s.put_member_entry(Hash32(e.signed_hash().unwrap()), e).unwrap(); }
+        let (first, second) = if a_first { (&ra, &rb) } else { (&rb, &ra) };
+        let now = T0 + 2000;
+        let batch = |es: &[Claim]| Batch { member_entries: es.to_vec(), ..Default::default() };
+        let got1 = apply(&mut s, &batch(first), Ingress::Pushed, 0, now).unwrap();
+        prop_assert_eq!(got1.new_entries.len(), 2);
+        let got2 = apply(&mut s, &batch(second), Ingress::Pushed, 0, now).unwrap();
+        prop_assert!(got2.new_entries.is_empty());
+        prop_assert_eq!(got2.member_forks.len(), 2);
+        if resend {
+            let mut all = first.to_vec();
+            all.extend(second.iter().cloned());
+            let again = apply(&mut s, &batch(&all), Ingress::Replicated, 0, now).unwrap();
+            prop_assert!(again.new_entries.is_empty());
+            prop_assert_eq!(&again.view.accepted, &got2.view.accepted);
+        }
+        let (winner, loser) = if a_first { (&ida, &idb) } else { (&idb, &ida) };
+        prop_assert!(got2.view.device(winner).unwrap().is_active());
+        let revoked = matches!(got2.view.device(loser).unwrap().status, DeviceStatus::Revoked { .. });
+        prop_assert!(revoked);
+        prop_assert_eq!(s.member_entries().unwrap().len(), fx.entries.len() + 2);
+        prop_assert_eq!(got2.view.epoch, 1);
+    }
+}
+
+// ---- one line: arrival order does not matter -----------------------------------------------------
+
+/// A line of 6 entries on top of the fixture, signed in turn by A, B and C.
+fn line() -> &'static (Fx, Vec<Claim>, MemberView) {
+    static L: OnceLock<(Fx, Vec<Claim>, MemberView)> = OnceLock::new();
+    L.get_or_init(|| {
+        let mut fx = Fx::new();
+        let mut es = vec![];
+        for i in 0..6u64 {
+            let v = fx.view();
+            let s = Sender::generate();
+            let dev = [&mut fx.a, &mut fx.b, &mut fx.c][i as usize % 3].add_sender(
+                &v,
+                s.public(),
+                &["booking"],
+                Quota::default(),
+                T0 + 1000 + i * 10,
+            );
+            let e = dev.unwrap();
+            fx.entries.push(e.clone());
+            es.push(e);
+        }
+        let v = fx.view();
+        fx.entries.truncate(fx.entries.len() - es.len());
+        (fx, es, v)
+    })
+}
+
+proptest! {
+    #![proptest_config(cfg(32))]
+
+    /// One line, any arrival order, split over any batches: once every entry has been offered
+    /// (a sync round re-offers what is missing), the store holds the same line and view.
+    #[test]
+    fn one_line_any_arrival_order_same_view(seed in any::<u64>(), cuts in prop::collection::vec(0usize..7, 0..4)) {
+        let (fx, es, want) = line();
+        let mut order = es.clone();
+        shuffle(&mut order, seed);
+        let mut s = MemStore::new();
+        s.put_genesis(&fx.genesis).unwrap();
+        for e in &fx.entries { s.put_member_entry(Hash32(e.signed_hash().unwrap()), e).unwrap(); }
+        let mut cuts = cuts.clone();
+        cuts.push(order.len());
+        cuts.sort_unstable();
+        let mut from = 0;
+        let now = T0 + 5000;
+        for c in cuts {
+            let b = Batch { member_entries: order[from..c.max(from)].to_vec(), ..Default::default() };
+            let got = apply(&mut s, &b, Ingress::Replicated, 0, now).unwrap();
+            // Out of order is "prev unknown", never a different line.
+            prop_assert!(got.view.accepted.iter().all(|id| want.accepted.contains(id)));
+            from = c.max(from);
+        }
+        let b = Batch { member_entries: order.clone(), ..Default::default() };
+        let got = apply(&mut s, &b, Ingress::Replicated, 0, now).unwrap();
+        prop_assert!(got.member_forks.is_empty());
+        prop_assert_eq!(&got.view.accepted, &want.accepted);
+        // One batch in any order needs no second round.
+        let mut s2 = MemStore::new();
+        s2.put_genesis(&fx.genesis).unwrap();
+        for e in &fx.entries { s2.put_member_entry(Hash32(e.signed_hash().unwrap()), e).unwrap(); }
+        let got = apply(&mut s2, &Batch { member_entries: order, ..Default::default() }, Ingress::Replicated, 0, now).unwrap();
+        prop_assert_eq!(got.new_entries.len(), es.len());
+        prop_assert_eq!(&got.view.accepted, &want.accepted);
     }
 }
 

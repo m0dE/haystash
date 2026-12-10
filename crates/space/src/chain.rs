@@ -14,6 +14,15 @@
 //!    of the revoke (X's acts the revoker had not seen), and everything built on them. Voided
 //!    entries stay void; the computation restarts without them. The void set only grows, so this
 //!    ends. This is what stops a revoked device from back-dating an `add` of an accomplice.
+//!
+//! **The member list is one line** (decision D5). [`resolve`] reads a set of entries; it does
+//! not decide which entries a store takes in. That is [`extend_line`]: a store (relay or device)
+//! that already holds entries takes a new one only if its `prev` is the store's current head, so
+//! what it holds is always one line, and on one line the order is the line itself (each entry is
+//! stamped after its `prev`). Times written by a signer therefore never decide who is a member.
+//! An entry that does not extend the line is a fork: not stored, reported as [`MemberFork`].
+//! Only a store with no entries yet (a new device, a restore, an empty relay replica) falls back
+//! to the `(at_hlc, signer, id)` order above to pick a line out of a batch that holds a fork.
 
 use crate::error::{invalid, Error, Result};
 use crate::hlc::Hlc;
@@ -457,6 +466,141 @@ pub fn resolve(genesis: &Genesis, entries: &[Claim]) -> Result<MemberView> {
             void,
         });
     }
+}
+
+/// A member entry that does not extend the line a store holds (its `prev` is an older entry of
+/// the line, or an entry the store does not hold). Never stored, never changes the member view.
+/// It is evidence: a relay showed two versions of the member list, or two relays were split, or
+/// a device raced another and lost (it should fetch and re-create its entry on the new head).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MemberFork {
+    pub id: EntryId,
+    pub prev: EntryId,
+    /// The signer the claim names.
+    pub signer: DeviceId,
+    /// True if the signature checks against that device's key in the resulting view (whatever
+    /// its status). False for a signer the line does not know (say, a device added only on the
+    /// other branch): still a fork, but not proof on its own.
+    pub signed_by_member: bool,
+    pub claim: Claim,
+}
+
+/// What [`extend_line`] decided.
+#[derive(Clone)]
+pub struct LineUpdate {
+    /// The member view of the line after the new entries.
+    pub view: MemberView,
+    /// New entries that extend the line, in line order. Store these, and only these.
+    pub added: Vec<(EntryId, Claim)>,
+    /// New entries that do not extend the line.
+    pub forks: Vec<MemberFork>,
+    /// New entries that extend the head but do not count there, or are malformed:
+    /// `(id, reason)`.
+    pub refused: Vec<(EntryId, String)>,
+}
+
+/// Take new member entries into a store that holds `held` (decision D5: one line).
+///
+/// - If `held` is not empty, an entry is taken only if its `prev` is the current head. New
+///   entries are taken in `prev` order, each extending the one before; if two extend the same
+///   entry, the first in `new` wins and the other is a fork.
+/// - If `held` is empty (no line yet), the line is picked from `new` itself, preferring entries
+///   in [`resolve`]'s `(at_hlc, signer, id)` order. That is the last resort for a batch that
+///   already holds a fork; the other branch is reported.
+///
+/// An entry that names the head but does not count there is refused. Entries already in `held`
+/// are skipped. Only a bad genesis is an error.
+pub fn extend_line(genesis: &Genesis, held: &[Claim], new: &[Claim]) -> Result<LineUpdate> {
+    let (_, gbody) = genesis.verify()?;
+    let held_ids: BTreeSet<EntryId> = held
+        .iter()
+        .filter_map(|c| c.signed_hash().ok().map(Hash32))
+        .collect();
+    let mut refused = vec![];
+    let mut pending: Vec<(EntryId, Claim, EntryBody)> = vec![];
+    for c in new {
+        let Ok(id) = c.signed_hash().map(Hash32) else {
+            continue;
+        };
+        if held_ids.contains(&id) || pending.iter().any(|(i, _, _)| *i == id) {
+            continue;
+        }
+        match peek(c) {
+            Some(b) if b.space == gbody.space && b.v == CHAIN_V => pending.push((id, c.clone(), b)),
+            _ => refused.push((id, "not a member entry of this space".to_string())),
+        }
+    }
+    if held.is_empty() {
+        pending.sort_by(|a, b| (a.2.at_hlc, &a.1.signer, a.0).cmp(&(b.2.at_hlc, &b.1.signer, b.0)));
+    }
+    let mut line: Vec<Claim> = held.to_vec();
+    let mut view = resolve(genesis, &line)?;
+    let mut added = vec![];
+    loop {
+        // Follow the first pending child from the head as far as it goes, then resolve once.
+        let mut path: Vec<usize> = vec![];
+        let mut tip = view.head();
+        while let Some(i) =
+            (0..pending.len()).find(|i| !path.contains(i) && pending[*i].2.prev == tip)
+        {
+            path.push(i);
+            tip = pending[i].0;
+        }
+        if path.is_empty() {
+            break;
+        }
+        let mut trial = line.clone();
+        trial.extend(path.iter().map(|i| pending[*i].1.clone()));
+        let tv = resolve(genesis, &trial)?;
+        // On one line the counted new entries are a prefix of the path.
+        let counted = path
+            .iter()
+            .take_while(|i| tv.accepted.contains(&pending[**i].0))
+            .count();
+        let mut taken: Vec<usize> = path[..counted].to_vec();
+        if counted < path.len() {
+            let i = path[counted];
+            refused.push((pending[i].0, "does not count".to_string()));
+            taken.push(i);
+        }
+        for &i in &path[..counted] {
+            line.push(pending[i].1.clone());
+            added.push((pending[i].0, pending[i].1.clone()));
+        }
+        view = if counted == path.len() {
+            tv
+        } else {
+            resolve(genesis, &line)?
+        };
+        taken.sort_unstable();
+        for i in taken.into_iter().rev() {
+            pending.remove(i);
+        }
+    }
+    let forks = pending
+        .into_iter()
+        .map(|(id, claim, body)| {
+            let signer = DeviceId(claim.signer.clone());
+            let signed_by_member = view.device(&signer).is_some_and(|d| {
+                claim
+                    .open::<EntryBody>(KIND_MEMBER, &d.key)
+                    .is_ok_and(|b| b == body)
+            });
+            MemberFork {
+                id,
+                prev: body.prev,
+                signer,
+                signed_by_member,
+                claim,
+            }
+        })
+        .collect();
+    Ok(LineUpdate {
+        view,
+        added,
+        forks,
+        refused,
+    })
 }
 
 /// Ids on the `prev` path from `id` back to genesis (inclusive of `id`).

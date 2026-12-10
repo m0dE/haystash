@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Markdown copies of the site's pages, for AI agents and anything else that would rather not
 // parse HTML: apps/site/docs.html -> docs.md, hosted.html -> hosted.md, self-hosting.html ->
-// self-hosting.md. The HTML stays the single source; this only translates the small set of tags
+// self-hosting.md, network.html -> network.md. The HTML stays the single source; this only translates the small set of tags
 // those pages use.
 //
 //   node scripts/agent-docs.mjs          # regenerate
@@ -11,7 +11,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const SITE = join(dirname(fileURLToPath(import.meta.url)), '..', 'apps', 'site');
-const PAGES = [['docs.html', 'docs.md'], ['hosted.html', 'hosted.md'], ['self-hosting.html', 'self-hosting.md']];
+const PAGES = [['docs.html', 'docs.md'], ['hosted.html', 'hosted.md'], ['self-hosting.html', 'self-hosting.md'], ['network.html', 'network.md']];
 
 const ENTITIES = { lt: '<', gt: '>', amp: '&', quot: '"', apos: "'", nbsp: ' ' };
 const decode = s => s.replace(/&(#x?[0-9a-f]+|\w+);/gi, (m, e) =>

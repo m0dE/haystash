@@ -221,6 +221,33 @@ impl Device {
     }
 
     // ---- member chain ------------------------------------------------------------------------
+    //
+    // The member list is one line (D5). Creating an entry stores nothing: the methods below only
+    // sign it on top of `view.head()`. The entry becomes part of this device's line only once a
+    // relay has accepted it:
+    //
+    // 1. `let e = device.add_device(&view, ..)?` (or `revoke`, which gives `[revoke, rekey]`).
+    // 2. Push it. The relay runs `relay_view::check_member_entry` (or `check_member_entries` for
+    //    a revoke and its rekey) and stores it if that is Ok.
+    // 3. Accepted: store it locally with `sync::apply(store, &Batch { member_entries: e, .. },
+    //    Ingress::Replicated, ..)`; the returned `view` is the new member view.
+    // 4. Refused with `Error::NotAuthorised(relay_view::NOT_THE_HEAD)`: another entry got there
+    //    first. Pull from the relay (`sync::apply`), and create the entry again on the new view.
+    //    Any other refusal: not done.
+    //
+    // Never store an entry before the relay accepts it: a store takes only entries on its head,
+    // so an entry stored early would make this device refuse the relay's line as a fork.
+
+    /// Only an active member of this space may sign member entries.
+    fn check_member(&self, view: &MemberView) -> Result<()> {
+        if view.space != self.space {
+            return Err(Error::WrongSpace);
+        }
+        if !view.device(&self.id).is_some_and(|d| d.is_active()) {
+            return Err(Error::NotAuthorised("not an active member"));
+        }
+        Ok(())
+    }
 
     fn entry_after(
         &mut self,
@@ -245,6 +272,7 @@ impl Device {
     }
 
     fn entry(&mut self, view: &MemberView, action: Action, now: u64) -> Result<Claim> {
+        self.check_member(view)?;
         self.entry_after(view.head_pos(), action, now)
     }
 
@@ -256,6 +284,7 @@ impl Device {
         box_pub: &[u8],
         now: u64,
     ) -> Result<Claim> {
+        self.check_member(view)?;
         let secrets = self.keyring.seal_all(&self.space, box_pub)?;
         self.entry(
             view,
@@ -322,6 +351,7 @@ impl Device {
         to: &[&DeviceRecord],
         now: u64,
     ) -> Result<Claim> {
+        self.check_member(view)?;
         let epoch = view.epoch + 1;
         let secret = crypto::Secret::random();
         let ctx = seal_context(&self.space, epoch);
@@ -363,6 +393,7 @@ impl Device {
         recovery_box: &[u8],
         now: u64,
     ) -> Result<Claim> {
+        self.check_member(view)?;
         let secrets = self.keyring.seal_all(&self.space, recovery_box)?;
         self.entry(
             view,

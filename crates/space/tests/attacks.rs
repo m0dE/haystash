@@ -316,9 +316,10 @@ fn compromised_member_is_bounded_to_its_space() {
         w.device(fx.b.id()).unwrap().is_active(),
         "its acts do not count"
     );
-    //    If the accomplice also back-dates a revoke of the revoker, the chain alone sees two
-    //    members revoking each other and the first in order wins (design 01 §3.2). What stops
-    //    that is the relays' 5-minute window for member entries: back-dated entries are refused.
+    //    If the accomplice also back-dates a revoke of the revoker, `resolve` alone would see two
+    //    members revoking each other. What stops that is the line rule (D5): a store that holds
+    //    the revoke takes only entries on its head, so both are forks (tests/member_line.rs).
+    //    The 5-minute window refuses these ones first, as a cheap check.
     let counter = entry(
         &acc.sign,
         add_id,
@@ -341,6 +342,17 @@ fn compromised_member_is_bounded_to_its_space() {
     };
     let got = apply(&mut relay, &pushed, Ingress::Pushed, 0, T0 + HOUR + 30_000).unwrap();
     assert!(got.new_entries.is_empty());
+    assert!(got.view.device(fx.a.id()).unwrap().is_active());
+    let got = apply(
+        &mut relay,
+        &pushed,
+        Ingress::Replicated,
+        0,
+        T0 + HOUR + 30_000,
+    )
+    .unwrap();
+    assert!(got.new_entries.is_empty());
+    assert_eq!(got.member_forks.len(), 2);
     assert!(got.view.device(fx.a.id()).unwrap().is_active());
     // Honest entries pushed promptly are admitted.
     assert!(check_member_entry(

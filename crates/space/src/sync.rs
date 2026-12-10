@@ -6,7 +6,7 @@
 //! [`apply`] checks everything a relay checks (it uses the same functions as
 //! [`crate::relay_view`]) except quotas, which bind at the relay a sender posts to.
 
-use crate::chain::{resolve, EntryBody, Genesis, MemberView};
+use crate::chain::{extend_line, EntryBody, Genesis, MemberFork, MemberView};
 use crate::change::{check_clock, check_link, verify_change, VerifiedChange};
 use crate::error::{Error, Result};
 use crate::hlc::check_not_ahead;
@@ -149,8 +149,16 @@ pub struct Applied {
     pub inbox_cursor: u64,
     /// `(device, seq)` places where a second, different change was stored: evidence of a fork.
     pub forks: Vec<(DeviceId, u64)>,
+    /// Member entries that do not extend the member line this store holds (D5): not stored,
+    /// no effect on `view`. Evidence that the peer showed another version of the member list
+    /// (or, at a relay, that a device raced another and must re-create its entry). Each is also
+    /// in `rejected` with the reason [`FORK_REASON`].
+    pub member_forks: Vec<MemberFork>,
     pub rejected: Vec<Rejected>,
 }
+
+/// The `Rejected::reason` of a member entry that does not extend the line.
+pub const FORK_REASON: &str = "not the head: does not extend the member line held";
 
 /// Where a batch comes from, which decides how old a member entry may be.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -184,7 +192,7 @@ pub fn apply(
         (None, None) => return Err(Error::Gap),
     };
     let mut rejected = vec![];
-    // Member entries: keep those that count once everything is added.
+    // Member entries: first the cheap time checks, then the line rule.
     let held = store.member_entries()?;
     let held_ids: BTreeSet<EntryId> = held
         .iter()
@@ -213,27 +221,30 @@ pub fn apply(
             }),
         }
     }
-    let mut all = held.clone();
-    all.extend(fresh.iter().map(|(_, c)| c.clone()));
-    let trial = resolve(&genesis, &all)?;
+    // One line (D5): only entries that extend the line held are stored; others are forks.
+    let fresh: Vec<Claim> = fresh.into_iter().map(|(_, c)| c).collect();
+    let line = extend_line(&genesis, &held, &fresh)?;
     let mut new_entries = vec![];
-    for (id, c) in &fresh {
-        if trial.accepted.contains(id) {
-            store.put_member_entry(*id, c)?;
-            new_entries.push(*id);
-        } else {
-            rejected.push(Rejected {
-                what: "member entry",
-                id: id.to_b64(),
-                reason: "does not count".into(),
-            });
-        }
+    for (id, c) in &line.added {
+        store.put_member_entry(*id, c)?;
+        new_entries.push(*id);
     }
-    let view = if new_entries.len() == fresh.len() {
-        trial
-    } else {
-        resolve(&genesis, &store.member_entries()?)?
-    };
+    for (id, reason) in &line.refused {
+        rejected.push(Rejected {
+            what: "member entry",
+            id: id.to_b64(),
+            reason: reason.clone(),
+        });
+    }
+    for f in &line.forks {
+        rejected.push(Rejected {
+            what: "member entry",
+            id: f.id.to_b64(),
+            reason: FORK_REASON.into(),
+        });
+    }
+    let member_forks = line.forks;
+    let view = line.view;
 
     // Changes: per device in seq order.
     let mut incoming: Vec<&Claim> = batch.changes.iter().collect();
@@ -318,6 +329,7 @@ pub fn apply(
         duplicates,
         inbox_cursor: cursor,
         forks,
+        member_forks,
         rejected,
     })
 }
