@@ -136,7 +136,8 @@ impl LocalStore for MemStore {
             .by_device
             .get(device)
             .map(|m| {
-                m.range((after + 1, ChangeId::default())..)
+                m.range((after.saturating_add(1), ChangeId::default())..)
+                    .filter(|((seq, _), _)| *seq > after)
                     .take(limit)
                     .map(|((_, id), _)| self.changes[id].clone())
                     .collect()
@@ -166,7 +167,8 @@ impl LocalStore for MemStore {
     fn deliveries_after(&self, cursor: u64, limit: usize) -> Result<Vec<(u64, Claim)>> {
         Ok(self
             .deliveries
-            .range(cursor + 1..)
+            .range(cursor.saturating_add(1)..)
+            .filter(|(p, _)| **p > cursor)
             .take(limit)
             .map(|(p, (_, c))| (*p, c.clone()))
             .collect())
@@ -363,7 +365,7 @@ mod sqlite {
                     params![
                         self.space,
                         device.0,
-                        after as i64,
+                        after.min(i64::MAX as u64) as i64,
                         limit.min(i64::MAX as usize) as i64
                     ],
                     Self::row_change,
@@ -438,7 +440,7 @@ mod sqlite {
                 .query_map(
                     params![
                         self.space,
-                        cursor as i64,
+                        cursor.min(i64::MAX as u64) as i64,
                         limit.min(i64::MAX as usize) as i64
                     ],
                     |r| Ok((r.get::<_, i64>(0)? as u64, claim_of(r.get(1)?)?)),

@@ -59,6 +59,23 @@ pub(crate) fn seal_context(space: &SpaceId, epoch: u32) -> String {
     format!("haystash-space-secret:v1/{space}/{epoch}")
 }
 
+/// Context for the secrets in an `add` made with the new device's approval code
+/// ([`crate::member::Device::add_device_approved`]): the secret half of the code (which only the
+/// new device and the person who typed it know) is bound in, so only an `add` made by someone who
+/// saw the code opens on the new device. A relay, or a revoked device, cannot make one.
+pub(crate) fn approved_seal_context(
+    space: &SpaceId,
+    epoch: u32,
+    device: &crate::ids::DeviceId,
+    secret: &haystash_core::custody::ApprovalSecret,
+) -> String {
+    let bound = crate::ids::Hash32::of(
+        haystash_core::custody::approval_context(space.as_str(), device.as_str(), secret)
+            .as_bytes(),
+    );
+    format!("haystash-space-secret:v1/{space}/{epoch}/approved/{bound}")
+}
+
 /// Every space secret a device holds, by epoch.
 #[derive(Clone, Default)]
 pub struct Keyring {
@@ -115,6 +132,43 @@ impl Keyring {
             }
         }
         Ok(out)
+    }
+    /// [`Keyring::seal_all`] under a context chosen per epoch.
+    pub(crate) fn seal_all_with(
+        &self,
+        recipient: &[u8],
+        context: impl Fn(u32) -> String,
+    ) -> Result<Vec<SealedSecret>> {
+        let mut out = vec![];
+        for (e, list) in &self.epochs {
+            for k in list {
+                out.push(SealedSecret {
+                    epoch: *e,
+                    sealed: crypto::seal_secret(recipient, &k.secret, &context(*e))?,
+                });
+            }
+        }
+        Ok(out)
+    }
+    /// [`Keyring::open_all`] under a context chosen per epoch.
+    pub(crate) fn open_all_with(
+        &mut self,
+        me: &BoxKey,
+        sealed: &[SealedSecret],
+        context: impl Fn(u32) -> String,
+    ) -> Result<()> {
+        let mut any = false;
+        for s in sealed {
+            if let Ok(secret) = crypto::open_secret(me, &s.sealed, &context(s.epoch)) {
+                self.insert(s.epoch, secret);
+                any = true;
+            }
+        }
+        if any {
+            Ok(())
+        } else {
+            Err(Error::NoKey)
+        }
     }
     /// Open secrets sealed to `me` (by [`Keyring::seal_all`] or a rekey). Fails if none opens.
     pub fn open_all(

@@ -1,6 +1,7 @@
 //! The sender's side (D1, design 01 §3.6): a service that holds only its own signing key and
 //! the space's public box key. It can deliver into the inbox and read nothing.
 
+use crate::chain::MemberView;
 use crate::error::Result;
 use crate::ids::{DeliveryId, SenderId, SpaceId};
 use crate::inbox::{delivery_context, DeliveryBody, DELIVERY_V, KIND_DELIVERY};
@@ -66,6 +67,30 @@ impl Sender {
                 sealed,
             },
         ))
+    }
+
+    /// Seal to the box key the member line itself publishes: `view` is the sender's own
+    /// [`crate::resolve`] of genesis and the member entries (for example
+    /// `RelayClient::view(space)`, which checks the genesis against the space id and every
+    /// signature). Prefer this to [`Sender::deliver`] with a key a relay handed over unchecked:
+    /// a relay that answers with its own box key would read the delivery.
+    pub fn deliver_in(
+        &self,
+        view: &MemberView,
+        id: DeliveryId,
+        kind: &str,
+        payload: &[u8],
+        now: u64,
+    ) -> Result<Claim> {
+        self.deliver(
+            &view.space,
+            view.current_box(),
+            view.epoch,
+            id,
+            kind,
+            payload,
+            now,
+        )
     }
 
     /// Answer a relay's connection challenge.

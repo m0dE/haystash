@@ -49,6 +49,17 @@ pub const HELLO_LIMITS: Limits = Limits {
     max_deliveries: 200,
 };
 const MAX_OPEN_CHALLENGES: usize = 100_000;
+/// Open challenges per space, so one space cannot use up the relay-wide table and lock every
+/// other space out of logging in.
+pub const MAX_OPEN_CHALLENGES_PER_SPACE: usize = 256;
+/// Live sessions per (space, caller); opening one more ends that caller's oldest. A member or a
+/// sender looping logins can only push out its own sessions.
+pub const MAX_SESSIONS_PER_CALLER: usize = 16;
+/// New spaces a relay takes per minute through the public genesis route (replication from a
+/// peer is not counted). Anyone may publish a genesis, and each costs a directory and a database
+/// file; this keeps a flood to a slow trickle. A deployment should also limit per client address
+/// in front of the relay.
+pub const MAX_NEW_SPACES_PER_MINUTE: u32 = 60;
 
 /// A peer relay: where to send copies, and the `key_id` of its signing key (pinned).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -97,6 +108,8 @@ struct Session {
     space: SpaceId,
     caller: Caller,
     expires: u64,
+    /// Order in which sessions were opened (oldest first when a caller has too many).
+    opened: u64,
 }
 
 pub(crate) struct Inner {
@@ -106,6 +119,9 @@ pub(crate) struct Inner {
     spaces: Mutex<HashMap<SpaceId, Arc<SpaceHandle>>>,
     challenges: Mutex<HashMap<String, (SpaceId, u64)>>,
     sessions: Mutex<HashMap<String, Session>>,
+    /// `(minute, spaces created in it)` for [`MAX_NEW_SPACES_PER_MINUTE`].
+    new_spaces: Mutex<(u64, u32)>,
+    sessions_opened: std::sync::atomic::AtomicU64,
     pub peer_keys: Mutex<HashMap<String, VerifyKey>>,
     operators: Vec<VerifyKey>,
     pub http: reqwest::Client,
@@ -140,6 +156,27 @@ fn item(what: &str, id: impl Into<String>, r: RResult<Outcome>) -> ItemResult {
             refusal: Some(e.refusal),
         },
     }
+}
+
+/// Claims copied from a peer need not come from a device that is active now (it may have retired
+/// since), but never from a revoked one: a revoked device keeps its key and its stamps prove
+/// nothing, so anything it signs could have been signed after the revoke.
+fn refuse_revoked(view: &haystash_space::MemberView, signer: &str) -> RResult<()> {
+    match view
+        .device(&DeviceId(signer.to_string()))
+        .map(|d| &d.status)
+    {
+        Some(haystash_space::chain::DeviceStatus::Revoked { .. }) => {
+            Err(haystash_space::Error::NotAuthorised("signed by a revoked device").into())
+        }
+        _ => Ok(()),
+    }
+}
+
+/// A signer-written time may not be more than 5 minutes ahead of the relay's clock: heads are
+/// ranked by it, and one stamped far ahead would stay "newest" for ever.
+fn refuse_ahead(made_ms: u64, now: u64) -> RResult<()> {
+    haystash_space::hlc::check_not_ahead(made_ms, now).map_err(Into::into)
 }
 
 fn claim_id(c: &Claim) -> String {
@@ -192,6 +229,8 @@ impl Relay {
             spaces: Mutex::new(HashMap::new()),
             challenges: Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),
+            new_spaces: Mutex::new((0, 0)),
+            sessions_opened: std::sync::atomic::AtomicU64::new(0),
             peer_keys: Mutex::new(HashMap::new()),
             operators,
             http,
@@ -280,11 +319,31 @@ impl Relay {
 
     // ---- public reads and genesis ------------------------------------------------------------
 
-    /// Publish a space's genesis (self-certifying: the space id is the root key's id).
+    /// Publish a space's genesis (self-certifying: the space id is the root key's id). A new
+    /// space counts against [`MAX_NEW_SPACES_PER_MINUTE`].
     pub fn publish_genesis(&self, space: &SpaceId, g: &Genesis) -> RResult<Outcome> {
+        self.admit_genesis(space, g, true)
+    }
+
+    fn admit_genesis(&self, space: &SpaceId, g: &Genesis, limited: bool) -> RResult<Outcome> {
         let (_, body) = g.verify()?;
         if body.space != *space {
             return Err(haystash_space::Error::WrongSpace.into());
+        }
+        if limited && self.handle(space, false).is_err() {
+            let minute = self.now() / 60_000;
+            let mut n = lock(&self.0.new_spaces);
+            if n.0 != minute {
+                *n = (minute, 0);
+            }
+            if n.1 >= MAX_NEW_SPACES_PER_MINUTE {
+                return Err(RelayError::new(
+                    429,
+                    codes::QUOTA,
+                    "too many new spaces on this relay right now: try again in a minute",
+                ));
+            }
+            n.1 += 1;
         }
         let h = self.handle(space, true)?;
         let mut db = lock(&h.db);
@@ -335,7 +394,9 @@ impl Relay {
         let c = b64(&crypto::random::<32>());
         let mut ch = lock(&self.0.challenges);
         ch.retain(|_, (_, exp)| *exp >= now);
-        if ch.len() >= MAX_OPEN_CHALLENGES {
+        if ch.len() >= MAX_OPEN_CHALLENGES
+            || ch.values().filter(|(s, _)| s == space).count() >= MAX_OPEN_CHALLENGES_PER_SPACE
+        {
             return Err(RelayError::new(
                 429,
                 codes::QUOTA,
@@ -371,12 +432,27 @@ impl Relay {
         let expires = now + SESSION_TTL_MS;
         let mut ss = lock(&self.0.sessions);
         ss.retain(|_, s| s.expires >= now);
+        let mut mine: Vec<(u64, String)> = ss
+            .iter()
+            .filter(|(_, s)| s.space == *space && s.caller == caller)
+            .map(|(k, s)| (s.opened, k.clone()))
+            .collect();
+        if mine.len() >= MAX_SESSIONS_PER_CALLER {
+            mine.sort();
+            for (_, k) in &mine[..=mine.len() - MAX_SESSIONS_PER_CALLER] {
+                ss.remove(k);
+            }
+        }
         ss.insert(
             session.clone(),
             Session {
                 space: space.clone(),
                 caller: caller.clone(),
                 expires,
+                opened: self
+                    .0
+                    .sessions_opened
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             },
         );
         Ok(SessionOut {
@@ -712,6 +788,7 @@ impl Relay {
     ) -> RResult<(Outcome, usize)> {
         let (_, body): (DeviceId, AckBody) =
             relay_view::check_member_claim(db.view()?, ack, KIND_ACK, active_now)?;
+        refuse_revoked(db.view()?, &ack.signer)?;
         if body.deliveries.len() > 10_000 {
             return Err(RelayError::new(
                 413,
@@ -793,6 +870,7 @@ impl Relay {
             if active_now && !d.is_active() {
                 return Err(haystash_space::Error::NotAuthorised("not an active member").into());
             }
+            refuse_revoked(view, &manifest.signer)?;
             d.key.clone()
         };
         let m = Manifest::open(manifest, &key)?;
@@ -868,6 +946,8 @@ impl Relay {
     ) -> RResult<Outcome> {
         let (_, b): (DeviceId, SnapshotHeadBody) =
             relay_view::check_member_claim(db.view()?, claim, KIND_SNAPSHOT_HEAD, active_now)?;
+        refuse_revoked(db.view()?, &claim.signer)?;
+        refuse_ahead(b.made_ms, now)?;
         if b.snapshot != snapshot_id(&b.chunks) {
             return Err(RelayError::invalid(
                 "snapshot id is not the hash of its chunk ids",
@@ -920,6 +1000,8 @@ impl Relay {
     ) -> RResult<Outcome> {
         let (_, b): (DeviceId, SpaceHeadBody) =
             relay_view::check_member_claim(db.view()?, claim, KIND_SPACE_HEAD, active_now)?;
+        refuse_revoked(db.view()?, &claim.signer)?;
+        refuse_ahead(b.made_ms, now)?;
         let id = claim_id(claim);
         if let Some(cur) = db.claim("space-head", "current")? {
             if claim_id(&cur) == id {
@@ -969,6 +1051,7 @@ impl Relay {
     ) -> RResult<GcOut> {
         let (_, g): (DeviceId, GcBody) =
             relay_view::check_member_claim(db.view()?, claim, KIND_GC, active_now)?;
+        refuse_revoked(db.view()?, &claim.signer)?;
         let snap_claim = db
             .snapshot_head(&g.snapshot)?
             .ok_or_else(|| RelayError::not_found("gc names a snapshot head not held here"))?;
@@ -1146,7 +1229,7 @@ impl Relay {
             results.push(item(
                 "genesis",
                 space.as_str(),
-                self.publish_genesis(&space, g),
+                self.admit_genesis(&space, g, false),
             ));
         }
         let h = self.handle(&space, false)?;
