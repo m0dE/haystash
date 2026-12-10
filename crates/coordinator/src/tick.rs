@@ -4,7 +4,7 @@
 //! clock only.
 
 use crate::config::{DAY_MS, MONTH_MS};
-use crate::coordinator::{h, meta_get, meta_set, Coordinator, SegRow};
+use crate::coordinator::{check_status_report, h, meta_get, meta_set, Coordinator, SegRow};
 use crate::error::{Error, Result};
 use crate::types::*;
 use haystash_core::crypto::VerifyKey;
@@ -79,6 +79,9 @@ impl Coordinator {
         let mut rep = TickReport::default();
         let cur = self.epoch();
         let mut last = self.published_epoch();
+        if last < cur {
+            self.ping_anchors().await?;
+        }
         while last < cur {
             let next = last + 1;
             self.close_audits(last, &mut rep)?;
@@ -201,6 +204,10 @@ impl Coordinator {
                     SlotState::Ok,
                 )?;
                 self.seen(node)?;
+                self.db().execute(
+                    "UPDATE nodes SET missed_since_ms = NULL WHERE id = ?1",
+                    params![node],
+                )?;
                 Ok(Judged::Pass)
             }
             Ok(Verdict::Fail(why)) => {
@@ -230,6 +237,12 @@ impl Coordinator {
             return Ok(());
         };
         self.set_outcome(id, "timeout")?;
+        // Start (or keep) the node's missed-audit clock: a node that stays reachable but never
+        // proves it holds its pieces is lost after the same timeout as a silent one.
+        self.db().execute(
+            "UPDATE nodes SET missed_since_ms = COALESCE(missed_since_ms, ?2) WHERE id = ?1",
+            params![row.node, self.now_ms() as i64],
+        )?;
         if let Some(seg) = self.seg_by_id(&row.segment)? {
             if let Some(desc) = seg.descriptor(row.challenge.index) {
                 self.update_piece_state(
@@ -329,11 +342,49 @@ impl Coordinator {
                 )?;
                 rep.audits_issued += 1;
                 if n.kind == NodeKind::Anchor {
-                    anchor_jobs.push((n.id.clone(), n.url.clone(), n.vk()?, id, order));
+                    let client = n.url.as_deref().map(|u| self.anchor(u, &n.id));
+                    anchor_jobs.push((n.id.clone(), client, n.vk()?, id, order));
                 }
             }
         }
-        // Liveness and room of every anchor (anchors with no pieces get no challenge).
+        let answers = futures::future::join_all(anchor_jobs.into_iter().map(
+            |(node, client, vk, id, order)| async move {
+                let ans = match client {
+                    Some(c) => c.audit(&order).await.ok(),
+                    None => None,
+                };
+                (node, vk, id, ans)
+            },
+        ))
+        .await;
+        let received = self.now_ms();
+        for (node, vk, id, ans) in answers {
+            let in_time = answered_in_time(NodeKind::Anchor, now, received, &params_a);
+            match ans {
+                Some(a) if in_time => match self.record_answer(&id, &node, &vk, Some(&a))? {
+                    Judged::Pass => rep.audits_passed += 1,
+                    Judged::Fail => rep.audits_failed += 1,
+                    Judged::NoAnswer => {
+                        self.record_timeout(&id)?;
+                        rep.audit_timeouts += 1;
+                    }
+                    Judged::Ignored => {}
+                },
+                _ => {
+                    self.record_timeout(&id)?;
+                    rep.audit_timeouts += 1;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Liveness and room of every anchor (anchors with no pieces get no challenge). Run before
+    /// losses are declared, so that time the coordinator itself was down is not counted
+    /// against anchors that are up: otherwise a coordinator outage longer than the anchor loss
+    /// timeout would mark every anchor lost for good on restart.
+    async fn ping_anchors(&self) -> Result<()> {
+        let now = self.now_ms();
         let anchors: Vec<(String, Option<String>)> = self
             .all_nodes()?
             .into_iter()
@@ -353,7 +404,8 @@ impl Coordinator {
         }))
         .await;
         for (id, st) in pings {
-            if let Some(st) = st {
+            // A report for another node, or an oversized one, is not taken as a sign of life.
+            if let Some(st) = st.filter(|s| s.node == id && check_status_report(s).is_ok()) {
                 self.db().execute(
                     "UPDATE nodes SET last_seen_ms = ?2, report = ?3, full = ?4 WHERE id = ?1",
                     params![
@@ -363,37 +415,6 @@ impl Coordinator {
                         (st.full || st.traffic_exhausted) as i64
                     ],
                 )?;
-            }
-        }
-        let answers =
-            futures::future::join_all(anchor_jobs.into_iter().map(|(node, url, vk, id, order)| {
-                let http = http.clone();
-                async move {
-                    let ans = match url {
-                        Some(u) => AnchorClient::with_http(u, http).audit(&order).await.ok(),
-                        None => None,
-                    };
-                    (node, vk, id, ans)
-                }
-            }))
-            .await;
-        let received = self.now_ms();
-        for (node, vk, id, ans) in answers {
-            let in_time = answered_in_time(NodeKind::Anchor, now, received, &params_a);
-            match ans {
-                Some(a) if in_time => match self.record_answer(&id, &node, &vk, Some(&a))? {
-                    Judged::Pass => rep.audits_passed += 1,
-                    Judged::Fail => rep.audits_failed += 1,
-                    Judged::NoAnswer => {
-                        self.record_timeout(&id)?;
-                        rep.audit_timeouts += 1;
-                    }
-                    Judged::Ignored => {}
-                },
-                _ => {
-                    self.record_timeout(&id)?;
-                    rep.audit_timeouts += 1;
-                }
             }
         }
         Ok(())
@@ -424,8 +445,24 @@ impl Coordinator {
 
     // ---- Losses ----------------------------------------------------------------------------------
 
+    /// A node is lost when it has been silent for its loss timeout, or when it has held pieces
+    /// but left every audit unanswered for that long (design 01 §5.7: lost after it "misses
+    /// audits" for 7 days / 24 hours). Polling or answering status alone does not keep a node
+    /// alive: otherwise a node could drop its pieces, keep polling, refuse every audit, and
+    /// be paid for "offline" pieces forever while they are never repaired.
     fn declare_losses(&self, rep: &mut TickReport) -> Result<()> {
         let now = self.now_ms();
+        let holding: BTreeMap<String, i64> = {
+            let db = self.db();
+            let mut st = db.prepare(
+                "SELECT node, COUNT(*) FROM pieces WHERE node IS NOT NULL
+                 AND state IN ('ok','offline') GROUP BY node",
+            )?;
+            let v = st
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
+            v
+        };
         for n in self.all_nodes()? {
             if n.lost() {
                 continue;
@@ -434,7 +471,11 @@ impl Coordinator {
                 NodeKind::Light => self.inner.cfg.light_loss_ms,
                 _ => self.inner.cfg.anchor_loss_ms,
             };
-            if now.saturating_sub(n.last_seen_ms) > timeout {
+            let silent = now.saturating_sub(n.last_seen_ms) > timeout;
+            let missing = holding.get(&n.id).is_some_and(|c| *c > 0)
+                && n.missed_since_ms
+                    .is_some_and(|m| now.saturating_sub(m) > timeout);
+            if silent || missing {
                 tracing::info!(node = %n.id, "declared lost");
                 self.mark_lost(&n.id)?;
                 rep.lost_nodes.push(n.id);
@@ -685,7 +726,9 @@ impl Coordinator {
             } else {
                 &mut anchor_cap
             };
-            *m.entry(n.group.clone()).or_default() += n.record.capacity;
+            // Capacity is the node's own word (see SECURITY-REVIEW.md); never overflow on it.
+            let e = m.entry(n.group.clone()).or_default();
+            *e = e.saturating_add(n.record.capacity);
         }
         let held: i64 = self.db().query_row(
             "SELECT COUNT(*) FROM pieces WHERE state IN ('ok','offline','pending')",

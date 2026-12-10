@@ -385,11 +385,15 @@ async fn light_nodes_work_without_listening_and_caps_hold() {
     // A light node offering an address is refused.
     let l0 = &net.lights[0];
     let bad = haystash_node::uplink::Uplink::new(net.url())
-        .register(&haystash_node::wire::RegisterRequest {
-            record: l0.core.record_claim().clone(),
-            vouch: haystash_node::test_util::vouch(&l0.core, &net.platforms[0].key),
-            url: Some("http://127.0.0.1:1".into()),
-        })
+        .register(
+            l0.core.key(),
+            &haystash_node::wire::RegisterRequest {
+                record: l0.core.record_claim().clone(),
+                vouch: haystash_node::test_util::vouch(&l0.core, &net.platforms[0].key),
+                url: Some("http://127.0.0.1:1".into()),
+            },
+            l0.core.now_ms(),
+        )
         .await;
     assert!(bad.is_err());
 
@@ -457,7 +461,11 @@ async fn wrong_pieces_and_wrong_manifests_are_refused() {
             },
         )
     };
-    let client = AnchorClient::new(anchor.url.clone().unwrap());
+    let client = AnchorClient::new(anchor.url.clone().unwrap()).with_auth(
+        coord.clone(),
+        haystash_node::clock::system(),
+        anchor.id(),
+    );
     let reply = client
         .store(&StorePiece {
             order: order(desc),

@@ -55,10 +55,11 @@ Errors return `ErrorBody {error}`:
 
 ## Signed requests (`auth`)
 
-A request to the coordinator is signed by the caller. The header `x-haystash-auth` carries a base64url `haystash-request` claim over `{method, path, sha256(body), at_ms}`.
+A request to the coordinator, and an order request to an anchor, is signed by the caller. The header `x-haystash-auth` carries a base64url `haystash-request` claim over `{method, path, sha256(body), to, at_ms, nonce}`. `to` is the recipient: the coordinator's key id, or the anchor's node id.
 
-- `auth::sign_request(key, method, path, body, now_ms)` builds the header value.
-- `auth::verify_request` checks it on the server.
+- `auth::sign_request(key, to, method, path, body, now_ms)` builds the header value.
+- `auth::verify_fresh(claim, key, to, method, path, body, now_ms, &guard)` checks it on the server: signature, route, body, recipient, clock within `FRESHNESS_MS` (5 minutes), and a nonce not seen before (`ReplayGuard`).
+- `Uplink::register(key, req, now_ms)` and `Uplink::poll(key, req, now_ms)` are signed by the node key. The anchor's `POST` routes need a coordinator-signed request: `AnchorClient::new(url).with_auth(coordinator_key, clock, node_id)`.
 
 ## Test helpers (`test_util`)
 

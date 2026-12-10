@@ -18,10 +18,20 @@ use std::sync::{Mutex, RwLock};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// The part of a member's `gc` claim a node reads: the segment ids it collects.
+#[derive(serde::Deserialize)]
+struct GcSegments {
+    #[serde(default)]
+    segments: Vec<H32>,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum NodeError {
     #[error("refused: {0}")]
     Refused(String),
+    /// The request is not signed by the coordinator for this node, is stale, or was replayed.
+    #[error("unauthorized: {0}")]
+    Unauthorized(String),
     #[error("not held here")]
     NotFound,
     #[error("over the daily traffic cap")]
@@ -281,8 +291,15 @@ impl NodeCore {
         if ch.node != self.id {
             return Err(NodeError::Refused("challenge is for another node".into()));
         }
-        if self.store.descriptor(&ch.blind_id, ch.index).is_none() {
+        let Some(held) = self.store.descriptor(&ch.blind_id, ch.index) else {
             return Err(NodeError::NotFound);
+        };
+        // Answer only about the root this node was ordered to hold: an answer is evidence, and
+        // it must never be evidence against a root the node did not agree to.
+        if !ch.is_for(&held) {
+            return Err(NodeError::Refused(
+                "challenge is about another piece root than the one held".into(),
+            ));
         }
         let bytes = self.store.read(&ch.blind_id, ch.index)?.unwrap_or_default();
         Ok(audit::answer(&self.key, &ch, &bytes))
@@ -318,9 +335,25 @@ impl NodeCore {
         if kind != "delete" && kind != "gc" {
             return Err(NodeError::Refused("not a delete or gc request".into()));
         }
-        o.request
-            .open::<serde_json::Value>(kind, &member)
+        let body: GcSegments = o
+            .request
+            .open(kind, &member)
             .map_err(|_| NodeError::Refused("delete request is not signed by the member".into()))?;
+        // A `gc` claim names its segments: delete only pieces of those, so one member's gc
+        // cannot be reused to delete other segments. (A whole-space `delete` names only the
+        // space, which the node cannot map to blind ids; see SECURITY-REVIEW.md.)
+        if kind == "gc" {
+            let named: std::collections::BTreeSet<H32> = body
+                .segments
+                .iter()
+                .map(haystash_pieces::blind_id)
+                .collect();
+            if o.blind_ids.iter().any(|b| !named.contains(b)) {
+                return Err(NodeError::Refused(
+                    "the gc request does not name these segments".into(),
+                ));
+            }
+        }
         let gone = self.store.remove(&o.blind_ids)?;
         Ok(deletion::sign_receipt(
             &self.key,
@@ -423,8 +456,16 @@ mod tests {
         }
     }
 
+    fn segment_data() -> Vec<u8> {
+        (0..30_000u32).map(|i| (i * 31 % 251) as u8).collect()
+    }
+
+    fn segment_id() -> H32 {
+        haystash_pieces::hash::sha256(&segment_data())
+    }
+
     fn segment() -> (Vec<PieceDescriptor>, Vec<Vec<u8>>) {
-        let data: Vec<u8> = (0..30_000u32).map(|i| (i * 31 % 251) as u8).collect();
+        let data = segment_data();
         let c = cut(&data, Code::DEFAULT).unwrap();
         let b = blind_id(&c.layout.segment_hash);
         let d = (0..30u16)
@@ -463,6 +504,17 @@ mod tests {
         let ch = Challenge::derive(&H32([3; 32]), 1, n.id(), &descs[0], 8);
         let ao = Claim::sign(&coord, KIND_AUDIT_ORDER, &ch);
         let nk = VerifyKey::from_bytes(n.key().public()).unwrap();
+        // Attack: a challenge about another root than the one the node was ordered to hold
+        // (the coordinator's word against the node's) is refused, so no evidence exists.
+        let other_root = PieceDescriptor {
+            root: descs[1].root,
+            ..descs[0]
+        };
+        let wrong = Challenge::derive(&H32([3; 32]), 1, n.id(), &other_root, 8);
+        assert!(matches!(
+            n.answer_audit(&Claim::sign(&coord, KIND_AUDIT_ORDER, &wrong)),
+            Err(NodeError::Refused(_))
+        ));
         let ans = n.answer_audit(&ao).unwrap();
         assert_eq!(
             verify_answer(&ans, &nk, &ch, &descs[0]).unwrap(),
@@ -487,7 +539,29 @@ mod tests {
         n.store_piece(&order(&coord, n.id(), descs[2], pieces[2].clone()))
             .unwrap();
         let member = SigningKey::generate();
-        let req = Claim::sign(&member, "gc", &serde_json::json!({"segments": []}));
+        // Attack: a member's genuine gc for some other segment, reused to delete this one.
+        let elsewhere = Claim::sign(
+            &member,
+            "gc",
+            &serde_json::json!({"segments": [H32([9; 32]).to_b64()]}),
+        );
+        let reuse = Claim::sign(
+            &coord,
+            KIND_DELETE_ORDER,
+            &DeleteOrder {
+                node: n.id().into(),
+                request: elsewhere,
+                member_key: Bytes(member.public().to_vec()),
+                blind_ids: vec![descs[2].blind_id],
+            },
+        );
+        assert!(n.delete(&reuse).is_err());
+        assert_eq!(n.store().count(), 1);
+        let req = Claim::sign(
+            &member,
+            "gc",
+            &serde_json::json!({"segments": [segment_id().to_b64()]}),
+        );
         let mk = |request: Claim, key: &SigningKey| {
             Claim::sign(
                 &coord,

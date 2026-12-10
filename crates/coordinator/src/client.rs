@@ -7,6 +7,7 @@ use haystash_core::Claim;
 use haystash_ledger::PartyId;
 use haystash_node::auth::{sign_request, AUTH_HEADER};
 use haystash_node::client::AnchorClient;
+use haystash_node::clock::SharedClock;
 use haystash_node::uplink::{parse, LinkError};
 use haystash_node::wire::{routes, CoordinatorInfo};
 use haystash_pieces::coding::{rebuild, Code};
@@ -16,6 +17,7 @@ use haystash_pieces::{Bytes, H32};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, thiserror::Error)]
@@ -94,6 +96,11 @@ pub fn prepare_submit(
 pub struct CoordinatorClient {
     base: String,
     http: reqwest::Client,
+    /// Stamps signed requests (must be within the coordinator's freshness window).
+    clock: SharedClock,
+    /// The coordinator's key id, which every signed request is addressed to. Learned from
+    /// `info` on first use, or pinned with [`CoordinatorClient::with_coordinator`].
+    coordinator: Arc<Mutex<Option<String>>>,
 }
 
 impl CoordinatorClient {
@@ -104,11 +111,40 @@ impl CoordinatorClient {
                 .timeout(Duration::from_secs(60))
                 .build()
                 .expect("http client"),
+            clock: haystash_node::clock::system(),
+            coordinator: Arc::new(Mutex::new(None)),
         }
+    }
+
+    /// Stamp signed requests with this clock instead of the system clock (tests that drive
+    /// the coordinator with a `ManualClock`).
+    pub fn with_clock(mut self, clock: SharedClock) -> CoordinatorClient {
+        self.clock = clock;
+        self
+    }
+
+    /// Address signed requests to this coordinator key id instead of asking `info`.
+    pub fn with_coordinator(self, key_id: impl Into<String>) -> CoordinatorClient {
+        *self.coordinator.lock().unwrap_or_else(|e| e.into_inner()) = Some(key_id.into());
+        self
     }
 
     pub fn base(&self) -> &str {
         &self.base
+    }
+
+    async fn recipient(&self) -> Result<String> {
+        let known = self
+            .coordinator
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(k) = known {
+            return Ok(k);
+        }
+        let id = self.info().await?.coordinator;
+        *self.coordinator.lock().unwrap_or_else(|e| e.into_inner()) = Some(id.clone());
+        Ok(id)
     }
 
     async fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
@@ -122,7 +158,8 @@ impl CoordinatorClient {
         body: &B,
     ) -> Result<T> {
         let bytes = serde_json::to_vec(body).map_err(|e| ClientError::Invalid(e.to_string()))?;
-        let auth = sign_request(key, "POST", path, &bytes, haystash_core::hlc::now_ms());
+        let to = self.recipient().await?;
+        let auth = sign_request(key, &to, "POST", path, &bytes, self.clock.now_ms());
         Ok(parse(
             self.http
                 .post(format!("{}{path}", self.base))

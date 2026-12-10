@@ -19,7 +19,9 @@ Choices I made where the design was silent, and what is simplified. Written over
 
 ## Simplified or missing
 
-- No replay window on signed requests: `at_ms` is recorded but not checked. A captured request could be replayed against the same route with the same body. Most such calls are idempotent, but this is still a gap.
+- Signed requests (security review, 10 December): each names its recipient (`to`), carries a random nonce, and is accepted only within 5 minutes of the server's clock and only once (`auth::ReplayGuard`). The anchor's store, audit and delete routes need such a request from the coordinator. See `crates/coordinator/SECURITY-REVIEW.md`.
+- A node answers an audit only if the challenge names the root and size it was ordered to store; otherwise it refuses (no evidence).
+- A `gc` delete order is followed only for segments the member's `gc` claim names. A whole-space `delete` cannot be checked by the node.
 - The ISP comes from configuration, not from the observed IP address.
 - No graceful drain: a node that wants to leave just goes dark and is repaired around.
 - There is no peer-checker role. The coordinator is the only auditor.

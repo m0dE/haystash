@@ -14,7 +14,7 @@ use haystash_core::Claim;
 use haystash_ledger::ledger::Ledger;
 use haystash_ledger::pricing::{PriceBook, PriceSchedule};
 use haystash_ledger::{Params, PlatformId, Timestamp};
-use haystash_node::auth::verify_request;
+use haystash_node::auth::{verify_request, ReplayGuard};
 use haystash_node::client::AnchorClient;
 use haystash_node::clock::SharedClock;
 use haystash_node::core::load_or_create_identity;
@@ -46,7 +46,7 @@ CREATE TABLE IF NOT EXISTS groups (id TEXT PRIMARY KEY, kind TEXT NOT NULL, key 
 CREATE TABLE IF NOT EXISTS nodes (id TEXT PRIMARY KEY, record TEXT NOT NULL, key BLOB NOT NULL,
   kind TEXT NOT NULL, grp TEXT NOT NULL, url TEXT, status TEXT NOT NULL,
   since_epoch INTEGER NOT NULL, last_seen_ms INTEGER NOT NULL, full INTEGER NOT NULL DEFAULT 0,
-  report TEXT);
+  report TEXT, missed_since_ms INTEGER);
 CREATE TABLE IF NOT EXISTS lists (epoch INTEGER PRIMARY KEY, list TEXT NOT NULL, head TEXT NOT NULL,
   beacon_claim TEXT NOT NULL, beacon TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS segments (id TEXT PRIMARY KEY, blind TEXT NOT NULL UNIQUE,
@@ -79,12 +79,21 @@ CREATE TABLE IF NOT EXISTS traffic (epoch INTEGER NOT NULL, space TEXT NOT NULL,
 CREATE TABLE IF NOT EXISTS settlements (epoch INTEGER PRIMARY KEY, record TEXT NOT NULL);
 ";
 
-/// An authenticated request as received: the auth header's claim and the raw body.
+/// A signed request as received: the auth header's claim and the raw body, not yet checked.
+/// Build it with [`Coordinator::signed`]; [`Signed::verify`] checks the signature against the
+/// key the route requires, the route, the body, that it is addressed to this coordinator, that
+/// its clock is within the freshness window, and that it was not seen before.
 pub struct Signed {
     pub claim: Claim,
     pub method: String,
     pub path: String,
     pub body: Vec<u8>,
+    to: String,
+    now_ms: u64,
+    guard: Arc<ReplayGuard>,
+    /// Set once the request passed: a second `verify` of the same request (by another check in
+    /// the same handler) must not count as a replay.
+    accepted: std::sync::atomic::AtomicBool,
 }
 
 impl Signed {
@@ -92,9 +101,24 @@ impl Signed {
         &self.claim.signer
     }
     pub fn verify(&self, key: &VerifyKey) -> Result<()> {
-        verify_request(&self.claim, key, &self.method, &self.path, &self.body)
-            .map(|_| ())
-            .map_err(Error::Unauthorized)
+        use std::sync::atomic::Ordering;
+        let a = verify_request(
+            &self.claim,
+            key,
+            &self.to,
+            &self.method,
+            &self.path,
+            &self.body,
+        )
+        .map_err(Error::Unauthorized)?;
+        if self.accepted.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        self.guard
+            .check(&self.claim.signer, &a, self.now_ms)
+            .map_err(Error::Unauthorized)?;
+        self.accepted.store(true, Ordering::SeqCst);
+        Ok(())
     }
 }
 
@@ -110,6 +134,9 @@ pub(crate) struct NodeRow {
     pub last_seen_ms: u64,
     pub full: bool,
     pub report: Option<NodeStatusReport>,
+    /// Since when the node has left audits unanswered (timed out or refused) without passing
+    /// one. Cleared by a passed audit.
+    pub missed_since_ms: Option<u64>,
 }
 
 impl NodeRow {
@@ -183,6 +210,8 @@ pub(crate) struct Inner {
     pub ledger: Mutex<Ledger>,
     pub book: PriceBook,
     pub tick_lock: tokio::sync::Mutex<()>,
+    /// Signed requests seen within the freshness window (replay protection).
+    pub guard: Arc<ReplayGuard>,
 }
 
 /// The coordinator. Cheap to clone; all clones share state.
@@ -203,6 +232,8 @@ impl Coordinator {
         let vk = VerifyKey::from_bytes(key.public())?;
         let db = Connection::open(dir.join("coordinator.sqlite"))?;
         db.execute_batch(SCHEMA)?;
+        // Databases made before `missed_since_ms` existed: add it (fails harmlessly if there).
+        let _ = db.execute("ALTER TABLE nodes ADD COLUMN missed_since_ms INTEGER", []);
         let now = clock.now_ms();
         let genesis_ms = match meta_get(&db, "genesis_ms")? {
             Some(g) => g
@@ -223,6 +254,7 @@ impl Coordinator {
             .timeout(Duration::from_millis(cfg.anchor_timeout_ms))
             .build()
             .map_err(|e| Error::Internal(e.to_string()))?;
+        let guard = Arc::new(ReplayGuard::new(cfg.request_window_ms));
         let c = Coordinator {
             inner: Arc::new(Inner {
                 cfg,
@@ -236,6 +268,7 @@ impl Coordinator {
                 ledger: Mutex::new(ledger),
                 book,
                 tick_lock: tokio::sync::Mutex::new(()),
+                guard,
             }),
         };
         let has_last = meta_get(&c.db(), "last_epoch")?.is_some();
@@ -249,6 +282,30 @@ impl Coordinator {
 
     pub(crate) fn db(&self) -> std::sync::MutexGuard<'_, Connection> {
         self.inner.db.lock().unwrap()
+    }
+
+    /// A signed request as received, to be checked by [`Signed::verify`] against the key the
+    /// route requires. It must be addressed to this coordinator's key id.
+    pub fn signed(&self, claim: Claim, method: &str, path: &str, body: Vec<u8>) -> Signed {
+        Signed {
+            claim,
+            method: method.into(),
+            path: path.into(),
+            body,
+            to: self.key_id(),
+            now_ms: self.now_ms(),
+            guard: self.inner.guard.clone(),
+            accepted: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    /// A client for anchor `node` at `url`, its order requests signed by this coordinator.
+    pub(crate) fn anchor(&self, url: &str, node: &str) -> AnchorClient {
+        AnchorClient::with_http(url, self.inner.http.clone()).with_auth(
+            self.inner.key.clone(),
+            self.inner.clock.clone(),
+            node,
+        )
     }
     pub fn config(&self) -> &CoordinatorConfig {
         &self.inner.cfg
@@ -357,7 +414,17 @@ impl Coordinator {
 
     /// Admit a node: its own signed record plus a vouch from its platform (light) or operator
     /// (anchor). It enters the list of the next epoch.
-    pub fn register(&self, req: &RegisterRequest) -> Result<RegisterReply> {
+    ///
+    /// The request must be signed by the node's own key (the one in its record): the address
+    /// (`url`) is covered by no other signature, and whoever could change it would receive the
+    /// node's orders and serve its readers.
+    pub fn register(&self, s: &Signed, req: &RegisterRequest) -> Result<RegisterReply> {
+        if req.record.body.len() > 64 * 1024 {
+            return bad("node record too large");
+        }
+        if let Some(u) = &req.url {
+            check_anchor_url(u)?;
+        }
         let body = unb64(&req.record.body).map_err(|_| Error::BadRequest("bad record".into()))?;
         let unverified: NodeRecord =
             serde_json::from_slice(&body).map_err(|_| Error::BadRequest("bad record".into()))?;
@@ -370,6 +437,7 @@ impl Coordinator {
         let voucher = self.group_key(&group, gkind)?;
         let rec = verify_node(&req.record, &req.vouch, &voucher, DEFAULT_RELEASE_SLOTS)
             .map_err(|e| Error::Forbidden(format!("node not admitted: {e}")))?;
+        s.verify(&VerifyKey::from_bytes(&rec.sign_key.0)?)?;
         if rec.kind == NodeKind::Anchor && req.url.is_none() {
             return bad("an anchor must give its URL");
         }
@@ -425,11 +493,13 @@ impl Coordinator {
             last_seen_ms: r.get::<_, i64>(8)? as u64,
             full: r.get::<_, i64>(9)? != 0,
             report: report.and_then(|s| serde_json::from_str(&s).ok()),
+            missed_since_ms: r.get::<_, Option<i64>>(11)?.map(|v| v as u64),
         })
     }
 
     const NODE_COLS: &'static str =
-        "id, record, key, kind, grp, url, status, since_epoch, last_seen_ms, full, report";
+        "id, record, key, kind, grp, url, status, since_epoch, last_seen_ms, full, report,
+         missed_since_ms";
 
     pub(crate) fn node(&self, id: &str) -> Result<Option<NodeRow>> {
         Ok(self
@@ -808,34 +878,32 @@ impl Coordinator {
                     self.set_piece(&seg.id, idx, Some(&entry.node), SlotState::Pending)?;
                 }
                 _ => {
-                    let url = self.node(&entry.node)?.and_then(|n| n.url);
+                    let client = self
+                        .node(&entry.node)?
+                        .and_then(|n| n.url)
+                        .map(|u| self.anchor(&u, &entry.node));
                     self.set_piece(&seg.id, idx, Some(&entry.node), SlotState::Pending)?;
-                    anchor_jobs.push((idx, entry.node.clone(), url, order, bytes));
+                    anchor_jobs.push((idx, entry.node.clone(), client, order, bytes));
                 }
             }
         }
-        let http = self.inner.http.clone();
         let results = futures::future::join_all(anchor_jobs.into_iter().map(
-            |(idx, node, url, order, bytes)| {
-                let http = http.clone();
-                async move {
-                    let ok = match url {
-                        Some(u) => matches!(
-                            AnchorClient::with_http(u, http)
-                                .store(&StorePiece {
-                                    order,
-                                    bytes: Bytes(bytes),
-                                })
-                                .await,
-                            Ok(StoreReply {
-                                outcome: StoreOutcome::Stored,
-                                ..
-                            })
-                        ),
-                        None => false,
-                    };
-                    (idx, node, ok)
-                }
+            |(idx, node, client, order, bytes)| async move {
+                let ok = match client {
+                    Some(c) => matches!(
+                        c.store(&StorePiece {
+                            order,
+                            bytes: Bytes(bytes),
+                        })
+                        .await,
+                        Ok(StoreReply {
+                            outcome: StoreOutcome::Stored,
+                            ..
+                        })
+                    ),
+                    None => false,
+                };
+                (idx, node, ok)
             },
         ))
         .await;
@@ -871,12 +939,22 @@ impl Coordinator {
                 "platform account is overdue: writes are stopped".into(),
             ));
         }
+        let sealed = &req.sealed.0;
+        if sealed.len() > MAX_SEGMENT_BYTES {
+            return bad(format!(
+                "segment too large: at most {MAX_SEGMENT_BYTES} bytes"
+            ));
+        }
         let m = Manifest::open(&req.manifest, &member)
             .map_err(|e| Error::BadRequest(format!("manifest refused: {e}")))?;
         if m.space != grant.space {
             return Err(Error::Forbidden("the grant is for another space".into()));
         }
-        let sealed = &req.sealed.0;
+        // Only the decided code (D3: 10 of 30). Any other is refused before cutting: a 1-of-256
+        // code would make the coordinator write 256 copies of the whole segment.
+        if (Code { k: m.k, n: m.n }) != Code::DEFAULT {
+            return bad("only the 10-of-30 code is accepted");
+        }
         if sha256(sealed) != m.segment || sealed.len() as u64 != m.size {
             return bad("manifest does not match the sealed bytes");
         }
@@ -1034,6 +1112,20 @@ impl Coordinator {
         })
     }
 
+    /// What anyone holding a blind id may see (the unauthenticated status route): holders,
+    /// health and spread, which anyone can recompute from the public lists anyway. The segment
+    /// id is left out (zero): from it a node could compute the padding of a small segment's
+    /// data pieces and pass audits while storing nothing, and it links the piece to the
+    /// manifest. The platform and billing id are left out (empty): they would link a holder's
+    /// blind id to a customer. The submit reply and `locate` carry the full facts.
+    pub fn segment_status_public(&self, blind: &H32) -> Result<SegmentStatus> {
+        let mut st = self.segment_status(blind)?;
+        st.segment = H32([0; 32]);
+        st.platform = String::new();
+        st.billing_id = String::new();
+        Ok(st)
+    }
+
     /// Every live segment's blind id.
     pub fn segments(&self) -> Result<Vec<H32>> {
         Ok(self.live_segments()?.into_iter().map(|s| s.blind).collect())
@@ -1051,6 +1143,7 @@ impl Coordinator {
         if req.status.node != node.id {
             return bad("status is for another node");
         }
+        check_status_report(&req.status)?;
         let now = self.now_ms();
         self.db().execute(
             "UPDATE nodes SET last_seen_ms = ?2, report = ?3, full = ?4 WHERE id = ?1",
@@ -1428,10 +1521,7 @@ impl Coordinator {
             };
             let Some(url) = &row.url else { continue };
             let order: Claim = serde_json::from_str(&order)?;
-            match AnchorClient::with_http(url, self.inner.http.clone())
-                .delete(&order)
-                .await
-            {
+            match self.anchor(url, &node).delete(&order).await {
                 Ok(rc) => self.take_receipt(&node, &row.vk()?, &rc)?,
                 Err(e) => tracing::info!(%node, "deletion order not delivered: {e}"),
             }
@@ -1711,6 +1801,37 @@ fn replay_ledger(db: &Connection, cfg: &CoordinatorConfig) -> Result<Ledger> {
 /// closes (Phase 2: Haystash-signed, design 01 §5.4).
 pub fn beacon_of(claim: &Claim) -> H32 {
     dhash("haystash-beacon:v1", &[claim.sig.as_bytes()])
+}
+
+/// Largest sealed segment accepted. Segments are 1–4 MB (D2); twice that leaves room for a
+/// large snapshot chunk, and keeps the cost of cutting one bounded.
+pub const MAX_SEGMENT_BYTES: usize = 8 * 1024 * 1024;
+
+/// An anchor's address: plain http(s), short, no user info.
+fn check_anchor_url(u: &str) -> Result<()> {
+    let rest = u
+        .strip_prefix("https://")
+        .or_else(|| u.strip_prefix("http://"));
+    match rest {
+        Some(r) if u.len() <= 512 && !r.is_empty() && !r.contains('@') && !r.contains(' ') => {
+            Ok(())
+        }
+        _ => bad("an anchor URL is http(s)://host[:port][/path], at most 512 characters"),
+    }
+}
+
+/// What a node may say about itself is stored per node: keep it small.
+pub(crate) fn check_status_report(r: &NodeStatusReport) -> Result<()> {
+    let short = |s: &str| s.len() <= 64;
+    if !short(&r.version)
+        || r.ready_versions.len() > 16
+        || !r.ready_versions.iter().all(|v| short(v))
+    {
+        return bad(
+            "status report too large (version at most 64 bytes, at most 16 ready versions)",
+        );
+    }
+    Ok(())
 }
 
 pub(crate) fn meta_get(db: &Connection, k: &str) -> Result<Option<String>> {
