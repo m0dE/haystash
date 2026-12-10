@@ -104,9 +104,14 @@ impl SpaceDb {
             "SELECT pos, kind, key FROM relay_log WHERE pos > ?1 AND (?2 IS NULL OR kind = ?2)
              ORDER BY pos LIMIT ?3",
         )?;
-        let rows = st.query_map(params![after as i64, kind, limit as i64], |r| {
-            Ok((r.get::<_, i64>(0)? as u64, r.get(1)?, r.get(2)?))
-        })?;
+        let rows = st.query_map(
+            params![
+                after.min(i64::MAX as u64) as i64,
+                kind,
+                limit.min(i64::MAX as usize) as i64
+            ],
+            |r| Ok((r.get::<_, i64>(0)? as u64, r.get(1)?, r.get(2)?)),
+        )?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 

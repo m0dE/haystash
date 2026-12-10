@@ -84,6 +84,14 @@ Status: prototype. Not audited. Built against design 01 §1–§4, §9, §10 and
 - **Request authentication** (`relay_view::check_auth`): a signed `space-auth` claim over the
   relay's challenge, valid for 5 minutes either way, from an active device or a listed sender.
 
+- **Security review (see `SECURITY-REVIEW.md`).** A recovery key goes with the device that
+  registered it when that device is revoked (`MemberView::recovery_by`); a relay refuses a
+  `revoke` not followed by its `rekey` in the same push; `Device::write`, `seal_segment` and
+  `make_snapshot` refuse while the line ends on a revoke (`MemberView::rekey_pending`);
+  `open_snapshot` refuses heads signed by a revoked device and heads whose covers differ from the
+  sealed snapshot; `add_device_approved` / `join_approved` bind the approval code into the add;
+  `Sender::deliver_in` seals to the box key of a member line the sender resolved itself.
+
 ## Simplified or left out
 
 - **Recovery kit writing.** `member::recover_keyring` opens every secret sealed to the recovery

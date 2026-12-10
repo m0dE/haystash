@@ -23,18 +23,25 @@ use crate::ids::{ChangeId, DeviceId, EntryId, Hash32, SegmentId, SenderId, Space
 use crate::inbox::{verify_delivery, AckBody, DeliveryRef, Quota, KIND_ACK};
 use crate::order::{OpenedChange, Replica};
 use crate::relay_view::{AuthBody, KIND_AUTH};
-use crate::secrets::{seal_context, Keyring, SealedSecret};
+use crate::secrets::{approved_seal_context, seal_context, Keyring, SealedSecret};
 use crate::segment::{self, SealedSegment};
 use crate::snapshot::{
     snapshot_id, PlacedSegment, Snapshot, SnapshotHeadBody, SpaceHeadBody, KIND_SNAPSHOT_HEAD,
     KIND_SPACE_HEAD,
 };
 use haystash_core::crypto::{self, BoxKey, SigningKey};
-use haystash_core::custody::{full_approval_code, ApprovalSecret};
+use haystash_core::custody::{
+    approval_code_matches, full_approval_code, split_approval_code, ApprovalSecret,
+};
 use haystash_core::encoding::b64;
 use haystash_core::Claim;
 use serde::Serialize;
 use std::collections::BTreeMap;
+
+/// The reason [`Device::write`] (and the other sealing methods) refuse while the member line
+/// ends in a `revoke` whose `rekey` has not arrived ([`MemberView::rekey_pending`]): sync again.
+pub const REKEY_PENDING: &str =
+    "the newest member entry is a revoke without its rekey: sync the member list and retry";
 
 /// A device's own keys: a hybrid signing key (its identity) and a hybrid box key.
 #[derive(Clone)]
@@ -142,6 +149,55 @@ impl Device {
             space: view.space.clone(),
             keys,
             keyring: Keyring::new(),
+            clock: Clock::resume(view.head_pos().2),
+            tip: None,
+        };
+        d.absorb(view)?;
+        Ok(d)
+    }
+
+    /// Join after a member added this device with [`Device::add_device_approved`]: the `add`
+    /// that names this device must count in `view`, name this device's box key, and its secrets
+    /// must open under the secret half of the approval code this device showed. That is what
+    /// tells a brand-new device that the line it was handed holds a real `add` made by someone who
+    /// saw its code, and not one a relay (or a revoked device that still holds `S_0`) made up.
+    /// Then every later rekey is opened as in [`Device::join`].
+    pub fn join_approved(
+        keys: DeviceKeys,
+        view: &MemberView,
+        secret: &ApprovalSecret,
+    ) -> Result<Device> {
+        let id = keys.id();
+        if !view.device(&id).is_some_and(|d| d.is_active()) {
+            return Err(Error::NotAuthorised("not an active member"));
+        }
+        let mine = keys.sign.public().to_vec();
+        let add = view.entries.iter().find(|e| {
+            e.accepted
+                && matches!(&e.body.action, Action::Add { sign_key, .. } if *sign_key == mine)
+        });
+        let Some(Action::Add {
+            box_key, secrets, ..
+        }) = add.map(|e| &e.body.action)
+        else {
+            return Err(Error::NotAuthorised("no counted add names this device"));
+        };
+        if box_key.as_slice() != keys.boxk.public() {
+            return Err(Error::NotAuthorised("the add names another box key"));
+        }
+        let mut keyring = Keyring::new();
+        keyring
+            .open_all_with(&keys.boxk, secrets, |e| {
+                approved_seal_context(&view.space, e, &id, secret)
+            })
+            .map_err(|_| {
+                Error::NotAuthorised("the add was not made with this device's approval code")
+            })?;
+        let mut d = Device {
+            id,
+            space: view.space.clone(),
+            keys,
+            keyring,
             clock: Clock::resume(view.head_pos().2),
             tip: None,
         };
@@ -297,6 +353,41 @@ impl Device {
         )
     }
 
+    /// Add a device by the approval code it shows (all 24 characters, as typed). The code's
+    /// first part must match the device's keys (compared in constant time), and its secret part
+    /// is bound into the sealing of every secret, so the new device can check the `add` with
+    /// [`Device::join_approved`]. Prefer this to [`Device::add_device`].
+    pub fn add_device_approved(
+        &mut self,
+        view: &MemberView,
+        sign_pub: &[u8],
+        box_pub: &[u8],
+        code: &str,
+        now: u64,
+    ) -> Result<Claim> {
+        self.check_member(view)?;
+        let (first, secret) = split_approval_code(code)?;
+        if !approval_code_matches(sign_pub, box_pub, &first) {
+            return Err(Error::NotAuthorised(
+                "approval code does not match the device's keys",
+            ));
+        }
+        let dev = DeviceId::of_key(sign_pub);
+        let space = self.space.clone();
+        let secrets = self
+            .keyring
+            .seal_all_with(box_pub, |e| approved_seal_context(&space, e, &dev, &secret))?;
+        self.entry(
+            view,
+            Action::Add {
+                sign_key: sign_pub.to_vec(),
+                box_key: box_pub.to_vec(),
+                secrets,
+            },
+            now,
+        )
+    }
+
     pub fn retire(&mut self, view: &MemberView, device: &DeviceId, now: u64) -> Result<Claim> {
         self.entry(
             view,
@@ -329,10 +420,16 @@ impl Device {
         let (_, seq, _) = view.head_pos();
         let remaining: Vec<&DeviceRecord> =
             view.active_devices().filter(|d| d.id != *device).collect();
+        // The revoke drops a recovery key the revoked device registered (chain rule).
+        let recovery = match &view.recovery_by {
+            Some(by) if by == device => None,
+            _ => view.recovery.as_deref(),
+        };
         let rekey = self.rekey_after(
             view,
             (Hash32(rb), seq + 1, self.clock.last()),
             &remaining,
+            recovery,
             now,
         )?;
         Ok([revoke, rekey])
@@ -341,7 +438,13 @@ impl Device {
     /// Start a new epoch: a fresh secret sealed to every active device and the recovery key.
     pub fn rekey(&mut self, view: &MemberView, now: u64) -> Result<Claim> {
         let active: Vec<&DeviceRecord> = view.active_devices().collect();
-        self.rekey_after(view, view.head_pos(), &active, now)
+        self.rekey_after(
+            view,
+            view.head_pos(),
+            &active,
+            view.recovery.as_deref(),
+            now,
+        )
     }
 
     fn rekey_after(
@@ -349,6 +452,7 @@ impl Device {
         view: &MemberView,
         prev: (EntryId, u64, Hlc),
         to: &[&DeviceRecord],
+        recovery: Option<&[u8]>,
         now: u64,
     ) -> Result<Claim> {
         self.check_member(view)?;
@@ -365,7 +469,7 @@ impl Device {
                 },
             });
         }
-        let recovery = match &view.recovery {
+        let recovery = match recovery {
             Some(r) => Some(SealedSecret {
                 epoch,
                 sealed: crypto::seal_secret(r, &secret, &ctx)?,
@@ -448,6 +552,9 @@ impl Device {
         payload: &Payload,
         now: u64,
     ) -> Result<VerifiedChange> {
+        if view.rekey_pending() {
+            return Err(Error::NotAuthorised(REKEY_PENDING));
+        }
         let epoch = view.epoch;
         let keys = self
             .keyring
@@ -564,6 +671,9 @@ impl Device {
         view: &MemberView,
         changes: &[VerifiedChange],
     ) -> Result<SealedSegment> {
+        if view.rekey_pending() {
+            return Err(Error::NotAuthorised(REKEY_PENDING));
+        }
         let keys = self
             .keyring
             .published(view.epoch, view.current_box())
@@ -594,6 +704,9 @@ impl Device {
         chunk_size: usize,
         now: u64,
     ) -> Result<(Vec<SealedSegment>, Claim)> {
+        if view.rekey_pending() {
+            return Err(Error::NotAuthorised(REKEY_PENDING));
+        }
         let keys = self
             .keyring
             .published(view.epoch, view.current_box())
@@ -642,8 +755,18 @@ impl Device {
         head: &Claim,
         chunks: &BTreeMap<SegmentId, Vec<u8>>,
     ) -> Result<Snapshot> {
-        let (_, h): (_, SnapshotHeadBody) =
+        let (signer, h): (_, SnapshotHeadBody) =
             crate::relay_view::check_member_claim(view, head, KIND_SNAPSHOT_HEAD, false)?;
+        // A revoked device still holds old keys and could sign a made-up snapshot after its
+        // revoke (its stamps prove nothing). Retired devices left honestly; their heads stay good.
+        if view
+            .device(&signer)
+            .is_some_and(|d| matches!(d.status, crate::chain::DeviceStatus::Revoked { .. }))
+        {
+            return Err(Error::NotAuthorised(
+                "snapshot head signed by a revoked device",
+            ));
+        }
         if h.snapshot != snapshot_id(&h.chunks) {
             return Err(Error::Invalid("snapshot id".into()));
         }
@@ -660,6 +783,18 @@ impl Device {
         let snap = Snapshot::from_bytes(&data)?;
         if snap.space != self.space {
             return Err(Error::WrongSpace);
+        }
+        // The public head (what relays gc by) must say what the sealed snapshot holds.
+        let inner: BTreeMap<DeviceId, (u64, ChangeId)> = snap
+            .base
+            .covers
+            .iter()
+            .map(|(d, t)| (d.clone(), (t.seq, t.id)))
+            .collect();
+        if inner != h.covers || snap.horizon != h.horizon {
+            return Err(Error::Invalid(
+                "snapshot does not match the covers its head claims".into(),
+            ));
         }
         Ok(snap)
     }

@@ -227,6 +227,10 @@ pub struct MemberView {
     /// The published space box public key of each epoch.
     pub space_box: BTreeMap<u32, Vec<u8>>,
     pub recovery: Option<Vec<u8>>,
+    /// The device whose `recovery` entry set the current recovery key. If that device is later
+    /// revoked, the recovery key is dropped (a revoked device must not keep receiving every new
+    /// epoch secret through a recovery key it chose); a remaining member sets one again.
+    pub recovery_by: Option<DeviceId>,
     /// Counted entries, in order. The last one is the head (genesis if none).
     pub accepted: Vec<EntryId>,
     /// Every verified entry (counted or void), in order.
@@ -247,6 +251,18 @@ impl MemberView {
             .find(|e| e.id == head)
             .map(|e| (head, e.body.seq, e.body.at_hlc))
             .unwrap_or((head, 0, Hlc::new(self.genesis.created_ms, 0)))
+    }
+    /// True if the newest counted entry is a `revoke` whose `rekey` has not arrived. Honest
+    /// devices publish the two together, so this means the pair was split (a relay withheld the
+    /// rekey, or it is still on its way). Until the rekey arrives, the current epoch's key is
+    /// still one the revoked device holds: a device must not seal new data under it.
+    pub fn rekey_pending(&self) -> bool {
+        let head = self.head();
+        self.entries
+            .iter()
+            .rev()
+            .find(|e| e.id == head)
+            .is_some_and(|e| matches!(e.body.action, Action::Revoke { .. }))
     }
     /// Every entry id the resolver saw, counted or not (what a sync peer already has).
     pub fn known(&self) -> BTreeSet<EntryId> {
@@ -461,6 +477,7 @@ pub fn resolve(genesis: &Genesis, entries: &[Claim]) -> Result<MemberView> {
             epoch: st.epoch,
             space_box: st.space_box,
             recovery: st.recovery,
+            recovery_by: st.recovery_by,
             accepted: st.accepted,
             entries: seen,
             void,
@@ -622,6 +639,7 @@ struct State {
     epoch: u32,
     space_box: BTreeMap<u32, Vec<u8>>,
     recovery: Option<Vec<u8>>,
+    recovery_by: Option<DeviceId>,
     accepted: Vec<EntryId>,
     accepted_set: BTreeSet<EntryId>,
     /// id -> (seq, at_hlc) of genesis and every counted entry.
@@ -650,6 +668,7 @@ impl State {
             epoch: 0,
             space_box: BTreeMap::from([(0, g.space_box.clone())]),
             recovery: None,
+            recovery_by: None,
             accepted: vec![],
             accepted_set: BTreeSet::new(),
             pos: HashMap::from([(gid, (0, created))]),
@@ -742,6 +761,12 @@ impl State {
                     last_ok: *last_ok,
                     last_ok_seq: *last_ok_seq,
                 };
+                // A recovery key chosen by the revoked device goes with it: otherwise every later
+                // rekey would seal the new epoch secret to a key the revoked device may hold.
+                if self.recovery_by.as_ref() == Some(device) {
+                    self.recovery = None;
+                    self.recovery_by = None;
+                }
             }
             Action::Rekey {
                 epoch,
@@ -775,6 +800,7 @@ impl State {
                     return invalid("recovery needs a box key and sealed secrets");
                 }
                 self.recovery = Some(box_key.clone());
+                self.recovery_by = Some(c.signer.clone());
             }
             Action::SenderAdd {
                 sign_key,

@@ -72,7 +72,12 @@ manifests.
 - **Metering** counts storage now held per space (member entries, changes, waiting deliveries,
   hot segments; count and bytes) for operator keys given at start. No traffic counters yet.
 - **Genesis publishing is open**: anyone may create a space on a relay with a valid,
-  self-certifying genesis. Who may use which relay (assignment, payment) is for a later crate.
+  self-certifying genesis, at most 60 new spaces a minute per relay (security review). Who may use
+  which relay (assignment, payment) is for a later crate.
+- **Security review limits:** 256 open challenges per space, 16 live sessions per (space,
+  caller), a lone `revoke` (without its `rekey` in the same push) is refused, replicated claims
+  signed by a revoked device are refused, and snapshot and space heads may not be stamped more
+  than 5 minutes ahead. See `crates/space/SECURITY-REVIEW.md`.
 - **Time** comes from a `Clock` (`SystemClock`, `ManualClock`). Long-poll timeouts and the
   background loop use real time.
 
