@@ -1149,6 +1149,9 @@ dependencies = [
 [[package]]
 name = "haystash-sim"
 version = "0.1.0"
+dependencies = [
+ "haystash-pieces",
+]
 
 [[package]]
 name = "haystash-space"
