@@ -79,6 +79,7 @@ below, on a real hosted project, with a throwaway account.
 | [`apps/site/demo`](apps/site/demo) | **The journal: a new app with no backend.** Haystash handles sign-up, sign-in and data. Each entry's title is an ordinary column and its body is locked; a side panel shows exactly what the server stores. Also the website's live demo. | `scripts/db-dev.sh`, then `/journal/` |
 | [`packages/create-haystash-app`](packages/create-haystash-app) | **A full-stack starter:** a React frontend, your own Express backend using the backend key, and Haystash. One command makes a working app, with a deploy guide for DigitalOcean. | `node packages/create-haystash-app/index.js my-app` |
 | [`apps/site/offline-demo`](apps/site/offline-demo) | **Offline tables.** A notes app that keeps working with no connection: edits made offline sync later, locked text stays searchable on the device, and a panel shows what the device and the server each hold. Also the website's offline live demo (`/offline-demo/`). | `scripts/db-dev.sh`, then `node apps/site/offline-demo/setup.mjs` and `/offline-notes/` |
+| [`apps/site/hotel`](apps/site/hotel) | **Stash Hotel, a hotel's staff-side property management** (calendar, front desk, guests, rooms), derived from miniCal. No backend: every guest and booking detail is in a locked column. Live at [haystash.com/hotel/](https://haystash.com/hotel/). | see its README |
 | [`apps/own-signin`](apps/own-signin) | **An existing app keeping its own sign-in.** A small backend signs people in its own way, then asks Haystash for a one-time ticket so the user's device can unlock. | `scripts/db-dev.sh`, then `scripts/own-signin-demo.sh` |
 | [`apps/migrate-demo`](apps/migrate-demo) | **Moving an existing MongoDB app.** Imports users with their password hashes, locks the private columns, and shows the old passwords still work and Postgres now holds ciphertext. | see its README |
 | [`apps/agent-demo`](apps/agent-demo) | **An AI agent with full SQL access.** Claude answers questions over the database; ordinary columns read normally, locked columns are ciphertext it cannot read. Runs without an API key in `--scripted` mode. | see its README |
@@ -115,7 +116,7 @@ below, on a real hosted project, with a throwaway account.
 | `packages/cli` | The importer for Postgres and MongoDB. |
 | `apps/console` | The project console. |
 | `apps/site` | The website and docs (haystash.com). After editing `docs.html`, run `node scripts/agent-docs.mjs` to refresh its Markdown copy for AI agents. |
-| `apps/site/demo`, `apps/site/offline-demo`, `apps/own-signin`, `apps/migrate-demo`, `apps/agent-demo`, `packages/create-haystash-app` | The examples above. |
+| `apps/site/demo`, `apps/site/offline-demo`, `apps/site/hotel`, `apps/own-signin`, `apps/migrate-demo`, `apps/agent-demo`, `packages/create-haystash-app` | The examples above. |
 | `crates/space` | Network: keys and epochs, the member list, signed and sealed changes and their order, the inbox, segments, snapshots, sync rules. |
 | `crates/pieces` | Network: 10-of-30 erasure coding, Merkle roots, manifests, placement under the spread rule, audits, repair planning. |
 | `crates/relay` | Network: the relay server (sync, inbox, the 30-day hot tier, copying between relays). |
