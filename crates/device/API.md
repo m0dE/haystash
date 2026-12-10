@@ -85,3 +85,11 @@ context bound to that proof (`GateClient::factor_bound`, `fetch_factor`).
 
 `GateService::freeze` / `unfreeze` / `announcements` are also plain Rust calls for a platform
 backend that embeds the service.
+
+## Cold-tier desk (`GrantDesk::router`, platform side)
+
+| Route | Who | What |
+|---|---|---|
+| `POST /cold/v1/grant` `{space, member_key, proof}` | a device | `proof`: `cold-grant-request` claim `{space, at_ms}` signed by `member_key`, within 5 minutes. The key must be an active device of the space on its relays. `{grant}`: a coordinator `billing-grant` naming that key. |
+| `POST /cold/v1/index` `{space, blind_id}` | a device, after a submit | Recorded once the coordinator lets the platform's key locate it and its manifest names this space. |
+| `GET /cold/v1/index/{space}` | a restoring device or kit | `[blind_id]`. |

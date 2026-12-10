@@ -5,4 +5,35 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "haystash-devnet"
+path = "src/main.rs"
+
 [dependencies]
+haystash-core = { workspace = true, features = ["tls"] }
+haystash-space.workspace = true
+haystash-pieces.workspace = true
+haystash-ledger.workspace = true
+haystash-relay.workspace = true
+haystash-node.workspace = true
+haystash-coordinator.workspace = true
+haystash-device.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+axum.workspace = true
+reqwest.workspace = true
+futures.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+# The harness keeps every service's data in one temporary directory.
+tempfile = "3"
+
+
+[dev-dependencies]
+# Story 5 runs the demo platform backend and scans its disk too.
+haystash-demo-pms = { path = "../demo-pms" }

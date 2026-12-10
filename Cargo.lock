@@ -1077,6 +1077,23 @@ dependencies = [
 [[package]]
 name = "haystash-demo-pms"
 version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "haystash-core",
+ "haystash-device",
+ "haystash-devnet",
+ "haystash-relay",
+ "haystash-space",
+ "reqwest",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
 
 [[package]]
 name = "haystash-device"
@@ -1084,6 +1101,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "axum",
+ "haystash-coordinator",
  "haystash-core",
  "haystash-pieces",
  "haystash-relay",
@@ -1103,6 +1121,27 @@ dependencies = [
 [[package]]
 name = "haystash-devnet"
 version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "futures",
+ "haystash-coordinator",
+ "haystash-core",
+ "haystash-demo-pms",
+ "haystash-device",
+ "haystash-ledger",
+ "haystash-node",
+ "haystash-pieces",
+ "haystash-relay",
+ "haystash-space",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
 
 [[package]]
 name = "haystash-gate"

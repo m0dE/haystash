@@ -17,6 +17,7 @@ haystash-core = { workspace = true, features = ["tls"] }
 haystash-space.workspace = true
 haystash-relay.workspace = true
 haystash-pieces.workspace = true
+haystash-coordinator.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

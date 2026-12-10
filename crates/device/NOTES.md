@@ -142,7 +142,7 @@ plan, apply, behind}`, `member::Device`, `segment::open_changes`, `chain::resolv
 - **CLI**: covered by `tests/cli.rs` (init, put, join, approve, get, list, status, recovery-kit,
   recover, export run as a real process). `serve`, `sync` and `gate` are not run by a test
   (`serve` is the library's `api::serve` + `spawn_sync`, both tested). The CLI's cold tier is
-  `MemCold::in_dir` (pieces as files) until the coordinator's client implements `ColdStore`.
+  `MemCold::in_dir` (pieces as files) unless `--coordinator` is given (see the last section).
 
 ## What I would not trust yet
 
@@ -160,3 +160,34 @@ plan, apply, behind}`, `member::Device`, `segment::open_changes`, `chain::resolv
   only by the approval code.
 - **The escrow is a single service.** Who runs it, and how deletion reaches it, is open
   (design 01 §12 item 10).
+
+## The coordinator-backed cold tier (`cold_coordinator.rs`, added by the devnet builder)
+
+- **`CoordinatorCold`** implements `ColdStore` with `haystash_coordinator::client`: the
+  epoch from `info`, `submit_segment` with the device's own member-signed manifest, `locate`,
+  `fetch_segment` (anchors directly, light nodes relayed; every piece checked, the result
+  compared with the manifest the caller checked against the member line), `delete` on a
+  member-signed `gc` claim. The `ColdStore` trait does not pass the device key, so the store is
+  given it after the device opens: `attach(&node)` (or `attach_joining(&j)` before
+  `finish_with(.., RestoreFrom::Cold)`); `set_reader(key, grant)` for a kit's reader key.
+  Signed coordinator requests are stamped with the device's clock.
+- **The billing grant** names the device key. The device asks the platform backend for it at
+  its first segment and again after a refusal: `POST /cold/v1/grant {space, member_key, proof}`,
+  the proof a `cold-grant-request` claim signed by that key within 5 minutes.
+- **The segment list.** The coordinator cannot list a space's segments, and a space head on a
+  relay lists only the segments of the device that signed it. So the device keeps
+  `cold-index.json` (segment, blind id, manifest) and reports each blind id to the platform's
+  **`GrantDesk`** (`POST /cold/v1/index`; `GET /cold/v1/index/{space}`), which first checks
+  that the coordinator holds it for this platform (its own key may `locate` only its own
+  segments) and that the manifest names this space. A wiped device or a recovery kit asks the
+  desk for the list and the coordinator for each manifest. The platform sees blind ids only.
+- **`GrantDesk`** (platform side, like `GateService`): signs a grant only for a key that is an
+  active device of the space on the space's relays (public member line), billed as
+  `platform/space`, site = the space id.
+- CLI: `init`/`join` take `--coordinator URL --platform URL` (saved in `config.json`); with
+  them the cold tier is the coordinator's. `recover` still reads a `--cold-dir`.
+
+Limits: a recovery kit without the platform (the escrow path) has no grant, so it cannot read
+the coordinator's cold tier: D5's "the kit works without the platform" holds only for the gate
+path here. The platform must also stop granting to a revoked device; the coordinator still
+lets the key that signed a manifest read that segment.
