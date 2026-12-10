@@ -10,4 +10,5 @@ export CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS="--remap-path-prefix=${CARG
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}"
 cargo build -p haystash-db-wasm --target wasm32-unknown-unknown --release
 wasm-bindgen --target web --no-typescript --out-dir packages/db/pkg target/wasm32-unknown-unknown/release/haystash_db_wasm.wasm
+node scripts/sdk-fingerprints.mjs
 ls -la packages/db/pkg

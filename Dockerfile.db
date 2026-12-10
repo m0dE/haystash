@@ -42,8 +42,9 @@ RUN set -eu; \
              /web/apps/site/demo/shots /web/apps/site/demo/shots.mjs; \
     fi; \
     cd /in/db; \
-    cp -r db.js server.js storage.js index.d.ts package.json pkg /web/packages/db/; \
-    test -f /web/packages/db/pkg/haystash_db_wasm_bg.wasm
+    cp -r db.js server.js storage.js offline.js index.d.ts package.json pkg /web/packages/db/; \
+    test -f /web/packages/db/pkg/haystash_db_wasm_bg.wasm; \
+    test -f /web/packages/db/offline.js
 
 FROM debian:12.15-slim
 # ca-certificates: the system's trusted roots, used when DATABASE_URL asks for TLS to Postgres.

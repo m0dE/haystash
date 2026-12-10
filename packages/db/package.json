@@ -8,7 +8,7 @@
   "exports": {
     ".": { "types": "./index.d.ts", "default": "./db.js" }
   },
-  "files": ["db.js", "server.js", "storage.js", "offline.js", "index.d.ts", "README.md", "pkg/"],
+  "files": ["db.js", "server.js", "storage.js", "offline.js", "index.d.ts", "README.md", "FINGERPRINTS.json", "pkg/"],
   "engines": { "node": ">=22" },
   "scripts": { "test": "node --test test/" },
   "license": "Apache-2.0"

@@ -8,6 +8,12 @@ It works in browsers and in Node 22. The encryption, the keys and every security
 in Rust compiled to WebAssembly (`pkg/`); this package adds `fetch`, storage and a query
 builder.
 
+**Bundle it in production.** Importing the client from a server's `/sdk/` is fine for trying
+things out, but it lets that server change the code that holds your users' keys. Install the
+package and bundle it with your app. `FINGERPRINTS.json` lists the SHA-384 of every file of the
+client; `node scripts/sdk-fingerprints.mjs --verify <server address>` (in the repository)
+compares what a server serves with that list.
+
 ## Quick start
 
 ```js

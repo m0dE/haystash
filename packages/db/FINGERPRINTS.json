@@ -1,0 +1,13 @@
+{
+  "package": "@haystash/db",
+  "version": "0.1.0",
+  "algorithm": "sha384",
+  "files": {
+    "db.js": "sha384-jp69ZcWpYOJi09pQ5WtcTNKwcECTzqewut79OxBNLNG+i6P+gLF77mR918Au7FLm",
+    "server.js": "sha384-58m4Up/ekuiPUtLs4AYVDg3QqorSZBwN8Xt0PQIodEoj1D1FAzfvdGCjbLwSZreu",
+    "storage.js": "sha384-IyO8mhDnpGGEpelth7btiJMlrXbOT/0HTorXiUaNmLGcOsdKOzam99x7l+lqWVad",
+    "offline.js": "sha384-qcrGX11Y+ZmFDl4zcsjnSAW+B1ve08iCBow3912jEi7d75g6eg0yhytQs9jL5wpp",
+    "pkg/haystash_db_wasm.js": "sha384-DUVvvrVazRXXjCtpFsMzBo8t691MmERGajKIu3elzzyGrWU4P7ejSVP1W1xi9djd",
+    "pkg/haystash_db_wasm_bg.wasm": "sha384-yxrcJV/VQnkWuW0HQZmocuanOkyHKf8hz88LgYMbQzS8g6PN/9L88tHm4FL8oO16"
+  }
+}

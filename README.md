@@ -9,8 +9,10 @@
 Haystash is Postgres with sign-in, a data API and a JavaScript client. You mark the columns
 that hold personal data as **locked**. A locked value is encrypted on the user's device with
 post-quantum cryptography, and the user's key is split between your platform and their device.
-A breach of the database, its backups, the server, the host or Haystash itself yields only
-ciphertext for locked columns. Columns you don't lock are plain Postgres.
+Someone who copies the database, its backups, the server or the host, at your provider or at
+Haystash, gets only ciphertext for locked columns. Someone who can change the code your app
+runs is a different matter: [see the limits](#limits-stated-plainly). Columns you don't lock
+are plain Postgres.
 
 **Status:** a prototype. Nobody outside the project has audited it yet; read
 [the limits](#limits-stated-plainly) before putting real data in it.
@@ -122,10 +124,13 @@ cargo test -p haystash-core              # one crate at a time
 - **No server-side search, sorting, indexing or joins on locked columns,** because the server
   can't read them.
 - **Your app's code holds the user's key.** A malicious app update can read what the user can,
-  and so can malware on the user's device. Bundle the client with your app so another server
-  can't swap it.
-- **No integrity against a compromised server.** It can't read a locked value, but it can
-  replace one, as with any column.
+  and so can malware on the user's device. The same goes for whoever serves the Haystash
+  client: an app that loads it from a Haystash server's `/sdk/` trusts that server not to
+  change it. Bundle the client with your app instead, and check it against the published
+  fingerprints (`packages/db/FINGERPRINTS.json`, `node scripts/sdk-fingerprints.mjs --verify
+  <server>`).
+- **No integrity against a compromised server or database administrator.** Neither can read
+  a locked value, but either can replace one with a value of their own, as with any column.
 - **Offline copies live on the device.** A table you mark available offline is stored on each
   user's device, encrypted under a key kept on that device. Malware on the device can
   read it, as it can read the app.
