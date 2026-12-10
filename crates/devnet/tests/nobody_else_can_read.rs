@@ -66,7 +66,7 @@ async fn nobody_else_can_read() {
     b.put("notes", "n1", obj(json!({"text": format!("call {marker} back")}))).unwrap();
     sync_all(&[a, b]).await;
     desk.sync().await.unwrap();
-    assert!(desk.list(INBOX, None).iter().any(|(_, f)| f.to_string().contains(&marker)));
+    assert!(desk.list(INBOX, None).iter().any(|(_, f)| Value::Object(f.clone()).to_string().contains(&marker)));
     // Everything goes to the hot and cold tiers: segments, pieces on anchors and light nodes,
     // a snapshot on the relays, audits.
     a.close_segment().await.unwrap().unwrap();

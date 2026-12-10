@@ -33,3 +33,7 @@ tracing-subscriber.workspace = true
 # The harness keeps every service's data in one temporary directory.
 tempfile = "3"
 
+
+[dev-dependencies]
+# Story 5 runs the demo platform backend and scans its disk too.
+haystash-demo-pms = { path = "../demo-pms" }
