@@ -3,7 +3,8 @@
 The simulator answers "is loss really practically impossible, and when is it not". It has two
 halves: exact math that reproduces design 01 §6, and an event simulation that runs the real
 placement and repair rules from `haystash-pieces` on a small network over a few months.
-Design references are to the design notes.
+Design references ("design 01 §6", "D3") are to the project's internal design notes; the public
+summary is `docs/network/DURABILITY.md`.
 
 ```
 haystash-sim tables                  # §6 recomputed, markdown

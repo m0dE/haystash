@@ -55,7 +55,7 @@ Status: prototype. Local only, not audited. Nothing here is deployed.
 - **The bill (story 7)**: "balances" is checked as: payouts total exactly what platforms pay;
   what platforms pay is their gross less light-node offsets; the three pools differ from the
   gross only by rounding dust (which the ledger gives the treasury). "No token anywhere"
-  checks the invoice and the whole settlement record for `token`, `hay`, `wallet`. The record
+  checks the invoice and the whole settlement record for `token`, `coin`, `wallet`. The record
   does name `staked_operators_paid`; stake is in dollars (D6), so that word is allowed.
 - **Story 8** reopens the revoked laptop with a clock 61 seconds behind (before its own
   removal) and has it revoke the manager. The member relay refuses; both relays still show the

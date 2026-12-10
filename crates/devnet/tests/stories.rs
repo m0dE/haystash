@@ -567,7 +567,7 @@ async fn the_bill() {
     // Dollars only.
     let all = format!("{text}\n{}", serde_json::to_string(&rec).unwrap()).to_lowercase();
     // (The record names `staked_operators_paid`: stake is held in dollars, D6.)
-    for word in ["token", "\"hay\"", " hay ", "hay-", "wallet"] {
+    for word in ["token", "coin", "wallet"] {
         assert!(!all.contains(word), "{word:?} in the bill");
     }
 }
