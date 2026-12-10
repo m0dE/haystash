@@ -2,27 +2,64 @@
 
 **A web stack for building secure apps in the AI era.**
 
-[Website](https://haystash.com) · [Docs](https://haystash.com/docs.html) ·
-[Self-hosting](https://haystash.com/self-hosting.html) · [Contributing](CONTRIBUTING.md) ·
-[Security](SECURITY.md) · [License: Apache-2.0](LICENSE)
+[Website](https://haystash.com) · [How it works](https://haystash.com/network.html) ·
+[Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [License: Apache-2.0](LICENSE)
 
-Haystash is Postgres with sign-in, a data API and a JavaScript client. You mark the columns
-that hold personal data as **locked**. A locked value is encrypted on the user's device with
-post-quantum cryptography, and the user's key is split between your platform and their device.
-Someone who copies the database, its backups, the server or the host, at your provider or at
-Haystash, gets only ciphertext for locked columns. Someone who can change the code your app
-runs is a different matter: [see the limits](#limits-stated-plainly). Columns you don't lock
-are plain Postgres.
+Haystash is a way to build business software where each customer's data lives in its own
+database, on its own devices. The platform (the software company) sees only the open data it
+needs, and the network in between, made of relays and storage nodes, carries only sealed,
+signed bytes. No server holds every customer's records.
 
-**Status:** a prototype. Nobody outside the project has audited it yet; read
-[the limits](#limits-stated-plainly) before putting real data in it.
+**Status:** a research prototype. It runs as a local test network on one machine. Nothing is
+deployed, nobody outside the project has audited it, and there is no desktop app.
 
-This repository also holds the **Haystash Network**, a research prototype in which each
-customer's data lives on its own devices and every server handles only sealed bytes. It runs
-as a local test network on one machine; nothing is deployed and it is not audited. See
-[`docs/network/README.md`](docs/network/README.md).
+## How it works
 
-## How an app is put together
+- **A space per customer.** Each customer (one hotel, one clinic) has a space: its data, sealed
+  with a key that exists only on its own devices. Each device keeps a full local copy, so
+  search, reports and daily work happen there, online or offline.
+- **Sealed, signed changes.** Every change is encrypted for the space and signed by the device
+  that made it. Relays pass changes between a customer's devices; they cannot open anything.
+- **The platform sees only what it needs.** In the hotel example it keeps dates, room types,
+  prices and availability. It reads a new booking once, seals the guest's details to the
+  hotel's key and queues them in the hotel's inbox, and keeps nothing readable.
+- **Backup in pieces.** Older data is cut into 30 pieces, any 10 of which rebuild it, spread
+  over storage nodes so that no place holds a whole copy.
+- **A brake, not a key.** A device unlocks with two parts: one on the device, one at the
+  platform. Refusing its part freezes a lost or stolen device; that part opens nothing alone.
+- **Post-quantum.** X25519 + ML-KEM-1024 (FIPS 203) for keys, Ed25519 + ML-DSA-87 (FIPS 204)
+  for signatures, AES-256-GCM for data. An attacker has to break both halves.
+
+| If an attacker breaches | They get |
+|---|---|
+| The platform's servers | The open data, and new items while the breach lasts. No stored customer records |
+| A relay, a storage node, or most of the network | Sealed bytes |
+| One customer's device | That customer's data, until the platform freezes the device |
+| The platform's app release process | What the app can read, for customers who install the update. The one broad risk left |
+
+The full threat model and limits are in [`docs/network/SECURITY.md`](docs/network/SECURITY.md).
+
+## Run it
+
+You need Rust and `curl`. Everything runs on `127.0.0.1`.
+
+```bash
+scripts/net-dev.sh              # start relays, a coordinator, storage nodes and the hotel example
+scripts/net-dev.sh --smoke      # the same, make one booking end to end, print PASS or FAIL
+```
+
+The front desks open at `http://127.0.0.1:7761` and `:7762`. Details are in
+[`docs/network/README.md`](docs/network/README.md#run-it-locally).
+
+## Haystash DB, the earlier product
+
+This repository also holds Haystash DB, the locked-columns database Haystash started as:
+Postgres with sign-in, a data API and a JavaScript client. Values in the columns you lock are
+encrypted on the user's device, and the user's key is split between the platform's Key Gate and
+the user's device. It runs as one server, hosted or self-hosted. It is a prototype, not audited.
+The rest of this section is about it.
+
+### How an app is put together
 
 | Part | What it does | What it can read |
 |---|---|---|
@@ -30,7 +67,7 @@ as a local test network on one machine; nothing is deployed and it is not audite
 | **Your backend** (optional; any server you run) | Your own logic, webhooks and jobs. It can keep your existing sign-in and ask Haystash to let a user in, using a service key | Every column you don't lock. **Not** locked columns |
 | **Haystash DB** (hosted at haystash.com, or self-hosted) | Postgres, the data API, sign-in, and the **Key Gate**, which holds the platform's half of each user's key | Every column you don't lock. **Not** locked columns |
 
-## How the split key works
+### How the split key works
 
 - **Lock a column.** From then on, the user's device encrypts that column's values before
   sending them. Postgres refuses plaintext in a locked column.
@@ -57,7 +94,7 @@ await db.from('notes').insert({ title: 'Monday', body: 'only I can read this' })
 // Postgres stores: body = 'hs1.k.1._qmrOe7KdCJc…'
 ```
 
-## Try it
+### Try it
 
 You need Rust, Node 22 and Postgres 15 or later. The five-minute walkthrough, with real output,
 is in [`docs/db/README.md`](docs/db/README.md#try-it-in-five-minutes).
@@ -69,7 +106,7 @@ scripts/db-dev.sh
 #   http://127.0.0.1:7400/offline-notes/   the offline example (after apps/site/offline-demo/setup.mjs)
 ```
 
-### Example apps
+#### Example apps
 
 **Try it without installing anything:** the [live demo](https://haystash.com/demo/) is the journal
 below, on a real hosted project, with a throwaway account.
@@ -84,11 +121,39 @@ below, on a real hosted project, with a throwaway account.
 | [`apps/migrate-demo`](apps/migrate-demo) | **Moving an existing MongoDB app.** Imports users with their password hashes, locks the private columns, and shows the old passwords still work and Postgres now holds ciphertext. | see its README |
 | [`apps/agent-demo`](apps/agent-demo) | **An AI agent with full SQL access.** Claude answers questions over the database; ordinary columns read normally, locked columns are ciphertext it cannot read. Runs without an API key in `--scripted` mode. | see its README |
 
+### Limits, stated plainly
+
+- **Only locked columns are protected.** Columns you don't lock are as readable as in any
+  Postgres.
+- **No server-side search, sorting, indexing or joins on locked columns,** because the server
+  can't read them.
+- **Your app's code holds the user's key.** A malicious app update can read what the user can,
+  and so can malware on the user's device. The same goes for whoever serves the Haystash
+  client: an app that loads it from a Haystash server's `/sdk/` trusts that server not to
+  change it. Bundle the client with your app instead, and check it against the published
+  fingerprints (`packages/db/FINGERPRINTS.json`, `node scripts/sdk-fingerprints.mjs --verify
+  <server>`).
+- **No integrity against a compromised server or database administrator.** Neither can read
+  a locked value, but either can replace one with a value of their own, as with any column.
+- **Offline copies live on the device.** A table you mark available offline is stored on each
+  user's device, encrypted under a key kept on that device. Malware on the device can
+  read it, as it can read the app.
+- **Lose every way in, lose the data.** With no device, passkey or recovery code left, nobody
+  can recover it.
+- **Not audited.** Get an outside review before production use.
+
+The full list, with the test behind each guarantee, is in
+[`docs/db/SECURITY.md`](docs/db/SECURITY.md).
+
 ## Documentation
 
 | Page | For |
 |---|---|
-| [`docs/db/README.md`](docs/db/README.md) | What it is and is not, a five-minute trial, a comparison |
+| [`docs/network/README.md`](docs/network/README.md) | The Haystash Network prototype: what it is, its parts, the hotel example, running it locally |
+| [`docs/network/PROTOCOL.md`](docs/network/PROTOCOL.md) | How the network works, mechanism by mechanism, with where the code is |
+| [`docs/network/SECURITY.md`](docs/network/SECURITY.md) | The network's threat model, guarantees with their tests, known limits |
+| [`docs/network/DURABILITY.md`](docs/network/DURABILITY.md) | The network's durability arithmetic, simulator results and what is unmeasured |
+| [`docs/db/README.md`](docs/db/README.md) | Haystash DB: what it is and is not, a five-minute trial, a comparison |
 | [`docs/db/CONCEPTS.md`](docs/db/CONCEPTS.md) | How locking works |
 | [`docs/db/SECURITY.md`](docs/db/SECURITY.md) | Threat model, guarantees with their tests, known limits |
 | [`docs/db/MIGRATING.md`](docs/db/MIGRATING.md) | Importing from Postgres or MongoDB, with users' passwords |
@@ -96,10 +161,6 @@ below, on a real hosted project, with a throwaway account.
 | [`docs/db/SELF_HOSTING.md`](docs/db/SELF_HOSTING.md) | Docker Compose, settings, TLS, backups |
 | [`docs/db/SPEC.md`](docs/db/SPEC.md) | The technical contract |
 | [`docs/QUANTUM.md`](docs/QUANTUM.md) | Which algorithms protect what |
-| [`docs/network/README.md`](docs/network/README.md) | The Haystash Network prototype: what it is, its parts, the hotel example, running it locally |
-| [`docs/network/PROTOCOL.md`](docs/network/PROTOCOL.md) | How the network works, mechanism by mechanism, with where the code is |
-| [`docs/network/SECURITY.md`](docs/network/SECURITY.md) | The network's threat model, guarantees with their tests, known limits |
-| [`docs/network/DURABILITY.md`](docs/network/DURABILITY.md) | The network's durability arithmetic, simulator results and what is unmeasured |
 
 ## What's in the repo
 
@@ -147,30 +208,6 @@ cargo run -p haystash-sim -- report      # the durability scenarios
 scripts/net-dev.sh                       # run the whole network and the hotel example locally
 scripts/net-dev.sh --smoke               # the same, one booking end to end, PASS or FAIL
 ```
-
-## Limits, stated plainly
-
-- **Only locked columns are protected.** Columns you don't lock are as readable as in any
-  Postgres.
-- **No server-side search, sorting, indexing or joins on locked columns,** because the server
-  can't read them.
-- **Your app's code holds the user's key.** A malicious app update can read what the user can,
-  and so can malware on the user's device. The same goes for whoever serves the Haystash
-  client: an app that loads it from a Haystash server's `/sdk/` trusts that server not to
-  change it. Bundle the client with your app instead, and check it against the published
-  fingerprints (`packages/db/FINGERPRINTS.json`, `node scripts/sdk-fingerprints.mjs --verify
-  <server>`).
-- **No integrity against a compromised server or database administrator.** Neither can read
-  a locked value, but either can replace one with a value of their own, as with any column.
-- **Offline copies live on the device.** A table you mark available offline is stored on each
-  user's device, encrypted under a key kept on that device. Malware on the device can
-  read it, as it can read the app.
-- **Lose every way in, lose the data.** With no device, passkey or recovery code left, nobody
-  can recover it.
-- **Not audited.** Get an outside review before production use.
-
-The full list, with the test behind each guarantee, is in
-[`docs/db/SECURITY.md`](docs/db/SECURITY.md).
 
 ## The earlier network, and this one
 
