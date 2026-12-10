@@ -460,9 +460,21 @@ async fn local_api_refuses_browser_attacks() {
         .header("content-type", "application/json")
         .body(big)
         .send()
+        .await;
+    // The server answers 413 as soon as it sees the size and may close the connection while the
+    // client is still sending, so a dropped connection is the same refusal.
+    match r {
+        Ok(r) => assert_eq!(r.status(), 413),
+        Err(e) => assert!(e.is_request() || e.is_body() || e.is_connect(), "{e}"),
+    }
+    assert!(http
+        .get(format!("{base}/v1/records/rooms/2"))
+        .bearer_auth(&token)
+        .send()
         .await
-        .unwrap();
-    assert_eq!(r.status(), 413);
+        .unwrap()
+        .status()
+        .is_client_error());
     // The kit route says it shows the kit once.
     let v: Value = http
         .post(format!("{base}/v1/recovery-kit"))
