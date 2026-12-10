@@ -983,6 +983,24 @@ dependencies = [
 [[package]]
 name = "haystash-coordinator"
 version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "futures",
+ "haystash-core",
+ "haystash-ledger",
+ "haystash-node",
+ "haystash-pieces",
+ "reqwest",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
 
 [[package]]
 name = "haystash-core"
@@ -1119,6 +1137,21 @@ dependencies = [
 [[package]]
 name = "haystash-node"
 version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "haystash-core",
+ "haystash-pieces",
+ "reqwest",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
 
 [[package]]
 name = "haystash-pieces"
