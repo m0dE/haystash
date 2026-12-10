@@ -91,7 +91,7 @@
                                          |  Front desk PCs, manager's laptop             |
                                          |  full local copy: search, check-in, reports   |
                                          +-----------------------------------------------+
-                                                                 | open part only
+                                                                 | non-sensitive part only
                                                                  v (room status, walk-ins)
                                             the platform's availability database</code></pre>
     <p>The platform keeps what it needs to do its job: which rooms are free on which dates, at what price. It sees each new booking once, at the moment it fetches it, because it has to send the confirmation and update availability. It seals the guest's details to the property, keeps nothing readable, and sends the confirmation only once a relay has accepted the sealed booking. When the front desk comes online, it collects its inbox, opens the bookings with its own key and works from its local copy.</p>
@@ -102,7 +102,7 @@
       <tr><th>Party</th><th>Sees</th><th>Never sees</th></tr>
       <tr><td>The customer's devices</td><td>Everything of that customer</td><td>Other customers</td></tr>
       <tr><td>A delivering service (the booking fetcher)</td><td>Each new item once, as it arrives</td><td>Stored records, edits, notes, documents</td></tr>
-      <tr><td>The platform's own database</td><td>The open data it needs (dates, room types, prices, status), and an opaque id for each backup segment of each customer</td><td>Names, contacts, documents</td></tr>
+      <tr><td>The platform's own database</td><td>The non-sensitive data it needs (dates, room types, prices, status), and an opaque id for each backup segment of each customer</td><td>Names, contacts, documents</td></tr>
       <tr><td>Relays and storage nodes</td><td>Sealed bytes, sizes and timing</td><td>Any content</td></tr>
       <tr><td>The coordinator</td><td>Sealed bytes, sizes and timing; which segments belong to which space, and which platform's account pays</td><td>Any content</td></tr>
       <tr><td>Another customer's PC holding pieces</td><td>A tenth of a sealed segment per piece</td><td>Any content, or even a whole sealed segment</td></tr>
@@ -111,7 +111,7 @@
     <h2 id="breach">What a breach gets</h2>
     <table>
       <tr><th>Breached</th><th>The attacker gets</th></tr>
-      <tr><td>The platform's servers</td><td>The open data, and new items for as long as the breach lasts. No stored customer records.</td></tr>
+      <tr><td>The platform's servers</td><td>The non-sensitive data, and new items for as long as the breach lasts. No stored customer records.</td></tr>
       <tr><td>A relay or a storage node</td><td>Sealed bytes</td></tr>
       <tr><td>Most of the network at once</td><td>Sealed bytes</td></tr>
       <tr><td>The coordinator</td><td>Bookkeeping. It can disrupt repair and payment, not read.</td></tr>

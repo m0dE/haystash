@@ -61,7 +61,7 @@ A company sells property management software to hotels. Bookings come in from bo
                                          |  Front desk PCs, manager's laptop             |
                                          |  full local copy: search, check-in, reports   |
                                          +-----------------------------------------------+
-                                                                 | open part only
+                                                                 | non-sensitive part only
                                                                  v (room status, walk-ins)
                                             the platform's availability database
 ```
@@ -76,7 +76,7 @@ Hotel software is only the example. The same shape fits any business software wh
 | --- | --- | --- |
 | The customer's devices | Everything of that customer | Other customers |
 | A delivering service (the booking fetcher) | Each new item once, as it arrives | Stored records, edits, notes, documents |
-| The platform's own database | The open data it needs (dates, room types, prices, status), and an opaque id for each backup segment of each customer | Names, contacts, documents |
+| The platform's own database | The non-sensitive data it needs (dates, room types, prices, status), and an opaque id for each backup segment of each customer | Names, contacts, documents |
 | Relays and storage nodes | Sealed bytes, sizes and timing | Any content |
 | The coordinator | Sealed bytes, sizes and timing; which segments belong to which space, and which platform's account pays | Any content |
 | Another customer's PC holding pieces | A tenth of a sealed segment per piece | Any content, or even a whole sealed segment |
@@ -85,7 +85,7 @@ Hotel software is only the example. The same shape fits any business software wh
 
 | Breached | The attacker gets |
 | --- | --- |
-| The platform's servers | The open data, and new items for as long as the breach lasts. No stored customer records. |
+| The platform's servers | The non-sensitive data, and new items for as long as the breach lasts. No stored customer records. |
 | A relay or a storage node | Sealed bytes |
 | Most of the network at once | Sealed bytes |
 | The coordinator | Bookkeeping. It can disrupt repair and payment, not read. |
