@@ -175,7 +175,7 @@ Two run here with a throwaway account, nothing to install. The rest are in the r
 
 ## The JavaScript client
 
-`@haystash/db` runs in browsers and Node 22. Install it from `packages/db` or import it from the server's `/sdk/db.js`. Bundling is safer: the database server can't change code that handles user keys. Calls resolve to `{ data, error }` instead of throwing. Reference: `packages/db/README.md`.
+`@haystash/db` runs in browsers and Node 22. Install it from `packages/db` or import it from the server's `/sdk/db.js`. Bundling is safer: the database server can't change code that handles user keys. The SHA-384 of every file of the client is published in `packages/db/FINGERPRINTS.json`, and `node scripts/sdk-fingerprints.mjs --verify <server address>` compares what a server serves with it. Calls resolve to `{ data, error }` instead of throwing. Reference: `packages/db/README.md`.
 
 ### Connect
 

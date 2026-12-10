@@ -184,7 +184,7 @@ ERROR:  new row for relation "notes" violates check constraint "hs_lock_body"</c
     </ul>
 
     <h2 id="client">The JavaScript client</h2>
-    <p><code>@haystash/db</code> runs in browsers and Node 22. Install it from <code>packages/db</code> or import it from the server's <code>/sdk/db.js</code>. Bundling is safer: the database server can't change code that handles user keys. Calls resolve to <code>{ data, error }</code> instead of throwing. Reference: <code>packages/db/README.md</code>.</p>
+    <p><code>@haystash/db</code> runs in browsers and Node 22. Install it from <code>packages/db</code> or import it from the server's <code>/sdk/db.js</code>. Bundling is safer: the database server can't change code that handles user keys. The SHA-384 of every file of the client is published in <code>packages/db/FINGERPRINTS.json</code>, and <code>node scripts/sdk-fingerprints.mjs --verify &lt;server address&gt;</code> compares what a server serves with it. Calls resolve to <code>{ data, error }</code> instead of throwing. Reference: <code>packages/db/README.md</code>.</p>
     <h3>Connect</h3>
 <pre><code>import { createClient } from '@haystash/db'
 
