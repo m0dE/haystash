@@ -419,12 +419,14 @@ impl ColdStore for CoordinatorCold {
                 if out.contains_key(&b.to_b64()) {
                     continue;
                 }
-                let loc = self
-                    .client
-                    .locate(&key, &b, grant.clone())
-                    .await
-                    .map_err(cold_err)?;
-                out.insert(b.to_b64(), loc.manifest);
+                match self.client.locate(&key, &b, grant.clone()).await {
+                    Ok(loc) => {
+                        out.insert(b.to_b64(), loc.manifest);
+                    }
+                    // Deleted since it was listed (gc): nothing to restore from it.
+                    Err(e) if e.status() == Some(404) => {}
+                    Err(e) => return Err(cold_err(e)),
+                }
             }
         }
         Ok(out.into_values().collect())

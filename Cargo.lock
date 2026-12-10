@@ -1127,6 +1127,7 @@ dependencies = [
  "futures",
  "haystash-coordinator",
  "haystash-core",
+ "haystash-demo-pms",
  "haystash-device",
  "haystash-ledger",
  "haystash-node",
