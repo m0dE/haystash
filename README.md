@@ -76,7 +76,6 @@ The front desks open at `http://127.0.0.1:7761` and `:7762`. Details are in
 | `crates/sim` | Durability arithmetic and failure scenarios on the real placement and repair code. |
 | `crates/devnet` | Starts every part together, in one process for the end-to-end tests or on local ports for `scripts/net-dev.sh`. |
 | `crates/demo-pms` | The hotel software example (the platform's server and a front desk page). |
-| the hosted service | The website's server; the name is historical. Private, not in the public repository. |
 | `apps/site` | The website (haystash.com). After editing `network.html`, run `node scripts/agent-docs.mjs` to refresh its Markdown copy for AI agents. |
 | `docs/` | The network docs (`docs/network/`) and the algorithm list (`QUANTUM.md`). |
 

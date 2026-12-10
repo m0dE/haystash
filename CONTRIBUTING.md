@@ -24,7 +24,6 @@ Node.js is needed only to refresh the website's Markdown copy (`node scripts/age
 | `crates/space`, `crates/pieces`, `crates/ledger`, `crates/sim` | Libraries: spaces and sync rules; pieces, placement and audits; bookkeeping in dollars; the durability simulator. |
 | `crates/relay`, `crates/node`, `crates/coordinator`, `crates/device` | The servers and the member device. Each has an `API.md` and a `test_util` module that starts it in-process; the relay, node and coordinator also ship a typed `client` module. |
 | `crates/devnet`, `crates/demo-pms` | The end-to-end tests and local launcher (`haystash-devnet`), and the hotel software example (`haystash-demo-pms`). |
-| the hosted service (`haystash-cloud`) | The website's server; the name is historical. Private, not in the public repository. |
 | `apps/site` | The website. After editing `network.html`, run `node scripts/agent-docs.mjs` to refresh its Markdown copy (`network.md`) for AI agents (CI checks this). |
 | `scripts/` | `net-dev.sh` (run the network and the hotel example locally; `--smoke` checks one booking end to end), `agent-docs.mjs` (the website's Markdown copy), `pq-tls-check.py` (does a server offer post-quantum TLS). |
 | `docs/` | The network docs (`docs/network/`) and the algorithm list (`QUANTUM.md`). |
