@@ -25,8 +25,8 @@ Everything below follows from that one rule.
 - **Changes are signed and sealed.** Every change is encrypted for the space and signed by the device that made it. **Relays** pass changes between a customer's devices. A relay checks signatures and membership; it cannot open anything.
 - **Services can deliver without reading.** A service the customer has listed, such as a booking fetcher, can put a sealed message into the space's **inbox**. It seals with the space's public key and cannot read what is already there.
 - **Backup is spread in pieces.** Older data is bundled into segments. Each sealed segment is cut into 30 pieces, any 10 of which rebuild it. The pieces go to **storage nodes**: always-on servers, and spare disk on other customers' PCs. At least 6 pieces of every segment sit on always-on servers. No place holds a whole copy.
-- **Nodes are checked.** A **coordinator** asks every node to prove, at random, that it still holds its pieces, and rebuilds pieces before too many are gone. The coordinator sees only sealed bytes.
-- **Members are a signed list.** A new device joins when an existing device approves it, with a short code compared on both screens. Removing a device changes the space key, so the removed device reads nothing new.
+- **Nodes are checked.** A **coordinator** asks every node to prove, at random, that it still holds its pieces, and rebuilds pieces before too many are gone. The coordinator cannot open anything. It does know which sealed segments belong to which space and which platform pays for them.
+- **Members are a signed list.** A new device shows a short code; a person types it into a device that is already a member, and that device adds the new one. Removing a device for cause changes the space key, so the removed device reads nothing new.
 - **The software company keeps a brake, not a key.** Unlocking a device needs a part held by the company's own server. Refusing it **freezes** a lost or stolen device. That part opens nothing by itself.
 
 ## Example: hotel software
@@ -77,7 +77,8 @@ Hotel software is only the example. The same shape fits any business software wh
 | The customer's devices | Everything of that customer | Other customers |
 | A delivering service (the booking fetcher) | Each new item once, as it arrives | Stored records, edits, notes, documents |
 | The platform's own database | The open data it needs (dates, room types, prices, status) | Names, contacts, documents |
-| Relays, storage nodes, the coordinator | Sealed bytes, sizes and timing | Any content |
+| Relays and storage nodes | Sealed bytes, sizes and timing | Any content |
+| The coordinator | Sealed bytes, sizes and timing; which segments belong to which space, and which platform's account pays | Any content |
 | Another customer's PC holding pieces | A tenth of a sealed segment per piece | Any content, or even a whole sealed segment |
 
 ## What a breach gets
@@ -99,9 +100,9 @@ Every member device holds a full copy, so the network is the backup, not the onl
 - Pieces are spread so one failure cannot take many: at most 6 pieces of a segment with any one platform's customers, any one operator or any one internet provider, one piece per customer site, and at most 3 pieces on any one of 15 software release groups.
 - If each piece had an independent 10% chance of vanishing before a repair, the chance of losing a given segment would be about 6 in a million billion.
 
-**What that number leaves out.** Real failures are not independent: an office closes for a holiday, a platform goes out of business, a bad update hits many PCs. The spread rule exists for those cases, and a simulator in the repository (`crates/sim`) runs them with the real placement code. It also shows where the design is thin: with only one platform and one operator the spread rule cannot be met at all, and how often real office PCs are online has not been measured. Until it has, the design keeps a sealed safety copy in ordinary cloud storage as well.
+**What that number leaves out.** Real failures are not independent: an office closes for a holiday, a platform goes out of business, a bad update hits many PCs. The spread rule exists for those cases, and a simulator in the repository (`crates/sim`) runs them with the real placement code. It also shows where the design is thin: with only one platform and one operator the spread rule cannot be met at all, and nobody has measured how often real office PCs are online or how often they disappear for good. Until someone has, the design keeps a sealed safety copy in ordinary cloud storage as well.
 
-A customer PC that lends disk gives at most 500 MB and 50 MB of traffic a day. It runs as a separate process with no access to any key.
+A customer PC that lends disk gives at most 500 MB and 50 MB of traffic a day. The storage part runs as a separate process with no access to any key. The stricter isolation the design asks for (a sandbox, a low-privilege account, pausing on battery or metered connections) is not built.
 
 ## Limits
 
