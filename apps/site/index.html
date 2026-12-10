@@ -144,7 +144,7 @@
         </li>
         <li>
           <h3>The platform sees only what it needs</h3>
-          <p>Dates, room types, prices, availability. It sees a new booking once, as it seals it into the hotel’s inbox, and keeps nothing readable. An AI agent on its servers finds no customer records.</p>
+          <p>Counts, plans, prices, availability. It sees a new record once, as it seals it into the customer’s inbox, and keeps nothing readable. An AI agent on its servers finds no customer records.</p>
         </li>
         <li>
           <h3>The network carries sealed bytes</h3>
@@ -174,7 +174,7 @@
       <div class="table-scroll"><table class="compare leak" aria-label="What a breach exposes: the old stack compared with Haystash">
         <thead><tr><th scope="col">If an attacker breaches</th><th scope="col">Old stack</th><th scope="col" class="locked-col">Haystash</th></tr></thead>
         <tbody>
-          <tr><th scope="row">The platform’s servers</th><td class="bad" data-label="Old stack">Every customer’s records</td><td class="locked-col" data-label="Haystash">The open data, and new bookings while the breach lasts. <span class="ok">No stored customer records.</span></td></tr>
+          <tr><th scope="row">The platform’s servers</th><td class="bad" data-label="Old stack">Every customer’s records</td><td class="locked-col" data-label="Haystash">The open data, and new records while the breach lasts. <span class="ok">No stored customer records.</span></td></tr>
           <tr><th scope="row">Full database access, for a person or an AI agent</th><td class="bad" data-label="Old stack">Reads and writes everything</td><td class="locked-col" data-label="Haystash"><span class="ok">Open data only</span></td></tr>
           <tr><th scope="row">Backups, a relay or a storage node, even most of the network</th><td class="bad" data-label="Old stack">Everything is readable</td><td class="locked-col" data-label="Haystash"><span class="ok">Sealed bytes</span></td></tr>
           <tr><th scope="row">One customer’s computer</th><td class="bad" data-label="Old stack">That customer’s data</td><td class="locked-col" data-label="Haystash">That customer’s data, until the platform freezes the device</td></tr>
@@ -221,7 +221,7 @@
         <li><b>Prototype.</b> Runs as a local test network on one machine. Not deployed, not audited, no desktop app.</li>
         <li><b>The platform’s app is trusted.</b> A malicious update can read what the app can.</li>
         <li><b>A device reads its customer’s data.</b> So can malware on it, or a thief, until the platform freezes it.</li>
-        <li><b>The platform still sees what it must:</b> the open data, and each new booking once on its way in.</li>
+        <li><b>The platform still sees what it must:</b> the open data, and each new record once on its way in.</li>
         <li><b>Search and reports run on the customer’s devices.</b> No server-side search over sealed data.</li>
         <li><b>Lose every device and the recovery kit, lose the data.</b> Nobody else holds a key.</li>
       </ul>
