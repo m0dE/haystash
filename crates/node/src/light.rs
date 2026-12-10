@@ -29,13 +29,18 @@ pub async fn connect(
             message: "coordinator key does not match".into(),
         });
     }
+    uplink.set_coordinator(vk.id());
     core.set_coordinator_key(vk);
     uplink
-        .register(&RegisterRequest {
-            record: core.record_claim().clone(),
-            vouch,
-            url,
-        })
+        .register(
+            core.key(),
+            &RegisterRequest {
+                record: core.record_claim().clone(),
+                vouch,
+                url,
+            },
+            core.now_ms(),
+        )
         .await
 }
 

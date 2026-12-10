@@ -34,6 +34,8 @@ Choices I made where the design was silent, and what is simplified. Written over
   - When the epoch closes, an unanswered audit is a timeout. A timeout marks the piece offline, still counted as healthy, and files a `NoAnswer` record with `provable=false`, which is not a fault.
   - A wrong signed answer is a provable `WrongAnswer` fault and marks the piece corrupt.
 - **Losses.** A node is declared lost when it has been silent for longer than `light_loss_ms` (7 days) or `anchor_loss_ms` (24 hours). Both are configuration values.
+  - A node that holds pieces is also lost when it has left every audit unanswered (timed out or refused) for that long, even if it keeps polling (`nodes.missed_since_ms`, cleared by a passed audit).
+  - Anchors are pinged before losses are declared, so a coordinator outage does not make live anchors lost.
   - Losses are checked at each epoch rollover. Lost is permanent.
   - Admins can mark a whole operator or platform lost at once with `/v1/admin/groups/lost`.
 
@@ -70,7 +72,7 @@ Choices I made where the design was silent, and what is simplified. Written over
 
 ### Signed requests
 
-- Signed requests carry `{method, path, sha256(body), at_ms}`. **There is no replay window**: `at_ms` is not checked.
+- Signed requests carry `{method, path, sha256(body), to, at_ms, nonce}`. They are refused if addressed to another coordinator, more than `request_window_ms` (5 minutes) from the coordinator's clock, or already seen. Registration is signed by the node itself. See `SECURITY-REVIEW.md` for this and the other review fixes.
 
 ## Simplified or missing
 

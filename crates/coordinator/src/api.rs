@@ -17,18 +17,23 @@ use serde::Deserialize;
 
 type S = State<Coordinator>;
 
-fn signed(headers: &HeaderMap, method: &Method, uri: &Uri, body: &[u8]) -> Result<Signed> {
+/// Read the auth header. Every handler that takes a `Signed` then calls `Signed::verify` with
+/// the key its route requires (member, node, platform or admin), which also checks freshness,
+/// the recipient and replay.
+fn signed(
+    c: &Coordinator,
+    headers: &HeaderMap,
+    method: &Method,
+    uri: &Uri,
+    body: &[u8],
+) -> Result<Signed> {
     let v = headers
         .get(AUTH_HEADER)
         .ok_or_else(|| Error::Unauthorized("missing x-haystash-auth".into()))?
         .to_str()
         .map_err(|_| Error::Unauthorized("bad auth header".into()))?;
-    Ok(Signed {
-        claim: parse_header(v).map_err(Error::Unauthorized)?,
-        method: method.as_str().into(),
-        path: uri.path().into(),
-        body: body.to_vec(),
-    })
+    let claim = parse_header(v).map_err(Error::Unauthorized)?;
+    Ok(c.signed(claim, method.as_str(), uri.path(), body.to_vec()))
 }
 
 fn json<T: DeserializeOwned>(body: &[u8]) -> Result<T> {
@@ -62,8 +67,16 @@ async fn info(State(c): S) -> Json<CoordinatorInfo> {
     Json(c.info())
 }
 
-async fn register(State(c): S, Json(r): Json<RegisterRequest>) -> Result<Json<RegisterReply>> {
-    Ok(Json(c.register(&r)?))
+async fn register(
+    State(c): S,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Result<Json<RegisterReply>> {
+    let s = signed(&c, &headers, &method, &uri, &body)?;
+    let r: RegisterRequest = json(&body)?;
+    Ok(Json(c.register(&s, &r)?))
 }
 
 async fn poll(
@@ -73,7 +86,7 @@ async fn poll(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Result<Json<Work>> {
-    let s = signed(&headers, &method, &uri, &body)?;
+    let s = signed(&c, &headers, &method, &uri, &body)?;
     let req: PollRequest = json(&body)?;
     let c2 = c.clone();
     tokio::task::spawn_blocking(move || c2.poll(&s, req))
@@ -97,13 +110,13 @@ async fn submit(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Result<Json<SubmitReply>> {
-    let s = signed(&headers, &method, &uri, &body)?;
+    let s = signed(&c, &headers, &method, &uri, &body)?;
     let req: SubmitRequest = json(&body)?;
     Ok(Json(c.submit(&s, req).await?))
 }
 
 async fn status(State(c): S, Path(b): Path<String>) -> Result<Json<SegmentStatus>> {
-    Ok(Json(c.segment_status(&blind(&b)?)?))
+    Ok(Json(c.segment_status_public(&blind(&b)?)?))
 }
 
 async fn locate(
@@ -114,7 +127,7 @@ async fn locate(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Result<Json<Located>> {
-    let s = signed(&headers, &method, &uri, &body)?;
+    let s = signed(&c, &headers, &method, &uri, &body)?;
     let r: ReadRequest = json(&body)?;
     Ok(Json(c.locate(&s, &blind(&b)?, &r)?))
 }
@@ -126,7 +139,7 @@ async fn relay(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Result<Json<RelayReply>> {
-    let s = signed(&headers, &method, &uri, &body)?;
+    let s = signed(&c, &headers, &method, &uri, &body)?;
     let r: RelayRequest = json(&body)?;
     Ok(Json(c.relay(&s, &r)?))
 }
@@ -138,7 +151,7 @@ async fn delete(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Result<Json<DeletionStatus>> {
-    let s = signed(&headers, &method, &uri, &body)?;
+    let s = signed(&c, &headers, &method, &uri, &body)?;
     let r: DeleteSubmit = json(&body)?;
     Ok(Json(c.delete(&s, r).await?))
 }
@@ -182,7 +195,7 @@ async fn add_group(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Result<Json<serde_json::Value>> {
-    let s = signed(&headers, &method, &uri, &body)?;
+    let s = signed(&c, &headers, &method, &uri, &body)?;
     admin(&c, &s)?;
     c.add_group(&json(&body)?)?;
     Ok(Json(serde_json::json!({ "ok": true })))
@@ -195,7 +208,7 @@ async fn group_lost(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Result<Json<GroupLostReply>> {
-    let s = signed(&headers, &method, &uri, &body)?;
+    let s = signed(&c, &headers, &method, &uri, &body)?;
     admin(&c, &s)?;
     let g: GroupLost = json(&body)?;
     Ok(Json(GroupLostReply {
@@ -210,7 +223,7 @@ async fn set_rollout(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Result<Json<RolloutState>> {
-    let s = signed(&headers, &method, &uri, &body)?;
+    let s = signed(&c, &headers, &method, &uri, &body)?;
     admin(&c, &s)?;
     Ok(Json(c.set_rollout(&json(&body)?)?))
 }
@@ -222,7 +235,7 @@ async fn tick(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Result<Json<TickReport>> {
-    let s = signed(&headers, &method, &uri, &body)?;
+    let s = signed(&c, &headers, &method, &uri, &body)?;
     admin(&c, &s)?;
     Ok(Json(c.tick().await?))
 }

@@ -82,6 +82,14 @@ pub struct CoordinatorConfig {
     /// Rollout: slots open at most before one full audit cycle has passed (D3 revision during
     /// the build: 4 of 15, was 6).
     pub rollout_hold_slots: u16,
+    /// How far a signed request's clock may be from the coordinator's, either way. Requests
+    /// are also refused if their nonce was seen within this window (replay).
+    #[serde(default = "default_request_window_ms")]
+    pub request_window_ms: u64,
+}
+
+fn default_request_window_ms() -> u64 {
+    haystash_node::auth::FRESHNESS_MS
 }
 
 impl Default for CoordinatorConfig {
@@ -102,6 +110,7 @@ impl Default for CoordinatorConfig {
             admin_key: None,
             key_seed: None,
             rollout_hold_slots: 4,
+            request_window_ms: default_request_window_ms(),
         }
     }
 }
