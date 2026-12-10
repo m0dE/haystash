@@ -92,7 +92,8 @@ been audited.
 | [`docs/db/SPEC.md`](docs/db/SPEC.md) | The technical contract |
 
 The code: `crates/db` (the server), `packages/db` (`@haystash/db`), `packages/cli` (the
-importer), `apps/console`, `apps/journal` (an example app).
+importer), `apps/console`, `apps/journal` (an example app), `apps/site/hotel` (Stash Hotel, an
+app on the hosted service).
 
 ## What's in the repo
 
@@ -109,6 +110,7 @@ One monorepo: the network, the SDKs, the website and the example apps.
 | `apps/site` | The homepage and docs for Haystash DB (`/`, `/docs.html`). For AI agents, `/llms.txt` points to a Markdown copy of the docs (`/docs.md`), generated from the HTML by `scripts/agent-docs.mjs`. |
 | `apps/todo` | **Todo**, a complete local-first app in one ~170-line file: a vault, no backend, offline-first, realtime sync across devices, with a live view of what the nodes hold. |
 | `apps/todo-cli` | **haystash-todo**, the same todo app as a native command-line program on the Rust SDK. One code opens the same list in the terminal and in the browser. |
+| `apps/site/hotel` | **Stash Hotel**, a hotel's staff-side property management (calendar, front desk, guests, rooms) on Haystash DB, derived from miniCal. No backend: every guest and booking detail is in a locked column. Served at `haystash.com/hotel/`; see its README. |
 | `apps/casefile` | **Casefile**, a demo SaaS (case management for small law firms) with accounts, teams, an end-user app and a platform admin console. Its server serves every web surface above, and either runs a local 5-node network or uses a hosted one (`--network`). |
 | `deploy/digitalocean` | Scripts that create, update, monitor, load-test and delete the hosted network. |
 | `crates/stress` | Load, chaos, geo-latency and adversarial scenarios, run locally (`docs/STRESS_REPORT.md`) or against a hosted network (`docs/STRESS_REPORT_HOSTED.md`). |
