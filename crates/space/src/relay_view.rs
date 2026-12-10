@@ -2,7 +2,8 @@
 //!
 //! A relay holds genesis and the member entries, resolves them into a [`MemberView`] with
 //! [`crate::chain::resolve`] (the same function devices use), and then:
-//! - admits a member entry only if it counts once added ([`check_member_entry`]);
+//! - admits a member entry only if it extends the newest entry it holds and counts there
+//!   ([`check_member_entry`], [`check_member_entries`]; the member list is one line, D5);
 //! - admits a change only if it is signed by a device allowed to write at that place, links to
 //!   the device's newest stored change with a rising clock, and is not 5 minutes ahead
 //!   ([`check_change`]): exactly the checks a member makes before opening it;
@@ -10,7 +11,7 @@
 //!   5-minute rule ([`check_delivery`]);
 //! - authenticates connections by a signed challenge ([`check_auth`]).
 
-use crate::chain::{resolve, EntryBody, Genesis, MemberView, KIND_MEMBER};
+use crate::chain::{extend_line, resolve, EntryBody, Genesis, LineUpdate, MemberView, KIND_MEMBER};
 use crate::change::{check_clock, check_link, verify_change, ChainTip, VerifiedChange};
 use crate::error::{Error, Result};
 use crate::hlc::{check_not_ahead, MAX_AHEAD_MS};
@@ -25,11 +26,15 @@ pub const KIND_AUTH: &str = "space-auth";
 
 /// How old a member entry may be when a device pushes it to a relay (5 minutes).
 ///
-/// The member chain is ordered by the entries' own stamps, so without this a revoked device
-/// could back-date a counter-move (say, an accomplice who revokes the revoker) to before its
-/// revoke. With it, such a move must reach a relay within five minutes of its stamp, which
-/// makes it a real race, decided by the design's rule (the first in order wins).
+/// A cheap sanity check only. What stops a revoked device from back-dating a counter-move is the
+/// line rule ([`crate::chain::extend_line`]): a relay takes a member entry only on top of the
+/// newest one it holds, so an entry written on an older parent is refused however it is dated.
 pub const MEMBER_ENTRY_MAX_AGE_MS: u64 = MAX_AHEAD_MS;
+
+/// The reason in [`Error::NotAuthorised`] when a pushed member entry does not extend the
+/// relay's line (its `prev` is not the relay's newest entry). The device should fetch the member
+/// list, create its entry again on the new head, and push again.
+pub const NOT_THE_HEAD: &str = "not the head: fetch the member list and create the entry again";
 
 /// Is a member entry's stamp within 5 minutes of `now`, either way? (Ingress from a device.)
 pub fn check_member_entry_fresh(new: &Claim, now: u64) -> Result<()> {
@@ -47,9 +52,9 @@ pub fn check_member_entry_fresh(new: &Claim, now: u64) -> Result<()> {
 }
 
 /// Admit a member entry pushed by a device: within 5 minutes of `now` either way
-/// ([`check_member_entry_fresh`]), and counted once added to the entries already held. Returns
-/// the new view. (An entry that counts when it arrives may later become void through the fork
-/// rules; relays keep it, as devices do.)
+/// ([`check_member_entry_fresh`]), its `prev` is the newest entry the relay holds (else
+/// `Error::NotAuthorised(NOT_THE_HEAD)`), and it counts there. Returns the new view; store the
+/// entry. An entry already held is answered as before (Ok if it counts).
 pub fn check_member_entry(
     genesis: &Genesis,
     held: &[Claim],
@@ -58,14 +63,41 @@ pub fn check_member_entry(
 ) -> Result<MemberView> {
     check_member_entry_fresh(new, now)?;
     let id = Hash32(new.signed_hash()?);
-    let mut all = held.to_vec();
-    all.push(new.clone());
-    let view = resolve(genesis, &all)?;
-    if view.accepted.contains(&id) {
-        Ok(view)
-    } else {
-        Err(Error::NotAuthorised("member entry does not count"))
+    if held
+        .iter()
+        .any(|c| c.signed_hash().is_ok_and(|h| Hash32(h) == id))
+    {
+        let view = resolve(genesis, held)?;
+        return if view.accepted.contains(&id) {
+            Ok(view)
+        } else {
+            Err(Error::NotAuthorised("member entry does not count"))
+        };
     }
+    Ok(check_member_entries(genesis, held, std::slice::from_ref(new), now)?.view)
+}
+
+/// Admit several member entries pushed together (a revoke and its rekey): each must be fresh,
+/// and together they must extend the relay's line, each on the one before. All or nothing:
+/// `Error::NotAuthorised(NOT_THE_HEAD)` if any does not extend the line, "does not count" if
+/// one names the head but is not valid there. On success, store `added`, in order.
+pub fn check_member_entries(
+    genesis: &Genesis,
+    held: &[Claim],
+    new: &[Claim],
+    now: u64,
+) -> Result<LineUpdate> {
+    for c in new {
+        check_member_entry_fresh(c, now)?;
+    }
+    let upd = extend_line(genesis, held, new)?;
+    if !upd.forks.is_empty() {
+        return Err(Error::NotAuthorised(NOT_THE_HEAD));
+    }
+    if !upd.refused.is_empty() {
+        return Err(Error::NotAuthorised("member entry does not count"));
+    }
+    Ok(upd)
 }
 
 /// Admit a pushed change. `tip`: the newest change the relay holds from that device (`None` if
