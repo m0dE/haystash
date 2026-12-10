@@ -9,11 +9,18 @@
 Haystash is Postgres with sign-in, a data API and a JavaScript client. You mark the columns
 that hold personal data as **locked**. A locked value is encrypted on the user's device with
 post-quantum cryptography, and the user's key is split between your platform and their device.
-A breach of the database, its backups, the server, the host or Haystash itself yields only
-ciphertext for locked columns. Columns you don't lock are plain Postgres.
+Someone who copies the database, its backups, the server or the host, at your provider or at
+Haystash, gets only ciphertext for locked columns. Someone who can change the code your app
+runs is a different matter: [see the limits](#limits-stated-plainly). Columns you don't lock
+are plain Postgres.
 
 **Status:** a prototype. Nobody outside the project has audited it yet; read
 [the limits](#limits-stated-plainly) before putting real data in it.
+
+This repository also holds the **Haystash Network**, a research prototype in which each
+customer's data lives on its own devices and every server handles only sealed bytes. It runs
+as a local test network on one machine; nothing is deployed and it is not audited. See
+[`docs/network/README.md`](docs/network/README.md).
 
 ## How an app is put together
 
@@ -88,6 +95,10 @@ below, on a real hosted project, with a throwaway account.
 | [`docs/db/SELF_HOSTING.md`](docs/db/SELF_HOSTING.md) | Docker Compose, settings, TLS, backups |
 | [`docs/db/SPEC.md`](docs/db/SPEC.md) | The technical contract |
 | [`docs/QUANTUM.md`](docs/QUANTUM.md) | Which algorithms protect what |
+| [`docs/network/README.md`](docs/network/README.md) | The Haystash Network prototype: what it is, its parts, the hotel example, running it locally |
+| [`docs/network/PROTOCOL.md`](docs/network/PROTOCOL.md) | How the network works, mechanism by mechanism, with where the code is |
+| [`docs/network/SECURITY.md`](docs/network/SECURITY.md) | The network's threat model, guarantees with their tests, known limits |
+| [`docs/network/DURABILITY.md`](docs/network/DURABILITY.md) | The network's durability arithmetic, simulator results and what is unmeasured |
 
 ## What's in the repo
 
@@ -105,7 +116,17 @@ below, on a real hosted project, with a throwaway account.
 | `apps/console` | The project console. |
 | `apps/site` | The website and docs (haystash.com). After editing `docs.html`, run `node scripts/agent-docs.mjs` to refresh its Markdown copy for AI agents. |
 | `apps/site/demo`, `apps/site/offline-demo`, `apps/own-signin`, `apps/migrate-demo`, `apps/agent-demo`, `packages/create-haystash-app` | The examples above. |
-| `docs/` | The Haystash DB docs (`docs/db/`), the algorithm list (`QUANTUM.md`) and internal plans and reviews. |
+| `crates/space` | Network: keys and epochs, the member list, signed and sealed changes and their order, the inbox, segments, snapshots, sync rules. |
+| `crates/pieces` | Network: 10-of-30 erasure coding, Merkle roots, manifests, placement under the spread rule, audits, repair planning. |
+| `crates/relay` | Network: the relay server (sync, inbox, the 30-day hot tier, copying between relays). |
+| `crates/node` | Network: the storage node, as an always-on anchor or a light node on a customer's PC. |
+| `crates/coordinator` | Network: the coordinator (node list, placement, audits, repair, deletion, metering). |
+| `crates/device` | Network: a member device (local store, sync, backup, restore, gate and freeze, recovery kit, local API, command line). |
+| `crates/ledger` | Network: bookkeeping in dollars (usage, settlement, invoices, recount). Nothing is charged. |
+| `crates/sim` | Network: durability arithmetic and failure scenarios on the real placement and repair code. |
+| `crates/devnet` | Network: starts every part together, in one process for the end-to-end tests or on local ports for `scripts/net-dev.sh`. |
+| `crates/demo-pms` | Network: the hotel software example (the platform's server and a front desk page). |
+| `docs/` | The Haystash DB docs (`docs/db/`), the network docs (`docs/network/`) and the algorithm list (`QUANTUM.md`). |
 
 ## Tests
 
@@ -115,6 +136,17 @@ scripts/test-db.sh --no-browser          # without the browser suites
 cargo test -p haystash-core              # one crate at a time
 ```
 
+The network (no Postgres or Node needed):
+
+```bash
+cargo test -p haystash-devnet            # end-to-end: relays, coordinator, storage nodes, devices
+cargo test -p haystash-space             # one network crate at a time (also pieces, relay, node,
+                                         # coordinator, device, ledger, sim, demo-pms)
+cargo run -p haystash-sim -- report      # the durability scenarios
+scripts/net-dev.sh                       # run the whole network and the hotel example locally
+scripts/net-dev.sh --smoke               # the same, one booking end to end, PASS or FAIL
+```
+
 ## Limits, stated plainly
 
 - **Only locked columns are protected.** Columns you don't lock are as readable as in any
@@ -122,10 +154,13 @@ cargo test -p haystash-core              # one crate at a time
 - **No server-side search, sorting, indexing or joins on locked columns,** because the server
   can't read them.
 - **Your app's code holds the user's key.** A malicious app update can read what the user can,
-  and so can malware on the user's device. Bundle the client with your app so another server
-  can't swap it.
-- **No integrity against a compromised server.** It can't read a locked value, but it can
-  replace one, as with any column.
+  and so can malware on the user's device. The same goes for whoever serves the Haystash
+  client: an app that loads it from a Haystash server's `/sdk/` trusts that server not to
+  change it. Bundle the client with your app instead, and check it against the published
+  fingerprints (`packages/db/FINGERPRINTS.json`, `node scripts/sdk-fingerprints.mjs --verify
+  <server>`).
+- **No integrity against a compromised server or database administrator.** Neither can read
+  a locked value, but either can replace one with a value of their own, as with any column.
 - **Offline copies live on the device.** A table you mark available offline is stored on each
   user's device, encrypted under a key kept on that device. Malware on the device can
   read it, as it can read the app.
@@ -136,12 +171,15 @@ cargo test -p haystash-core              # one crate at a time
 The full list, with the test behind each guarantee, is in
 [`docs/db/SECURITY.md`](docs/db/SECURITY.md).
 
-## The earlier design: a local-first network
+## The earlier network, and this one
 
-Haystash started as a local-first, end-to-end encrypted sync network: apps kept data on the
-device and synced signed ciphertext through independent storage nodes. Haystash DB reuses its
-cryptography, custody and Key Gate. The network itself, with its specification, protocol proofs
+Haystash started as a local-first, end-to-end encrypted sync network. Haystash DB reuses its
+cryptography, custody and Key Gate. That first network, with its specification, protocol proofs
 and stress reports, was removed in December 2026 and remains in the repository's history.
+
+The Haystash Network prototype (the crates marked "Network" above) is a new design, not a
+revival of the old code. It reuses the core cryptography in `crates/core`. See
+[`docs/network/README.md`](docs/network/README.md).
 
 ## Contributing, security and license
 

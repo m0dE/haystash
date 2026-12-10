@@ -271,7 +271,24 @@ impl VerifyKey {
         ml_dsa_87::verify(&self.pq, msg, MLDSA_CONTEXT, &pq_sig)
             .map_err(|_| Error::Crypto("bad signature"))
     }
+    /// Only the classical half: `sig` must be exactly the 64-byte Ed25519 signature (strict).
+    ///
+    /// For archived objects whose post-quantum half was removed because a hybrid signature over
+    /// their hash covers them (a network segment manifest). Never enough on its own: a caller
+    /// must also check the object's hash against such a hybrid-signed list.
+    pub fn verify_classical(&self, msg: &[u8], sig: &[u8]) -> Result<()> {
+        if sig.len() != ED_SIG_LEN {
+            return Err(Error::Crypto("bad signature length"));
+        }
+        let ed_sig = ed25519_dalek::Signature::from_bytes(sig.try_into().unwrap());
+        self.ed
+            .verify_strict(msg, &ed_sig)
+            .map_err(|_| Error::Crypto("bad signature"))
+    }
 }
+
+/// Length of the classical (Ed25519) half of a hybrid signature; it comes first.
+pub const ED_SIG_LEN: usize = 64;
 
 /// Short identifier of a public key. Claims name their signer by this id.
 pub fn key_id(public: &[u8]) -> String {

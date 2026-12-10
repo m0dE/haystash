@@ -31,6 +31,8 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Markdown copies of the site for agents are up to date
         run: node scripts/agent-docs.mjs --check
+      - name: Published fingerprints of the client match its files
+        run: node scripts/sdk-fingerprints.mjs --check
 
   test:
     name: cargo test
@@ -38,9 +40,19 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
       - name: Unit, property and system tests
         run: cargo test --workspace
+      # Its own workspace, kept out of the public repository; the step is a no-op there.
+      - name: Settlement and governance rules
+        run: |
+          if [ -f the internal checks ]; then
+            cargo fmt --manifest-path the internal checks --check
+            cargo clippy --manifest-path the internal checks --all-targets -- -D warnings
+            cargo test --manifest-path the internal checks
+          fi
 
   db:
     name: Haystash DB (Rust, Node, browser)
@@ -116,6 +128,8 @@ jobs:
           curl -sf http://127.0.0.1:7400/health | grep -q '"ok":true'
           curl -sf -o /dev/null http://127.0.0.1:7400/console/
           curl -sf -o /dev/null http://127.0.0.1:7400/sdk/pkg/haystash_db_wasm_bg.wasm
+          # The image serves the published client, every file of it (db.js imports the rest).
+          node scripts/sdk-fingerprints.mjs --verify http://127.0.0.1:7400
           test "$(secrets)" -eq 2
           test "$($C exec -T postgres psql -U postgres -d haystash -Atc \
             "SELECT rolsuper FROM pg_roles WHERE rolname = 'haystash_server'")" = f

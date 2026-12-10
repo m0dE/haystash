@@ -36,8 +36,11 @@ or set `CHROME=/path/to/chrome`).
 | `packages/cli` | The importer for Postgres and MongoDB. |
 | `apps/console` | The Haystash DB project console. |
 | `apps/site/demo` (the journal, also the website's live demo), `apps/site/offline-demo` (offline notes, also the website's offline live demo), `apps/own-signin`, `apps/migrate-demo`, `apps/agent-demo`, `packages/create-haystash-app` | Example apps for Haystash DB; each has a README. |
-| `scripts/` | `db-dev.sh` (run Haystash DB locally), `test-db.sh` (every Haystash DB test), `build-db-wasm.sh`. |
-| `docs/` | Haystash DB docs (`docs/db/`), the algorithm list (`QUANTUM.md`), internal plans and reviews. |
+| `crates/space`, `crates/pieces`, `crates/ledger`, `crates/sim` | Haystash Network libraries: spaces and sync rules; pieces, placement and audits; bookkeeping in dollars; the durability simulator. |
+| `crates/relay`, `crates/node`, `crates/coordinator`, `crates/device` | Haystash Network servers and the member device. Each has an `API.md` and a `test_util` module that starts it in-process; the relay, node and coordinator also ship a typed `client` module. |
+| `crates/devnet`, `crates/demo-pms` | The network's end-to-end tests and local launcher (`haystash-devnet`), and the hotel software example (`haystash-demo-pms`). |
+| `scripts/` | `db-dev.sh` (run Haystash DB locally), `test-db.sh` (every Haystash DB test), `build-db-wasm.sh`, `net-dev.sh` (run the network and the hotel example locally; `--smoke` checks one booking end to end). |
+| `docs/` | Haystash DB docs (`docs/db/`), the network docs (`docs/network/`) and the algorithm list (`QUANTUM.md`). |
 
 ## Running
 
@@ -58,6 +61,19 @@ scripts/test-db.sh                     # every Haystash DB suite: Rust, Node and
 ```
 
 Every behavior change needs a test. Security fixes need a test that fails without the fix.
+
+The Haystash Network needs no Postgres, Node or browser. Its tests run on one machine without
+the internet:
+
+```bash
+cargo test -p haystash-space           # or -pieces, -relay, -node, -coordinator, -device, -ledger, -sim
+cargo test -p haystash-devnet          # end-to-end, every part together
+cargo test -p haystash-demo-pms        # the hotel example
+scripts/net-dev.sh --smoke             # start everything, one booking end to end, PASS or FAIL
+cargo run -p haystash-sim -- report    # the durability scenarios (about a minute)
+```
+
+Run one network crate at a time while working; the shared build is large.
 
 ## Rules for cryptography and protocol changes
 
@@ -80,6 +96,12 @@ wasm crates that touches keys, signatures, encryption, authentication or wire fo
 5. **Update the threat model in [`docs/db/SECURITY.md`](docs/db/SECURITY.md)** when a change
    alters what any party can see or do.
 6. **Never log secrets** (keys, gate secrets, recovery codes, passwords, tokens, plaintext).
+7. **Network crates use `haystash-core` for all cryptography**: keys, sealing, signatures and
+   claims go through `crypto`, `claim`, `custody` and `encoding`; no network crate adds a
+   primitive. (Plain SHA-256 for the ledger's commitments is the one direct use of `sha2`.)
+   Network crates store state in SQLite (`rusqlite`, bundled) and plain files, never Postgres.
+   Update [`docs/network/SECURITY.md`](docs/network/SECURITY.md) when a change alters what a
+   relay, node, coordinator, platform or sender can see or do.
 
 ## Code style
 

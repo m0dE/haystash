@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
-members = ["crates/core", "crates/sdk", "crates/gate", "crates/db", "crates/db-wasm", "crates/keeper"]
+members = ["crates/core", "crates/sdk", "crates/gate", "crates/db", "crates/db-wasm", "crates/keeper", "crates/space", "crates/pieces", "crates/ledger", "crates/relay", "crates/node", "crates/coordinator", "crates/device", "crates/sim", "crates/demo-pms", "crates/devnet"]
+exclude = ["private"]
 
 [workspace.package]
 version = "0.1.0"
@@ -11,6 +12,13 @@ license = "Apache-2.0"
 haystash-core = { path = "crates/core" }
 haystash-sdk = { path = "crates/sdk", default-features = false }
 haystash-gate = { path = "crates/gate" }
+haystash-space = { path = "crates/space" }
+haystash-pieces = { path = "crates/pieces" }
+haystash-ledger = { path = "crates/ledger" }
+haystash-relay = { path = "crates/relay" }
+haystash-node = { path = "crates/node" }
+haystash-coordinator = { path = "crates/coordinator" }
+haystash-device = { path = "crates/device" }
 serde = { version = "1", features = ["derive"] }
 # float_roundtrip: a double read from a cell must be the same double that was written.
 serde_json = { version = "1", features = ["float_roundtrip"] }
@@ -38,6 +46,7 @@ rcgen = { version = "0.13", default-features = false, features = ["aws_lc_rs", "
 # provider, which each crate installs (aws-lc-rs) before building a client; see `tls` helpers.
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-webpki-roots-no-provider"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
+reed-solomon-erasure = { version = "6", default-features = false }
 futures = "0.3"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

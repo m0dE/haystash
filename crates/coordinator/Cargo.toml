@@ -1,0 +1,25 @@
+[package]
+name = "haystash-coordinator"
+description = "Coordinator: node registry, placement, audits, repair and metering. Cannot read data."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+haystash-core = { workspace = true, features = ["tls"] }
+haystash-pieces.workspace = true
+haystash-ledger.workspace = true
+haystash-node.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+axum.workspace = true
+reqwest.workspace = true
+rusqlite.workspace = true
+futures.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+anyhow.workspace = true
+# test_util is a public module (later crates start a TestNet with it).
+tempfile = "3"
