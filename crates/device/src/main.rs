@@ -3,7 +3,9 @@
 //! ```text
 //! haystash-device [--dir DIR] <command>
 //!   init --relay URL [--relay URL]... --gate URL [--escrow URL] [--region R] [--cold-dir DIR]
+//!        [--coordinator URL --platform URL]
 //!   join --space ID --relay URL [--relay URL]... --gate URL [--escrow URL] [--cold-dir DIR]
+//!        [--coordinator URL --platform URL]
 //!   approve <request> <code>
 //!   status
 //!   put <collection> <id> <json>      get <collection> <id>      list <collection>
@@ -18,7 +20,7 @@
 use haystash_device::cold::{ColdStore, MemCold};
 use haystash_device::recovery::{self, RecoveryKit, Via};
 use haystash_device::{
-    api, Clock, DeviceError, DeviceNode, JoinRequest, Joining, NodeConfig, Result, SystemClock,
+    api, Clock, CoordinatorCold, DeviceError, DeviceNode, JoinRequest, Joining, NodeConfig, Result, SystemClock,
 };
 use haystash_space::SpaceId;
 use serde_json::Value;
@@ -27,7 +29,9 @@ use std::sync::Arc;
 
 const USAGE: &str = "usage: haystash-device [--dir DIR] <command>
   init --relay URL [--relay URL]... --gate URL [--escrow URL] [--region R] [--cold-dir DIR]
+       [--coordinator URL --platform URL]
   join --space ID --relay URL [--relay URL]... --gate URL [--escrow URL] [--cold-dir DIR]
+       [--coordinator URL --platform URL]
   approve <request> <code>
   status
   put <collection> <id> <json>
@@ -40,7 +44,9 @@ const USAGE: &str = "usage: haystash-device [--dir DIR] <command>
   export [--out FILE]
   gate [--listen ADDR] [--db FILE] [--escrow-delay-ms MS] [--enroll-token T] [--admin-token T]
        (a development gate or escrow; platforms mount GateService::router instead)
-The data directory defaults to $HAYSTASH_DEVICE_DIR or ./haystash-device.";
+The data directory defaults to $HAYSTASH_DEVICE_DIR or ./haystash-device.
+With --coordinator the cold tier is the coordinator's (pieces on storage nodes); the billing
+grant comes from the platform backend named by --platform (its GrantDesk routes).";
 
 /// Flags (`--name value`, repeatable) and positional arguments.
 struct Args {
@@ -109,6 +115,23 @@ fn cold_for(dir: Option<&Path>) -> Result<Option<Arc<dyn ColdStore>>> {
     })
 }
 
+/// The cold tier a configuration names: the coordinator's if set, else pieces in a directory.
+/// The coordinator's needs the device key: call `attach` once the device is open.
+fn cold_of(cfg: &NodeConfig) -> Result<(Option<Arc<dyn ColdStore>>, Option<Arc<CoordinatorCold>>)> {
+    if let Some(c) = CoordinatorCold::from_config(cfg, clock()) {
+        let dynamic: Arc<dyn ColdStore> = c.clone();
+        return Ok((Some(dynamic), Some(c)));
+    }
+    Ok((cold_for(cfg.cold_dir.as_deref())?, None))
+}
+
+fn attach(c: &Option<Arc<CoordinatorCold>>, n: &DeviceNode) -> Result<()> {
+    if let Some(c) = c {
+        c.attach(n)?;
+    }
+    Ok(())
+}
+
 fn config_from(a: &Args) -> Result<NodeConfig> {
     let relays = a.all("relay");
     if relays.is_empty() {
@@ -120,13 +143,18 @@ fn config_from(a: &Args) -> Result<NodeConfig> {
         escrow: a.get("escrow"),
         region: a.get("region").unwrap_or_else(|| "eu".into()),
         cold_dir: a.get("cold-dir").map(PathBuf::from),
+        coordinator: a.get("coordinator"),
+        platform: a.get("platform"),
         ..NodeConfig::default()
     })
 }
 
 async fn open(dir: &Path) -> Result<DeviceNode> {
     let cfg = NodeConfig::load(dir)?;
-    DeviceNode::open(dir, clock(), cold_for(cfg.cold_dir.as_deref())?).await
+    let (cold, coord) = cold_of(&cfg)?;
+    let n = DeviceNode::open(dir, clock(), cold).await?;
+    attach(&coord, &n)?;
+    Ok(n)
 }
 
 fn print(v: &impl serde::Serialize) {
@@ -168,14 +196,15 @@ async fn run(raw: Vec<String>) -> Result<()> {
     match cmd.as_str() {
         "init" => {
             let cfg = config_from(&a)?;
-            let cold = cold_for(cfg.cold_dir.as_deref())?;
+            let (cold, coord) = cold_of(&cfg)?;
             let n = DeviceNode::create(&dir, cfg, clock(), cold).await?;
+            attach(&coord, &n)?;
             println!("space {}\ndevice {}", n.space(), n.device_id());
         }
         "join" => {
             let cfg = config_from(&a)?;
             let space = SpaceId(a.need("space")?);
-            let cold = cold_for(cfg.cold_dir.as_deref())?;
+            let (cold, coord) = cold_of(&cfg)?;
             let j = if dir.join(haystash_device::vault::IDENTITY_FILE).exists() {
                 Joining::resume(&dir, clock()).await?
             } else {
@@ -197,6 +226,7 @@ async fn run(raw: Vec<String>) -> Result<()> {
                 tokio::time::sleep(std::time::Duration::from_secs(3)).await;
             }
             let n = j.finish(cold).await?;
+            attach(&coord, &n)?;
             println!("joined: space {} device {}", n.space(), n.device_id());
         }
         "approve" => {

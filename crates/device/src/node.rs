@@ -75,6 +75,13 @@ pub struct NodeConfig {
     /// Pieces kept in this directory when no other cold tier is plugged in (command line).
     #[serde(default)]
     pub cold_dir: Option<PathBuf>,
+    /// The coordinator of the cold tier (`cold_coordinator::CoordinatorCold`), if any.
+    #[serde(default)]
+    pub coordinator: Option<String>,
+    /// The platform backend (its `GrantDesk` routes): where the cold tier's grant comes from
+    /// and where the space's segment list is kept.
+    #[serde(default)]
+    pub platform: Option<String>,
 }
 
 impl Default for NodeConfig {
@@ -91,6 +98,8 @@ impl Default for NodeConfig {
             gc_grace_ms: haystash_space::snapshot::GC_GRACE_MS,
             long_poll_ms: 25_000,
             cold_dir: None,
+            coordinator: None,
+            platform: None,
         }
     }
 }
@@ -586,6 +595,10 @@ impl DeviceNode {
     }
     pub fn events(&self) -> &Events {
         &self.s.events
+    }
+    /// The device's signing key, for the cold tier's signed requests (crate only).
+    pub(crate) fn member_key(&self) -> haystash_core::crypto::SigningKey {
+        self.s.st.lock().unwrap().device.keys().sign.clone()
     }
 
     /// Replace the relay list (and save it).
@@ -1480,6 +1493,16 @@ impl Joining {
 
     pub fn device_id(&self) -> DeviceId {
         DeviceId(self.ident.device.clone())
+    }
+
+    /// The data directory.
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// This device's signing key, for the cold tier's signed requests (crate only).
+    pub(crate) fn member_key(&self) -> haystash_core::crypto::SigningKey {
+        vault::device_keys(&self.keys).sign
     }
 
     /// Has a member added this device yet? (Reads the member list from a relay.)
