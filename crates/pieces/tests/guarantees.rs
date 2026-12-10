@@ -1065,6 +1065,52 @@ fn attack_replayed_audit_answers_are_refused() {
     );
 }
 
+/// A dishonest checker stores bytes under another root than the manifest's (the node checks
+/// bytes only against the root in its order), then challenges the node. The node's honest
+/// answer is about the root it holds; it must not become slashable evidence against the
+/// manifest's root, and a challenge naming the manifest's root is one the node refuses.
+#[test]
+fn attack_fault_cannot_be_forged_by_storing_other_bytes() {
+    let node = SigningKey::generate();
+    let nvk = vk(&node);
+    let checker = SigningKey::generate();
+    let (m, c) = Manifest::prepare(&bytes(80_000, 3), Code::DEFAULT, input()).unwrap();
+    let trusted = m.descriptor(4).unwrap();
+    // What the node was actually ordered to hold: piece 5's bytes under blind id / index 4.
+    let held = PieceDescriptor {
+        root: haystash_pieces::merkle::piece_root(&c.pieces[5]),
+        ..trusted
+    };
+    let beacon = H32([7; 32]);
+    let ch_held = Challenge::derive(&beacon, 3, &nvk.id(), &held, 8);
+    assert!(ch_held.is_for(&held));
+    let honest = answer(&node, &ch_held, &c.pieces[5]);
+    assert_eq!(
+        verify_answer(&honest, &nvk, &ch_held, &held).unwrap(),
+        Verdict::Pass
+    );
+    // Against the manifest's root it is not an answer at all, let alone a wrong one.
+    let ch_trusted = Challenge::derive(&beacon, 3, &nvk.id(), &trusted, 8);
+    assert!(!ch_trusted.is_for(&held), "the node refuses this challenge");
+    assert!(verify_answer(&honest, &nvk, &ch_trusted, &trusted).is_err());
+    let ev = FaultReport {
+        challenge: ch_trusted,
+        piece: trusted,
+        fault: FaultKind::WrongAnswer { answer: honest },
+        at_ms: 0,
+    }
+    .sign(&checker);
+    assert!(check_fault(
+        &ev,
+        &vk(&checker),
+        &nvk,
+        &trusted,
+        &beacon,
+        &AuditParams::default()
+    )
+    .is_err());
+}
+
 /// §3.10: the space head's 7 anchors are found from the space id alone, by anyone.
 #[test]
 fn space_head_holders_are_computed() {

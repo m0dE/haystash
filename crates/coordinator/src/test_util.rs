@@ -230,7 +230,7 @@ impl TestNet {
     /// is in the node list.
     pub async fn start(cfg: TestNetConfig) -> anyhow::Result<TestNet> {
         let coord = start_coordinator(cfg.coordinator.clone()).await?;
-        let client = CoordinatorClient::new(&coord.url);
+        let client = CoordinatorClient::new(&coord.url).with_clock(coord.clock.clone());
         let clock = coord.clock.clone();
         let shared: SharedClock = clock.clone();
         let mk = |prefix: &str, n: usize| -> Vec<TestGroup> {
@@ -415,7 +415,7 @@ impl TestNet {
     /// replaced, since its pooled connections were closed.
     pub async fn restart_coordinator(&mut self) -> anyhow::Result<()> {
         self.coord.restart().await?;
-        self.client = CoordinatorClient::new(&self.coord.url);
+        self.client = CoordinatorClient::new(&self.coord.url).with_clock(self.clock.clone());
         Ok(())
     }
 }

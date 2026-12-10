@@ -13,8 +13,10 @@
 //! ```
 //! Sender delivery:
 //! ```ignore
-//! let b = relay.space_box(&space).await?;
-//! let claim = sender.deliver(&space, &b.space_box, b.epoch, DeliveryId::random(), "kind", payload, now)?;
+//! let view = relay.view(&space).await?;   // genesis checked against `space`, every signature
+//! let claim = sender.deliver_in(&view, DeliveryId::random(), "kind", payload, now)?;
+//! // Never seal to `relay.space_box(..)` unchecked: a relay could answer with its own key.
+//! // `relay.verified_space_box(&space)` gives the same as `view` in `BoxOut` form.
 //! let s = relay.login(&space, &sender, now).await?;
 //! let out = s.deliver(&claim).await?;   // out.receipt: verify with verify_receipt
 //! ```
@@ -186,9 +188,23 @@ impl RelayClient {
         Ok(resolve(&m.genesis, &m.entries)?)
     }
 
-    /// The space's current public box key (what a sender seals to).
+    /// The space's current public box key as the relay states it. Unchecked: a relay could
+    /// answer with a key of its own and read what is sealed to it. Senders use
+    /// [`RelayClient::verified_space_box`] (or [`RelayClient::view`] and `Sender::deliver_in`).
     pub async fn space_box(&self, space: &SpaceId) -> CResult<BoxOut> {
         self.get(self.space_url(space, "box"), None).await
+    }
+
+    /// The current box key as the member line publishes it: genesis checked against `space`,
+    /// every member entry's signature checked ([`RelayClient::view`]). A relay can still show an
+    /// old line (withholding), but it cannot substitute a key.
+    pub async fn verified_space_box(&self, space: &SpaceId) -> CResult<BoxOut> {
+        let v = self.view(space).await?;
+        Ok(BoxOut {
+            space: v.space.clone(),
+            epoch: v.epoch,
+            space_box: v.current_box().to_vec(),
+        })
     }
 
     /// Challenge, signed answer, session.

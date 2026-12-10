@@ -43,6 +43,14 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Unit, property and system tests
         run: cargo test --workspace
+      # Its own workspace, kept out of the public repository; the step is a no-op there.
+      - name: Settlement and governance rules
+        run: |
+          if [ -f the internal checks ]; then
+            cargo fmt --manifest-path the internal checks --check
+            cargo clippy --manifest-path the internal checks --all-targets -- -D warnings
+            cargo test --manifest-path the internal checks
+          fi
 
   db:
     name: Haystash DB (Rust, Node, browser)

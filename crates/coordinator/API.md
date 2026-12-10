@@ -9,7 +9,9 @@ The coordinator for one cell (one region). It handles:
 
 State is in `coordinator.sqlite` plus the outbox and cache files in its data directory. It survives a restart. The ledger is rebuilt on open from stored settlement records.
 
-All bodies are JSON, with binary as base64url. Calls marked **signed** need the `x-haystash-auth` header (`haystash_node::auth::sign_request`). Calls marked **admin** must be signed by the configured admin key.
+All bodies are JSON, with binary as base64url. Calls marked **signed** need the `x-haystash-auth` header (`haystash_node::auth::sign_request`), addressed to the coordinator's key id, stamped within 5 minutes of its clock, used once. `CoordinatorClient` does this itself; it learns the key id from `info` (or `with_coordinator(id)`) and stamps with the system clock (or `with_clock(clock)`, as `TestNet` does). Calls marked **admin** must be signed by the configured admin key. `/v1/node/register` is signed by the node's own key.
+
+`status(blind)` is public and therefore leaves out the segment id (zero), the platform and the billing id (empty). The submit reply and `locate` have them. Only the 10-of-30 code is accepted, and segments of at most 8 MiB (`coordinator::MAX_SEGMENT_BYTES`).
 
 ## How a device stores and restores a segment
 

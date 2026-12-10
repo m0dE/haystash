@@ -15,6 +15,11 @@
 //!   per audit (economic, not cryptographic). Anchors must also answer within 30 seconds.
 //! - A wrong answer is signed by the node, so it is provable evidence. Silence is not provable:
 //!   a "no answer" report is only the checker's signed word, counted toward "lost".
+//! - The challenge names the piece root and size it is about, and its id covers them. A node
+//!   answers only a challenge whose root and size are the ones it was ordered to store
+//!   ([`Challenge::is_for`]). So a node-signed answer is evidence only against the root the node
+//!   itself agreed to hold: a coordinator that once stored other bytes under a blind id cannot
+//!   later turn the node's honest answer into a "wrong answer" against the manifest's root.
 
 use crate::error::{Error, Result};
 use crate::hash::{dhash, Bytes, H32};
@@ -56,11 +61,23 @@ pub struct Challenge {
     pub node: String,
     pub blind_id: H32,
     pub index: u16,
+    /// The piece root the challenge is about (from the verifier's manifest or recut).
+    pub root: H32,
+    pub piece_size: u64,
     /// Block indices asked, distinct, in the order derived.
     pub blocks: Vec<u32>,
 }
 
 impl Challenge {
+    /// Node side: whether this challenge is about the piece the node was ordered to hold. A
+    /// node answers only such challenges; any other is refused (not evidence).
+    pub fn is_for(&self, held: &PieceDescriptor) -> bool {
+        self.blind_id == held.blind_id
+            && self.index == held.index
+            && self.root == held.root
+            && self.piece_size == held.piece_size
+    }
+
     /// Derive the challenge from the epoch beacon, the piece and the node.
     pub fn derive(
         beacon: &H32,
@@ -97,6 +114,8 @@ impl Challenge {
             node: node.into(),
             blind_id: piece.blind_id,
             index: piece.index,
+            root: piece.root,
+            piece_size: piece.piece_size,
             blocks,
         }
     }
@@ -105,13 +124,15 @@ impl Challenge {
     pub fn id(&self) -> H32 {
         let blocks: Vec<u8> = self.blocks.iter().flat_map(|b| b.to_be_bytes()).collect();
         dhash(
-            "haystash-audit-challenge:v1",
+            "haystash-audit-challenge:v2",
             &[
                 &self.epoch.to_be_bytes(),
                 &self.beacon.0,
                 self.node.as_bytes(),
                 &self.blind_id.0,
                 &self.index.to_be_bytes(),
+                &self.root.0,
+                &self.piece_size.to_be_bytes(),
                 &blocks,
             ],
         )
@@ -215,6 +236,11 @@ pub fn verify_answer(
     let a: Answer = answer.open(KIND_AUDIT_ANSWER, node)?;
     if a.challenge != ch.id() || a.node != ch.node || ch.node != node.id() {
         return Err(Error::Check("not an answer to this challenge"));
+    }
+    if ch.root != piece.root || ch.piece_size != piece.piece_size {
+        // The node answered about another root than the verifier's: it never claimed to hold
+        // this one, so its answer proves nothing against it.
+        return Err(Error::Check("challenge is about another piece root"));
     }
     if a.blind_id != piece.blind_id || a.index != piece.index || ch.blind_id != piece.blind_id {
         return Ok(Verdict::Fail("answer names another piece"));

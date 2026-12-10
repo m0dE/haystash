@@ -11,7 +11,9 @@
 //!   5-minute rule ([`check_delivery`]);
 //! - authenticates connections by a signed challenge ([`check_auth`]).
 
-use crate::chain::{extend_line, resolve, EntryBody, Genesis, LineUpdate, MemberView, KIND_MEMBER};
+use crate::chain::{
+    extend_line, resolve, Action, EntryBody, Genesis, LineUpdate, MemberView, KIND_MEMBER,
+};
 use crate::change::{check_clock, check_link, verify_change, ChainTip, VerifiedChange};
 use crate::error::{Error, Result};
 use crate::hlc::{check_not_ahead, MAX_AHEAD_MS};
@@ -35,6 +37,10 @@ pub const MEMBER_ENTRY_MAX_AGE_MS: u64 = MAX_AHEAD_MS;
 /// relay's line (its `prev` is not the relay's newest entry). The device should fetch the member
 /// list, create its entry again on the new head, and push again.
 pub const NOT_THE_HEAD: &str = "not the head: fetch the member list and create the entry again";
+
+/// The reason in [`Error::NotAuthorised`] when a pushed `revoke` is not followed, in the same
+/// push, by its `rekey`.
+pub const REVOKE_WITHOUT_REKEY: &str = "a revoke must be pushed together with its rekey";
 
 /// Is a member entry's stamp within 5 minutes of `now`, either way? (Ingress from a device.)
 pub fn check_member_entry_fresh(new: &Claim, now: u64) -> Result<()> {
@@ -96,6 +102,25 @@ pub fn check_member_entries(
     }
     if !upd.refused.is_empty() {
         return Err(Error::NotAuthorised("member entry does not count"));
+    }
+    // `[revoke, rekey]` is one step (§3.2): a relay never takes a revoke without the rekey right
+    // after it, so it cannot leave the line on a revoke with the revoked device's epoch key.
+    let action = |id: &Hash32| {
+        upd.view
+            .entries
+            .iter()
+            .find(|e| e.id == *id)
+            .map(|e| &e.body.action)
+    };
+    for (i, (id, _)) in upd.added.iter().enumerate() {
+        if matches!(action(id), Some(Action::Revoke { .. }))
+            && !upd
+                .added
+                .get(i + 1)
+                .is_some_and(|(next, _)| matches!(action(next), Some(Action::Rekey { .. })))
+        {
+            return Err(Error::NotAuthorised(REVOKE_WITHOUT_REKEY));
+        }
     }
     Ok(upd)
 }
