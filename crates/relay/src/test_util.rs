@@ -273,6 +273,28 @@ impl TestSpace {
     }
 }
 
+impl TestSpace {
+    /// Sign several member entries at once with device `i` (a `[revoke, rekey]` pair), push them
+    /// together, and take them locally.
+    pub async fn publish_entries<const N: usize>(
+        &mut self,
+        relay: &TestRelay,
+        i: usize,
+        make: impl FnOnce(&mut Device, &MemberView, u64) -> [Claim; N],
+    ) -> MemberView {
+        let view = self.view();
+        let es = make(&mut self.devices[i], &view, relay.now());
+        let s = self.login(relay, i).await;
+        s.push_members(&es).await.expect("entries accepted");
+        self.entries.extend(es);
+        let v = self.view();
+        for d in &mut self.devices {
+            let _ = d.absorb(&v);
+        }
+        v
+    }
+}
+
 /// Create a space with `n` devices (at least 1) and a sender, publish genesis and every member
 /// entry to `relay` (one at a time, on the member line), at the relay's clock.
 pub async fn make_space(relay: &TestRelay, n: usize, quota: Quota) -> TestSpace {
@@ -300,7 +322,8 @@ pub async fn make_space(relay: &TestRelay, n: usize, quota: Quota) -> TestSpace 
     }
     let sp = ts.sender.public().to_vec();
     ts.publish_entry(relay, 0, |d, v, now| {
-        d.add_sender(v, &sp, &["booking"], quota, now).expect("sender")
+        d.add_sender(v, &sp, &["booking"], quota, now)
+            .expect("sender")
     })
     .await;
     ts

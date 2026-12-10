@@ -80,7 +80,10 @@ pub fn router(relay: Relay) -> Router {
         .route("/v1/relay", get(info))
         .route("/v1/replicate", post(replicate))
         .route("/v1/meter", get(meter))
-        .route("/v1/spaces/:space/genesis", get(get_genesis).post(post_genesis))
+        .route(
+            "/v1/spaces/:space/genesis",
+            get(get_genesis).post(post_genesis),
+        )
         .route("/v1/spaces/:space/members", get(members))
         .route("/v1/spaces/:space/box", get(space_box))
         .route("/v1/spaces/:space/challenge", post(challenge))
@@ -92,7 +95,10 @@ pub fn router(relay: Relay) -> Router {
         .route("/v1/spaces/:space/inbox", get(inbox).post(deliver))
         .route("/v1/spaces/:space/inbox/ack", post(ack))
         .route("/v1/spaces/:space/heads", get(heads))
-        .route("/v1/spaces/:space/segments", get(segments).post(put_segment))
+        .route(
+            "/v1/spaces/:space/segments",
+            get(segments).post(put_segment),
+        )
         .route("/v1/spaces/:space/segments/:id", get(segment))
         .route(
             "/v1/spaces/:space/snapshot-head",
@@ -361,7 +367,12 @@ macro_rules! claim_routes {
     };
 }
 
-claim_routes!(snapshot_head, put_snapshot_head, snapshot_head, put_snapshot_head);
+claim_routes!(
+    snapshot_head,
+    put_snapshot_head,
+    snapshot_head,
+    put_snapshot_head
+);
 claim_routes!(space_head, put_space_head, space_head, put_space_head);
 
 async fn gc(

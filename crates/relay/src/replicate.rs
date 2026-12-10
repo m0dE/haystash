@@ -81,7 +81,13 @@ impl Relay {
                     match self.send(peer, &input).await {
                         Ok(out) => {
                             for x in out.results.iter().filter(|x| x.outcome == Outcome::Refused) {
-                                tracing::warn!("peer {} refused {} {}: {:?}", peer.url, x.what, x.id, x.refusal);
+                                tracing::warn!(
+                                    "peer {} refused {} {}: {:?}",
+                                    peer.url,
+                                    x.what,
+                                    x.id,
+                                    x.refusal
+                                );
                             }
                             let (r, s, p) = (self.clone(), space.clone(), peer.id.clone());
                             tokio::task::spawn_blocking(move || r.set_peer_cursor(&s, &p, last))
@@ -110,7 +116,10 @@ impl Relay {
             .await
             .map_err(RelayError::internal)?;
         if !resp.status().is_success() {
-            return Err(RelayError::internal(format!("peer answered {}", resp.status())));
+            return Err(RelayError::internal(format!(
+                "peer answered {}",
+                resp.status()
+            )));
         }
         resp.json().await.map_err(RelayError::internal)
     }

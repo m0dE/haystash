@@ -149,8 +149,7 @@ fn claim_id(c: &Claim) -> String {
 /// Is `s` shaped like a space id (`key_id`: 18 bytes, base64url)? Keeps paths on disk tame.
 pub fn valid_space_id(s: &str) -> bool {
     s.len() == 24
-        && s
-            .bytes()
+        && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
@@ -337,7 +336,11 @@ impl Relay {
         let mut ch = lock(&self.0.challenges);
         ch.retain(|_, (_, exp)| *exp >= now);
         if ch.len() >= MAX_OPEN_CHALLENGES {
-            return Err(RelayError::new(429, codes::QUOTA, "too many open challenges"));
+            return Err(RelayError::new(
+                429,
+                codes::QUOTA,
+                "too many open challenges",
+            ));
         }
         ch.insert(c.clone(), (space.clone(), now + CHALLENGE_TTL_MS));
         Ok(ChallengeOut { challenge: c })
@@ -351,7 +354,9 @@ impl Relay {
             .remove(&body.challenge)
             .ok_or_else(|| RelayError::unauthenticated("unknown or used challenge"))?;
         if sp != *space || exp < now {
-            return Err(RelayError::unauthenticated("challenge expired or for another space"));
+            return Err(RelayError::unauthenticated(
+                "challenge expired or for another space",
+            ));
         }
         let challenge = unb64(&body.challenge)?;
         let caller = {
@@ -407,7 +412,10 @@ impl Relay {
             Caller::Sender(s) => view.senders.get(s).is_some_and(|r| r.removed_at.is_none()),
         };
         if !ok {
-            return Err(haystash_space::Error::NotAuthorised("no longer an active member or listed sender").into());
+            return Err(haystash_space::Error::NotAuthorised(
+                "no longer an active member or listed sender",
+            )
+            .into());
         }
         Ok(caller)
     }
@@ -443,7 +451,11 @@ impl Relay {
     /// batch are ignored (senders post them). Per-item results; a receipt over every change held.
     pub fn push(&self, space: &SpaceId, batch: &Batch) -> RResult<PushOut> {
         if batch.changes.len() > MAX_PUSH_ITEMS || batch.member_entries.len() > MAX_PUSH_ITEMS {
-            return Err(RelayError::new(413, codes::TOO_LARGE, "too many items in one push"));
+            return Err(RelayError::new(
+                413,
+                codes::TOO_LARGE,
+                "too many items in one push",
+            ));
         }
         let now = self.now();
         let h = self.handle(space, false)?;
@@ -458,17 +470,10 @@ impl Relay {
             };
             results.push(item("genesis", space.as_str(), r));
         }
-        // Member entries in line order.
-        let mut entries: Vec<&Claim> = batch.member_entries.iter().collect();
-        entries.sort_by_key(|c| {
-            parse_body::<EntryBody>(c)
-                .map(|b| (b.seq, b.at_hlc.0))
-                .unwrap_or((u64::MAX, u64::MAX))
-        });
-        for c in entries {
-            let r = self.admit_member(&mut db, c, now);
-            any |= matches!(r, Ok(Outcome::Accepted));
-            results.push(item("member entry", claim_id(c), r));
+        if !batch.member_entries.is_empty() {
+            let (r, n) = self.admit_members(&mut db, &batch.member_entries, now)?;
+            any |= n > 0;
+            results.extend(r);
         }
         // Changes per device in seq order.
         let mut changes: Vec<&Claim> = batch.changes.iter().collect();
@@ -497,36 +502,84 @@ impl Relay {
         })
     }
 
-    /// The member line: a pushed entry is taken only if its `prev` is the newest counted entry
-    /// held here (compare-and-swap under the space's lock), it is within 5 minutes of the
-    /// relay's clock, and it counts once added (`relay_view::check_member_entry`).
-    fn admit_member(&self, db: &mut SpaceDb, c: &Claim, now: u64) -> RResult<Outcome> {
-        let id = Hash32(c.signed_hash()?);
+    /// The member line (D5): pushed entries are taken only if, together and in order, they
+    /// extend the newest entry held here, each is within 5 minutes of the relay's clock, and each
+    /// counts there (`relay_view::check_member_entries`, all or nothing, so a `[revoke, rekey]`
+    /// pair goes in together). Check and store happen under the space's lock: a compare-and-swap
+    /// on the head. Otherwise every new entry is refused with `not-head` carrying the current
+    /// head, so the device can fetch, re-sign on top and retry. Entries already held are
+    /// duplicates. Returns the per-entry results and how many were stored.
+    fn admit_members(
+        &self,
+        db: &mut SpaceDb,
+        entries: &[Claim],
+        now: u64,
+    ) -> RResult<(Vec<ItemResult>, usize)> {
         let held = db.store.member_entries()?;
-        if held.iter().any(|h| h.signed_hash().ok() == Some(id.0)) {
-            return Ok(Outcome::Duplicate);
+        let held_ids: BTreeSet<[u8; 32]> =
+            held.iter().filter_map(|c| c.signed_hash().ok()).collect();
+        let mut results = vec![];
+        let mut new = vec![];
+        for c in entries {
+            match c.signed_hash() {
+                Ok(h) if held_ids.contains(&h) => {
+                    results.push(item("member entry", b64(&h), Ok(Outcome::Duplicate)))
+                }
+                Ok(_) if c.kind == KIND_MEMBER => new.push(c.clone()),
+                _ => results.push(item(
+                    "member entry",
+                    claim_id(c),
+                    Err(RelayError::invalid("not a member entry")),
+                )),
+            }
         }
+        if new.is_empty() {
+            return Ok((results, 0));
+        }
+        // Line order (a device may send `[revoke, rekey]` in any order).
+        new.sort_by_key(|c| {
+            parse_body::<EntryBody>(c)
+                .map(|b| (b.seq, b.at_hlc.0))
+                .unwrap_or((u64::MAX, u64::MAX))
+        });
+        let refuse_all = |results: &mut Vec<ItemResult>, e: RelayError| {
+            for c in &new {
+                results.push(item("member entry", claim_id(c), Err(e.clone())));
+            }
+        };
         if !self.0.cfg.member_writes {
-            return Err(RelayError::new(
-                409,
-                codes::NOT_MEMBER_RELAY,
-                "this relay copies member entries from a peer; push them to the member relay",
-            ));
-        }
-        if c.kind != KIND_MEMBER {
-            return Err(RelayError::invalid("not a member entry"));
-        }
-        let body: EntryBody = parse_body(c)?;
-        let head = db.view()?.head();
-        if body.prev != head {
-            return Err(RelayError::not_head(head));
+            refuse_all(
+                &mut results,
+                RelayError::new(
+                    409,
+                    codes::NOT_MEMBER_RELAY,
+                    "this relay copies member entries from a peer; push them to the member relay",
+                ),
+            );
+            return Ok((results, 0));
         }
         let genesis = db.genesis()?;
-        let view = relay_view::check_member_entry(&genesis, &held, c, now)?;
-        db.store.put_member_entry(id, c)?;
-        db.set_view(view);
-        db.log("member", &id.to_b64(), now)?;
-        Ok(Outcome::Accepted)
+        match relay_view::check_member_entries(&genesis, &held, &new, now) {
+            Ok(upd) => {
+                let n = upd.added.len();
+                for (id, c) in &upd.added {
+                    db.store.put_member_entry(*id, c)?;
+                    db.log("member", &id.to_b64(), now)?;
+                    results.push(item("member entry", id.to_b64(), Ok(Outcome::Accepted)));
+                }
+                db.set_view(upd.view);
+                Ok((results, n))
+            }
+            Err(haystash_space::Error::NotAuthorised(m)) if m == relay_view::NOT_THE_HEAD => {
+                let head = db.view()?.head();
+                refuse_all(&mut results, RelayError::not_head(head));
+                Ok((results, 0))
+            }
+            Err(e) => {
+                refuse_all(&mut results, e.into());
+                Ok((results, 0))
+            }
+        }
     }
 
     fn admit_change(&self, db: &mut SpaceDb, c: &Claim, now: u64) -> RResult<(ChangeId, Outcome)> {
@@ -585,16 +638,14 @@ impl Relay {
     ) -> RResult<PullOut> {
         let h = self.handle(space, false)?;
         let mut rx = h.events.subscribe();
-        let deadline =
-            tokio::time::Instant::now() + Duration::from_millis(timeout_ms.min(30_000));
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms.min(30_000));
         loop {
             rx.borrow_and_update();
             let (r, s) = (self.clone(), space.clone());
-            let out = tokio::task::spawn_blocking(move || {
-                r.pull_with_inbox(&s, after, inbox_after, 500)
-            })
-            .await
-            .map_err(RelayError::internal)??;
+            let out =
+                tokio::task::spawn_blocking(move || r.pull_with_inbox(&s, after, inbox_after, 500))
+                    .await
+                    .map_err(RelayError::internal)??;
             let left = deadline.saturating_duration_since(tokio::time::Instant::now());
             if !out.changes.is_empty() || out.inbox_ready || left.is_zero() {
                 return Ok(out);
@@ -662,7 +713,11 @@ impl Relay {
         let (_, body): (DeviceId, AckBody) =
             relay_view::check_member_claim(db.view()?, ack, KIND_ACK, active_now)?;
         if body.deliveries.len() > 10_000 {
-            return Err(RelayError::new(413, codes::TOO_LARGE, "too many deliveries in one ack"));
+            return Err(RelayError::new(
+                413,
+                codes::TOO_LARGE,
+                "too many deliveries in one ack",
+            ));
         }
         let mut removed = 0;
         for r in &body.deliveries {
@@ -732,9 +787,9 @@ impl Relay {
         }
         let key = {
             let view = db.view()?;
-            let d = view
-                .device(&DeviceId(manifest.signer.clone()))
-                .ok_or(haystash_space::Error::NotAuthorised("manifest not signed by a member"))?;
+            let d = view.device(&DeviceId(manifest.signer.clone())).ok_or(
+                haystash_space::Error::NotAuthorised("manifest not signed by a member"),
+            )?;
             if active_now && !d.is_active() {
                 return Err(haystash_space::Error::NotAuthorised("not an active member").into());
             }
@@ -814,7 +869,9 @@ impl Relay {
         let (_, b): (DeviceId, SnapshotHeadBody) =
             relay_view::check_member_claim(db.view()?, claim, KIND_SNAPSHOT_HEAD, active_now)?;
         if b.snapshot != snapshot_id(&b.chunks) {
-            return Err(RelayError::invalid("snapshot id is not the hash of its chunk ids"));
+            return Err(RelayError::invalid(
+                "snapshot id is not the hash of its chunk ids",
+            ));
         }
         for c in &b.chunks {
             match db.segment_meta(c)? {
@@ -1033,11 +1090,10 @@ impl Relay {
             .open(KIND_OPERATOR, key)
             .map_err(|e| RelayError::unauthenticated(e.to_string()))?;
         let now = self.now();
-        if b.relay != self.0.id
-            || b.at_ms > now + MAX_AHEAD_MS
-            || b.at_ms + MAX_AHEAD_MS < now
-        {
-            return Err(RelayError::unauthenticated("operator request is stale or for another relay"));
+        if b.relay != self.0.id || b.at_ms > now + MAX_AHEAD_MS || b.at_ms + MAX_AHEAD_MS < now {
+            return Err(RelayError::unauthenticated(
+                "operator request is stale or for another relay",
+            ));
         }
         let list = match space {
             Some(s) => vec![s.clone()],
@@ -1080,12 +1136,18 @@ impl Relay {
             .clone()
             .ok_or_else(|| RelayError::invalid("no space"))?;
         if body.segments.len() != input.segment_bytes.len() {
-            return Err(RelayError::invalid("segment bytes do not match the manifests"));
+            return Err(RelayError::invalid(
+                "segment bytes do not match the manifests",
+            ));
         }
         let now = self.now();
         let mut results = vec![];
         if let Some(g) = &body.genesis {
-            results.push(item("genesis", space.as_str(), self.publish_genesis(&space, g)));
+            results.push(item(
+                "genesis",
+                space.as_str(),
+                self.publish_genesis(&space, g),
+            ));
         }
         let h = self.handle(&space, false)?;
         let mut db = lock(&h.db);
@@ -1149,7 +1211,9 @@ impl Relay {
             results.push(item("space head", claim_id(c), r));
         }
         for c in &body.gcs {
-            let r = self.admit_gc(&mut db, c, false, now).map(|_| Outcome::Accepted);
+            let r = self
+                .admit_gc(&mut db, c, false, now)
+                .map(|_| Outcome::Accepted);
             results.push(item("gc", claim_id(c), r));
         }
         drop(db);
@@ -1242,10 +1306,8 @@ impl Relay {
                 "snapshot-head" => body
                     .snapshot_heads
                     .extend(db.snapshot_head(&Hash32::from_b64(&key)?)?),
-                "space-head" => {
-                    if body.space_heads.is_empty() {
-                        body.space_heads.extend(db.claim("space-head", "current")?);
-                    }
+                "space-head" if body.space_heads.is_empty() => {
+                    body.space_heads.extend(db.claim("space-head", "current")?);
                 }
                 _ => {}
             }

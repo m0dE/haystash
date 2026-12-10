@@ -250,7 +250,9 @@ pub fn verify_receipt(receipt: &Claim, relay_public: &[u8]) -> haystash_space::R
     let key = VerifyKey::from_bytes(relay_public)?;
     let body: ReceiptBody = receipt.open(KIND_RECEIPT, &key)?;
     if body.relay != receipt.signer {
-        return Err(haystash_space::Error::Invalid("receipt names another relay".into()));
+        return Err(haystash_space::Error::Invalid(
+            "receipt names another relay".into(),
+        ));
     }
     Ok(body)
 }

@@ -1135,6 +1135,21 @@ dependencies = [
 [[package]]
 name = "haystash-relay"
 version = "0.1.0"
+dependencies = [
+ "axum",
+ "haystash-core",
+ "haystash-pieces",
+ "haystash-space",
+ "reqwest",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
 
 [[package]]
 name = "haystash-sdk"

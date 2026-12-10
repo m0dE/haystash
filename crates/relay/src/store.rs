@@ -110,14 +110,6 @@ impl SpaceDb {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    pub fn log_head(&self) -> RResult<u64> {
-        Ok(self
-            .db
-            .query_row("SELECT COALESCE(MAX(pos), 0) FROM relay_log", [], |r| {
-                r.get::<_, i64>(0)
-            })? as u64)
-    }
-
     // ---- quotas and inbox ------------------------------------------------------------------
 
     pub fn quota(&self, sender: &SenderId) -> RResult<QuotaUsage> {
@@ -163,9 +155,9 @@ impl SpaceDb {
 
     /// Deliveries waiting since before `cutoff`.
     pub fn inbox_older_than(&self, cutoff: u64) -> RResult<Vec<DeliveryRef>> {
-        let mut st = self.db.prepare(
-            "SELECT sender, id FROM relay_inbox WHERE removed = 0 AND at_ms <= ?1",
-        )?;
+        let mut st = self
+            .db
+            .prepare("SELECT sender, id FROM relay_inbox WHERE removed = 0 AND at_ms <= ?1")?;
         let rows = st.query_map([cutoff as i64], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
         })?;
@@ -212,12 +204,7 @@ impl SpaceDb {
         })
     }
 
-    pub fn put_segment(
-        &self,
-        meta: &SegmentMeta,
-        manifest: &Claim,
-        bytes: &[u8],
-    ) -> RResult<()> {
+    pub fn put_segment(&self, meta: &SegmentMeta, manifest: &Claim, bytes: &[u8]) -> RResult<()> {
         let path = self.segment_path(&meta.id);
         let tmp = path.with_extension("tmp");
         std::fs::write(&tmp, bytes)?;
@@ -356,9 +343,9 @@ impl SpaceDb {
 
     pub fn usage(&self) -> RResult<SpaceUsage> {
         let q = |sql: &str| -> RResult<Usage> {
-            let (c, b): (i64, i64) = self.db.query_row(sql, [self.space.as_str()], |r| {
-                Ok((r.get(0)?, r.get(1)?))
-            })?;
+            let (c, b): (i64, i64) = self
+                .db
+                .query_row(sql, [self.space.as_str()], |r| Ok((r.get(0)?, r.get(1)?)))?;
             Ok(Usage {
                 count: c as u64,
                 bytes: b as u64,
@@ -377,8 +364,10 @@ impl SpaceDb {
             changes: q(
                 "SELECT COUNT(*), COALESCE(SUM(LENGTH(claim)), 0) FROM changes WHERE space = ?1",
             )?,
-            inbox: q("SELECT COUNT(*), COALESCE(SUM(LENGTH(claim)), 0) FROM deliveries
-                      WHERE space = ?1 AND claim IS NOT NULL")?,
+            inbox: q(
+                "SELECT COUNT(*), COALESCE(SUM(LENGTH(claim)), 0) FROM deliveries
+                      WHERE space = ?1 AND claim IS NOT NULL",
+            )?,
             hot: Usage {
                 count: hot.0 as u64,
                 bytes: hot.1 as u64,

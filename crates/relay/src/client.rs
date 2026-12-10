@@ -204,7 +204,11 @@ impl RelayClient {
         let challenge = unb64(&ch.challenge).map_err(haystash_space::Error::from)?;
         let answer = who.answer(space, &challenge, now);
         let s: SessionOut = self
-            .post(self.space_url(space, "session"), None, &SessionIn { answer })
+            .post(
+                self.space_url(space, "session"),
+                None,
+                &SessionIn { answer },
+            )
             .await?;
         Ok(SpaceSession {
             client: self.clone(),
@@ -267,6 +271,18 @@ pub struct SyncRound {
     pub inbox_cursor: u64,
     /// The relay had more than one answer carries: run another round.
     pub more: bool,
+}
+
+impl std::fmt::Debug for SpaceSession {
+    /// The session id is a bearer secret: not printed.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SpaceSession")
+            .field("relay", &self.client.base)
+            .field("space", &self.space)
+            .field("caller", &self.caller)
+            .field("expires_ms", &self.expires_ms)
+            .finish()
+    }
 }
 
 impl SpaceSession {
