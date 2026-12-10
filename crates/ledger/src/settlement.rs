@@ -225,7 +225,7 @@ impl SettlementReport {
             ) = (&l.payee, l.kind)
             {
                 let e = m.entry(p.clone()).or_default();
-                *e = Usd(e.0 + l.amount.0);
+                *e = Usd(e.0.saturating_add(l.amount.0));
             }
         }
         m
@@ -269,8 +269,13 @@ impl SettlementReport {
     }
 
     /// Check the report against itself: totals add up, payouts conserve what platforms pay,
-    /// and the root and commitment match the content.
+    /// every line follows the settlement rule's arithmetic (no negative amounts, net due is
+    /// gross less offset, offsets within the cap, operators within their pool, one line per
+    /// payee and kind, payee and kind belong together), and the root and commitment match the
+    /// content. It cannot tell whether the records behind a self-consistent report are true:
+    /// that is what [`crate::recount::recount`] is for.
     pub fn verify_integrity(&self) -> Result<()> {
+        self.verify_lines()?;
         let net = Usd::sum(self.platforms.iter().map(|p| p.net_due))?;
         let paid = Usd::sum(self.payouts.iter().map(|l| l.amount))?;
         if net != paid {
@@ -295,6 +300,369 @@ impl SettlementReport {
             return Err(LedgerError::BadReport(
                 "commitment does not match report".into(),
             ));
+        }
+        Ok(())
+    }
+
+    /// Every line of the report follows the rule in this module's header, recomputed from the
+    /// report's own numbers. Without this, a report that merely conserved money could, for
+    /// example, give one platform a negative net due (booked as new credits for it, paid by
+    /// another platform) or pay coordinators the whole operator pool.
+    fn verify_lines(&self) -> Result<()> {
+        fn bad<T>(m: impl Into<String>) -> Result<T> {
+            Err(LedgerError::BadReport(m.into()))
+        }
+        fn eq(a: Usd, b: Usd, what: &str) -> Result<()> {
+            if a == b {
+                Ok(())
+            } else {
+                bad(format!("{what}: {a}, expected {b}"))
+            }
+        }
+        fn non_negative(v: &[Usd], what: &str) -> Result<()> {
+            if v.iter().any(|u| u.is_negative()) {
+                return bad(format!("negative amount in {what}"));
+            }
+            Ok(())
+        }
+        let params = &self.params;
+        let split = params.split;
+        params
+            .validate()
+            .map_err(|e| LedgerError::BadReport(format!("parameters: {e}")))?;
+        if self.epoch.end < self.epoch.start {
+            return bad("epoch ends before it starts");
+        }
+
+        // Payout lines: in order, one per payee and kind, payee and kind belong together.
+        for w in self.payouts.windows(2) {
+            if (&w[0].payee, w[0].kind) >= (&w[1].payee, w[1].kind) {
+                return bad("payout lines out of order or repeated");
+            }
+        }
+        let mut lines: BTreeMap<(&Payee, PayoutKind), Usd> = BTreeMap::new();
+        for l in &self.payouts {
+            non_negative(&[l.amount], "a payout line")?;
+            let fits = matches!(
+                (&l.payee, l.kind),
+                (Payee::Treasury, PayoutKind::ProtocolFee)
+                    | (Payee::PriceLockReserve, PayoutKind::PriceLockReserve)
+                    | (
+                        Payee::Party(PartyId::Platform(_)),
+                        PayoutKind::LightNodeCarryForward | PayoutKind::LightNodeDollarPayout
+                    )
+                    | (
+                        Payee::Party(PartyId::Operator(_)),
+                        PayoutKind::OperatorWork | PayoutKind::Audit
+                    )
+                    | (
+                        Payee::Party(PartyId::Coordinator(_)),
+                        PayoutKind::Coordination | PayoutKind::Audit
+                    )
+            );
+            if !fits {
+                return bad(format!("{:?} cannot be paid as {:?}", l.payee, l.kind));
+            }
+            if let Payee::Party(PartyId::Platform(p)) = &l.payee {
+                if self.platform(p).is_none() {
+                    return bad(format!("surplus line for {p} without a platform line"));
+                }
+            }
+            lines.insert((&l.payee, l.kind), l.amount);
+        }
+        let line = |payee: &Payee, kind: PayoutKind| -> Usd {
+            lines.get(&(payee, kind)).copied().unwrap_or_default()
+        };
+        let by_kind = |k: PayoutKind| {
+            Usd::sum(
+                self.payouts
+                    .iter()
+                    .filter(|l| l.kind == k)
+                    .map(|l| l.amount),
+            )
+        };
+
+        // Spaces.
+        for w in self.spaces.windows(2) {
+            if w[0].space >= w[1].space {
+                return bad("space lines out of order or repeated");
+            }
+        }
+        let mut per_platform: BTreeMap<&PlatformId, (Usd, u64)> = BTreeMap::new();
+        let mut coord_sm: BTreeMap<&CoordinatorId, u128> = BTreeMap::new();
+        for s in &self.spaces {
+            let c = &s.charge;
+            non_negative(
+                &[
+                    c.base,
+                    c.stored_overage,
+                    c.traffic_overage,
+                    c.total,
+                    s.light_node_earned,
+                ],
+                "a space line",
+            )?;
+            eq(
+                c.total,
+                Usd::sum([c.base, c.stored_overage, c.traffic_overage])?,
+                "space charge total",
+            )?;
+            let e = per_platform.entry(&s.platform).or_default();
+            e.0 = e.0.checked_add(c.total)?;
+            e.1 += 1;
+            *coord_sm.entry(&s.coordinator).or_default() += s.space_months.0 as u128;
+        }
+
+        // Work lines.
+        for w in self.work.windows(2) {
+            if (&w[0].holder, &w[0].region, w[0].tier) >= (&w[1].holder, &w[1].region, w[1].tier) {
+                return bad("work lines out of order or repeated");
+            }
+        }
+        let t = &self.totals;
+        let gross = Usd::sum(self.platforms.iter().map(|p| p.gross))?;
+        eq(t.consumed_gross, gross, "gross total")?;
+        eq(
+            t.operator_pool,
+            gross.mul_bps(split.operators, Rounding::Down)?,
+            "operator pool",
+        )?;
+        eq(
+            t.coordination_pool,
+            gross.mul_bps(split.coordination_and_audit, Rounding::Down)?,
+            "coordination pool",
+        )?;
+        eq(
+            t.protocol_fee_pool,
+            gross.mul_bps(split.protocol_fee, Rounding::Down)?,
+            "protocol fee pool",
+        )?;
+        let owed_total = Usd::sum(self.work.iter().map(|w| w.owed))?;
+        eq(
+            t.operators_owed_at_tier_prices,
+            owed_total,
+            "work owed total",
+        )?;
+        if t.operators_scaled != (owed_total > t.operator_pool) {
+            return bad("scaling flag does not match the pool");
+        }
+        let mut staked: BTreeMap<&OperatorId, Usd> = BTreeMap::new();
+        let mut light: BTreeMap<&PlatformId, Usd> = BTreeMap::new();
+        for w in &self.work {
+            non_negative(&[w.price, w.owed, w.paid], "a work line")?;
+            eq(w.price, self.prices.get(&w.region, w.tier)?, "work price")?;
+            eq(w.owed, w.units.cost(w.price)?, "work owed")?;
+            let paid = if t.operators_scaled {
+                w.owed.mul_ratio(
+                    t.operator_pool.0 as u64,
+                    owed_total.0 as u64,
+                    Rounding::Down,
+                )?
+            } else {
+                w.owed
+            };
+            eq(w.paid, paid, "work paid")?;
+            match &w.holder {
+                Holder::Operator(o) => {
+                    let e = staked.entry(o).or_default();
+                    *e = e.checked_add(w.paid)?;
+                }
+                Holder::LightNode { platform, .. } => {
+                    if w.tier != Tier::Cold {
+                        return bad("light nodes hold the cold tier only");
+                    }
+                    let e = light.entry(platform).or_default();
+                    *e = e.checked_add(w.paid)?;
+                }
+            }
+        }
+        let operators_paid = Usd::sum(self.work.iter().map(|w| w.paid))?;
+        eq(t.operators_paid, operators_paid, "operators paid")?;
+        if operators_paid > t.operator_pool {
+            return bad("operators paid more than their pool");
+        }
+        for (o, paid) in &staked {
+            let payee = Payee::Party(PartyId::Operator((*o).clone()));
+            eq(
+                line(&payee, PayoutKind::OperatorWork),
+                *paid,
+                "operator line",
+            )?;
+        }
+        if self
+            .payouts
+            .iter()
+            .filter(|l| l.kind == PayoutKind::OperatorWork)
+            .count()
+            != staked.len()
+        {
+            return bad("operator lines without work");
+        }
+        eq(
+            t.staked_operators_paid,
+            by_kind(PayoutKind::OperatorWork)?,
+            "staked operators paid",
+        )?;
+
+        // Platforms and netting.
+        for w in self.platforms.windows(2) {
+            if w[0].platform >= w[1].platform {
+                return bad("platform lines out of order or repeated");
+            }
+        }
+        for p in &self.platforms {
+            non_negative(
+                &[
+                    p.base,
+                    p.stored_overage,
+                    p.traffic_overage,
+                    p.gross,
+                    p.light_node_earned,
+                    p.light_node_allowed,
+                    p.offset,
+                    p.surplus,
+                    p.forfeited,
+                    p.net_due,
+                ],
+                "a platform line",
+            )?;
+            eq(
+                p.gross,
+                Usd::sum([p.base, p.stored_overage, p.traffic_overage])?,
+                "platform gross",
+            )?;
+            let (g, n) = per_platform.remove(&p.platform).unwrap_or_default();
+            eq(p.gross, g, "platform gross against its spaces")?;
+            if p.spaces != n {
+                return bad("platform space count");
+            }
+            eq(
+                p.light_node_earned,
+                light.remove(&p.platform).unwrap_or_default(),
+                "light-node earnings",
+            )?;
+            let cap = p.gross.mul_bps(params.offset_cap, Rounding::Down)?;
+            eq(
+                p.light_node_allowed,
+                p.light_node_earned.min(cap),
+                "light-node allowance",
+            )?;
+            eq(p.offset, p.light_node_allowed.min(p.gross), "offset")?;
+            eq(
+                p.surplus,
+                p.light_node_allowed.checked_sub(p.offset)?,
+                "surplus",
+            )?;
+            eq(
+                p.forfeited,
+                p.light_node_earned.checked_sub(p.light_node_allowed)?,
+                "forfeited",
+            )?;
+            eq(p.net_due, p.gross.checked_sub(p.offset)?, "net due")?;
+            let payee = Payee::Party(PartyId::Platform(p.platform.clone()));
+            let (kind, other) = match p.surplus_preference {
+                SurplusPreference::CarryForward => (
+                    PayoutKind::LightNodeCarryForward,
+                    PayoutKind::LightNodeDollarPayout,
+                ),
+                SurplusPreference::PayOutInDollars => (
+                    PayoutKind::LightNodeDollarPayout,
+                    PayoutKind::LightNodeCarryForward,
+                ),
+            };
+            eq(line(&payee, kind), p.surplus, "surplus line")?;
+            if lines.contains_key(&(&payee, other)) {
+                return bad("surplus line of the wrong kind");
+            }
+        }
+        if !per_platform.is_empty() {
+            return bad("space line without a platform line");
+        }
+        if !light.is_empty() {
+            return bad("light-node work without a platform line");
+        }
+        let sum_p = |f: fn(&PlatformLine) -> Usd| Usd::sum(self.platforms.iter().map(f));
+        eq(
+            t.light_node_earned,
+            sum_p(|p| p.light_node_earned)?,
+            "light earned total",
+        )?;
+        eq(
+            t.light_node_credits,
+            sum_p(|p| p.light_node_allowed)?,
+            "light credits total",
+        )?;
+        eq(t.light_node_offset, sum_p(|p| p.offset)?, "offset total")?;
+        eq(t.light_node_surplus, sum_p(|p| p.surplus)?, "surplus total")?;
+        eq(
+            t.light_node_forfeited,
+            sum_p(|p| p.forfeited)?,
+            "forfeited total",
+        )?;
+
+        // Coordinators (recomputed exactly) and auditors (within their part).
+        let coord_part = t
+            .coordination_pool
+            .mul(split.coordinator_part, Rounding::Down)?;
+        let audit_part = t.coordination_pool.checked_sub(coord_part)?;
+        let sm_total: u128 = coord_sm.values().sum();
+        let sm_total = u64::try_from(sm_total)
+            .map_err(|_| LedgerError::BadReport("space-months total too large".into()))?;
+        let mut coord_lines = 0usize;
+        if sm_total > 0 {
+            for (c, sm) in &coord_sm {
+                let payee = Payee::Party(PartyId::Coordinator((*c).clone()));
+                if !lines.contains_key(&(&payee, PayoutKind::Coordination)) {
+                    return bad(format!("no coordination line for {c}"));
+                }
+                let amount = coord_part.mul_ratio(*sm as u64, sm_total, Rounding::Down)?;
+                eq(
+                    line(&payee, PayoutKind::Coordination),
+                    amount,
+                    "coordination line",
+                )?;
+                coord_lines += 1;
+            }
+        }
+        if self
+            .payouts
+            .iter()
+            .filter(|l| l.kind == PayoutKind::Coordination)
+            .count()
+            != coord_lines
+        {
+            return bad("coordination line without spaces");
+        }
+        let coordinators_paid = by_kind(PayoutKind::Coordination)?;
+        let auditors_paid = by_kind(PayoutKind::Audit)?;
+        eq(t.coordinators_paid, coordinators_paid, "coordinators paid")?;
+        eq(t.auditors_paid, auditors_paid, "auditors paid")?;
+        if auditors_paid > audit_part {
+            return bad("auditors paid more than their part");
+        }
+
+        // Treasury and reserve.
+        eq(
+            t.treasury,
+            line(&Payee::Treasury, PayoutKind::ProtocolFee),
+            "treasury line",
+        )?;
+        eq(
+            t.price_lock_reserve,
+            line(&Payee::PriceLockReserve, PayoutKind::PriceLockReserve),
+            "reserve line",
+        )?;
+        let rest = t.treasury.checked_add(t.price_lock_reserve)?;
+        eq(
+            t.price_lock_reserve,
+            gross
+                .mul_bps(params.price_lock_reserve, Rounding::Down)?
+                .min(rest),
+            "price-lock reserve",
+        )?;
+        let largest = self.platforms.iter().map(|p| p.gross.0).max().unwrap_or(0);
+        if self.largest_platform_share != Bps::of_u128(largest as u128, gross.0 as u128) {
+            return bad("largest platform share");
         }
         Ok(())
     }
@@ -399,10 +767,21 @@ pub fn settle(
         *audits.entry(a.auditor.clone()).or_default() += a.audits as u128;
     }
     let audits_total: u128 = audits.values().sum();
+    // The shares below divide in u64. A total above u64 would be cut short by the cast and
+    // every share would come out too large (coordinators or auditors paid more than their
+    // pool, out of the treasury). No real epoch comes near these totals, so refuse.
+    let sm_total = u64::try_from(sm_total)
+        .map_err(|_| LedgerError::InvalidInput("space-months total too large".into()))?;
+    let audits_total = u64::try_from(audits_total)
+        .map_err(|_| LedgerError::InvalidInput("audit count total too large".into()))?;
 
     // 5. Light nodes per platform.
     let mut light: BTreeMap<PlatformId, (Usd, BTreeSet<NodeId>)> = BTreeMap::new();
-    let mut site_earned: BTreeMap<SpaceId, Usd> = BTreeMap::new();
+    // Keyed by (site, platform): a light node's earnings are shown on a space's line only if
+    // the node's platform is that space's platform. Otherwise a node booked to platform A
+    // could name a space of platform B as its site and appear on B's per-space CSV as a
+    // rebate B never received.
+    let mut site_earned: BTreeMap<(SpaceId, PlatformId), Usd> = BTreeMap::new();
     let mut staked: BTreeMap<OperatorId, Usd> = BTreeMap::new();
     for w in &work {
         match &w.holder {
@@ -417,12 +796,20 @@ pub fn settle(
                 if !w.paid.is_zero() {
                     e.1.insert(node.clone());
                 }
-                add(site_earned.entry(site.clone()).or_default(), w.paid)?;
+                add(
+                    site_earned
+                        .entry((site.clone(), platform.clone()))
+                        .or_default(),
+                    w.paid,
+                )?;
             }
         }
     }
     for s in &mut spaces {
-        s.light_node_earned = site_earned.get(&s.space).copied().unwrap_or_default();
+        s.light_node_earned = site_earned
+            .get(&(s.space.clone(), s.platform.clone()))
+            .copied()
+            .unwrap_or_default();
     }
 
     let mut platform_ids: BTreeSet<PlatformId> =
@@ -477,7 +864,7 @@ pub fn settle(
     let mut coordinators_paid = Usd::ZERO;
     if sm_total > 0 {
         for (c, sm) in &coord_sm {
-            let amount = coord_part.mul_ratio(*sm as u64, sm_total as u64, Rounding::Down)?;
+            let amount = coord_part.mul_ratio(*sm as u64, sm_total, Rounding::Down)?;
             add(&mut coordinators_paid, amount)?;
             payouts.push(PayoutLine {
                 payee: Payee::Party(PartyId::Coordinator(c.clone())),
@@ -489,7 +876,7 @@ pub fn settle(
     let mut auditors_paid = Usd::ZERO;
     if audits_total > 0 {
         for (a, n) in &audits {
-            let amount = audit_part.mul_ratio(*n as u64, audits_total as u64, Rounding::Down)?;
+            let amount = audit_part.mul_ratio(*n as u64, audits_total, Rounding::Down)?;
             add(&mut auditors_paid, amount)?;
             payouts.push(PayoutLine {
                 payee: Payee::Party(a.clone()),

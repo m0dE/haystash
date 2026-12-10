@@ -107,7 +107,13 @@ impl Usd {
     }
     /// `self − o`, but never below zero.
     pub fn saturating_sub_floor0(self, o: Usd) -> Usd {
-        Usd((self.0 - o.0).max(0))
+        Usd(self.0.saturating_sub(o.0).max(0))
+    }
+    /// Sum that stops at the largest or smallest representable amount instead of panicking.
+    /// Only for read-only totals (reports, standings); booked amounts use [`Usd::sum`].
+    pub fn saturating_sum<I: IntoIterator<Item = Usd>>(it: I) -> Usd {
+        let s: i128 = it.into_iter().map(|u| u.0 as i128).sum();
+        Usd(s.clamp(i64::MIN as i128, i64::MAX as i128) as i64)
     }
     /// `self × num / den`, rounded as asked. `self` must not be negative.
     pub fn mul_ratio(self, num: u64, den: u64, r: Rounding) -> Result<Usd> {
@@ -208,6 +214,11 @@ impl Qty {
     }
     pub fn saturating_sub(self, o: Qty) -> Qty {
         Qty(self.0.saturating_sub(o.0))
+    }
+    /// Sum that stops at the largest quantity instead of failing.
+    pub fn saturating_sum<I: IntoIterator<Item = Qty>>(it: I) -> Qty {
+        it.into_iter()
+            .fold(Qty::ZERO, |a, b| Qty(a.0.saturating_add(b.0)))
     }
     pub fn sum<I: IntoIterator<Item = Qty>>(it: I) -> Result<Qty> {
         it.into_iter().try_fold(Qty::ZERO, |a, b| a.checked_add(b))

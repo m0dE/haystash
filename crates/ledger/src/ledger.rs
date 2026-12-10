@@ -324,16 +324,19 @@ impl Ledger {
 
     /// All credits a platform holds.
     pub fn credits(&self, p: &PlatformId) -> Usd {
-        Usd(self
-            .lots_of(p)
-            .iter()
-            .map(|l| self.balance(&Account::Lot(l.id)).0)
-            .sum())
+        Usd::saturating_sum(
+            self.lots_of(p)
+                .iter()
+                .map(|l| self.balance(&Account::Lot(l.id))),
+        )
     }
 
     /// What a platform owes, as a positive number.
     pub fn debt(&self, p: &PlatformId) -> Usd {
-        Usd(-self.balance(&Account::PlatformDebt(p.clone())).0)
+        Usd(self
+            .balance(&Account::PlatformDebt(p.clone()))
+            .0
+            .saturating_neg())
     }
 
     pub fn is_removed(&self, p: &PartyId) -> bool {
@@ -347,12 +350,12 @@ impl Ledger {
     /// Net dollars a platform paid for epochs settled in `[from, to)`, after light-node
     /// offsets. (Design 03's Customer House weight uses this figure over 12 months.)
     pub fn net_paid(&self, p: &PlatformId, from: Timestamp, to: Timestamp) -> Usd {
-        Usd(self
-            .settled
-            .iter()
-            .filter(|s| &s.platform == p && s.at >= from && s.at < to)
-            .map(|s| s.net_due.0)
-            .sum())
+        Usd::saturating_sum(
+            self.settled
+                .iter()
+                .filter(|s| &s.platform == p && s.at >= from && s.at < to)
+                .map(|s| s.net_due),
+        )
     }
 
     /// Gross fees per platform for epochs settled in `[from, to)` (for the Phase 3 gate).
@@ -360,7 +363,7 @@ impl Ledger {
         let mut m: BTreeMap<PlatformId, Usd> = BTreeMap::new();
         for s in self.settled.iter().filter(|s| s.at >= from && s.at < to) {
             let e = m.entry(s.platform.clone()).or_default();
-            *e = Usd(e.0 + s.gross.0);
+            *e = Usd(e.0.saturating_add(s.gross.0));
         }
         m
     }
@@ -372,10 +375,13 @@ impl Ledger {
             .get(p)
             .ok_or_else(|| LedgerError::UnknownPlatform(p.to_string()))?;
         let c = &self.params.credits;
+        // Overdue counts from the oldest unpaid amount, whatever order debts were booked in
+        // (settlements may be booked with times out of order).
         let overdue_days = acct
             .debts
             .iter()
-            .find(|d| !d.remaining.is_zero())
+            .filter(|d| !d.remaining.is_zero())
+            .min_by_key(|d| d.incurred_at)
             .map(|d| {
                 let due = d.incurred_at.plus_days(acct.payment_terms_days);
                 if now > due {
@@ -589,7 +595,7 @@ impl Ledger {
             ));
         }
         let min_paid = face.mul_bps(
-            crate::money::Bps(crate::money::Bps::WHOLE - c.max_discount.0),
+            crate::money::Bps(crate::money::Bps::WHOLE.saturating_sub(c.max_discount.0)),
             Rounding::Up,
         )?;
         if paid < min_paid {
@@ -710,8 +716,13 @@ impl Ledger {
         if self.settled_epochs.contains(&report.epoch.id) {
             return Err(LedgerError::AlreadySettled(report.epoch.id));
         }
+        // A platform must have an account only if something is booked for it. A platform line
+        // with nothing to book (for example light-node work under a platform id that has no
+        // spaces and no account, all of it forfeited) must not stop the whole epoch.
         for pl in &report.platforms {
-            self.known(&pl.platform)?;
+            if pl.spaces > 0 || !pl.net_due.is_zero() || !pl.surplus.is_zero() {
+                self.known(&pl.platform)?;
+            }
         }
         self.atomic(|l| {
             let mut postings = Vec::new();
@@ -749,6 +760,12 @@ impl Ledger {
                             incurred_at: at,
                             remaining: shortfall,
                         });
+                    // Keep oldest first, so payments always clear the oldest amount.
+                    l.platforms
+                        .get_mut(&pl.platform)
+                        .expect("checked")
+                        .debts
+                        .sort_by_key(|d| d.incurred_at);
                 }
                 let mut left = pl.net_due;
                 for id in l.consumption_order(&pl.platform) {

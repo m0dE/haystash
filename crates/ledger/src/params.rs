@@ -183,6 +183,25 @@ impl Default for CreditParams {
     }
 }
 
+impl CreditParams {
+    /// A discount above 100% would underflow the purchase check; the standing states must
+    /// come in their stated order (grace, writes stopped, read-only, deletion protection
+    /// ends), or a platform could skip a step.
+    pub fn validate(&self) -> Result<()> {
+        if self.max_discount.0 > Bps::WHOLE {
+            return Err(LedgerError::InvalidParams("max discount above 100%".into()));
+        }
+        if !(self.writes_stop_after_days <= self.read_only_after_days
+            && self.read_only_after_days <= self.deletion_protected_days)
+        {
+            return Err(LedgerError::InvalidParams(
+                "writes stop, read-only and deletion protection must come in that order".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Bonds and penalties in dollars (design 02 §8). All placeholders.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BondParams {
@@ -271,6 +290,7 @@ pub struct Params {
 impl Params {
     pub fn validate(&self) -> Result<()> {
         self.settlement.validate()?;
-        self.market.validate()
+        self.market.validate()?;
+        self.credits.validate()
     }
 }

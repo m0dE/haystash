@@ -65,7 +65,9 @@ The rule is written at the top of `src/settlement.rs`. The main choices:
 ### Market (`market`)
 - **Mode selection.** Only staked asks count. There must be at least 5 distinct ownership
   groups, and no group may hold more than 1/3 of the staked capacity (an exact comparison).
-  Light nodes are price takers, so they count towards neither test.
+  Light nodes are price takers, so they count towards neither test. A group counts towards
+  the 5 only if it offers at least half an equal share (10% with the placeholders); added in
+  review, so that token asks cannot switch a thin market to the auction (see REVIEW.md).
 - **Posted mode.** The price does not change while utilisation (used ÷ accepted last week) is
   inside a dead band of 60–75%, taken from §7.2. Outside the band the step is proportional,
   `p × u / 70%`, then clamped to the band and to ±10%. With no previous price it starts at the
@@ -135,8 +137,12 @@ The rule is written at the top of `src/settlement.rs`. The main choices:
   prices, parameters, every platform's gross and net, every space's charge and every payout line.
   It also checks the report's own integrity.
 - The **digest makes any change to a record visible**, including fields that do not change any
-  amount (for example hot GB-months). `exact()` means nothing differs. `within(tolerance)` means
-  every amount is within the tolerance (1% for the gate) and the report is intact.
+  amount (for example hot GB-months). The commitment is also compared, so a change anywhere in
+  the report is visible. `exact()` means nothing differs. `within(tolerance)` means every
+  amount is within the tolerance (1% for the gate), the report is intact, and its epoch,
+  parameters and prices are the recount's.
+- `verify_integrity` (and so `apply_settlement`) recomputes every line of a report from its
+  own numbers, not only conservation (added in review).
 - A difference between usage per region and tier and the work credited to holders is listed in
   `metering_mismatches` but is not judged.
 
