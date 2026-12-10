@@ -8,7 +8,7 @@ A way to build business software where each customer's data lives on that custom
 
 ## Status
 
-**A research prototype.** It runs today as a local test network on one machine, with every part as real code talking over HTTP. There is no public network, nothing is deployed, nobody outside the project has audited it (the reviews so far are internal), and there is no packaged desktop app. [Haystash DB](/docs.html) is the product you can use today.
+**A research prototype.** It runs today as a local test network on one machine, with every part as real code talking over HTTP. There is no public network, nothing is deployed, nobody outside the project has audited it (the reviews so far are internal), and there is no packaged desktop app. There is nothing to sign up for or buy yet.
 
 ## The idea
 
@@ -121,7 +121,7 @@ A customer PC that lends disk gives at most 500 MB and 50 MB of traffic a day. T
 
 ## Who pays, who is paid
 
-The design keeps payment simple for the people using the software. A platform pays in ordinary money, per space per month. Operators of relays and storage nodes are paid for bytes they store and serve, and only while they pass the checks. A customer's PC that lends spare disk earns a small credit against its platform's bill: cents a month, not an income. End users and customers never handle a wallet.
+The design keeps payment simple for the people using the software. A platform pays in ordinary money, per space per month. Operators of relays and storage nodes are paid for bytes they store and serve, and only while they pass the checks. A customer's PC that lends spare disk gets a small credit against its platform's bill: cents a month, not an income. End users and customers never handle a wallet.
 
 The repository has the bookkeeping for this in dollars (`crates/ledger`): prices, metering, the split between operators and the network, invoices, and a recount that anyone can run. No prices are set and nothing is charged.
 
@@ -135,6 +135,7 @@ All of it is in the [repository](https://github.com/m0dE/haystash), in Rust, wit
 
 | Part | Crate | What it does |
 | --- | --- | --- |
+| Core | `crates/core` | The cryptography every other part uses: AES-256-GCM for data, X25519 with ML-KEM-1024 for keys, Ed25519 with ML-DSA-87 for signatures |
 | Spaces | `crates/space` | Keys, the member list, signed and sealed changes, ordering, the inbox, segments, snapshots, sync |
 | Pieces | `crates/pieces` | Cutting a segment into 30 pieces, placement under the spread rule, proofs of storage, repair planning |
 | Relay | `crates/relay` | Sync between devices, the inbox, recent data |
@@ -160,9 +161,3 @@ cargo run -p haystash-sim -- report   # the durability scenarios
 ```
 
 The script starts two relays, a coordinator, storage nodes, the hotel software company's server on port 7750 and two front desks at `http://127.0.0.1:7761` and `http://127.0.0.1:7762`. It prints a `curl` line that makes a booking. Set `CARGO_TARGET_DIR` to your own build folder first. Details are in `docs/network/README.md` in the repository.
-
-## Haystash DB and the network
-
-[Haystash DB](/docs.html) keeps your data in Postgres on a server and encrypts the columns you lock on the user's device. It fits an app that needs a server-side database and wants its most sensitive columns unreadable to that server.
-
-The network goes further: the whole of a customer's data lives on the customer's devices, and servers handle only sealed bytes. It asks more of the app, which has to work from a local copy. Both use the same cryptography (`crates/core`): X25519 with ML-KEM-1024 for keys, Ed25519 with ML-DSA-87 for signatures, AES-256-GCM for data.

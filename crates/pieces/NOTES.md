@@ -1,7 +1,7 @@
 # haystash-pieces: notes
 
 Choices made where the design was silent, what is simplified or left out, and what not to trust
-yet. Design references ("design 01", "D3") are to the project's internal design notes; the public
+yet. Design references ("design 01", "D3") are section labels of the network's design; its public
 description is `docs/network/PROTOCOL.md`.
 
 ## Choices

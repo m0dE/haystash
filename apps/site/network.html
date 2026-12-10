@@ -36,7 +36,6 @@
     <a href="#upgrades">Upgrades</a>
     <a href="#built">What is built</a>
     <a href="#try">Run it locally</a>
-    <a href="#db">Haystash DB and the network</a>
   </aside>
 
   <article>
@@ -44,7 +43,7 @@
     <p style="margin-top:14px">A way to build business software where each customer's data lives on that customer's own devices, and everything else, including the software company and Haystash, handles only sealed bytes.</p>
 
     <h2 id="status">Status</h2>
-    <p><b>A research prototype.</b> It runs today as a local test network on one machine, with every part as real code talking over HTTP. There is no public network, nothing is deployed, nobody outside the project has audited it (the reviews so far are internal), and there is no packaged desktop app. <a href="/docs.html">Haystash DB</a> is the product you can use today.</p>
+    <p><b>A research prototype.</b> It runs today as a local test network on one machine, with every part as real code talking over HTTP. There is no public network, nothing is deployed, nobody outside the project has audited it (the reviews so far are internal), and there is no packaged desktop app. There is nothing to sign up for or buy yet.</p>
 
     <h2 id="idea">The idea</h2>
     <p><b>The problem.</b> In ordinary business software, every customer's data sits readable in one company's cloud. An attacker gets in somewhere small, reaches something with broad access, and takes every customer's data at once.</p>
@@ -147,7 +146,7 @@
     </ul>
 
     <h2 id="money">Who pays, who is paid</h2>
-    <p>The design keeps payment simple for the people using the software. A platform pays in ordinary money, per space per month. Operators of relays and storage nodes are paid for bytes they store and serve, and only while they pass the checks. A customer's PC that lends spare disk earns a small credit against its platform's bill: cents a month, not an income. End users and customers never handle a wallet.</p>
+    <p>The design keeps payment simple for the people using the software. A platform pays in ordinary money, per space per month. Operators of relays and storage nodes are paid for bytes they store and serve, and only while they pass the checks. A customer's PC that lends spare disk gets a small credit against its platform's bill: cents a month, not an income. End users and customers never handle a wallet.</p>
     <p>The repository has the bookkeeping for this in dollars (<code>crates/ledger</code>): prices, metering, the split between operators and the network, invoices, and a recount that anyone can run. No prices are set and nothing is charged.</p>
 
     <h2 id="upgrades">Upgrades</h2>
@@ -157,6 +156,7 @@
     <p>All of it is in the <a href="https://github.com/m0dE/haystash">repository</a>, in Rust, with tests:</p>
     <table>
       <tr><th>Part</th><th>Crate</th><th>What it does</th></tr>
+      <tr><td>Core</td><td><code>crates/core</code></td><td>The cryptography every other part uses: AES-256-GCM for data, X25519 with ML-KEM-1024 for keys, Ed25519 with ML-DSA-87 for signatures</td></tr>
       <tr><td>Spaces</td><td><code>crates/space</code></td><td>Keys, the member list, signed and sealed changes, ordering, the inbox, segments, snapshots, sync</td></tr>
       <tr><td>Pieces</td><td><code>crates/pieces</code></td><td>Cutting a segment into 30 pieces, placement under the spread rule, proofs of storage, repair planning</td></tr>
       <tr><td>Relay</td><td><code>crates/relay</code></td><td>Sync between devices, the inbox, recent data</td></tr>
@@ -178,15 +178,12 @@ cargo test -p haystash-devnet         # the end-to-end tests
 cargo run -p haystash-sim -- report   # the durability scenarios</code></pre>
     <p>The script starts two relays, a coordinator, storage nodes, the hotel software company's server on port 7750 and two front desks at <code>http://127.0.0.1:7761</code> and <code>http://127.0.0.1:7762</code>. It prints a <code>curl</code> line that makes a booking. Set <code>CARGO_TARGET_DIR</code> to your own build folder first. Details are in <code>docs/network/README.md</code> in the repository.</p>
 
-    <h2 id="db">Haystash DB and the network</h2>
-    <p><a href="/docs.html">Haystash DB</a> keeps your data in Postgres on a server and encrypts the columns you lock on the user's device. It fits an app that needs a server-side database and wants its most sensitive columns unreadable to that server.</p>
-    <p>The network goes further: the whole of a customer's data lives on the customer's devices, and servers handle only sealed bytes. It asks more of the app, which has to work from a local copy. Both use the same cryptography (<code>crates/core</code>): X25519 with ML-KEM-1024 for keys, Ed25519 with ML-DSA-87 for signatures, AES-256-GCM for data.</p>
   </article>
 </div>
 <footer>
   <div class="wrap foot">
-    <p>Haystash · Apache-2.0</p>
-    <p><a href="/docs.html">Docs</a> <a href="/terms.html">Terms</a> <a href="/privacy.html">Privacy</a></p>
+    <p>Haystash is open source (Apache-2.0).</p>
+    <p><a href="/network.html">How it works</a> <a href="https://github.com/m0dE/haystash">GitHub</a> <a href="/terms.html">Terms</a> <a href="/privacy.html">Privacy</a></p>
   </div>
 </footer>
 </body>

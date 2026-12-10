@@ -1,9 +1,9 @@
 # Security policy
 
-> **Status: not yet independently audited.** Haystash has had no external security audit. Do not
-> use it for production data until an external audit is complete. The threat model,
-> guarantees with their tests, and known limits are in [`docs/db/SECURITY.md`](docs/db/SECURITY.md),
-> and for the Haystash Network prototype in [`docs/network/SECURITY.md`](docs/network/SECURITY.md).
+> **Status: a research prototype, not audited.** Haystash runs as a local test network on one
+> machine; nothing is deployed. It has had no outside security audit. Do not use it for real data
+> until one is complete. The threat model, guarantees with their tests, and known limits are in
+> [`docs/network/SECURITY.md`](docs/network/SECURITY.md).
 
 ## Reporting a vulnerability
 
@@ -34,23 +34,15 @@ within **10 business days**.
 | In scope | Path |
 |---|---|
 | Core cryptography: keys, encryption, signatures, custody, encoding | `crates/core` |
-| Key Gate: split-key custody, policy and risk checks, devices, recovery, approvals, access log | `crates/gate` |
-| Client SDK: the one implementation of the client protocol (native and WASM) | `crates/sdk` |
-| Browser bindings | `crates/db-wasm` |
-| Haystash DB: server, data and admin APIs, client, console, importer, the journal example | `crates/db`, `packages/db`, `packages/cli`, `apps/console`, `apps/site/demo` |
-| The Keeper (off by default) | `crates/keeper` |
-| Haystash Network prototype: spaces, member list and sync rules; pieces, placement and audits; relay; storage node; coordinator; member device, gate and recovery kit; bookkeeping; simulator; test network and hotel example | `crates/space`, `crates/pieces`, `crates/relay`, `crates/node`, `crates/coordinator`, `crates/device`, `crates/ledger`, `crates/sim`, `crates/devnet`, `crates/demo-pms` |
+| The network: spaces, member list and sync rules; pieces, placement and audits; relay; storage node; coordinator; member device, gate and recovery kit; bookkeeping; simulator; test network and hotel example | `crates/space`, `crates/pieces`, `crates/relay`, `crates/node`, `crates/coordinator`, `crates/device`, `crates/ledger`, `crates/sim`, `crates/devnet`, `crates/demo-pms` |
 
-Especially interesting: anything that lets the server, its operator, the platform or a network
-attacker read plaintext from a locked column, substitute keys, bypass the Key Gate, unlock
-without all required factors, or edit the access log without detection. In the Haystash
-Network: anything that lets a relay, storage node, coordinator, platform or sender read a
-space's data, or a removed member regain access.
+Especially interesting: anything that lets a relay, storage node, coordinator, platform, sender
+or network attacker read a space's data, substitute keys, unlock a device without both factors,
+or forge a change; and anything that lets a removed member regain access.
 
 **Out of scope:**
 
 - Limits already documented under "Known limits" in
-  [`docs/db/SECURITY.md`](docs/db/SECURITY.md#known-limits) or
   [`docs/network/SECURITY.md`](docs/network/SECURITY.md#known-limits) (for example metadata such as
   timing and size ranges, or malware on the user's device). New ways to make those worse are
   in scope.
@@ -87,8 +79,8 @@ We follow coordinated disclosure with a **90-day** default:
 We will not pursue or support legal action against anyone who researches and reports
 vulnerabilities in good faith under this policy. Good faith means you:
 
-- only test against systems you own or run yourself (for example a local `scripts/db-dev.sh`
-  server), or have explicit permission to test;
+- only test against systems you own or run yourself (for example a local test network started
+  with `scripts/net-dev.sh`), or have explicit permission to test;
 - do not access, change or destroy data that is not yours, and stop as soon as you reach
   someone else's data;
 - do not degrade service for others (no denial-of-service testing on shared infrastructure);
