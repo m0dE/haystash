@@ -57,7 +57,9 @@ This repository also holds Haystash DB, the locked-columns database Haystash sta
 Postgres with sign-in, a data API and a JavaScript client. Values in the columns you lock are
 encrypted on the user's device, and the user's key is split between the platform's Key Gate and
 the user's device. It runs as one server, hosted or self-hosted. It is a prototype, not audited.
-The rest of this section is about it.
+The rest of this section is about it. On the website: [Docs](https://haystash.com/docs.html) ·
+[Hosted: getting started](https://haystash.com/hosted.html) (the hosted service is open to
+everyone) · [Self-hosting](https://haystash.com/self-hosting.html).
 
 ### How an app is put together
 
