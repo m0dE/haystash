@@ -21,7 +21,7 @@ case "${1:-}" in
 esac
 
 export PATH="$HOME/.cargo/bin:$PATH" CARGO_BUILD_JOBS=2 CARGO_INCREMENTAL=0
-export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-/app/data/home/worktrees/ticket-ad10cb4a/target}"
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}"
 BIN="$CARGO_TARGET_DIR/debug"
 DATA=.net-dev
 PROPERTY=harbour-view
