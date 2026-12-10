@@ -1160,6 +1160,14 @@ version = "0.1.0"
 [[package]]
 name = "haystash-space"
 version = "0.1.0"
+dependencies = [
+ "haystash-core",
+ "proptest",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
 
 [[package]]
 name = "hkdf"

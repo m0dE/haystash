@@ -5,4 +5,17 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = ["sqlite"]
+# `SqliteStore`, a `LocalStore` on one SQLite file.
+sqlite = ["dep:rusqlite"]
+
 [dependencies]
+haystash-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+rusqlite = { workspace = true, optional = true }
+
+[dev-dependencies]
+proptest.workspace = true
