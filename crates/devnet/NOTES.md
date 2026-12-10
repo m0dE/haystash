@@ -15,7 +15,9 @@ Status: prototype. Local only, not audited. Nothing here is deployed.
 - `haystash-devnet` (binary, `launcher.rs`): the same set as real services on fixed ports of
   127.0.0.1 with the machine's clock (relays 7701/7702, coordinator 7710, gate 7711, escrow
   7712, anchors from 7720; 12 anchors, 20 light nodes; 60-second epochs). Writes the platform
-  keys (`plat-<i>.key`) and `net.json` to its data directory. Ctrl-C stops it.
+  keys (`plat-<i>.key`) and `net.json` to its data directory. Ctrl-C stops it. The gate and escrow
+  take enrolments only with the token in `enroll.token` (tests: the device crate's
+  `TEST_ENROLL_TOKEN`, as `ENROLL_TOKEN`).
 - `tests/stories.rs`: the end-to-end stories 1–4 and 6–8 plus one on the grant desk;
   `tests/nobody_else_can_read.rs`: story 5 (it also runs the demo platform backend).
 
