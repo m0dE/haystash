@@ -30,8 +30,8 @@ impl UserKeys {
         }
     }
     /// A 32-byte key derived from the root for one labelled purpose (the four values are the
-    /// label). It never leaves the device. The name and the derivation labels are kept from
-    /// the earlier format so keys already derived stay the same.
+    /// label). It never leaves the device. The name and the derivation labels are fixed:
+    /// changing them would change every key already derived.
     pub fn locked_key(&self, project: &str, table: &str, column: &str, epoch: u32) -> [u8; 32] {
         let mut t = Transcript::new("haystash-locked-key:v1");
         t.str(project)
@@ -56,8 +56,8 @@ impl UserKeys {
     }
 }
 
-/// The factor pairs of M3, and the extra wraps of SPEC §7 items 18 and 19. Each kind is sealed
-/// under its own label, so one never opens as another.
+/// The factor pairs of M3, and two extra wraps (passkey, outside key service). Each kind is
+/// sealed under its own label, so one never opens as another.
 pub enum Wrap<'a> {
     Device {
         device_secret: &'a Secret,
@@ -78,7 +78,8 @@ pub enum Wrap<'a> {
         user: &'a str,
         credential: &'a str,
     },
-    /// Opened by the secret the Keeper gives for the user's sign-in, with the gate's half.
+    /// Opened by a secret an outside key service gives for the user's sign-in, with the gate's
+    /// half. The network crates do not use it.
     Keeper {
         keeper_secret: &'a Secret,
         gate_secret: &'a Secret,
@@ -328,7 +329,7 @@ pub struct RecoveryProof {
     pub ts: u64,
 }
 
-/// Signed by the user key: "record this extra wrap of my keys, now" (SPEC §7 items 18 and 19).
+/// Signed by the user key: "record this extra wrap of my keys, now".
 /// `kind` is `"passkey"` (with `ref` the WebAuthn credential id, base64url) or `"keeper"` (with
 /// `ref` empty); `ticket` is the gate's sealed copy of the wrap's gate half from `/wraps/new`.
 /// Checked as a [`RecoveryProof`] is: only a holder of the root can sign it.
@@ -472,8 +473,8 @@ mod tests {
         );
     }
 
-    /// SPEC §7 items 18 and 19: a passkey wrap opens only with its own PRF output, gate half,
-    /// user and credential; a Keeper wrap only with its own Keeper secret, gate half and user;
+    /// A passkey wrap opens only with its own PRF output, gate half, user and credential; a
+    /// `Keeper` wrap only with its own secret, gate half and user;
     /// neither opens as the other or as the recovery wrap.
     #[test]
     fn passkey_and_keeper_wraps_open_only_with_their_own_inputs() {
@@ -560,7 +561,7 @@ mod tests {
         assert!(as_recovery(&w).is_err() && as_recovery(&k).is_err());
     }
 
-    /// The claim a device signs to add a passkey or Keeper wrap: field `ref` on the wire.
+    /// The claim a device signs to add a passkey or `Keeper` wrap: field `ref` on the wire.
     #[test]
     fn wrap_proof_names_its_reference_ref() {
         let p = WrapProof {
@@ -580,7 +581,7 @@ mod tests {
         assert_eq!(KIND_WRAP, "wrap");
     }
 
-    /// C2 and H1 (SPEC §8): the code is the first part from the keys and a 40-bit secret part.
+    /// C2 and H1: the code is the first part from the keys and a 40-bit secret part.
     #[test]
     fn approval_code_has_a_key_part_and_a_secret_part() {
         let (sp, bp) = (SigningKey::generate(), BoxKey::generate());

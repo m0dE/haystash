@@ -31,8 +31,8 @@ and counts below are design values, most of them placeholders in the code.
 
 ## 1. Building blocks
 
-Every cryptographic operation comes from `haystash-core` ([`crates/core`](../../crates/core)),
-the same code Haystash DB uses. The network crates add no primitives.
+Every cryptographic operation comes from `haystash-core` ([`crates/core`](../../crates/core)).
+The network crates add no primitives.
 
 - **Signatures** are hybrid Ed25519 + ML-DSA-87. A signature is 4,691 bytes: 64 for Ed25519 and
   4,627 for ML-DSA-87. Both halves must verify.

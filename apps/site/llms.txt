@@ -8,14 +8,6 @@ Each page below is plain Markdown, with links relative to this site.
 
 - [Haystash Network](/network.md): the status, the idea, how it works, a hotel software example, who can see what, what a breach gets, the durability numbers and their limits, what is built, and how to run it locally.
 
-## Haystash DB, the earlier product
-
-Haystash started as Haystash DB: Postgres with a data API, sign-in and a JavaScript client, where the columns you lock are encrypted on the user's device and each user's key is split between the server's Key Gate and the user's device. It runs as one server. Self-hosting works, and the hosted service run by Haystash is open to everyone. It is an unaudited prototype.
-
-- [Docs](/docs.md): quickstart, concepts, example apps (two live: /demo/ and /offline-demo/), the client, apps with their own sign-in, migrating from Postgres or MongoDB, offline tables, the console and keys, the HTTP API, the security model and its limits.
-- [Hosted: getting started](/hosted.md): sign up, create a project, connect, plans and prices, billing, backups, and what Haystash can and cannot see.
-- [Self-hosting](/self-hosting.md): Docker Compose, the binary, settings, TLS, backups, restoring, upgrades.
-
 ## Optional
 
-- [Haystash Network](/network.html), [Docs](/docs.html), [Hosted](/hosted.html), [Self-hosting](/self-hosting.html) as HTML: same content.
+- [Haystash Network](/network.html) as HTML: same content.
