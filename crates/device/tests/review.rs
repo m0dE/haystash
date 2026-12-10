@@ -453,8 +453,10 @@ async fn local_api_refuses_browser_attacks() {
         "app://desk"
     );
     // Oversized bodies are refused.
+    // Sent on a connection of its own: the server may close it mid-upload, and the shared
+    // client must not pick that half-closed connection for the next request.
     let big = format!(r#"{{"x":"{}"}}"#, "a".repeat(2 * 1024 * 1024));
-    let r = http
+    let r = reqwest::Client::new()
         .put(format!("{base}/v1/records/rooms/2"))
         .bearer_auth(&token)
         .header("content-type", "application/json")
