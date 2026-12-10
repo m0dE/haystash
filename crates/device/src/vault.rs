@@ -1,6 +1,6 @@
 //! Key storage on disk (D5): the device's keys exist on disk only wrapped under two factors.
 //!
-//! Files in the data directory:
+//! Files in the data directory (the directory itself is made readable by its owner only):
 //!
 //! | File | What | Readable alone? |
 //! |---|---|---|
@@ -8,15 +8,21 @@
 //! | `device-factor.key` | the **device factor** (32 random bytes) | opens nothing alone |
 //! | `keys.wrapped` | the device's root (from which its signing and box keys come), wrapped by `custody::Wrap::Device` under the device factor **and** the gate factor | no |
 //! | `keyring.sealed` | every space secret held, each sealed to the device's own box key | no |
+//! | `approval.sealed` | while joining: the approval code this device shows, sealed under its root | no |
 //!
 //! In a real app the device factor belongs in the OS keystore (Keychain, DPAPI, Secret
 //! Service), not in a file; the file is the prototype's stand-in. The **gate factor** is kept by
 //! the platform's [`crate::gate::GateService`] and fetched at unlock with a request signed by
-//! an unlock key derived from the device factor. Refusing it is freeze.
+//! an unlock key derived from the device factor (once-only, and the answer is sealed to a
+//! one-time key in the request). Refusing it is freeze.
+//!
+//! Every file here is written with mode 0600 from the start (never world-readable, not even
+//! for a moment).
 
 use crate::error::{invalid, DeviceError, Result};
 use crate::gate::{self, EnrollIn, GateClient};
-use haystash_core::custody::{UserKeys, Wrap, KIND_UNLOCK};
+use haystash_core::custody::{split_approval_code, ApprovalSecret, UserKeys, Wrap};
+use haystash_core::local::{local_open, local_seal, LocalCtx};
 use haystash_core::Secret;
 use haystash_space::member::DeviceKeys;
 use haystash_space::secrets::{Keyring, SealedSecret};
@@ -28,6 +34,7 @@ pub const IDENTITY_FILE: &str = "device.json";
 pub const FACTOR_FILE: &str = "device-factor.key";
 pub const WRAPPED_FILE: &str = "keys.wrapped";
 pub const KEYRING_FILE: &str = "keyring.sealed";
+pub const APPROVAL_FILE: &str = "approval.sealed";
 
 /// The public description of this device.
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -54,16 +61,35 @@ pub fn storage_key(u: &UserKeys, space: &SpaceId) -> [u8; 32] {
     u.locked_key("haystash-device", space.as_str(), "local-store", 0)
 }
 
-/// Write a file readable only by this user (where the platform allows it).
+/// Write a file readable only by this user (where the platform allows it). The temporary file
+/// is created with mode 0600, so the bytes are never readable by others, then renamed.
 pub fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
     let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, bytes)?;
+    let _ = std::fs::remove_file(&tmp);
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(&tmp)?;
+    f.write_all(bytes)?;
+    f.sync_all()?;
+    drop(f);
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+/// Make the data directory (readable by its owner only, where the platform allows it).
+pub fn make_private_dir(dir: &Path) -> Result<()> {
+    std::fs::create_dir_all(dir)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
     }
-    std::fs::rename(&tmp, path)?;
     Ok(())
 }
 
@@ -77,7 +103,7 @@ pub async fn create(
     gate: &GateClient,
     enroll_token: Option<&str>,
 ) -> Result<Identity> {
-    std::fs::create_dir_all(dir)?;
+    make_private_dir(dir)?;
     if dir.join(IDENTITY_FILE).exists() {
         return invalid("this directory already holds a device");
     }
@@ -133,14 +159,27 @@ pub fn identity(dir: &Path) -> Result<Identity> {
     Ok(serde_json::from_slice(&std::fs::read(p)?)?)
 }
 
+/// Ask the gate for the gate factor with a fresh, once-only request bound to a one-time reply
+/// key. `Err(Frozen)` if the gate refuses.
+async fn fetch_factors(
+    dir: &Path,
+    ident: &Identity,
+    gate: &GateClient,
+    now: u64,
+) -> Result<(Secret, Secret)> {
+    let device_factor = Secret::from_b64(std::fs::read_to_string(dir.join(FACTOR_FILE))?.trim())?;
+    let unlock = gate::unlock_key(&device_factor, "device");
+    let gate_factor = gate
+        .fetch_factor(&unlock, &ident.space, &ident.device, now)
+        .await?;
+    Ok((device_factor, gate_factor))
+}
+
 /// Unlock: fetch the gate factor with a signed request, then unwrap the keys.
 /// `Err(Frozen)` if the gate refuses.
 pub async fn unlock(dir: &Path, gate: &GateClient, now: u64) -> Result<(Identity, UserKeys)> {
     let ident = identity(dir)?;
-    let device_factor = Secret::from_b64(std::fs::read_to_string(dir.join(FACTOR_FILE))?.trim())?;
-    let unlock = gate::unlock_key(&device_factor, "device");
-    let proof = gate::proof(&unlock, KIND_UNLOCK, &ident.space, &ident.device, now);
-    let gate_factor = gate.factor(&proof).await?;
+    let (device_factor, gate_factor) = fetch_factors(dir, &ident, gate, now).await?;
     let wrapped = std::fs::read_to_string(dir.join(WRAPPED_FILE))?;
     let keys = Wrap::Device {
         device_secret: &device_factor,
@@ -153,6 +192,14 @@ pub async fn unlock(dir: &Path, gate: &GateClient, now: u64) -> Result<(Identity
         return invalid("the unwrapped keys are not this device's");
     }
     Ok((ident, keys))
+}
+
+/// Ask the gate again whether this device may stay unlocked (a running device re-checks
+/// periodically, so a freeze stops it). `Err(Frozen)` if the gate refuses; other errors mean
+/// the gate could not be asked.
+pub async fn recheck(dir: &Path, gate: &GateClient, now: u64) -> Result<()> {
+    let ident = identity(dir)?;
+    fetch_factors(dir, &ident, gate, now).await.map(|_| ())
 }
 
 /// Persist the keyring, every secret sealed to this device's own box key.
@@ -171,4 +218,53 @@ pub fn load_keyring(dir: &Path, space: &SpaceId, keys: &DeviceKeys) -> Result<Ke
         }
     }
     Ok(ring)
+}
+
+fn approval_key(keys: &UserKeys, space: &str) -> [u8; 32] {
+    keys.locked_key("haystash-device", space, "approval-code", 0)
+}
+
+fn approval_ctx(space: &str) -> LocalCtx<'_> {
+    LocalCtx {
+        project: "haystash-device",
+        user: space,
+        store: "joining",
+        key: "approval-code",
+    }
+}
+
+/// Keep the approval code a joining device shows (sealed under its root), so a restart shows
+/// the same code and can still check the `add` made with it.
+pub fn save_approval_code(dir: &Path, keys: &UserKeys, space: &str, code: &str) -> Result<()> {
+    let sealed = local_seal(
+        &approval_key(keys, space),
+        &approval_ctx(space),
+        code.as_bytes(),
+    );
+    write_private(&dir.join(APPROVAL_FILE), &sealed)
+}
+
+/// The approval code kept by [`save_approval_code`] and its secret half, if any.
+pub fn load_approval_code(
+    dir: &Path,
+    keys: &UserKeys,
+    space: &str,
+) -> Result<Option<(String, ApprovalSecret)>> {
+    let p = dir.join(APPROVAL_FILE);
+    if !p.exists() {
+        return Ok(None);
+    }
+    let plain = local_open(
+        &approval_key(keys, space),
+        &approval_ctx(space),
+        &std::fs::read(p)?,
+    )?;
+    let code = String::from_utf8(plain).map_err(|_| DeviceError::Invalid("approval".into()))?;
+    let (_, secret) = split_approval_code(&code)?;
+    Ok(Some((code, secret)))
+}
+
+/// Forget the approval code once joined.
+pub fn drop_approval_code(dir: &Path) {
+    let _ = std::fs::remove_file(dir.join(APPROVAL_FILE));
 }

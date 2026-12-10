@@ -40,7 +40,9 @@ const USAGE: &str = "usage: haystash-device [--dir DIR] <command>
   export [--out FILE]
   gate [--listen ADDR] [--db FILE] [--escrow-delay-ms MS] [--enroll-token T] [--admin-token T]
        (a development gate or escrow; platforms mount GateService::router instead)
-The data directory defaults to $HAYSTASH_DEVICE_DIR or ./haystash-device.";
+The data directory defaults to $HAYSTASH_DEVICE_DIR or ./haystash-device.
+init and join also take --enroll-token T and --escrow-enroll-token T (gates take no enrolment
+without one).";
 
 /// Flags (`--name value`, repeatable) and positional arguments.
 struct Args {
@@ -120,6 +122,8 @@ fn config_from(a: &Args) -> Result<NodeConfig> {
         escrow: a.get("escrow"),
         region: a.get("region").unwrap_or_else(|| "eu".into()),
         cold_dir: a.get("cold-dir").map(PathBuf::from),
+        enroll_token: a.get("enroll-token"),
+        escrow_enroll_token: a.get("escrow-enroll-token"),
         ..NodeConfig::default()
     })
 }
@@ -140,7 +144,8 @@ fn write_out(out: Option<String>, v: &Value) -> Result<()> {
     let text = serde_json::to_string_pretty(v)?;
     match out {
         Some(p) => {
-            std::fs::write(&p, text)?;
+            // Plaintext export: readable by this user only.
+            haystash_device::vault::write_private(Path::new(&p), text.as_bytes())?;
             eprintln!("written to {p}");
         }
         None => println!("{text}"),

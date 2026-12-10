@@ -22,14 +22,14 @@
 //! (every changes segment). It cannot sign as a member, so it cannot write in the same space.
 //! It can export, and it can start a new space from the recovered records.
 
-use crate::archive::cold_changes;
+use crate::archive::cold_changes_checked;
 use crate::clock::Clock;
 use crate::cold::ColdStore;
 use crate::error::{DeviceError, Result};
 use crate::gate::{self, EnrollIn, GateClient, KIND_ANNOUNCE};
 use crate::node::{export_store, DeviceNode, NodeConfig, SCHEMA};
 use haystash_core::crypto::{hkdf32, SigningKey};
-use haystash_core::custody::{RecoveryCode, UserKeys, Wrap, KIND_UNLOCK};
+use haystash_core::custody::{RecoveryCode, UserKeys, Wrap};
 use haystash_core::encoding::b64;
 use haystash_core::Secret;
 use haystash_relay::RelayClient;
@@ -91,7 +91,8 @@ impl DeviceNode {
         let factor = Secret::random();
         let auth = auth_key(&code);
         let label = format!(
-            "recovery-kit/{}",
+            "{}{}",
+            gate::KIT_LABEL_PREFIX,
             haystash_core::crypto::key_id(auth.public())
         );
         let enroll = EnrollIn {
@@ -104,7 +105,9 @@ impl DeviceNode {
             .enroll(&enroll, cfg.enroll_token.as_deref())
             .await?;
         if let Some(e) = &cfg.escrow {
-            GateClient::new(e).enroll(&enroll, None).await?;
+            GateClient::new(e)
+                .enroll(&enroll, cfg.escrow_enroll_token.as_deref())
+                .await?;
         }
         let box_pub = rec.boxk.public().to_vec();
         self.commit_member(|st, now| Ok(vec![st.device.set_recovery(&st.view, &box_pub, now)?]))
@@ -127,6 +130,35 @@ impl DeviceNode {
                 wrapped,
             },
         })
+    }
+
+    /// Register an existing kit again, after the device that registered it was revoked (the
+    /// member line then drops the kit, and the `recovery-kit-dropped` warning shows). Proves the
+    /// kit is held: the kit factor is fetched from the platform's gate and the recovery identity
+    /// opened with the code; its box key is registered again (`set_recovery`) and gets every
+    /// secret held now and every later rekey.
+    ///
+    /// Only for a kit the revoked device cannot have kept a copy of: the device that made a kit
+    /// saw its code and its identity. If the revoked device may have been compromised and it
+    /// made this kit, make a new kit instead ([`DeviceNode::create_recovery_kit`]).
+    pub async fn register_recovery_kit(&self, kit: &RecoveryKit, code: &str) -> Result<()> {
+        if kit.space != self.space().as_str() {
+            return Err(DeviceError::Invalid("the kit is for another space".into()));
+        }
+        let code = RecoveryCode::parse(code)?;
+        let factor = GateClient::new(&kit.gate)
+            .fetch_factor(&auth_key(&code), &kit.space, &kit.label, self.now())
+            .await?;
+        let rec = Wrap::Recovery {
+            code: &code,
+            gate_secret: &factor,
+            user: &kit.space,
+        }
+        .open(&kit.wrapped)?;
+        let box_pub = rec.boxk.public().to_vec();
+        self.commit_member(|st, now| Ok(vec![st.device.set_recovery(&st.view, &box_pub, now)?]))
+            .await?;
+        Ok(())
     }
 }
 
@@ -156,6 +188,8 @@ pub struct Recovered {
     pub segments: usize,
     pub changes: usize,
     pub state_hash: Hash32,
+    /// Cold segments refused and holes found while reading (empty when all is well).
+    pub warnings: Vec<String>,
 }
 
 impl Recovered {
@@ -208,14 +242,9 @@ pub async fn recover(
             .clone()
             .ok_or_else(|| DeviceError::Gate("this kit has no escrow".into()))?,
     };
-    let p = gate::proof(
-        &auth_key(&code),
-        KIND_UNLOCK,
-        &kit.space,
-        &kit.label,
-        clock.now_ms(),
-    );
-    let factor = GateClient::new(&url).factor(&p).await?;
+    let factor = GateClient::new(&url)
+        .fetch_factor(&auth_key(&code), &kit.space, &kit.label, clock.now_ms())
+        .await?;
     let rec = Wrap::Recovery {
         code: &code,
         gate_secret: &factor,
@@ -232,7 +261,9 @@ pub async fn recover(
     }
     let view = view.ok_or(DeviceError::Offline)?;
     let keyring = recover_keyring(&view, &rec.boxk)?;
-    let (segments, changes) = cold_changes(cold, &view, &keyring).await?;
+    let read = cold_changes_checked(cold, &view, &keyring).await?;
+    let warnings: Vec<String> = read.refused.iter().chain(&read.gaps).cloned().collect();
+    let (segments, changes) = (read.segments, read.changes);
     // A reader with throwaway device keys: opening needs only the keyring.
     let reader = Device::from_parts(
         DeviceKeys::generate(),
@@ -254,6 +285,7 @@ pub async fn recover(
         keyring,
         segments,
         changes: n,
+        warnings,
     })
 }
 

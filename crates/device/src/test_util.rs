@@ -21,7 +21,10 @@ use std::sync::Arc;
 
 pub use haystash_relay::test_util::{all_files, copy_dir, DAY, MINUTE, T0};
 
-/// A gate (or escrow) served on a random local port.
+/// The enrolment token every test gate and escrow requires ([`TestNet::config`] passes it).
+pub const TEST_ENROLL_TOKEN: &str = "test-enroll-token";
+
+/// A gate (or escrow) served on a random local port. Enrolment needs [`TEST_ENROLL_TOKEN`].
 pub struct TestGate {
     pub service: GateService,
     pub url: String,
@@ -30,7 +33,9 @@ pub struct TestGate {
 
 impl TestGate {
     pub async fn start(mode: Mode, clock: Arc<dyn Clock>) -> TestGate {
-        let service = GateService::new(mode, clock, None).expect("gate");
+        let service = GateService::new(mode, clock, None)
+            .expect("gate")
+            .with_tokens(Some(TEST_ENROLL_TOKEN.into()), None);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind");
@@ -107,6 +112,8 @@ impl TestNet {
             relays: self.relays.iter().map(|r| r.url.clone()).collect(),
             gate: self.gate.url.clone(),
             escrow: Some(self.escrow.url.clone()),
+            enroll_token: Some(TEST_ENROLL_TOKEN.into()),
+            escrow_enroll_token: Some(TEST_ENROLL_TOKEN.into()),
             long_poll_ms: 1_000,
             ..NodeConfig::default()
         }
@@ -170,7 +177,9 @@ impl TestNet {
         s
     }
 
-    /// `sender` delivers one item to the space through relay `relay`.
+    /// `sender` delivers one item to the space through relay `relay`. The box key comes from
+    /// the member line the sender checks itself (`RelayClient::view` + `Sender::deliver_in`),
+    /// never from the relay's unchecked `/box` answer.
     pub async fn deliver(
         &self,
         relay: usize,
@@ -180,17 +189,10 @@ impl TestNet {
         payload: &[u8],
     ) {
         let r = &self.relays[relay];
-        let b = r.client().space_box(space).await.expect("box");
+        let view = r.client().view(space).await.expect("member line");
+        assert_eq!(view.space, *space, "the line is this space's");
         let claim = sender
-            .deliver(
-                space,
-                &b.space_box,
-                b.epoch,
-                DeliveryId::random(),
-                kind,
-                payload,
-                r.now(),
-            )
+            .deliver_in(&view, DeliveryId::random(), kind, payload, r.now())
             .expect("deliver");
         let s = r
             .client()
