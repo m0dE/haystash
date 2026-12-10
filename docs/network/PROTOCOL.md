@@ -145,24 +145,27 @@ What follows from the rule, and is listed as a limit in [SECURITY.md](SECURITY.m
 ### Adding a device
 
 1. The new device makes its keys and shows an approval code: 80 bits derived from its public
-   keys, followed by a secret part.
+   keys, followed by a secret part. The code is kept sealed on the device until it has joined,
+   so a restart shows the same code.
 2. Its public keys travel to an existing member as a join request, by any channel.
 3. The person types the code shown on the new device into the existing member. The member
    checks the code's first part against the keys in the request (constant time) and signs an
-   `add` that seals the space secrets to the new device's box key.
-4. The new device downloads the member list and the data, and checks everything against the
-   list.
+   `add` that seals the space secrets to the new device's box key, with the code's secret part
+   bound into the sealing (`add_device_approved`).
+4. The new device accepts only an `add` made with its own secret part (`join_approved`), then
+   downloads the member list and the data, and checks everything against the list.
 
-**Why:** the code stops a relay or the platform from slipping in a key of its own; the person
-compares what the new device shows with what the old one accepts. The space library also has a
-stronger pair of calls (`add_device_approved`, `join_approved`) that bind the code's secret part
-into the `add`, so the new device can also check the `add` it receives. The device crate does
-not use them yet; see the known limits.
+**Why:** the code stops a relay or the platform from slipping in a key of its own, on both
+sides. The approver refuses a code for other keys; the new device refuses an `add` that was not
+made with its code, so a relay working with a revoked device cannot hand it a made-up one. What
+the code does not cover: a brand-new device still trusts the member entries that come after its
+own `add` (see the known limits).
 
-Code: `crates/space/src/chain.rs` (`resolve`, `extend_line`), `member.rs` (`Device::add_device`,
-`retire`, `revoke`, `rekey`, `set_recovery`, `add_sender`), `relay_view.rs`
-(`check_member_entries`); `crates/device/src/node.rs` (joining, approval, member writes);
-`crates/core/src/custody.rs` (`full_approval_code`, `approval_code_matches`).
+Code: `crates/space/src/chain.rs` (`resolve`, `extend_line`), `member.rs`
+(`Device::add_device_approved`, `join_approved`, `retire`, `revoke`, `rekey`, `set_recovery`,
+`add_sender`), `relay_view.rs` (`check_member_entries`); `crates/device/src/node.rs` (joining,
+approval, member writes), `vault.rs` (the sealed code); `crates/core/src/custody.rs`
+(`full_approval_code`, `approval_code_matches`).
 
 ## 5. Key epochs
 
@@ -317,6 +320,15 @@ warnings:
 | `chain-fork` | A device signed two changes at one place in its chain. |
 | `relay-down`, `push-refused`, `unreadable` | Unreachable; refused a push; a change no key opens. |
 
+Other warnings a device raises: `rekey-pending` (writes wait for a rekey), `recovery-announced`
+and `recovery-used` (see [the recovery kit](#15-the-recovery-kit)), `recovery-kit-dropped`,
+`restore`, `gate-unreachable` and `frozen`.
+
+A device also limits what a relay can make it do: it refuses a batch of more than 5,000 changes,
+5,000 inbox items or 2,000 member entries, ends a sync when a round brings nothing new, and keeps
+at most 64 member-signed fork claims as evidence. It does not yet cap the size of a relay's
+answer before reading it.
+
 The relay also signs its heads (`relay-heads`), so a device that later sees it serve less holds
 signed evidence. Detecting withholding needs a second source to compare with: another relay. LAN
 sync between a hotel's own PCs is designed but not built.
@@ -392,11 +404,37 @@ placement, in the newest member-signed space head.
 - **From the hot tier:** the member list from the relay's public route, the newest snapshot,
   then a sync for the changes since.
 - **From the cold tier (pieces):** the member list, then every changes segment rebuilt from
-  pieces, each checked against its manifest, whose signer is checked against the member list.
-  Cold restore does not yet use snapshot chunks.
+  pieces, each checked against its manifest. The manifest's full signature must be by a device
+  of the line, and every change in the segment must be the signer's own and count in the line.
+  A segment that fails is skipped and reported, and gaps in any device's chain are reported
+  (`restore` warnings), so one bad segment cannot block a restore. Cold restore does not yet use
+  snapshot chunks.
+- A hot restore that meets a snapshot signed by a revoked device skips it, tries older ones,
+  and falls back to replaying the changes.
+
+### The cold tier as built
+
+The device's cold tier is the coordinator (`CoordinatorCold`). A device submits its own
+member-signed manifest, and fetches a segment through the coordinator: pieces from anchors
+directly and from light nodes relayed, each checked, the result compared with the manifest.
+
+- **Billing grant.** The coordinator stores a segment only under a grant the platform signed for
+  that device's key. The device asks the platform's **grant desk** for it, proving it holds the
+  key; the desk signs only for an active device of the space, as the space's relays show it.
+- **The segment list.** The coordinator cannot list a space's segments, and a space head on a
+  relay lists only the segments of the device that signed it. So each device keeps its own list
+  (segment, blind id, manifest) and reports each blind id to the grant desk, which checks that the
+  coordinator holds it for this platform and that the manifest names this space. A wiped device
+  or a recovery kit asks the desk for the list, then the coordinator for each manifest. The
+  platform sees blind ids only.
+- **Limits.** A recovery kit has no grant of its own. In the end-to-end test the platform gives
+  the kit's reader key a grant by hand. So a kit that comes through the escrow, without the
+  platform, cannot yet read pieces through the coordinator. And the coordinator still lets the
+  key that signed a manifest read that segment, even after the device is revoked.
 
 Code: `crates/space/src/segment.rs`, `snapshot.rs`; `crates/pieces/src/manifest.rs`;
-`crates/device/src/archive.rs`, `cold.rs`; `crates/relay/src/relay.rs` (hot tier, gc).
+`crates/device/src/archive.rs`, `cold.rs`, `cold_coordinator.rs`; `crates/relay/src/relay.rs`
+(hot tier, gc).
 
 ## 10. Pieces
 
@@ -542,8 +580,9 @@ A light node is the storage node running on a customer's PC.
 Simplified against the design: the "never listens" rule is how the code is written, not
 something the operating system enforces; the separate low-privilege account, the sandbox, and
 the rules about metered connections, battery power and free disk are not built; there is no
-packaged app; the node binary itself has not been run outside tests; and the traffic cap is
-enforced by the node's own code, so it binds only an honest node.
+packaged app; the node binary itself has not been run outside tests (the local test network
+runs its storage nodes as tasks inside one process); and the traffic cap is enforced by the
+node's own code, so it binds only an honest node.
 
 Code: `crates/node/src/light.rs`, `store.rs`, `uplink.rs`; `crates/pieces/src/registry.rs`
 (vouches).
@@ -557,8 +596,10 @@ A device's keys are stored wrapped under two factors:
 - a **gate factor** kept by the platform's gate service.
 
 To unlock, the device signs a request with an unlock key derived from the device factor, and the
-gate returns the gate factor. Both are needed: the gate's database alone opens nothing, and the
-device's disk alone opens nothing.
+gate returns the gate factor. Both are needed: the gate's database alone opens nothing. The
+device's disk alone opens nothing while the device is frozen; but because the prototype's
+device factor is a plain file, a stolen disk that has not been frozen does open (see the known
+limits).
 
 **Freeze** is the gate refusing its factor, for one device or a whole space. The platform can
 freeze; it cannot decrypt. The network neither knows nor enforces a freeze: it happens at unlock
@@ -567,10 +608,17 @@ time on the device.
 **Why:** the platform needs a brake for a lost or stolen device and for an unpaid account, and
 the customer needs that brake to carry no power to read.
 
-As built, the device makes the gate factor itself and deposits it; the first deposit for a
-device wins. The gate's routes are open to any device unless the platform configures an
-enrolment secret, and its signed requests carry no nonce (a request seen in transit could be
-replayed within 5 minutes, so TLS is assumed).
+As built:
+
+- The device makes the gate factor itself and deposits it; the first deposit for a device wins.
+  Enrolment needs the gate's enrolment token; a gate started without one takes no enrolment.
+- Each request carries a random nonce and is accepted once, within 5 minutes. A request for the
+  factor also carries a one-time public key, and the factor comes back sealed to it, so a
+  request seen in transit gives nothing.
+- A running device asks the gate again every 10 minutes. When frozen, it drops its keys and
+  records from memory, stops syncing and refuses every call. Nothing on disk changes, so
+  unfreezing and reopening works. A gate it cannot reach does not lock it; it warns
+  (`gate-unreachable`) and keeps working offline.
 
 Code: `crates/device/src/gate.rs` (`GateService`, mode `Gate`), `vault.rs`;
 `crates/core/src/custody.rs` (`Wrap`).
@@ -588,14 +636,22 @@ The kit file (the space id, relay, gate and escrow addresses, the wrapped identi
 without the code, and the code is useless without the file and the kit factor.
 
 **The 72-hour rule.** With the platform's cooperation, the gate releases the kit factor at once,
-unless the platform froze the space. Without it, the kit holder announces the recovery to the
-escrow, which publishes the announcement and releases the factor only after **72 hours**. The
-escrow cannot be frozen. Member devices that know the escrow show a `recovery-announced`
-warning. **Why:** a frozen customer can still leave with its data, and the remaining members
-see it coming.
+unless the platform froze the space. It records each such release in a public list, and member
+devices show a `recovery-used` warning: visible, not prevented. Without the platform, the kit
+holder announces the recovery to the escrow, which publishes the announcement and releases the
+factor only after **72 hours**, for 7 days; after that the holder must announce and wait again.
+The escrow cannot be frozen. Member devices that know the escrow show a `recovery-announced`
+warning. Nobody can cancel an announcement. **Why:** a frozen customer can still leave with its
+data, and the remaining members see it coming. As built, this holds for the kit factor but not
+yet end to end: reading the backup pieces through the coordinator needs a read grant from the
+platform ([the cold tier as built](#the-cold-tier-as-built)).
+
+If the device that registered the kit is revoked, the member list drops the kit, members see
+`recovery-kit-dropped`, and a member can register the same kit again or make a new one.
 
 **What the kit can do:** open every secret sealed to it, read every closed segment from the
-cold tier, export plaintext, and start a new space from the recovered records. **What it
+cold tier (bad segments are skipped and reported), export plaintext, and start a new space from
+the recovered records. **What it
 cannot do:** sign as a member, so it cannot write in the same space, and it cannot log in to a
 relay, so it cannot read changes not yet in a closed segment (up to 7 days of them).
 
@@ -608,13 +664,18 @@ Code: `crates/device/src/recovery.rs`, `gate.rs` (mode `Escrow`, `RECOVERY_DELAY
   segments, each as a count and bytes (`GET /v1/meter`, for an operator key). Traffic is not
   counted yet.
 - **The coordinator** bills each live segment per epoch to the platform account named in a
-  **billing grant**: a claim the platform signs for one member key of one space. It credits
+  **billing grant**: a claim the platform signs for one member key of one space (the grant desk
+  above issues it). It credits
   each holder for the pieces it holds (an anchor through its operator, a light node as a small
   credit to its platform), and credits relay and repair traffic to itself.
 - **Settlement.** At each epoch the coordinator settles usage into the ledger and stores a
   settlement record with a Merkle commitment over the payout lines, so each party can be given a
-  proof of its own line. The ledger can recount a settlement from the raw records and report
-  every difference.
+  proof of its own line. Before booking a report, the ledger re-derives every line of it from
+  the report's own numbers and refuses any that differ, so a coordinator cannot, for example,
+  turn one platform's charge into another's credit. The ledger can recount a settlement from the
+  raw records; the recount compares the whole report, including its epoch, and reports every
+  difference. The ledger still takes the work each node did, and which platform owns a space,
+  from the coordinator.
 - Everything is in integer micro-dollars with one rounding rule (down, remainder to the
   network's own account). Nothing is charged; there is no payment system. The numbers in the
   code are placeholders, and no prices are set.

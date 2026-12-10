@@ -124,9 +124,9 @@ below, on a real hosted project, with a throwaway account.
 | `crates/device` | Network: a member device (local store, sync, backup, restore, gate and freeze, recovery kit, local API, command line). |
 | `crates/ledger` | Network: bookkeeping in dollars (usage, settlement, invoices, recount). Nothing is charged. |
 | `crates/sim` | Network: durability arithmetic and failure scenarios on the real placement and repair code. |
-| `crates/devnet` | Network: starts every part together for end-to-end tests and `scripts/net-dev.sh`. |
-| `crates/demo-pms` | Network: the hotel software example. |
-| `docs/` | The Haystash DB docs (`docs/db/`), the network docs (`docs/network/`), the algorithm list (`QUANTUM.md`) and internal plans and reviews. |
+| `crates/devnet` | Network: starts every part together, in one process for the end-to-end tests or on local ports for `scripts/net-dev.sh`. |
+| `crates/demo-pms` | Network: the hotel software example (the platform's server and a front desk page). |
+| `docs/` | The Haystash DB docs (`docs/db/`), the network docs (`docs/network/`) and the algorithm list (`QUANTUM.md`). |
 
 ## Tests
 
@@ -141,9 +141,10 @@ The network (no Postgres or Node needed):
 ```bash
 cargo test -p haystash-devnet            # end-to-end: relays, coordinator, storage nodes, devices
 cargo test -p haystash-space             # one network crate at a time (also pieces, relay, node,
-                                         # coordinator, device, ledger, sim)
+                                         # coordinator, device, ledger, sim, demo-pms)
 cargo run -p haystash-sim -- report      # the durability scenarios
 scripts/net-dev.sh                       # run the whole network and the hotel example locally
+scripts/net-dev.sh --smoke               # the same, one booking end to end, PASS or FAIL
 ```
 
 ## Limits, stated plainly

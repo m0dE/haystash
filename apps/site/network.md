@@ -8,7 +8,7 @@ A way to build business software where each customer's data lives on that custom
 
 ## Status
 
-**A research prototype.** It runs today as a local test network on one machine, with every part as real code talking over HTTP. There is no public network, nothing is deployed, nobody outside the project has audited it, and there is no packaged desktop app. [Haystash DB](/docs.html) is the product you can use today.
+**A research prototype.** It runs today as a local test network on one machine, with every part as real code talking over HTTP. There is no public network, nothing is deployed, nobody outside the project has audited it (the reviews so far are internal), and there is no packaged desktop app. [Haystash DB](/docs.html) is the product you can use today.
 
 ## The idea
 
@@ -66,7 +66,7 @@ A company sells property management software to hotels. Bookings come in from bo
                                             the platform's availability database
 ```
 
-The platform keeps what it needs to do its job: which rooms are free on which dates, at what price. It sees each new booking once, at the moment it fetches it, because it has to send the confirmation and update availability. It then seals the guest's details to the property and keeps nothing readable. When the front desk comes online, it collects its inbox, opens the bookings with its own key and works from its local copy.
+The platform keeps what it needs to do its job: which rooms are free on which dates, at what price. It sees each new booking once, at the moment it fetches it, because it has to send the confirmation and update availability. It seals the guest's details to the property, keeps nothing readable, and sends the confirmation only once a relay has accepted the sealed booking. When the front desk comes online, it collects its inbox, opens the bookings with its own key and works from its local copy.
 
 Hotel software is only the example. The same shape fits any business software where each customer's records are that customer's own.
 
@@ -76,7 +76,7 @@ Hotel software is only the example. The same shape fits any business software wh
 | --- | --- | --- |
 | The customer's devices | Everything of that customer | Other customers |
 | A delivering service (the booking fetcher) | Each new item once, as it arrives | Stored records, edits, notes, documents |
-| The platform's own database | The open data it needs (dates, room types, prices, status) | Names, contacts, documents |
+| The platform's own database | The open data it needs (dates, room types, prices, status), and an opaque id for each backup segment of each customer | Names, contacts, documents |
 | Relays and storage nodes | Sealed bytes, sizes and timing | Any content |
 | The coordinator | Sealed bytes, sizes and timing; which segments belong to which space, and which platform's account pays | Any content |
 | Another customer's PC holding pieces | A tenth of a sealed segment per piece | Any content, or even a whole sealed segment |
@@ -102,7 +102,7 @@ Every member device holds a full copy, so the network is the backup, not the onl
 
 **What that number leaves out.** Real failures are not independent: an office closes for a holiday, a platform goes out of business, a bad update hits many PCs. The spread rule exists for those cases, and a simulator in the repository (`crates/sim`) runs them with the real placement code. It also shows where the design is thin: with only one platform and one operator the spread rule cannot be met at all, and nobody has measured how often real office PCs are online or how often they disappear for good. Until someone has, the design keeps a sealed safety copy in ordinary cloud storage as well.
 
-A customer PC that lends disk gives at most 500 MB and 50 MB of traffic a day. The storage part runs as a separate process with no access to any key. The stricter isolation the design asks for (a sandbox, a low-privilege account, pausing on battery or metered connections) is not built.
+A customer PC that lends disk gives at most 500 MB and 50 MB of traffic a day. The storage part is a separate program with its own folder, and holds no key that opens data. The stricter isolation the design asks for (a sandbox, a low-privilege account, pausing on battery or metered connections) is not built.
 
 ## Limits
 
@@ -112,6 +112,10 @@ A customer PC that lends disk gives at most 500 MB and 50 MB of traffic a day. T
 - **The platform still sees what it must.** In the example: availability, and each booking once on its way in.
 - **No server-side search over sealed data.** Search and reports run on the customer's devices.
 - **Lose every device and the recovery kit, lose the data.** Nobody else holds a key.
+- **The recovery kit currently needs the platform's help to restore from backup pieces.** The design lets a customer recover without the platform after a public 72-hour wait. As built, reading the backup pieces still needs a permission the platform signs.
+- **A stolen device that has not been frozen can be opened.** The device's own secret is a plain file until the operating system's key store is used. Freezing the device at the platform stops it.
+- **A recovery kit with its code opens everything at once through the platform's server**, unless the platform froze the customer. The other devices are warned, but cannot stop it.
+- **The hotel example has no sign-in.** It is for trying the network on one machine, not for real use.
 - **Sizes and timing are visible** to relays and storage nodes.
 - **Storing other customers' sealed pieces on a customer's PC** raises legal questions (for example under data protection law) that have not been reviewed.
 
@@ -139,21 +143,23 @@ All of it is in the [repository](https://github.com/m0dE/haystash), in Rust, wit
 | Device | `crates/device` | The customer's side: local database, sync, backup, restore, recovery |
 | Ledger | `crates/ledger` | Prices, metering, invoices and settlement, in dollars |
 | Simulator | `crates/sim` | Durability numbers and failure scenarios |
-| Example | `crates/demo-pms` | The hotel software example, end to end |
+| Test network | `crates/devnet` | Starts every part together on one machine, for end-to-end tests and for trying it by hand |
+| Example | `crates/demo-pms` | The hotel software example: the platform's side and a front desk page |
 
-**Not built:** a public network, a desktop app or installer, measurements from real PCs, an outside security audit, and the legal review that paying operators would need.
+**Not built:** a public network, a desktop app or installer, sync between a customer's PCs over the local network, measurements from real PCs, an outside security audit, and the legal review that paying operators would need.
 
 ## Run it locally
 
 With Rust installed, from the repository:
 
 ```
-scripts/net-dev.sh        # relays, a coordinator, storage nodes, two devices and the hotel example
-cargo test -p haystash-devnet   # the end-to-end tests
+scripts/net-dev.sh          # build and start everything on 127.0.0.1; Ctrl-C stops it
+scripts/net-dev.sh --smoke  # the same, make one booking, print PASS or FAIL, stop
+cargo test -p haystash-devnet         # the end-to-end tests
 cargo run -p haystash-sim -- report   # the durability scenarios
 ```
 
-Details are in `docs/network/README.md` in the repository.
+The script starts two relays, a coordinator, storage nodes, the hotel software company's server on port 7750 and two front desks at `http://127.0.0.1:7761` and `http://127.0.0.1:7762`. It prints a `curl` line that makes a booking. Set `CARGO_TARGET_DIR` to your own build folder first. Details are in `docs/network/README.md` in the repository.
 
 ## Haystash DB and the network
 
