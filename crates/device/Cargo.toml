@@ -5,4 +5,28 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "haystash-device"
+path = "src/main.rs"
+
 [dependencies]
+haystash-core = { workspace = true, features = ["tls"] }
+haystash-space.workspace = true
+haystash-relay.workspace = true
+haystash-pieces.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+axum.workspace = true
+reqwest.workspace = true
+rusqlite.workspace = true
+tower-http.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+async-trait = "0.1"
+# `test_util` (a public module later crates use) keeps each device's data in a temporary directory.
+tempfile = "3"
