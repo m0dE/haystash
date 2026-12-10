@@ -45,87 +45,90 @@
       <figure class="stacks">
         <div class="stack stack-old">
           <h3>The old stack <span class="stack-kind">server-client</span></h3>
-    <svg class="d-svg" viewBox="0 0 360 312" role="img" aria-label="The old stack: three hotels send readable data to one backend, which keeps every hotel's records readable in one database. An attacker breaches the backend and every hotel's records leak.">
-      <line class="d-wire" x1="70" y1="54" x2="150" y2="130"/>
-      <line class="d-wire" x1="180" y1="54" x2="180" y2="130"/>
-      <line class="d-wire" x1="290" y1="54" x2="210" y2="130"/>
-      <line class="d-wire" x1="180" y1="182" x2="180" y2="214"/>
-      <g class="d-client"><rect x="32" y="14" width="76" height="40" rx="8"/><text x="70" y="38.5">Hotel A</text></g>
-      <g class="d-client"><rect x="142" y="14" width="76" height="40" rx="8"/><text x="180" y="38.5">Hotel B</text></g>
-      <g class="d-client"><rect x="252" y="14" width="76" height="40" rx="8"/><text x="290" y="38.5">Hotel C</text></g>
-      <g class="d-server"><rect x="96" y="130" width="168" height="52" rx="8"/><text class="d-title" x="180" y="152">One backend</text><text class="d-sub" x="180" y="170">every hotel’s records</text></g>
-      <g class="d-db"><rect class="d-db-box" x="40" y="214" width="240" height="92" rx="8"/><text class="d-sub" x="52" y="231">Database</text></g>
-      <g class="d-row" style="animation-delay:0.0s"><rect x="48" y="238" width="224" height="18" rx="3"/><text x="56" y="250.5">A · Ada Lovelace, room 12</text></g>
-      <g class="d-hot" style="animation-delay:0.0s"><rect x="48" y="238" width="224" height="18" rx="3"/><text x="56" y="250.5">A · Ada Lovelace, room 12</text></g>
-      <g class="d-row" style="animation-delay:0.8s"><rect x="48" y="260" width="224" height="18" rx="3"/><text x="56" y="272.5">B · passport 5328 9917</text></g>
-      <g class="d-hot" style="animation-delay:0.3s"><rect x="48" y="260" width="224" height="18" rx="3"/><text x="56" y="272.5">B · passport 5328 9917</text></g>
-      <g class="d-row" style="animation-delay:1.6s"><rect x="48" y="282" width="224" height="18" rx="3"/><text x="56" y="294.5">C · card 4921 8830 0417</text></g>
-      <g class="d-hot" style="animation-delay:0.6s"><rect x="48" y="282" width="224" height="18" rx="3"/><text x="56" y="294.5">C · card 4921 8830 0417</text></g>
-      <g class="d-pkt d-pkt-plain d-send" style="--x0:70px;--y0:62px;--x1:150px;--y1:122px;animation-delay:0.0s"><rect x="-13" y="-8" width="26" height="16" rx="3"/><text y="3">abc</text></g>
-      <g class="d-pkt d-pkt-plain d-send" style="--x0:180px;--y0:62px;--x1:180px;--y1:122px;animation-delay:0.8s"><rect x="-13" y="-8" width="26" height="16" rx="3"/><text y="3">abc</text></g>
-      <g class="d-pkt d-pkt-plain d-send" style="--x0:290px;--y0:62px;--x1:210px;--y1:122px;animation-delay:1.6s"><rect x="-13" y="-8" width="26" height="16" rx="3"/><text y="3">abc</text></g>
+    <svg class="d-svg" viewBox="0 0 360 312" role="img" aria-label="The old stack: users connect to the platform, your app's backend. An integration, a third-party API, sends new data into the platform, which stores it readable in one database with every user's data. An attacker breaches the platform and walks away with every user's names, emails, payment details and private files.">
+      <g class="d-server"><rect x="4" y="10" width="108" height="44" rx="8"/><text class="d-title" x="58" y="29">Integration</text><text class="d-sub" x="58" y="45">third-party API</text></g>
+      <line class="d-wire" x1="58" y1="54" x2="58" y2="90"/>
+      <line class="d-wire" x1="162" y1="56" x2="112" y2="100"/>
+      <line class="d-wire" x1="241" y1="56" x2="112" y2="100"/>
+      <line class="d-wire" x1="320" y1="56" x2="112" y2="100"/>
+      <line class="d-wire" x1="112" y1="180" x2="126" y2="180"/>
+      <g class="d-server"><rect x="4" y="90" width="108" height="118" rx="8"/><text class="d-title" x="58" y="110">Platform</text><text class="d-sub" x="58" y="125">your app’s backend</text><text class="d-note" x="58" y="186">full access to</text><text class="d-note d-note-bad" x="58" y="200">every user’s data</text></g>
+      <g class="d-client"><rect x="126" y="10" width="72" height="46" rx="8"/><text x="162" y="37">User A</text></g>
+      <g class="d-client"><rect x="205" y="10" width="72" height="46" rx="8"/><text x="241" y="37">User B</text></g>
+      <g class="d-client"><rect x="284" y="10" width="72" height="46" rx="8"/><text x="320" y="37">User C</text></g>
+      <g class="d-net"><rect class="d-db-box" x="126" y="120" width="230" height="110" rx="8"/><text class="d-title" x="241" y="138">Database</text></g>
+      <g class="d-row d-static"><rect x="132" y="146" width="218" height="16" rx="3"/><text x="138" y="157.5">A · Ana Ruiz · ana@mail.com</text></g>
+      <g class="d-row d-static"><rect x="132" y="165" width="218" height="16" rx="3"/><text x="138" y="176.5">B · Ben Cole · card 4921 8830</text></g>
+      <g class="d-row d-static"><rect x="132" y="184" width="218" height="16" rx="3"/><text x="138" y="195.5">C · Chi Wu · private files</text></g>
+      <g class="d-row d-inbox"><rect x="132" y="203" width="218" height="16" rx="3"/><text x="138" y="214.5">A · card 5531 0072 4410</text></g>
+      <g class="d-pkt d-pkt-plain d-send" style="--x0:58px;--y0:62px;--x1:58px;--y1:82px"><rect x="-13" y="-8" width="26" height="16" rx="3"/><text y="3">abc</text></g>
+      <g class="d-pkt d-pkt-plain d-deliver" style="--x0:100px;--y0:180px;--x1:170px;--y1:211px"><rect x="-13" y="-8" width="26" height="16" rx="3"/><text y="3">abc</text></g>
       <g class="d-attacker">
-        <circle cx="318" cy="140" r="8"/><path d="M302 168 a16 14 0 0 1 32 0 Z"/>
-        <text x="318" y="184">Attacker</text>
+        <circle cx="60" cy="262" r="8"/><path d="M44 290 a16 14 0 0 1 32 0 Z"/>
+        <text x="60" y="306">Attacker</text>
       </g>
-      <polyline class="d-bolt" points="300,144 288,155 282,149 266,160"/>
-      <rect class="d-breach" x="96" y="130" width="168" height="52" rx="8"/>
-      <g class="d-pkt d-pkt-hot d-leak" style="--x0:268px;--y0:247px;--x1:318px;--y1:204px;animation-delay:0.0s"><rect x="-13" y="-8" width="26" height="16" rx="3"/><text y="3">abc</text></g>
-      <g class="d-pkt d-pkt-hot d-leak" style="--x0:268px;--y0:269px;--x1:318px;--y1:204px;animation-delay:0.5s"><rect x="-13" y="-8" width="26" height="16" rx="3"/><text y="3">abc</text></g>
-      <g class="d-pkt d-pkt-hot d-leak" style="--x0:268px;--y0:291px;--x1:318px;--y1:204px;animation-delay:1.0s"><rect x="-13" y="-8" width="26" height="16" rx="3"/><text y="3">abc</text></g>
+      <polyline class="d-bolt" points="60,250 67,240 55,232 62,210"/>
+      <rect class="d-breach" x="4" y="90" width="108" height="118" rx="8"/>
+      <g class="d-hot" style="animation-delay:0s"><rect x="132" y="146" width="218" height="16" rx="3"/><text x="138" y="157.5">A · Ana Ruiz · ana@mail.com</text></g>
+      <g class="d-hot" style="animation-delay:0.2s"><rect x="132" y="165" width="218" height="16" rx="3"/><text x="138" y="176.5">B · Ben Cole · card 4921 8830</text></g>
+      <g class="d-hot" style="animation-delay:0.4s"><rect x="132" y="184" width="218" height="16" rx="3"/><text x="138" y="195.5">C · Chi Wu · private files</text></g>
+      <g class="d-hot" style="animation-delay:0.6s"><rect x="132" y="203" width="218" height="16" rx="3"/><text x="138" y="214.5">A · card 5531 0072 4410</text></g>
+      <g class="d-pkt d-pkt-hot d-leak" style="--x0:260px;--y0:154px;--x1:104px;--y1:276px"><rect x="-13" y="-8" width="26" height="16" rx="3"/><text y="3">name</text></g>
+      <g class="d-pkt d-pkt-hot d-leak" style="--x0:260px;--y0:154px;--x1:154px;--y1:276px;animation-delay:0.3s"><rect x="-13" y="-8" width="26" height="16" rx="3"/><text y="3">mail</text></g>
+      <g class="d-pkt d-pkt-hot d-leak" style="--x0:260px;--y0:173px;--x1:204px;--y1:276px;animation-delay:0.6s"><rect x="-13" y="-8" width="26" height="16" rx="3"/><text y="3">card</text></g>
+      <g class="d-pkt d-pkt-hot d-leak" style="--x0:260px;--y0:192px;--x1:250px;--y1:276px;animation-delay:0.9s"><rect x="-13" y="-8" width="26" height="16" rx="3"/><text y="3">file</text></g>
+      <g class="d-loot d-pkt-hot" style="animation-delay:0s"><rect x="84" y="268" width="40" height="16" rx="3"/><text x="104" y="279">names</text></g>
+      <g class="d-loot d-pkt-hot" style="animation-delay:0.3s"><rect x="131" y="268" width="46" height="16" rx="3"/><text x="154" y="279">emails</text></g>
+      <g class="d-loot d-pkt-hot" style="animation-delay:0.6s"><rect x="184" y="268" width="40" height="16" rx="3"/><text x="204" y="279">cards</text></g>
+      <g class="d-loot d-pkt-hot" style="animation-delay:0.9s"><rect x="230" y="268" width="40" height="16" rx="3"/><text x="250" y="279">files</text></g>
     </svg>
-          <p class="d-cap" aria-hidden="true"><span class="d-cap-a">Every hotel’s records sit readable in one backend.</span><span class="d-cap-b">Breach the backend: every hotel leaks.</span></p>
+          <p class="d-cap" aria-hidden="true"><span class="d-cap-a">New data: the platform stores it readable, in one database with every user’s data.</span><span class="d-cap-b">Breach the platform: every user’s names, emails, payment details and private files.</span></p>
         </div>
         <div class="stack stack-new">
-          <h3>Haystash <span class="stack-kind">each customer keeps its own data</span></h3>
-    <svg class="d-svg" viewBox="0 0 360 312" role="img" aria-label="Haystash: three hotels, each with its own database on its own devices, linked by a network of relays and storage nodes that carries only sealed bytes. The hotel software platform sits to the side. A new booking reaches the platform, which keeps only the dates and room type, seals the guest's details and sends them through the network to Hotel A's inbox, where Hotel A opens them. The platform holds a brake, not a key. An attacker breaches the platform and gets the open data only, breaches the network and gets sealed bytes, breaches one hotel's computer and gets only that hotel's data.">
-      <text class="d-sub" x="58" y="26">New booking</text>
-      <line class="d-wire" x1="58" y1="34" x2="58" y2="90"/>
+          <h3>Haystash <span class="stack-kind">each user keeps their own data</span></h3>
+    <svg class="d-svg" viewBox="0 0 360 312" role="img" aria-label="Haystash: three users, each with their own database on their own devices, holding the key, linked by a network of relays and storage nodes that carries only sealed bytes. The platform, your app's backend, holds only open data such as counts and plan names, and no personal data. An integration, a third-party API, sends new data to the platform, which keeps only the open part, seals the private part and sends it through the network to User A's database, where User A opens it. An attacker breaches the platform and gets only the open data: counts and plan names, no personal data.">
+      <g class="d-server"><rect x="4" y="10" width="108" height="44" rx="8"/><text class="d-title" x="58" y="29">Integration</text><text class="d-sub" x="58" y="45">third-party API</text></g>
+      <line class="d-wire" x1="58" y1="54" x2="58" y2="90"/>
       <line class="d-wire" x1="112" y1="150" x2="126" y2="150"/>
       <line class="d-wire" x1="230" y1="50" x2="244" y2="50"/>
       <line class="d-wire" x1="230" y1="130" x2="244" y2="130"/>
       <line class="d-wire" x1="230" y1="200" x2="244" y2="200"/>
-      <g class="d-server"><rect x="4" y="90" width="108" height="106" rx="8"/><text class="d-title" x="58" y="110">Platform</text><text class="d-sub" x="58" y="125">hotel software</text><text class="d-note" x="58" y="188">a brake, no key</text></g>
-      <g class="d-row d-static"><rect x="10" y="134" width="96" height="16" rx="3"/><text x="16" y="145.5">14-16 Mar</text></g>
-      <g class="d-row"><rect x="10" y="154" width="96" height="16" rx="3"/><text x="16" y="165.5">double: 1 left</text></g>
+      <g class="d-server"><rect x="4" y="90" width="108" height="118" rx="8"/><text class="d-title" x="58" y="110">Platform</text><text class="d-sub" x="58" y="125">your app’s backend</text><text class="d-note" x="58" y="186">open data only</text><text class="d-note d-note-ok" x="58" y="200">no personal data</text></g>
+      <g class="d-row d-static"><rect x="10" y="134" width="96" height="16" rx="3"/><text x="16" y="145.5">128 records</text></g>
+      <g class="d-row d-static"><rect x="10" y="154" width="96" height="16" rx="3"/><text x="16" y="165.5">plan: Pro</text></g>
       <g class="d-net"><rect class="d-db-box" x="126" y="10" width="104" height="220" rx="8"/><text class="d-title" x="178" y="30">Network</text><text class="d-sub" x="178" y="45">relays, storage</text><text class="d-sub" x="178" y="59">sealed bytes</text></g>
       <g class="d-pkt-locked" transform="translate(152 96)"><rect x="-13" y="-8" width="26" height="16" rx="3"/><rect class="d-lock" x="-4" y="-1" width="8" height="6" rx="1"/><path class="d-shackle" d="M-2.5 -1 v-2 a2.5 2.5 0 0 1 5 0 v2"/></g>
       <g class="d-pkt-locked" transform="translate(200 92)"><rect x="-13" y="-8" width="26" height="16" rx="3"/><rect class="d-lock" x="-4" y="-1" width="8" height="6" rx="1"/><path class="d-shackle" d="M-2.5 -1 v-2 a2.5 2.5 0 0 1 5 0 v2"/></g>
       <g class="d-pkt-locked" transform="translate(178 176)"><rect x="-13" y="-8" width="26" height="16" rx="3"/><rect class="d-lock" x="-4" y="-1" width="8" height="6" rx="1"/><path class="d-shackle" d="M-2.5 -1 v-2 a2.5 2.5 0 0 1 5 0 v2"/></g>
       <g class="d-pkt-locked" transform="translate(152 200)"><rect x="-13" y="-8" width="26" height="16" rx="3"/><rect class="d-lock" x="-4" y="-1" width="8" height="6" rx="1"/><path class="d-shackle" d="M-2.5 -1 v-2 a2.5 2.5 0 0 1 5 0 v2"/></g>
       <g class="d-pkt-locked" transform="translate(204 200)"><rect x="-13" y="-8" width="26" height="16" rx="3"/><rect class="d-lock" x="-4" y="-1" width="8" height="6" rx="1"/><path class="d-shackle" d="M-2.5 -1 v-2 a2.5 2.5 0 0 1 5 0 v2"/></g>
-      <g class="d-client"><rect x="244" y="10" width="112" height="80" rx="8"/><text x="300" y="28">Hotel A</text><text class="d-sub" x="300" y="42">own database</text></g>
-      <g class="d-client"><rect x="244" y="100" width="112" height="60" rx="8"/><text x="300" y="118">Hotel B</text><text class="d-sub" x="300" y="132">own database</text></g>
-      <g class="d-client"><rect x="244" y="170" width="112" height="60" rx="8"/><text x="300" y="188">Hotel C</text><text class="d-sub" x="300" y="202">own database</text></g>
-      <g class="d-row d-static"><rect x="250" y="50" width="100" height="16" rx="3"/><text x="256" y="61.5">K. Sato · rm 4</text></g>
-      <g class="d-row d-inbox"><rect x="250" y="70" width="100" height="16" rx="3"/><text x="256" y="81.5">Ada L. · rm 12</text></g>
-      <g class="d-row d-static"><rect x="250" y="140" width="100" height="16" rx="3"/><text x="256" y="151.5">M. Chen · rm 3</text></g>
-      <g class="d-row d-static"><rect x="250" y="210" width="100" height="16" rx="3"/><text x="256" y="221.5">J. Ortiz · rm 7</text></g>
-      <g class="d-pkt d-pkt-plain d-send" style="--x0:58px;--y0:42px;--x1:58px;--y1:82px"><rect x="-13" y="-8" width="26" height="16" rx="3"/><text y="3">abc</text></g>
+      <g class="d-client"><rect x="244" y="10" width="112" height="80" rx="8"/><text x="300" y="28">User A</text><text class="d-sub" x="300" y="42">own database</text></g>
+      <g class="d-client"><rect x="244" y="100" width="112" height="60" rx="8"/><text x="300" y="118">User B</text><text class="d-sub" x="300" y="132">own database</text></g>
+      <g class="d-client"><rect x="244" y="170" width="112" height="60" rx="8"/><text x="300" y="188">User C</text><text class="d-sub" x="300" y="202">own database</text></g>
+      <g class="d-row d-static"><rect x="250" y="50" width="100" height="16" rx="3"/><text x="256" y="61.5">Ana Ruiz</text></g>
+      <g class="d-row d-inbox"><rect x="250" y="70" width="100" height="16" rx="3"/><text x="256" y="81.5">card 5531 0072</text></g>
+      <g class="d-row d-static"><rect x="250" y="140" width="100" height="16" rx="3"/><text x="256" y="151.5">Ben Cole</text></g>
+      <g class="d-row d-static"><rect x="250" y="210" width="100" height="16" rx="3"/><text x="256" y="221.5">Chi Wu</text></g>
+      <g class="d-pkt d-pkt-plain d-send" style="--x0:58px;--y0:62px;--x1:58px;--y1:82px"><rect x="-13" y="-8" width="26" height="16" rx="3"/><text y="3">abc</text></g>
       <g class="d-pkt d-pkt-locked d-seal" style="--x0:100px;--y0:150px;--x1:178px;--y1:150px"><rect x="-13" y="-8" width="26" height="16" rx="3"/><rect class="d-lock" x="-4" y="-1" width="8" height="6" rx="1"/><path class="d-shackle" d="M-2.5 -1 v-2 a2.5 2.5 0 0 1 5 0 v2"/></g>
       <g class="d-pkt d-pkt-locked d-deliver" style="--x0:178px;--y0:150px;--x1:238px;--y1:78px"><rect x="-13" y="-8" width="26" height="16" rx="3"/><rect class="d-lock" x="-4" y="-1" width="8" height="6" rx="1"/><path class="d-shackle" d="M-2.5 -1 v-2 a2.5 2.5 0 0 1 5 0 v2"/></g>
       <g class="d-attacker">
-        <circle cx="178" cy="252" r="8"/><path d="M162 280 a16 14 0 0 1 32 0 Z"/>
-        <text x="178" y="296">Attacker</text>
+        <circle cx="60" cy="262" r="8"/><path d="M44 290 a16 14 0 0 1 32 0 Z"/>
+        <text x="60" y="306">Attacker</text>
       </g>
-      <polyline class="d-bolt" points="166,250 132,226 138,220 98,198"/>
-      <polyline class="d-bolt" points="178,242 173,238 183,235 178,232"/>
-      <polyline class="d-bolt" points="190,250 224,226 218,220 258,232"/>
-      <rect class="d-breach" x="4" y="90" width="108" height="106" rx="8"/>
-      <rect class="d-breach" x="126" y="10" width="104" height="220" rx="8"/>
-      <rect class="d-breach" x="244" y="170" width="112" height="60" rx="8"/>
-      <g class="d-hot"><rect x="10" y="134" width="96" height="16" rx="3"/><text x="16" y="145.5">14-16 Mar</text></g>
-      <g class="d-hot" style="animation-delay:0.3s"><rect x="10" y="154" width="96" height="16" rx="3"/><text x="16" y="165.5">double: 1 left</text></g>
-      <g class="d-hot" style="animation-delay:0.6s"><rect x="250" y="210" width="100" height="16" rx="3"/><text x="256" y="221.5">J. Ortiz · rm 7</text></g>
-      <g class="d-pkt d-pkt-hot d-leak" style="--x0:58px;--y0:162px;--x1:164px;--y1:250px"><rect x="-13" y="-8" width="26" height="16" rx="3"/><text y="3">date</text></g>
-      <g class="d-pkt d-pkt-locked d-leak" style="--x0:178px;--y0:214px;--x1:178px;--y1:250px;animation-delay:0.5s"><rect x="-13" y="-8" width="26" height="16" rx="3"/><rect class="d-lock" x="-4" y="-1" width="8" height="6" rx="1"/><path class="d-shackle" d="M-2.5 -1 v-2 a2.5 2.5 0 0 1 5 0 v2"/></g>
-      <g class="d-pkt d-pkt-hot d-leak" style="--x0:300px;--y0:218px;--x1:192px;--y1:250px;animation-delay:1.0s"><rect x="-13" y="-8" width="26" height="16" rx="3"/><text y="3">abc</text></g>
+      <polyline class="d-bolt" points="60,250 67,240 55,232 62,210"/>
+      <rect class="d-breach" x="4" y="90" width="108" height="118" rx="8"/>
+      <g class="d-pkt d-pkt-plain d-leak" style="--x0:58px;--y0:142px;--x1:110px;--y1:276px"><rect x="-13" y="-8" width="26" height="16" rx="3"/><text y="3">128</text></g>
+      <g class="d-pkt d-pkt-plain d-leak" style="--x0:58px;--y0:162px;--x1:164px;--y1:276px;animation-delay:0.3s"><rect x="-13" y="-8" width="26" height="16" rx="3"/><text y="3">Pro</text></g>
+      <g class="d-loot d-pkt-plain" style="animation-delay:0s"><rect x="87" y="268" width="46" height="16" rx="3"/><text x="110" y="279">counts</text></g>
+      <g class="d-loot d-pkt-plain" style="animation-delay:0.3s"><rect x="136" y="268" width="60" height="16" rx="3"/><text x="166" y="279">plan name</text></g>
     </svg>
-          <p class="d-cap" aria-hidden="true"><span class="d-cap-a">A booking: the platform keeps the dates and room, and seals the guest’s details to Hotel A.</span><span class="d-cap-b">Breach the platform: open data. The network: sealed bytes. One hotel: only that hotel.</span></p>
+          <p class="d-cap" aria-hidden="true"><span class="d-cap-a">New data: the platform keeps the open part and seals the private part to User A’s database.</span><span class="d-cap-b">Breach the platform: only open data, like counts and plan names. No personal data.</span></p>
         </div>
         <figcaption class="d-legend">
           <span><i class="lg lg-plain"></i>Readable data</span>
           <span><i class="lg lg-locked"></i>Sealed bytes</span>
+          <span><i class="lg lg-hot"></i>Stolen personal data</span>
         </figcaption>
       </figure>
     </div>
@@ -141,7 +144,7 @@
         </li>
         <li>
           <h3>The platform sees only what it needs</h3>
-          <p>Dates, room types, prices, availability. It sees a new booking once, as it seals it into the hotel’s inbox, and keeps nothing readable. An AI agent on its servers finds no customer records.</p>
+          <p>Counts, plans, prices, availability. It sees a new record once, as it seals it into the customer’s inbox, and keeps nothing readable. An AI agent on its servers finds no customer records.</p>
         </li>
         <li>
           <h3>The network carries sealed bytes</h3>
@@ -171,7 +174,7 @@
       <div class="table-scroll"><table class="compare leak" aria-label="What a breach exposes: the old stack compared with Haystash">
         <thead><tr><th scope="col">If an attacker breaches</th><th scope="col">Old stack</th><th scope="col" class="locked-col">Haystash</th></tr></thead>
         <tbody>
-          <tr><th scope="row">The platform’s servers</th><td class="bad" data-label="Old stack">Every customer’s records</td><td class="locked-col" data-label="Haystash">The open data, and new bookings while the breach lasts. <span class="ok">No stored customer records.</span></td></tr>
+          <tr><th scope="row">The platform’s servers</th><td class="bad" data-label="Old stack">Every customer’s records</td><td class="locked-col" data-label="Haystash">The open data, and new records while the breach lasts. <span class="ok">No stored customer records.</span></td></tr>
           <tr><th scope="row">Full database access, for a person or an AI agent</th><td class="bad" data-label="Old stack">Reads and writes everything</td><td class="locked-col" data-label="Haystash"><span class="ok">Open data only</span></td></tr>
           <tr><th scope="row">Backups, a relay or a storage node, even most of the network</th><td class="bad" data-label="Old stack">Everything is readable</td><td class="locked-col" data-label="Haystash"><span class="ok">Sealed bytes</span></td></tr>
           <tr><th scope="row">One customer’s computer</th><td class="bad" data-label="Old stack">That customer’s data</td><td class="locked-col" data-label="Haystash">That customer’s data, until the platform freezes the device</td></tr>
@@ -218,7 +221,7 @@
         <li><b>Prototype.</b> Runs as a local test network on one machine. Not deployed, not audited, no desktop app.</li>
         <li><b>The platform’s app is trusted.</b> A malicious update can read what the app can.</li>
         <li><b>A device reads its customer’s data.</b> So can malware on it, or a thief, until the platform freezes it.</li>
-        <li><b>The platform still sees what it must:</b> the open data, and each new booking once on its way in.</li>
+        <li><b>The platform still sees what it must:</b> the open data, and each new record once on its way in.</li>
         <li><b>Search and reports run on the customer’s devices.</b> No server-side search over sealed data.</li>
         <li><b>Lose every device and the recovery kit, lose the data.</b> Nobody else holds a key.</li>
       </ul>
