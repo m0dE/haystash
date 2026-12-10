@@ -1,15 +1,11 @@
-//! Local records of offline tables (`docs/db/SPEC.md` §8, "Offline tables"): every record a
-//! device keeps of an offline table (a row as the server sent it, an outbox entry, a cursor) is
-//! sealed under a **device storage key**, a random 32-byte key per project and user on this
-//! device. It is not derived from the user's root key, so the local copy opens without the Key
-//! Gate; locked values inside a record stay cells, protected by their column keys as on the
-//! server.
+//! Sealed local records: every record a device keeps on its own disk is sealed under a
+//! **device storage key**, a 32-byte key for one project and user on this device.
 //!
 //! A record is `version (1) ‖ iv (12) ‖ AES-256-GCM(pad(json))`, with the additional data
 //! `Transcript("haystash-local-rec:v1").str(project).str(user).str(store).str(key)`, so a
 //! record opens only under the project, user, store and key it was sealed for: records cannot
-//! be swapped between rows, tables, stores or users. The plaintext is padded like a cell
-//! ([`crypto::pad`]), so a record's size shows only a bucket.
+//! be swapped between stores, keys or users. The plaintext is padded ([`crypto::pad`]), so a
+//! record's size shows only a bucket.
 
 use crate::crypto;
 use crate::encoding::Transcript;

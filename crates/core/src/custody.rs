@@ -1,6 +1,7 @@
 //! M3: custody. A user's root exists outside a device only wrapped under two factors held by
 //! different parties. This module also defines the recovery and device-approval codes, and the
-//! claim bodies of the Key Gate protocol, so the gate and every client share one definition.
+//! claim bodies of the gate protocol (the party holding the second factor), so the gate and every
+//! client share one definition.
 
 use crate::claim::Claim;
 use crate::crypto::{self, BoxKey, Secret, SigningKey};
@@ -28,7 +29,9 @@ impl UserKeys {
             root,
         }
     }
-    /// Column key of a locked column (`docs/db/SPEC.md` §2.4). It never leaves the device.
+    /// A 32-byte key derived from the root for one labelled purpose (the four values are the
+    /// label). It never leaves the device. The name and the derivation labels are kept from
+    /// the earlier format so keys already derived stay the same.
     pub fn locked_key(&self, project: &str, table: &str, column: &str, epoch: u32) -> [u8; 32] {
         let mut t = Transcript::new("haystash-locked-key:v1");
         t.str(project)
@@ -183,7 +186,7 @@ fn grouped(code: &str) -> String {
         .join("-")
 }
 
-// ---- the device approval code (docs/db/SPEC.md §8) ------------------------------------------
+// ---- the device approval code ------------------------------------------------------------------
 //
 // The new device shows `XXXX-XXXX-XXXX-XXXX-XXXX-XXXX`: the first four groups (80 bits) are a
 // hash of its own public keys, the last two (40 bits) are random and never leave the device
@@ -224,7 +227,7 @@ fn approval_hash(sign_pub: &[u8], box_pub: &[u8]) -> [u8; APPROVAL_KEYS_BYTES] {
 }
 
 /// The first part of the approval code: 80 bits from the new device's public keys,
-/// `XXXX-XXXX-XXXX-XXXX`. The Key Gate computes it too; the new device never shows the gate's
+/// `XXXX-XXXX-XXXX-XXXX`. A gate can compute it too; the new device never shows the gate's
 /// copy, and refuses a request whose copy differs from its own.
 pub fn approval_code(sign_pub: &[u8], box_pub: &[u8]) -> String {
     grouped(&base32(&approval_hash(sign_pub, box_pub)))
