@@ -141,6 +141,28 @@ await db.from('notes').insert({
     </div>
   </section>
 
+  <section class="band" id="network">
+    <div class="wrap grid2">
+      <div>
+        <h2>Next: the Haystash Network</h2>
+        <p class="lede-sm">Haystash DB protects the columns you lock. The network goes further: each of your customers keeps its whole data on its own devices, and every server, yours and ours included, handles only sealed bytes.</p>
+        <p class="lede-sm">A service such as a booking fetcher can deliver into a customer’s data without being able to read it. Backups are cut into 30 pieces, any 10 of which rebuild them, and spread so that no place holds a whole copy.</p>
+        <p class="note">A research prototype. It runs as a local test network on one machine. Nothing is deployed and it has not been audited.</p>
+        <p class="links"><a href="/network.html">How it works</a> <a href="https://github.com/m0dE/haystash/tree/main/docs/network">Read the docs</a></p>
+      </div>
+<pre><code>scripts/net-dev.sh
+# two relays, a coordinator, 32 storage nodes,
+# a hotel software example and two front desks
+
+front desk    http://127.0.0.1:7761
+platform      http://127.0.0.1:7750
+
+# The front desk shows the booking with the
+# guest's name. The platform's server holds
+# dates and room types, and no guest details.</code></pre>
+    </div>
+  </section>
+
   <section class="band" id="limits">
     <div class="wrap grid2">
       <div>
