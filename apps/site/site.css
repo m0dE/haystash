@@ -217,9 +217,10 @@ footer { padding: 40px 0 64px; border-top: 1px solid var(--line); color: var(--i
   .spec > div { grid-template-columns: minmax(0, 1fr); }
 }
 
-/* The old stack vs Haystash: two stacks, one 12s loop. Data flows in (old: to one backend; new: a
-   booking through the platform, sealed into a hotel's inbox), then an attacker breaches. Base
-   styles are the end state, so with reduced motion (animation off) the diagram rests on the breach. */
+/* The old stack vs Haystash: two stacks with the same layout, one 12s loop. A new booking reaches
+   the platform (old: stored readable next to every hotel's guests; new: sealed into the hotel's
+   inbox), then an attacker breaches the platform and walks off with what it holds. Base styles are
+   the end state, so with reduced motion (animation off) the diagram rests on the breach. */
 .stacks-band { padding-top: 56px; }
 .stacks-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px 24px; flex-wrap: wrap; }
 .d-toggle { font: 500 13.5px var(--sans); color: var(--ink-2); background: transparent; border: 1px solid var(--line); border-radius: var(--r); padding: 5px 10px; cursor: pointer; }
@@ -239,6 +240,7 @@ footer { padding: 40px 0 64px; border-top: 1px solid var(--line); color: var(--i
 .lg { display: inline-block; width: 16px; height: 11px; border-radius: 2px; flex: none; }
 .lg-plain { background: var(--surface); border: 1.5px solid var(--ink); }
 .lg-locked { background: var(--locked); }
+.lg-hot { background: var(--bad); }
 
 .d-svg text { font-family: var(--sans); font-size: 12.5px; fill: var(--ink); }
 .d-client rect, .d-server rect { fill: var(--surface); stroke: var(--ink); stroke-width: 1.5; }
@@ -249,11 +251,12 @@ footer { padding: 40px 0 64px; border-top: 1px solid var(--line); color: var(--i
 .d-db-box { fill: var(--paper-2); stroke: var(--line); }
 .d-wire { stroke: var(--ink-3); stroke-width: 1.2; stroke-dasharray: 3 4; }
 .d-svg .d-note { font-size: 11px; fill: var(--ink-2); text-anchor: middle; font-weight: 500; }
+.d-svg .d-note-ok { fill: var(--locked); font-weight: 600; }
 .d-row rect { fill: var(--surface); stroke: var(--line); }
 .d-svg .d-row text, .d-svg .d-hot text { font-family: var(--mono); font-size: 10.5px; fill: var(--ink); }
 .d-row-locked rect { fill: var(--locked-tint); stroke: color-mix(in srgb, var(--locked) 35%, transparent); }
 .d-svg .d-row-locked text { fill: var(--locked); }
-.stack-new .d-svg .d-row text, .stack-new .d-svg .d-hot text { font-size: 9.5px; }
+.stacks .d-svg .d-row text, .stacks .d-svg .d-hot text { font-size: 9.5px; }
 .d-hot rect { fill: color-mix(in srgb, var(--bad) 18%, var(--surface)); stroke: var(--bad); }
 .d-svg .d-hot text { fill: var(--bad); font-weight: 600; }
 .d-attacker circle, .d-attacker path { fill: var(--bad); }
@@ -261,9 +264,10 @@ footer { padding: 40px 0 64px; border-top: 1px solid var(--line); color: var(--i
 .d-bolt { fill: none; stroke: var(--bad); stroke-width: 2.5; stroke-linejoin: round; stroke-linecap: round; }
 .d-breach { fill: none; stroke: var(--bad); stroke-width: 2.5; }
 .d-pkt-plain rect { fill: var(--surface); stroke: var(--ink); stroke-width: 1.3; }
-.d-svg .d-pkt text { font-family: var(--mono); font-size: 9px; text-anchor: middle; }
+.d-svg .d-pkt text, .d-svg .d-loot text { font-family: var(--mono); font-size: 9px; text-anchor: middle; }
 .d-pkt-hot rect { fill: var(--bad); }
 .d-svg .d-pkt-hot text { fill: var(--surface); font-weight: 600; }
+.d-svg .d-pkt-plain text { fill: var(--ink); }
 .d-pkt-locked rect { fill: var(--locked); }
 .d-pkt-locked .d-lock { fill: var(--locked-ink); }
 .d-shackle { fill: none; stroke: var(--locked-ink); stroke-width: 1.3; }
@@ -274,7 +278,7 @@ footer { padding: 40px 0 64px; border-top: 1px solid var(--line); color: var(--i
 
 /* The loop. Every animated part shares the 12s cycle; delays only stagger within a phase. */
 .stacks .d-send, .stacks .d-seal, .stacks .d-deliver, .stacks .d-inbox, .stacks .d-leak, .stacks .d-row, .stacks .d-hot,
-.stacks .d-attacker, .stacks .d-bolt, .stacks .d-breach, .stacks .d-cap-a, .stacks .d-cap-b {
+.stacks .d-attacker, .stacks .d-bolt, .stacks .d-breach, .stacks .d-loot, .stacks .d-cap-a, .stacks .d-cap-b {
   animation-duration: 12s; animation-iteration-count: infinite; animation-fill-mode: both; animation-timing-function: ease-in-out;
 }
 .stacks .d-send { animation-name: d-send; }
@@ -287,6 +291,7 @@ footer { padding: 40px 0 64px; border-top: 1px solid var(--line); color: var(--i
 .stacks .d-bolt, .stacks .d-breach { animation-name: d-bolt; }
 .stacks .d-hot { animation-name: d-hot; }
 .stacks .d-leak { animation-name: d-leak; }
+.stacks .d-loot { animation-name: d-loot; }
 .stacks .d-cap-a { animation-name: d-cap-a; }
 .stacks .d-cap-b { animation-name: d-cap-b; }
 .stacks.paused * { animation-play-state: paused !important; }
@@ -324,6 +329,7 @@ footer { padding: 40px 0 64px; border-top: 1px solid var(--line); color: var(--i
   68% { opacity: 1; transform: translate(var(--x1), var(--y1)); }
   71%, 100% { opacity: 0; transform: translate(var(--x1), var(--y1)); }
 }
+@keyframes d-loot { 0%, 67% { opacity: 0; } 70%, 90% { opacity: 1; } 96%, 100% { opacity: 0; } }
 @keyframes d-cap-a { 0%, 42% { opacity: 1; } 45%, 93% { opacity: 0; } 97%, 100% { opacity: 1; } }
 @keyframes d-cap-b { 0%, 42% { opacity: 0; } 45%, 93% { opacity: 1; } 97%, 100% { opacity: 0; } }
 
