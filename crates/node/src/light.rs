@@ -100,6 +100,12 @@ impl LightNode {
         Ok(rounds)
     }
 
+    /// Returns once no poll is in flight. After the node has gone dark, nothing more from it
+    /// reaches the coordinator once this returns.
+    pub async fn idle(&self) {
+        let _ = self.pending.lock().await;
+    }
+
     /// Poll forever at `interval`.
     pub async fn run(self: Arc<Self>, interval: Duration) {
         loop {

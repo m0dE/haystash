@@ -1,6 +1,6 @@
 [package]
 name = "haystash-core"
-description = "The trusted core of Haystash DB: hybrid post-quantum primitives, signed claims, custody of user keys, locked cells and the manifest rules. No I/O."
+description = "The trusted core of Haystash: hybrid post-quantum primitives, signed claims, custody of keys, sealed local records. No I/O."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

@@ -4,9 +4,9 @@
 //! * AES-256-GCM                   — content encryption and key wrapping
 //! * HKDF-SHA256                   — key derivation
 //! * HMAC-SHA256                   — keyed tokens
-//! * Ed25519 + ML-DSA-87 (FIPS 204) — hybrid signatures (users, devices, the Key Gate)
-//! * X25519 + ML-KEM-1024 (FIPS 203) — hybrid sealed boxes (device approval, Sealed and Offline
-//!   cells, the Keeper's answer)
+//! * Ed25519 + ML-DSA-87 (FIPS 204) — hybrid signatures (devices, senders, relays, nodes)
+//! * X25519 + ML-KEM-1024 (FIPS 203) — hybrid sealed boxes (device approval, space secrets, inbox
+//!   deliveries, the gate's answer at unlock)
 //!
 //! Each hybrid holds only if both of its halves hold: a signature verifies only if both halves
 //! verify, and a box key is derived from both shared secrets.

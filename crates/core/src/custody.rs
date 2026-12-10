@@ -1,12 +1,9 @@
 //! M3: custody. A user's root exists outside a device only wrapped under two factors held by
-//! different parties. This module also defines the recovery and device-approval codes, and the
-//! claim bodies of the Key Gate protocol, so the gate and every client share one definition.
+//! different parties. This module also defines the recovery and device-approval codes.
 
-use crate::claim::Claim;
 use crate::crypto::{self, BoxKey, Secret, SigningKey};
 use crate::encoding::{b64, base32, unb64, unbase32, Transcript};
 use crate::error::{invalid, Error, Result};
-use serde::{Deserialize, Serialize};
 
 /// A user's identity, derived from the root: signing key and sealing key.
 /// Dropping it wipes the root and both seeds (each field wipes itself: see `crypto::wipe`).
@@ -28,7 +25,9 @@ impl UserKeys {
             root,
         }
     }
-    /// Column key of a locked column (`docs/db/SPEC.md` §2.4). It never leaves the device.
+    /// A 32-byte key derived from the root for one labelled purpose (the four values are the
+    /// label). It never leaves the device. The name and the derivation labels are fixed:
+    /// changing them would change every key already derived.
     pub fn locked_key(&self, project: &str, table: &str, column: &str, epoch: u32) -> [u8; 32] {
         let mut t = Transcript::new("haystash-locked-key:v1");
         t.str(project)
@@ -38,23 +37,10 @@ impl UserKeys {
         self.root
             .derive(&format!("locked/v1/{}", b64(&t.into_bytes())))
     }
-    pub fn sign_public_b64(&self) -> String {
-        b64(self.signing.public())
-    }
-    pub fn box_public_b64(&self) -> String {
-        b64(self.boxk.public())
-    }
-    /// Device approval: seal the root to a new device's box key.
-    pub fn seal_root_to(&self, recipient: &[u8], context: &str) -> Result<Vec<u8>> {
-        crypto::seal_secret(recipient, &self.root, context)
-    }
-    pub fn open_sealed_root(me: &BoxKey, sealed: &[u8], context: &str) -> Result<Self> {
-        Ok(Self::from_root(crypto::open_secret(me, sealed, context)?))
-    }
 }
 
-/// The factor pairs of M3, and the extra wraps of SPEC §7 items 18 and 19. Each kind is sealed
-/// under its own label, so one never opens as another.
+/// The factor pairs of M3. Each kind is sealed under its own label, so one never opens as
+/// another.
 pub enum Wrap<'a> {
     Device {
         device_secret: &'a Secret,
@@ -64,20 +50,6 @@ pub enum Wrap<'a> {
     },
     Recovery {
         code: &'a RecoveryCode,
-        gate_secret: &'a Secret,
-        user: &'a str,
-    },
-    /// Opened by the 32 bytes a passkey's PRF extension gives for the fixed salt, with the gate's
-    /// half. The credential id (base64url, case-sensitive) is in the context.
-    Passkey {
-        prf: &'a Secret,
-        gate_secret: &'a Secret,
-        user: &'a str,
-        credential: &'a str,
-    },
-    /// Opened by the secret the Keeper gives for the user's sign-in, with the gate's half.
-    Keeper {
-        keeper_secret: &'a Secret,
         gate_secret: &'a Secret,
         user: &'a str,
     },
@@ -105,29 +77,6 @@ impl Wrap<'_> {
                 gate_secret,
                 user,
             } => ("recovery", &code.0, gate_secret.bytes(), user, "recovery"),
-            Wrap::Passkey {
-                prf,
-                gate_secret,
-                user,
-                credential,
-            } => (
-                "passkey",
-                prf.bytes(),
-                gate_secret.bytes(),
-                user,
-                credential,
-            ),
-            Wrap::Keeper {
-                keeper_secret,
-                gate_secret,
-                user,
-            } => (
-                "keeper",
-                keeper_secret.bytes(),
-                gate_secret.bytes(),
-                user,
-                "keeper",
-            ),
         };
         let mut ikm = Transcript::new("haystash-kek:v3");
         ikm.str(purpose).field(a).field(b);
@@ -183,7 +132,7 @@ fn grouped(code: &str) -> String {
         .join("-")
 }
 
-// ---- the device approval code (docs/db/SPEC.md §8) ------------------------------------------
+// ---- the device approval code ------------------------------------------------------------------
 //
 // The new device shows `XXXX-XXXX-XXXX-XXXX-XXXX-XXXX`: the first four groups (80 bits) are a
 // hash of its own public keys, the last two (40 bits) are random and never leave the device
@@ -224,7 +173,7 @@ fn approval_hash(sign_pub: &[u8], box_pub: &[u8]) -> [u8; APPROVAL_KEYS_BYTES] {
 }
 
 /// The first part of the approval code: 80 bits from the new device's public keys,
-/// `XXXX-XXXX-XXXX-XXXX`. The Key Gate computes it too; the new device never shows the gate's
+/// `XXXX-XXXX-XXXX-XXXX`. A gate can compute it too; the new device never shows the gate's
 /// copy, and refuses a request whose copy differs from its own.
 pub fn approval_code(sign_pub: &[u8], box_pub: &[u8]) -> String {
     grouped(&base32(&approval_hash(sign_pub, box_pub)))
@@ -273,112 +222,8 @@ pub fn approval_context(pending_id: &str, user_id: &str, secret: &ApprovalSecret
     format!("approval|{}", b64(&t.into_bytes()))
 }
 
-// ---- gate protocol claims (signed by users and devices, checked by the gate) -------------
-
-pub const KIND_DIRECTORY: &str = "directory";
+/// The claim kind a device signs to ask the gate for its factor.
 pub const KIND_UNLOCK: &str = "unlock";
-pub const KIND_DEVICE: &str = "device";
-pub const KIND_APPROVE: &str = "approve";
-pub const KIND_LOG_HEAD: &str = "loghead";
-pub const KIND_RECOVERY: &str = "recovery";
-pub const KIND_WRAP: &str = "wrap";
-
-/// Self-signed by the user's identity key: "these are my keys".
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-pub struct DirectoryEntry {
-    pub email: String,
-    pub sign_pub: String,
-    pub box_pub: String,
-}
-
-/// Signed by a device key: "this device asks to unlock, now".
-#[derive(Serialize, Deserialize)]
-pub struct UnlockProof {
-    pub user: String,
-    pub device: String,
-    pub ts: u64,
-}
-
-/// Signed by the user key: "this new device key is mine" (proves possession of the root).
-#[derive(Serialize, Deserialize)]
-pub struct DeviceProof {
-    pub user: String,
-    pub device_key: String,
-}
-
-/// Signed by the user key: "I approve pending device X with this box key".
-#[derive(Serialize, Deserialize)]
-pub struct Approval {
-    pub pending: String,
-    pub box_pub: String,
-}
-
-/// Signed by the user key: "replace my recovery wrap with this one, now". `ticket` is the gate's
-/// own sealed copy of the new recovery gate secret, handed out just before; the gate checks it
-/// was sealed for this user. Only a holder of the root can sign this, so a stolen password
-/// session can't swap in (or wipe out) someone's recovery code.
-#[derive(Serialize, Deserialize)]
-pub struct RecoveryProof {
-    pub user: String,
-    pub wrap: String,
-    pub ticket: String,
-    pub ts: u64,
-}
-
-/// Signed by the user key: "record this extra wrap of my keys, now" (SPEC §7 items 18 and 19).
-/// `kind` is `"passkey"` (with `ref` the WebAuthn credential id, base64url) or `"keeper"` (with
-/// `ref` empty); `ticket` is the gate's sealed copy of the wrap's gate half from `/wraps/new`.
-/// Checked as a [`RecoveryProof`] is: only a holder of the root can sign it.
-#[derive(Serialize, Deserialize)]
-pub struct WrapProof {
-    pub user: String,
-    pub kind: String,
-    pub r#ref: String,
-    pub name: String,
-    pub wrap: String,
-    pub ticket: String,
-    pub ts: u64,
-}
-
-/// Signed by the gate: the head of a user's hash-chained access log.
-#[derive(Serialize, Deserialize)]
-pub struct LogHead {
-    pub user: String,
-    pub head: String,
-    pub count: u64,
-}
-
-pub fn event_hash(prev: &str, user: &str, kind: &str, detail: &str, at: u64) -> String {
-    let mut t = Transcript::new("haystash-event:v3");
-    t.str(prev)
-        .str(user)
-        .str(kind)
-        .str(detail)
-        .field(&at.to_be_bytes());
-    b64(&crypto::sha256(&t.into_bytes()))
-}
-
-/// Re-hash an access log and check the gate's signature over its head.
-pub fn verify_log(
-    user: &str,
-    events: &[(String, String, u64, String)],
-    head: &Claim,
-    gate_key: &crypto::VerifyKey,
-) -> Result<()> {
-    let mut prev = String::new();
-    for (kind, detail, at, hash) in events {
-        let h = event_hash(&prev, user, kind, detail, *at);
-        if &h != hash {
-            return Err(Error::Crypto("access log entry was altered"));
-        }
-        prev = h;
-    }
-    let lh: LogHead = head.open(KIND_LOG_HEAD, gate_key)?;
-    if lh.user != user || lh.head != prev || lh.count != events.len() as u64 {
-        return Err(Error::Crypto("access log head does not match the entries"));
-    }
-    Ok(())
-}
 
 #[cfg(test)]
 mod tests {
@@ -404,8 +249,9 @@ mod tests {
             }
             .open(&w)
             .unwrap()
-            .sign_public_b64(),
-            u.sign_public_b64()
+            .signing
+            .public(),
+            u.signing.public()
         );
         assert!(
             Wrap::Device {
@@ -469,115 +315,7 @@ mod tests {
         );
     }
 
-    /// SPEC §7 items 18 and 19: a passkey wrap opens only with its own PRF output, gate half,
-    /// user and credential; a Keeper wrap only with its own Keeper secret, gate half and user;
-    /// neither opens as the other or as the recovery wrap.
-    #[test]
-    fn passkey_and_keeper_wraps_open_only_with_their_own_inputs() {
-        let u = UserKeys::generate();
-        let (prf, g, other) = (Secret::random(), Secret::random(), Secret::random());
-        let passkey = |prf, gate_secret, user, credential| Wrap::Passkey {
-            prf,
-            gate_secret,
-            user,
-            credential,
-        };
-        let w = passkey(&prf, &g, "u1", "cred-A_1").seal(&u);
-        assert_eq!(
-            passkey(&prf, &g, "u1", "cred-A_1")
-                .open(&w)
-                .unwrap()
-                .sign_public_b64(),
-            u.sign_public_b64()
-        );
-        assert!(
-            passkey(&other, &g, "u1", "cred-A_1").open(&w).is_err(),
-            "prf"
-        );
-        assert!(
-            passkey(&prf, &other, "u1", "cred-A_1").open(&w).is_err(),
-            "gate"
-        );
-        assert!(
-            passkey(&prf, &g, "u2", "cred-A_1").open(&w).is_err(),
-            "user"
-        );
-        assert!(
-            passkey(&prf, &g, "u1", "cred-B_1").open(&w).is_err(),
-            "credential"
-        );
-        assert!(
-            passkey(&prf, &g, "u1", "cred-a_1").open(&w).is_err(),
-            "credential ids are case-sensitive"
-        );
-
-        let keeper = |keeper_secret, gate_secret, user| Wrap::Keeper {
-            keeper_secret,
-            gate_secret,
-            user,
-        };
-        let k = keeper(&prf, &g, "u1").seal(&u);
-        assert_eq!(
-            keeper(&prf, &g, "u1").open(&k).unwrap().box_public_b64(),
-            u.box_public_b64()
-        );
-        assert!(keeper(&other, &g, "u1").open(&k).is_err(), "keeper secret");
-        assert!(keeper(&prf, &other, "u1").open(&k).is_err(), "gate");
-        assert!(keeper(&prf, &g, "u2").open(&k).is_err(), "user");
-
-        // The same two secrets never open one kind of wrap as another.
-        assert!(
-            keeper(&prf, &g, "u1").open(&w).is_err(),
-            "passkey as keeper"
-        );
-        assert!(
-            passkey(&prf, &g, "u1", "keeper").open(&k).is_err(),
-            "keeper as passkey"
-        );
-        let code = RecoveryCode::generate();
-        let code_as_secret = Secret::from_bytes(crypto::hkdf32(&code.0, "t"));
-        let r = Wrap::Recovery {
-            code: &code,
-            gate_secret: &g,
-            user: "u1",
-        }
-        .seal(&u);
-        assert!(passkey(&code_as_secret, &g, "u1", "recovery")
-            .open(&r)
-            .is_err());
-        assert!(keeper(&code_as_secret, &g, "u1").open(&r).is_err());
-        let as_recovery = |w: &str| {
-            Wrap::Recovery {
-                code: &code,
-                gate_secret: &g,
-                user: "u1",
-            }
-            .open(w)
-        };
-        assert!(as_recovery(&w).is_err() && as_recovery(&k).is_err());
-    }
-
-    /// The claim a device signs to add a passkey or Keeper wrap: field `ref` on the wire.
-    #[test]
-    fn wrap_proof_names_its_reference_ref() {
-        let p = WrapProof {
-            user: "u".into(),
-            kind: "passkey".into(),
-            r#ref: "cred".into(),
-            name: "Phone".into(),
-            wrap: "w".into(),
-            ticket: "t".into(),
-            ts: 1,
-        };
-        assert_eq!(
-            serde_json::to_value(&p).unwrap(),
-            serde_json::json!({ "user": "u", "kind": "passkey", "ref": "cred", "name": "Phone",
-                                "wrap": "w", "ticket": "t", "ts": 1 })
-        );
-        assert_eq!(KIND_WRAP, "wrap");
-    }
-
-    /// C2 and H1 (SPEC §8): the code is the first part from the keys and a 40-bit secret part.
+    /// C2 and H1: the code is the first part from the keys and a 40-bit secret part.
     #[test]
     fn approval_code_has_a_key_part_and_a_secret_part() {
         let (sp, bp) = (SigningKey::generate(), BoxKey::generate());
@@ -636,26 +374,5 @@ mod tests {
         ] {
             assert_ne!(c, other);
         }
-        let (u, dev) = (UserKeys::generate(), BoxKey::generate());
-        let sealed = u.seal_root_to(dev.public(), &c).unwrap();
-        assert!(UserKeys::open_sealed_root(&dev, &sealed, &c).is_ok());
-        assert!(
-            UserKeys::open_sealed_root(&dev, &sealed, &approval_context("p1", "u1", &s2)).is_err()
-        );
-    }
-
-    #[test]
-    fn sealed_root_only_opens_for_its_recipient() {
-        let u = UserKeys::generate();
-        let dev = BoxKey::generate();
-        let sealed = u.seal_root_to(dev.public(), "approval|p1").unwrap();
-        assert_eq!(
-            UserKeys::open_sealed_root(&dev, &sealed, "approval|p1")
-                .unwrap()
-                .box_public_b64(),
-            u.box_public_b64()
-        );
-        assert!(UserKeys::open_sealed_root(&BoxKey::generate(), &sealed, "approval|p1").is_err());
-        assert!(UserKeys::open_sealed_root(&dev, &sealed, "approval|p2").is_err());
     }
 }

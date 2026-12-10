@@ -20,7 +20,7 @@ backup is cut into pieces spread over many machines so that no single place hold
 - **No desktop app or installer.** The device is a library, a command line and a local HTTP API.
 - **The numbers are design values and simulations, not measurements.** No real PC has run a
   storage node.
-- **Haystash DB is the product you can use today** ([`docs/db/README.md`](../db/README.md)).
+- **Nothing to sign up for.** There is no hosted service and no account to create.
 
 ## The one rule
 
@@ -238,30 +238,18 @@ The device has a command line (`haystash-device`, in `crates/device/src/main.rs`
 What is not built: LAN sync between a property's own PCs, a sign-in for the example, a
 desktop app or installer.
 
-## How it relates to Haystash DB
+## Cryptography
 
-| | Haystash DB | Haystash Network |
-|---|---|---|
-| Where the data lives | Postgres on a server | A full copy on each of the customer's devices |
-| What the server cannot read | The columns you lock | Everything in the space |
-| Server-side search and reports | Yes, on columns you do not lock | No. They run on the devices |
-| What it asks of the app | Little: a client library | Working from a local copy, with sync |
-| Status | A prototype you can run and host | A research prototype on one machine |
-
-Both use the same cryptography in [`crates/core`](../../crates/core): X25519 + ML-KEM-1024 to
-seal to a public key, Ed25519 + ML-DSA-87 for signatures, AES-256-GCM for data, and the same
-approval codes, recovery codes and two-factor key wrapping. The network's gate is a small
-service in `crates/device/src/gate.rs`, not the Haystash DB Key Gate (`crates/gate`). Haystash DB
-works unchanged beside the network.
-
-An earlier local-first network was removed from this repository in December 2026. This
-prototype is a new design. It reuses the core cryptography, not the earlier network's code.
+Every network crate takes its cryptography from [`crates/core`](../../crates/core):
+AES-256-GCM for data, X25519 + ML-KEM-1024 to seal to a public key, Ed25519 + ML-DSA-87 for
+signatures, and the approval codes, recovery codes and two-factor key wrapping. No network crate
+adds a primitive. Which algorithm protects what is in [`docs/QUANTUM.md`](../QUANTUM.md).
 
 ## Money and upgrades
 
 - Platforms pay in ordinary money. Operators of relays and storage nodes are paid for bytes
   they store and serve, and only while they pass the checks. A customer's PC that lends disk
-  earns a small credit against its platform's bill.
+  gets a small credit against its platform's bill.
 - The bookkeeping for this exists in dollars in `crates/ledger`. No prices are set and nothing
   is charged; the numbers in the code are placeholders.
 - How the network's own software and rules change is designed, but there is no live network to

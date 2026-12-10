@@ -300,7 +300,7 @@ async fn backup_and_loss() {
             .map(|h| h.1.clone()),
     );
     for v in &victims {
-        assert!(dn.kill_node(v));
+        assert!(dn.kill_node(v).await);
     }
     let mut repaired = false;
     for _ in 0..6 {
@@ -315,10 +315,13 @@ async fn backup_and_loss() {
     let st = dn.net.client.status(&target).await.unwrap();
     assert_eq!(st.health.healthy, 30, "{st:?}");
     assert_eq!(st.health.health, Health::Healthy);
-    assert!(holders(&dn, &target)
-        .await
+    let still: Vec<_> = st
+        .pieces
         .iter()
-        .all(|h| !victims.contains(&h.1)));
+        .filter(|p| p.node.as_ref().is_some_and(|n| victims.contains(n)))
+        .map(|p| (p.index, p.state, kind(p.node.as_ref().unwrap())))
+        .collect();
+    assert!(still.is_empty(), "a killed node still holds: {still:?}");
 
     // The fire: every device of the hotel is gone.
     let reference = desk1.state_hash();

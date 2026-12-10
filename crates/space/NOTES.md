@@ -24,9 +24,9 @@ Status: prototype. Not audited. Built against design 01 §1–§4, §9, §10 and
     stored, no effect on the view, reported as `MemberFork` (id, prev, signer, whether the
     signature checks against a device the line knows, the claim) in
     `sync::Applied::member_forks` (and in `rejected` with `sync::FORK_REASON`); a relay refuses
-    it with `Error::NotAuthorised(relay_view::NOT_THE_HEAD)`. The earlier design ordered
-    concurrent entries by `(at_hlc, signer, id)`, so a revoked device could sign "revoke my
-    revoker" with an earlier time on the old parent and win; now that entry is a fork.
+    it with `Error::NotAuthorised(relay_view::NOT_THE_HEAD)`. Ordering concurrent entries by
+    `(at_hlc, signer, id)` instead would let a revoked device sign "revoke my revoker" with an
+    earlier time on the old parent and win; here that entry is a fork.
   - **Reading a line** is still `chain::resolve` with its rules: an entry counts if its `prev`
     counted, its signer is active there and its action is valid in the state so far. On one
     line the `(at_hlc, signer, id)` order is the line order (stamps rise along `prev`).
@@ -97,7 +97,7 @@ Status: prototype. Not audited. Built against design 01 §1–§4, §9, §10 and
 - **Recovery kit writing.** `member::recover_keyring` opens every secret sealed to the recovery
   key, so the kit can read everything and leave with the data. It cannot sign: resuming writes
   in the same space after all devices are lost needs a member, which the design does not define.
-  The 72-hour delay and the gate factor are the device and keeper crates' job.
+  The 72-hour delay and the gate factor are the device crate's job.
 - **Freeze, device factor and gate factor** are not here (device crate). The keyring has no
   `Serialize` (rule M4); the device crate persists it, for example with `Keyring::seal_all` to the
   device's own box key.
