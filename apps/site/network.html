@@ -60,8 +60,8 @@
       <li><b>Changes are signed and sealed.</b> Every change is encrypted for the space and signed by the device that made it. <b>Relays</b> pass changes between a customer's devices. A relay checks signatures and membership; it cannot open anything.</li>
       <li><b>Services can deliver without reading.</b> A service the customer has listed, such as a booking fetcher, can put a sealed message into the space's <b>inbox</b>. It seals with the space's public key and cannot read what is already there.</li>
       <li><b>Backup is spread in pieces.</b> Older data is bundled into segments. Each sealed segment is cut into 30 pieces, any 10 of which rebuild it. The pieces go to <b>storage nodes</b>: always-on servers, and spare disk on other customers' PCs. At least 6 pieces of every segment sit on always-on servers. No place holds a whole copy.</li>
-      <li><b>Nodes are checked.</b> A <b>coordinator</b> asks every node to prove, at random, that it still holds its pieces, and rebuilds pieces before too many are gone. The coordinator sees only sealed bytes.</li>
-      <li><b>Members are a signed list.</b> A new device joins when an existing device approves it, with a short code compared on both screens. Removing a device changes the space key, so the removed device reads nothing new.</li>
+      <li><b>Nodes are checked.</b> A <b>coordinator</b> asks every node to prove, at random, that it still holds its pieces, and rebuilds pieces before too many are gone. The coordinator cannot open anything. It does know which sealed segments belong to which space and which platform pays for them.</li>
+      <li><b>Members are a signed list.</b> A new device shows a short code; a person types it into a device that is already a member, and that device adds the new one. Removing a device for cause changes the space key, so the removed device reads nothing new.</li>
       <li><b>The software company keeps a brake, not a key.</b> Unlocking a device needs a part held by the company's own server. Refusing it <b>freezes</b> a lost or stolen device. That part opens nothing by itself.</li>
     </ul>
 
@@ -106,7 +106,8 @@
       <tr><td>The customer's devices</td><td>Everything of that customer</td><td>Other customers</td></tr>
       <tr><td>A delivering service (the booking fetcher)</td><td>Each new item once, as it arrives</td><td>Stored records, edits, notes, documents</td></tr>
       <tr><td>The platform's own database</td><td>The open data it needs (dates, room types, prices, status)</td><td>Names, contacts, documents</td></tr>
-      <tr><td>Relays, storage nodes, the coordinator</td><td>Sealed bytes, sizes and timing</td><td>Any content</td></tr>
+      <tr><td>Relays and storage nodes</td><td>Sealed bytes, sizes and timing</td><td>Any content</td></tr>
+      <tr><td>The coordinator</td><td>Sealed bytes, sizes and timing; which segments belong to which space, and which platform's account pays</td><td>Any content</td></tr>
       <tr><td>Another customer's PC holding pieces</td><td>A tenth of a sealed segment per piece</td><td>Any content, or even a whole sealed segment</td></tr>
     </table>
 
@@ -128,8 +129,8 @@
       <li>Pieces are spread so one failure cannot take many: at most 6 pieces of a segment with any one platform's customers, any one operator or any one internet provider, one piece per customer site, and at most 3 pieces on any one of 15 software release groups.</li>
       <li>If each piece had an independent 10% chance of vanishing before a repair, the chance of losing a given segment would be about 6 in a million billion.</li>
     </ul>
-    <p><b>What that number leaves out.</b> Real failures are not independent: an office closes for a holiday, a platform goes out of business, a bad update hits many PCs. The spread rule exists for those cases, and a simulator in the repository (<code>crates/sim</code>) runs them with the real placement code. It also shows where the design is thin: with only one platform and one operator the spread rule cannot be met at all, and how often real office PCs are online has not been measured. Until it has, the design keeps a sealed safety copy in ordinary cloud storage as well.</p>
-    <p>A customer PC that lends disk gives at most 500 MB and 50 MB of traffic a day. It runs as a separate process with no access to any key.</p>
+    <p><b>What that number leaves out.</b> Real failures are not independent: an office closes for a holiday, a platform goes out of business, a bad update hits many PCs. The spread rule exists for those cases, and a simulator in the repository (<code>crates/sim</code>) runs them with the real placement code. It also shows where the design is thin: with only one platform and one operator the spread rule cannot be met at all, and nobody has measured how often real office PCs are online or how often they disappear for good. Until someone has, the design keeps a sealed safety copy in ordinary cloud storage as well.</p>
+    <p>A customer PC that lends disk gives at most 500 MB and 50 MB of traffic a day. The storage part runs as a separate process with no access to any key. The stricter isolation the design asks for (a sandbox, a low-privilege account, pausing on battery or metered connections) is not built.</p>
 
     <h2 id="limits">Limits</h2>
     <ul>

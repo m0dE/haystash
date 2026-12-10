@@ -389,13 +389,20 @@ impl Frontdesk {
                 json!({"error": "the device is not running yet"}),
             );
         };
+        let method_writes = method != reqwest::Method::GET && method != reqwest::Method::HEAD;
         let mut rq = self
             .inner
             .http
             .request(method, format!("{base}{path}"))
             .bearer_auth(token);
+        // The device's local API takes writes only as JSON (even with no body); this process
+        // never forwards the browser's Origin header.
         if let Some(b) = body {
             rq = rq.json(&b);
+        } else if method_writes {
+            rq = rq
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body("{}");
         }
         read_answer(rq.send().await).await
     }
@@ -713,6 +720,11 @@ async fn r_invite(State(f): State<Frontdesk>) -> Response {
         let c = n.config();
         v["coordinator"] = json!(c.coordinator);
         v["platform"] = json!(c.platform);
+        // The gate and escrow take enrolments only with their tokens. In a real app the new
+        // PC would get them from the platform after its staff sign in; the demo has no sign-in
+        // and passes them along with the invite (127.0.0.1 only).
+        v["enroll_token"] = json!(c.enroll_token);
+        v["escrow_enroll_token"] = json!(c.escrow_enroll_token);
     }
     Json(v).into_response()
 }
@@ -778,6 +790,8 @@ fn node_config(e: &Value, long_poll_ms: u64) -> NodeConfig {
         relays: strs(&e["relays"]),
         gate: s(&e["gate"]).unwrap_or_default(),
         escrow: s(&e["escrow"]),
+        enroll_token: s(&e["enroll_token"]),
+        escrow_enroll_token: s(&e["escrow_enroll_token"]),
         coordinator: s(&e["coordinator"]),
         platform: s(&e["platform"]),
         long_poll_ms,

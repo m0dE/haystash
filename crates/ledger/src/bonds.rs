@@ -107,18 +107,15 @@ pub fn assess(pen: &Penalty, bond: Usd, p: &BondParams) -> Result<PenaltyOutcome
             failures_above_tolerance,
             repair_cost,
         } => {
+            // Saturating: the cut is limited by the bond below, so a penalty too large to hold
+            // is simply "the whole bond". An overflow error here would let the offender
+            // escape the penalty altogether.
             let per = bond.mul_bps(p.audit_failure_cut, Rounding::Down)?;
-            let cuts = per
-                .0
-                .checked_mul(
-                    i64::try_from(*failures_above_tolerance).map_err(|_| LedgerError::Overflow)?,
-                )
-                .ok_or(LedgerError::Overflow)?;
-            let rep = repair_cost
-                .0
-                .checked_mul(p.audit_repair_multiple as i64)
-                .ok_or(LedgerError::Overflow)?;
-            (Usd(cuts).checked_add(Usd(rep))?, *repair_cost, false)
+            let n = i64::try_from(*failures_above_tolerance).unwrap_or(i64::MAX);
+            let cuts = per.0.saturating_mul(n);
+            let multiple = i64::try_from(p.audit_repair_multiple).unwrap_or(i64::MAX);
+            let rep = repair_cost.0.saturating_mul(multiple);
+            (Usd(cuts.saturating_add(rep)), *repair_cost, false)
         }
         Fault::Equivocation => (
             bond.mul_bps(p.equivocation_cut, Rounding::Down)?,
@@ -126,12 +123,10 @@ pub fn assess(pen: &Penalty, bond: Usd, p: &BondParams) -> Result<PenaltyOutcome
             true,
         ),
         Fault::FalseReport { misreported } => {
-            let m = misreported
-                .0
-                .checked_mul(p.false_report_multiple as i64)
-                .ok_or(LedgerError::Overflow)?;
+            let multiple = i64::try_from(p.false_report_multiple).unwrap_or(i64::MAX);
+            let m = misreported.0.saturating_mul(multiple);
             (
-                Usd(m).checked_add(bond.mul_bps(p.false_report_cut, Rounding::Down)?)?,
+                Usd(m.saturating_add(bond.mul_bps(p.false_report_cut, Rounding::Down)?.0)),
                 Usd::ZERO,
                 false,
             )
@@ -159,19 +154,34 @@ pub fn assess(pen: &Penalty, bond: Usd, p: &BondParams) -> Result<PenaltyOutcome
             "a repair cost needs a repairer to pay".into(),
         ));
     }
+    if let Fault::FalseReport { misreported } = &pen.fault {
+        if misreported.is_negative() {
+            return Err(LedgerError::Negative("misreported amount".into()));
+        }
+    }
+    // Nothing cut from a bond goes back to its own holder: a repairer, reporter or SLA
+    // claimant that is the offender itself gets nothing, and that share is forfeited.
+    let is_offender = |p: &PartyId| p == &pen.offender;
     let cut = assessed.min(bond);
     let mut left = cut;
-    let to_repairer = repair.min(left);
+    let to_repairer = if pen.repairer.as_ref().is_some_and(is_offender) {
+        Usd::ZERO
+    } else {
+        repair.min(left)
+    };
     left = left.checked_sub(to_repairer)?;
     let mut sla = Vec::new();
     for (plat, claim) in &pen.sla_claims {
+        if is_offender(&PartyId::Platform(plat.clone())) {
+            continue;
+        }
         let a = (*claim).min(left);
         left = left.checked_sub(a)?;
         if !a.is_zero() {
             sla.push((plat.clone(), a));
         }
     }
-    let to_reporter = if pen.reporter.is_some() {
+    let to_reporter = if pen.reporter.as_ref().is_some_and(|r| !is_offender(r)) {
         cut.mul_bps(p.reporter_share, Rounding::Down)?
             .min(p.reporter_cap)
             .min(left)

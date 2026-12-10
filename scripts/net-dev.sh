@@ -83,6 +83,7 @@ echo "starting the demo platform"
   --relay http://127.0.0.1:7701 --relay http://127.0.0.1:7702 \
   --coordinator http://127.0.0.1:7710 --escrow http://127.0.0.1:7712 \
   --platform-id plat-0 --platform-key-file "$DATA/devnet/plat-0.key" \
+  --escrow-enroll-token "$(cat "$DATA/devnet/enroll.token")" \
   >"$DATA/platform.log" 2>&1 &
 PIDS+=($!)
 wait_until 30 "platform" "$!" curl -sf "$PLATFORM/"

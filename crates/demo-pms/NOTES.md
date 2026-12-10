@@ -26,8 +26,13 @@ static page with vanilla JavaScript (embedded, no build step, no external reques
   /enrol/{property} {space}` registers the space only if a relay shows the fetcher listed in it
   for kind `booking`. **First enrolment wins and there is no sign-in**: whoever reaches the
   platform first can claim a property. A real platform would tie this to the property's account.
-- **Gate**: `GateService` in Gate mode is mounted at `/gate/v1/*` with open enrolment and its own
-  HTTP freeze routes disabled; freezing goes through `/admin/freeze` and `/admin/unfreeze` with
+- **Gate**: `GateService` in Gate mode is mounted at `/gate/v1/*`. It takes enrolments only with
+  its enrolment token (`--enroll-token`, else made and written to `<data>/enroll.token`); the
+  platform hands that token, and the escrow's (`--escrow-enroll-token`), to devices in the
+  enrolment answer, and a front desk passes them on in its invite to a joining PC. With no
+  sign-in in the demo, that makes the token as open as `/enrol` itself; a real platform hands
+  it out only after its own sign-in. Its own
+  HTTP freeze routes are disabled; freezing goes through `/admin/freeze` and `/admin/unfreeze` with
   `x-admin-token` (from config, or made and written to `<data>/admin.token`).
 - **Grant desk**: `GrantDesk` mounted at `/cold/v1/*` with the platform's id and vouching key.
 - **Front desk to device**: the device runs in-process but the front desk talks to it only

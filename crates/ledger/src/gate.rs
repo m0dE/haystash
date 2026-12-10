@@ -35,7 +35,7 @@ pub fn concentration(fees: &BTreeMap<PlatformId, Usd>) -> Bps {
 }
 
 pub fn phase3_gate(e: &Phase3Evidence, p: &GateParams) -> GateResult {
-    let total = Usd(e.monthly_fees.values().map(|u| u.0).sum());
+    let total = Usd::saturating_sum(e.monthly_fees.values().copied());
     let share = concentration(&e.monthly_fees);
     let mut failures = Vec::new();
     if e.independent_operators < p.min_independent_operators {

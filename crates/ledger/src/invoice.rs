@@ -1,7 +1,7 @@
 //! What a platform and an operator see: the monthly invoice (design 02 §4 sample) with its
 //! per-space CSV, and the operator statement.
 
-use crate::error::Result;
+use crate::error::{LedgerError, Result};
 use crate::ids::{PartyId, PlatformId, Region, SpaceId, Tier};
 use crate::money::{Qty, Usd};
 use crate::settlement::{Payee, PayoutKind, SettlementReport, SurplusPreference};
@@ -79,7 +79,15 @@ pub fn build_invoice(
     };
     let mut spaces: BTreeMap<SpaceId, InvoiceSpaceLine> = BTreeMap::new();
     let mut nodes = BTreeSet::new();
+    // The same epoch twice would bill it twice.
+    let mut epochs = BTreeSet::new();
     for r in reports {
+        if !epochs.insert(r.epoch.id) {
+            return Err(LedgerError::InvalidInput(format!(
+                "epoch {} appears twice on one invoice",
+                r.epoch.id
+            )));
+        }
         if let Some(pl) = r.platform(platform) {
             inv.space_months = inv.space_months.checked_add(pl.space_months)?;
             inv.space_charges = inv.space_charges.checked_add(pl.base)?;

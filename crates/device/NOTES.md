@@ -22,10 +22,18 @@ plan, apply, behind}`, `member::Device`, `segment::open_changes`, `chain::resolv
   network neither knows nor enforces it).
 - **Gate requests are signed by an unlock key derived from the device factor**, not by the
   device's identity key: that key is itself locked behind the gate factor. A stolen gate
-  database opens nothing; a stolen disk opens nothing; both are needed.
+  database opens nothing; a stolen disk opens nothing while the device is frozen (the device
+  factor is a file, so an unfrozen stolen disk does open: see `SECURITY-REVIEW.md`). Each
+  request carries a nonce and is taken once; a factor request carries a one-time box key and
+  the factor comes back sealed to it (security review).
 - **The device generates the gate factor**, deposits it at enrolment, wraps, and drops it.
-  Enrolment is first-wins per `(space, device)`; it is open unless the platform configures an
-  enrol token (the platform's own sign-in should guard it).
+  Enrolment is first-wins per `(space, device)` and needs the enrolment token
+  (`NodeConfig::enroll_token`, `escrow_enroll_token`); a gate or escrow started without one takes
+  no enrolment over HTTP.
+- **Freeze while running.** The sync loop asks the gate again every 10 minutes (device clock,
+  `GATE_RECHECK_MS`). On `frozen` the device drops its keys and record state from memory, stops
+  syncing and answers `Frozen` to everything; nothing on disk changes. An unreachable gate does
+  not lock it.
 - **Nothing plaintext on the device's disk.** The local store holds sealed change claims,
   sealed deliveries and public member entries; the device's own records (meta, snapshot base)
   are sealed with `core::local` under a key derived from its root. The record state lives in
@@ -53,14 +61,27 @@ plan, apply, behind}`, `member::Device`, `segment::open_changes`, `chain::resolv
   it showed or accepted before, tracked per relay key id, so a relay restored from an old copy
   is caught); `member-fork` ("this relay showed a different member list", the fork claims are
   kept sealed in the device's meta); `chain-fork`; `unreadable`; `push-refused`; `delivery`;
-  `recovery-announced` (from the escrow's public announcements).
+  `recovery-announced` (from the escrow's public announcements); added by the security review:
+  `recovery-used` (a kit opened through the platform's gate, which records it publicly),
+  `rekey-pending` (the line ends on a revoke whose rekey has not arrived: writes wait),
+  `recovery-kit-dropped` (the device that registered the kit was revoked: register it again with
+  `register_recovery_kit`, or make a new kit), `restore` (a snapshot or cold segment refused, or
+  holes found), `snapshot-rollback`, `gate-unreachable`, `frozen`.
+- **Limits on what a relay sends** (security review): at most 5,000 changes, 5,000 deliveries
+  and 2,000 member entries per batch; a round that brings nothing new ends the sync; at most 64
+  member-signed fork claims kept as evidence.
+- **Event numbers** keep rising across restarts (persisted, and at least clock × 1000), so an
+  app's `after` cursor stays valid. Events are a live feed: at start an app should list
+  `_inbox` for items it has not handled.
 - **Member writes** follow the space builder's sequence: sign on the view, push to the member
   relay, store only once accepted; on `not-head` pull and re-sign (up to 6 tries).
 - **Joining.** The new device makes keys, enrols with the gate, and shows the approval code;
   its public keys travel as a `JoinRequest` (text) by any channel. The approver types the code;
-  `custody::approval_code_matches` checks its key part against the request. The code's secret
-  part is not used: the `add` entry seals the space secrets to the new device's box key, which
-  only it opens.
+  `custody::approval_code_matches` checks its key part against the request, and
+  `add_device_approved` binds the code's secret part into the sealing of every secret. The new
+  device accepts only such an add (`join_approved`), so a relay or a revoked device cannot hand
+  it a made-up one. The code is kept sealed under the device's root (`approval.sealed`) until
+  joined, so a restart shows the same code.
 - **Segments: each device archives its own chain.** No coordination, no duplicates. Closing:
   unarchived own changes ≥ `segment_max_bytes` (4 MB) or oldest ≥ `segment_max_age_ms` (7 days),
   both configurable, checked after each sync; also at a snapshot and on request. The manifest
@@ -74,18 +95,23 @@ plan, apply, behind}`, `member::Device`, `segment::open_changes`, `chain::resolv
 - **gc**: after the newest snapshot plus the grace (30 days, configurable), a member signs `gc`
   for every changes segment the relays list; each relay drops what the snapshot covers.
 - **Restore.** `Joining::finish_with(RestoreFrom::Hot)`: member line from the relay's public
-  route, newest snapshot (head + chunks, `Device::open_snapshot`), then a sync for the changes
-  since. `RestoreFrom::Cold`: member line only, then every changes segment from the cold tier
-  (`ColdStore::manifests` → manifest signature checked against the signer in the member line →
-  `fetch_segment` → `segment::open_changes` against the manifest's change list). Archived
-  changes are stored with their stripped (classical) signature.
+  route, then the newest snapshot any relay shows that opens (head + chunks,
+  `Device::open_snapshot`; one signed by a revoked device is skipped with a `restore` warning,
+  and the next older one, or none, is used), then a sync for the changes since.
+  `RestoreFrom::Cold`: member line only, then every changes segment from the cold tier
+  (`archive::cold_changes_checked`: manifest's hybrid signature by a device of the line →
+  `fetch_segment` → `segment::open_changes` against the manifest's change list → every change
+  the signer's own). A refused segment is skipped and reported; holes in a chain are reported.
+  Archived changes are stored with their stripped (classical) signature.
 - **Recovery kit.** A fresh recovery identity, registered with `set_recovery` (so it gets every
   secret now and every later rekey), wrapped with `custody::Wrap::Recovery` under the
   printable `RecoveryCode` and a kit factor. The kit factor is deposited with the platform's gate
   and with an escrow (`GateService` in `Escrow` mode, meant to be run by someone other than the
-  platform). **72-hour rule:** the gate releases at once unless the platform froze the space;
-  the escrow releases only 72 hours after a public announcement, and cannot be frozen. Requests
-  are signed by a key derived from the code.
+  platform). **72-hour rule:** the gate releases at once unless the platform froze the space
+  (and records the release publicly, so members see `recovery-used`); the escrow releases only
+  72 hours after a public announcement, for 7 days, and cannot be frozen. Requests are signed by
+  a key derived from the code. If the device that registered the kit is revoked, the line drops
+  the kit; `register_recovery_kit(kit, code)` registers the same kit again.
 - **What the kit does:** reads everything (`member::recover_keyring`, every epoch), exports, and
   starts a new space from the recovered records (`Recovered::into_new_space`). It cannot sign,
   so writing on in the same space after losing every device is not possible; the design does not
@@ -125,8 +151,9 @@ plan, apply, behind}`, `member::Device`, `segment::open_changes`, `chain::resolv
   but it is tested only lightly (two devices racing, two member writes racing).
 - **Rebuilding the replica from the whole log at every unlock and at every member-list change**
   is O(history).
-- **Gate proofs have no nonce**: a request seen in transit can be replayed within 5 minutes
-  (TLS assumed). Enrolment is open unless a token is configured.
+- **Open findings of the security review** (`SECURITY-REVIEW.md`): the device factor is a file
+  (a stolen, unfrozen disk opens); a kit and its code open everything at once through the
+  platform's gate (visible, not prevented); nobody can cancel an escrow announcement.
 - **"relay-behind" is noisy** with several relays while replication catches up; "relay-rollback"
   is the strong signal.
 - **A brand-new device trusts the member line its relay shows it** (space crate limit), checked

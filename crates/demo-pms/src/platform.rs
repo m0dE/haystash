@@ -59,6 +59,12 @@ pub struct PlatformConfig {
     pub platform_key: SigningKey,
     /// Token for `/admin/*`; made and written to `<data>/admin.token` if `None`.
     pub admin_token: Option<String>,
+    /// Token the mounted gate requires to enrol a device (the gate takes no enrolment without
+    /// one); made and written to `<data>/enroll.token` if `None`. Handed to devices at
+    /// enrolment, which the platform's own sign-in would guard (not built in the demo).
+    pub enroll_token: Option<String>,
+    /// The escrow's enrolment token, handed to devices at enrolment with the escrow's address.
+    pub escrow_enroll_token: Option<String>,
     pub clock: Arc<dyn Clock>,
 }
 
@@ -72,6 +78,8 @@ struct Inner {
     relays: Vec<String>,
     coordinator: String,
     escrow: Option<String>,
+    enroll_token: String,
+    escrow_enroll_token: Option<String>,
     clock: Arc<dyn Clock>,
     avail: Avail,
     sender: Sender,
@@ -79,6 +87,18 @@ struct Inner {
     desk: GrantDesk,
     admin_token: String,
     log: Mutex<std::fs::File>,
+}
+
+/// A random token kept in `path`, made on first use.
+fn token_file(path: &std::path::Path) -> anyhow::Result<String> {
+    match std::fs::read_to_string(path) {
+        Ok(t) if !t.trim().is_empty() => Ok(t.trim().to_string()),
+        _ => {
+            let t = b64(&haystash_core::crypto::random::<24>());
+            util::write_private(path, t.as_bytes())?;
+            Ok(t)
+        }
+    }
 }
 
 /// An error answer `{error}`; messages never carry guest details.
@@ -106,11 +126,16 @@ impl Platform {
             .map_err(|e| anyhow::anyhow!("{e}"))?;
         avail.seed_sample().map_err(|e| anyhow::anyhow!("{e}"))?;
         let sender = Sender::from_seed(&util::seed_file(&cfg.data.join("sender.key"))?);
+        let enroll_token = match cfg.enroll_token.clone() {
+            Some(t) => t,
+            None => token_file(&cfg.data.join("enroll.token"))?,
+        };
         let gate = GateService::new(
             Mode::Gate,
             cfg.clock.clone(),
             Some(&cfg.data.join("gate.sqlite")),
-        )?;
+        )?
+        .with_tokens(Some(enroll_token.clone()), None);
         let desk = GrantDesk::new(
             &cfg.platform_id,
             cfg.platform_key.clone(),
@@ -121,17 +146,7 @@ impl Platform {
         )?;
         let admin_token = match cfg.admin_token {
             Some(t) => t,
-            None => {
-                let p = cfg.data.join("admin.token");
-                match std::fs::read_to_string(&p) {
-                    Ok(t) if !t.trim().is_empty() => t.trim().to_string(),
-                    _ => {
-                        let t = b64(&haystash_core::crypto::random::<24>());
-                        util::write_private(&p, t.as_bytes())?;
-                        t
-                    }
-                }
-            }
+            None => token_file(&cfg.data.join("admin.token"))?,
         };
         let log = std::fs::OpenOptions::new()
             .create(true)
@@ -143,6 +158,8 @@ impl Platform {
                 relays: cfg.relays,
                 coordinator: cfg.coordinator,
                 escrow: cfg.escrow,
+                enroll_token,
+                escrow_enroll_token: cfg.escrow_enroll_token,
                 clock: cfg.clock,
                 avail,
                 sender,
@@ -477,6 +494,8 @@ async fn r_enrol_info(State(p): State<Platform>, AxPath(property): AxPath<String
         "coordinator": p.inner.coordinator,
         "gate": p.url(),
         "escrow": p.inner.escrow,
+        "enroll_token": p.inner.enroll_token,
+        "escrow_enroll_token": p.inner.escrow_enroll_token,
         "platform": p.url(),
         "sender_pub": b64(&p.sender_pub()),
         "kinds": [KIND_BOOKING],

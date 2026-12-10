@@ -144,6 +144,13 @@ impl SettlementInput {
                     a.epoch
                 )));
             }
+            // Auditors are coordinators or peer operators (design 02 F8). A platform cannot be
+            // paid for operator work, so a report paying one could never be booked.
+            if matches!(a.auditor, PartyId::Platform(_)) {
+                return Err(LedgerError::InvalidInput(
+                    "a platform cannot be paid as an auditor".into(),
+                ));
+            }
         }
         Ok(())
     }

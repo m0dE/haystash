@@ -4,8 +4,8 @@
 //! (Its own file because it also runs the demo platform backend.)
 
 use haystash_demo_pms::testing;
-use haystash_devnet::{find_marker, Devnet};
 use haystash_device::{DeviceNode, INBOX};
+use haystash_devnet::{find_marker, Devnet};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeSet;
 use std::time::Duration;
@@ -30,7 +30,11 @@ async fn sync_all(ds: &[&DeviceNode]) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn nobody_else_can_read() {
     let dn = Devnet::start().await.unwrap();
-    let marker = format!("GUEST-{}", haystash_core::encoding::b64(&haystash_core::crypto::random::<9>()).replace(['-', '_'], "x"));
+    let marker = format!(
+        "GUEST-{}",
+        haystash_core::encoding::b64(&haystash_core::crypto::random::<9>())
+            .replace(['-', '_'], "x")
+    );
 
     // The platform's backend (the demo PMS) with its availability database, its gate and its
     // grant desk, on this network; the hotel enrols its first desk with it.
@@ -48,7 +52,8 @@ async fn nobody_else_can_read() {
     .await;
     let desk_dir = dn.dir("pms-desk");
     std::fs::create_dir_all(&desk_dir).unwrap();
-    let desk = testing::enrol_first_device(&pms.url, "harbour-view", &desk_dir, dn.device_clock()).await;
+    let desk =
+        testing::enrol_first_device(&pms.url, "harbour-view", &desk_dir, dn.device_clock()).await;
     // A booking with the marker in the guest's details goes through the platform's fetcher.
     testing::book(&pms.url, "harbour-view", &marker).await;
 
@@ -56,17 +61,35 @@ async fn nobody_else_can_read() {
     let d = dn.space(2).await.unwrap();
     let (a, b) = (&d[0], &d[1]);
     let fetcher = dn.sender(a, &["booking"]).await.unwrap();
-    dn.deliver(0, a.space(), &fetcher, "booking", json!({"guest": marker}).to_string().as_bytes())
-        .await
-        .unwrap();
+    dn.deliver(
+        0,
+        a.space(),
+        &fetcher,
+        "booking",
+        json!({"guest": marker}).to_string().as_bytes(),
+    )
+    .await
+    .unwrap();
     for i in 0..5 {
-        a.put("guests", &format!("g{i}"), obj(json!({"name": format!("{marker} {i}"), "notes": marker})))
-            .unwrap();
+        a.put(
+            "guests",
+            &format!("g{i}"),
+            obj(json!({"name": format!("{marker} {i}"), "notes": marker})),
+        )
+        .unwrap();
     }
-    b.put("notes", "n1", obj(json!({"text": format!("call {marker} back")}))).unwrap();
+    b.put(
+        "notes",
+        "n1",
+        obj(json!({"text": format!("call {marker} back")})),
+    )
+    .unwrap();
     sync_all(&[a, b]).await;
     desk.sync().await.unwrap();
-    assert!(desk.list(INBOX, None).iter().any(|(_, f)| Value::Object(f.clone()).to_string().contains(&marker)));
+    assert!(desk
+        .list(INBOX, None)
+        .iter()
+        .any(|(_, f)| Value::Object(f.clone()).to_string().contains(&marker)));
     // Everything goes to the hot and cold tiers: segments, pieces on anchors and light nodes,
     // a snapshot on the relays, audits.
     a.close_segment().await.unwrap().unwrap();
@@ -81,7 +104,10 @@ async fn nobody_else_can_read() {
     dirs.push(platform_dir.clone());
     let hits = find_marker(&dirs, &marker);
     assert!(hits.is_empty(), "the marker leaked: {hits:?}");
-    let files: usize = dirs.iter().map(|d| haystash_devnet::all_files(d).len()).sum();
+    let files: usize = dirs
+        .iter()
+        .map(|d| haystash_devnet::all_files(d).len())
+        .sum();
     assert!(files > 50, "the scan covered the services' files ({files})");
 
     // The scan itself works: it finds the marker in what the device exports on purpose, and in
@@ -90,10 +116,19 @@ async fn nobody_else_can_read() {
     std::fs::create_dir_all(&probe).unwrap();
     let export = serde_json::to_vec(&a.export()).unwrap();
     std::fs::write(probe.join("export.json"), &export).unwrap();
-    std::fs::write(probe.join("export.b64"), haystash_core::encoding::b64(&export)).unwrap();
+    std::fs::write(
+        probe.join("export.b64"),
+        haystash_core::encoding::b64(&export),
+    )
+    .unwrap();
     let hex: String = export.iter().map(|b| format!("{b:02x}")).collect();
     std::fs::write(probe.join("export.hex"), hex).unwrap();
-    let found: BTreeSet<&str> = find_marker(&[probe], &marker).into_iter().map(|h| h.1).collect();
-    assert!(found.contains("raw") && found.contains("base64url") && found.contains("hex"), "{found:?}");
+    let found: BTreeSet<&str> = find_marker(&[probe], &marker)
+        .into_iter()
+        .map(|h| h.1)
+        .collect();
+    assert!(
+        found.contains("raw") && found.contains("base64url") && found.contains("hex"),
+        "{found:?}"
+    );
 }
-

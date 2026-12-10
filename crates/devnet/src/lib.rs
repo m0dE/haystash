@@ -37,6 +37,9 @@ use tokio::task::JoinHandle;
 
 pub use haystash_coordinator::test_util::TEST_GENESIS_MS;
 
+/// The enrolment token of the devnet's gate and escrow (gates take no enrolment without one).
+pub const ENROLL_TOKEN: &str = haystash_device::test_util::TEST_ENROLL_TOKEN;
+
 /// The coordinator's manual clock, read by relays, the gate and devices.
 #[derive(Clone)]
 pub struct DevClock(pub Arc<ManualClock>);
@@ -274,7 +277,8 @@ impl Devnet {
             Mode::Gate,
             dyn_clock.clone(),
             Some(&tmp.path().join("platform/gate.sqlite")),
-        )?;
+        )?
+        .with_tokens(Some(ENROLL_TOKEN.into()), None);
         let (url, task) = serve_router(gate_svc.clone().router(), 0).await?;
         let gate = Served {
             service: gate_svc,
@@ -287,7 +291,8 @@ impl Devnet {
             },
             dyn_clock.clone(),
             Some(&tmp.path().join("escrow/escrow.sqlite")),
-        )?;
+        )?
+        .with_tokens(Some(ENROLL_TOKEN.into()), None);
         let (url, task) = serve_router(esc_svc.clone().router(), 0).await?;
         let escrow = Served {
             service: esc_svc,
@@ -395,6 +400,8 @@ impl Devnet {
             relays: self.relay_urls(),
             gate: self.gate.url.clone(),
             escrow: Some(self.escrow.url.clone()),
+            enroll_token: Some(ENROLL_TOKEN.into()),
+            escrow_enroll_token: Some(ENROLL_TOKEN.into()),
             coordinator: Some(self.coordinator_url().to_string()),
             platform: Some(self.desk.url.clone()),
             long_poll_ms: 1_000,

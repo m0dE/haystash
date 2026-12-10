@@ -607,8 +607,12 @@ async fn local_api_needs_the_token_and_loopback() {
     assert_eq!(r.status(), 401);
     assert!(a.get("rooms", "101").is_none());
     // CRUD with the token.
-    let call =
-        |m: reqwest::Method, p: &str| http.request(m, format!("{base}{p}")).bearer_auth(&token);
+    // Writes must say Content-Type: application/json (security review), even without a body.
+    let call = |m: reqwest::Method, p: &str| {
+        http.request(m, format!("{base}{p}"))
+            .bearer_auth(&token)
+            .header("content-type", "application/json")
+    };
     let r = call(reqwest::Method::PUT, "/v1/records/rooms/101")
         .json(&json!({"name": "Sea", "floor": 1}))
         .send()

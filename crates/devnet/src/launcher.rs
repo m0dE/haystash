@@ -105,6 +105,19 @@ pub fn seed_file(path: &Path) -> anyhow::Result<[u8; 32]> {
     Ok(s)
 }
 
+/// The gate's and the escrow's enrolment token, kept in `path` (`<data>/enroll.token`) so a
+/// platform backend and devices can be given it.
+pub fn enroll_token(path: &Path) -> anyhow::Result<String> {
+    if let Ok(t) = std::fs::read_to_string(path) {
+        if !t.trim().is_empty() {
+            return Ok(t.trim().to_string());
+        }
+    }
+    let t = b64(&crypto::random::<24>());
+    std::fs::write(path, &t)?;
+    Ok(t)
+}
+
 async fn bind(port: u16) -> anyhow::Result<tokio::net::TcpListener> {
     tokio::net::TcpListener::bind(("127.0.0.1", port))
         .await
@@ -254,18 +267,21 @@ pub async fn launch(cfg: &LaunchConfig) -> anyhow::Result<Launched> {
 
     // Gate and escrow.
     let rclock: Arc<dyn haystash_relay::clock::Clock> = Arc::new(haystash_relay::SystemClock);
+    let enroll = enroll_token(&cfg.data.join("enroll.token"))?;
     let gate = GateService::new(
         Mode::Gate,
         rclock.clone(),
         Some(&cfg.data.join("gate.sqlite")),
-    )?;
+    )?
+    .with_tokens(Some(enroll.clone()), None);
     let escrow = GateService::new(
         Mode::Escrow {
             delay_ms: RECOVERY_DELAY_MS,
         },
         rclock,
         Some(&cfg.data.join("escrow.sqlite")),
-    )?;
+    )?
+    .with_tokens(Some(enroll.clone()), None);
     let (gport, eport) = (cfg.base_port + 11, cfg.base_port + 12);
     for (svc, port) in [(gate, gport), (escrow, eport)] {
         let l = bind(port).await?;
@@ -313,6 +329,7 @@ pub async fn launch(cfg: &LaunchConfig) -> anyhow::Result<Launched> {
             "coordinator": launched.coordinator,
             "gate": launched.gate,
             "escrow": launched.escrow,
+            "enroll_token_file": cfg.data.join("enroll.token"),
             "anchors": launched.anchors,
             "platforms": launched.platforms,
             "platform_keys": launched.platforms.iter().map(|p| cfg.data.join(format!("{p}.key"))).collect::<Vec<_>>(),

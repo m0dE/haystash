@@ -111,8 +111,10 @@ pub struct RoundOutcome {
 }
 
 impl RoundOutcome {
+    /// Total accepted capacity. Saturates: capacity is each operator's own word, and asks
+    /// below the price are accepted in full, so the sum can exceed `u64`.
     pub fn accepted_total(&self) -> Qty {
-        Qty(self.accepted.iter().map(|a| a.accepted.0).sum())
+        Qty::saturating_sum(self.accepted.iter().map(|a| a.accepted))
     }
     pub fn accepted_of(&self, op: &OperatorId) -> Qty {
         self.accepted
@@ -141,9 +143,14 @@ pub fn clamp_price(raw: Usd, last: Option<Usd>, band: Band, max_move: Bps) -> Re
     let mut p = raw.max(band.floor).min(band.ceiling);
     if let Some(l) = last {
         let w = Bps::WHOLE as u64;
-        let m = max_move.0 as u64;
+        // A move of 100% or more would make the lower edge negative; treat it as 100%.
+        let m = (max_move.0 as u64).min(w);
         let lo = l.mul_ratio(w - m, w, Rounding::Up)?;
-        let hi = l.mul_ratio(w + m, w, Rounding::Down)?;
+        // The upper edge can exceed what an amount holds only for an absurd last price;
+        // then there is no upper limit to apply.
+        let hi = l
+            .mul_ratio(w + m, w, Rounding::Down)
+            .unwrap_or(Usd(i64::MAX));
         p = p.max(lo).min(hi);
     }
     Ok(p)
@@ -152,13 +159,21 @@ pub fn clamp_price(raw: Usd, last: Option<Usd>, band: Band, max_move: Bps) -> Re
 /// Posted mode until at least `min_independent_operators` distinct staked groups offer
 /// capacity and none holds more than `max_group_share` of the staked capacity. Light nodes
 /// are price takers and are left out of both counts.
+///
+/// A group counts towards the minimum only if it offers at least half of an equal share,
+/// `1 / (2 × min_independent_operators)` of the staked capacity (10% with the placeholder 5).
+/// Without this, three operators at a third each plus two token asks of one micro-unit
+/// would switch a thin market to the auction, which is exactly what posted mode guards
+/// against. Every group, however small, still counts in the total for the one-third test.
 pub fn select_mode(asks: &[Ask], params: &MarketParams) -> Mode {
     let mut groups: BTreeMap<&GroupId, u128> = BTreeMap::new();
     for a in asks.iter().filter(|a| !a.light && !a.capacity.is_zero()) {
         *groups.entry(&a.group).or_default() += a.capacity.0 as u128;
     }
     let total: u128 = groups.values().sum();
-    if groups.len() < params.min_independent_operators || total == 0 {
+    let min_n = params.min_independent_operators.max(1) as u128;
+    let counted = groups.values().filter(|&&c| c * 2 * min_n >= total).count();
+    if counted < params.min_independent_operators || total == 0 {
         return Mode::Posted;
     }
     if groups
@@ -211,19 +226,24 @@ fn validate(round: &MarketRound, params: &MarketParams) -> Result<()> {
     Ok(())
 }
 
+/// Demand and target. Both saturate at the largest quantity: a bid is a coordinator's own
+/// forecast, and one absurd bid must not make the whole round fail (a failed round leaves
+/// the caller to pick a price itself). A saturated target means "take all capacity".
 fn demand_and_target(round: &MarketRound, params: &MarketParams) -> Result<(Qty, Qty)> {
-    let d = Qty::sum(
+    let d = Qty::saturating_sum(
         round
             .bids
             .iter()
             .filter(|b| b.max_price >= round.band.floor)
             .map(|b| b.quantity),
-    )?;
-    let t = d.mul_ratio(
-        Bps::WHOLE as u64,
-        params.target_utilisation.0 as u64,
-        Rounding::Up,
-    )?;
+    );
+    let t = d
+        .mul_ratio(
+            Bps::WHOLE as u64,
+            params.target_utilisation.0 as u64,
+            Rounding::Up,
+        )
+        .unwrap_or(Qty(u64::MAX));
     Ok((d, t))
 }
 
@@ -341,11 +361,14 @@ pub fn posted_round(round: &MarketRound, params: &MarketParams) -> Result<RoundO
             current
         } else {
             // Proportional step towards the target; the clamp below limits it to 10%.
-            current.mul_ratio(
-                u.0 as u64,
-                params.target_utilisation.0 as u64,
-                Rounding::Down,
-            )?
+            // Too large to hold is simply "above the ceiling", which the clamp handles.
+            current
+                .mul_ratio(
+                    u.0 as u64,
+                    params.target_utilisation.0 as u64,
+                    Rounding::Down,
+                )
+                .unwrap_or(Usd(i64::MAX))
         }
     };
     let p = clamp_price(raw, round.last_price, round.band, params.max_weekly_move)?;
@@ -407,7 +430,8 @@ fn finish(
         .map(|a| a.operator.clone())
         .collect();
     not_accepted.sort();
-    let total = Qty::sum(accepted.iter().map(|a| a.accepted))?;
+    // Saturating: asks below the price are accepted in full, and their sum can exceed u64.
+    let total = Qty::saturating_sum(accepted.iter().map(|a| a.accepted));
     Ok(RoundOutcome {
         region: round.region.clone(),
         tier: round.tier,

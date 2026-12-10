@@ -13,7 +13,9 @@ const KEEP: usize = 10_000;
 
 /// A warning for the app to show. `kind`: `relay-down`, `relay-behind`, `relay-rollback`,
 /// `member-fork` ("this relay showed a different member list"), `chain-fork`, `unreadable`,
-/// `delivery`, `recovery-announced`.
+/// `delivery`, `recovery-announced`, `rekey-pending`, `recovery-kit-dropped`, `restore` (a
+/// segment or snapshot was refused, or a gap was found, on restore), `snapshot-rollback`,
+/// `gate-unreachable`, `frozen`, `push-refused`.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct Warning {
     pub kind: String,
@@ -63,10 +65,16 @@ impl Default for Events {
 
 impl Events {
     pub fn new() -> Self {
+        Self::starting_at(0)
+    }
+
+    /// A log whose first event is numbered `last + 1`. A device starts above every number it
+    /// handed out before a restart, so an app's `after` cursor never skips new events.
+    pub fn starting_at(last: u64) -> Self {
         Events {
-            log: Mutex::new((0, VecDeque::new())),
+            log: Mutex::new((last, VecDeque::new())),
             tx: broadcast::channel(1024).0,
-            seq: watch::channel(0).0,
+            seq: watch::channel(last).0,
         }
     }
 

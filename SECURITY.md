@@ -2,7 +2,8 @@
 
 > **Status: not yet independently audited.** Haystash has had no external security audit. Do not
 > use it for production data until an external audit is complete. The threat model,
-> guarantees with their tests, and known limits are in [`docs/db/SECURITY.md`](docs/db/SECURITY.md).
+> guarantees with their tests, and known limits are in [`docs/db/SECURITY.md`](docs/db/SECURITY.md),
+> and for the Haystash Network prototype in [`docs/network/SECURITY.md`](docs/network/SECURITY.md).
 
 ## Reporting a vulnerability
 
@@ -38,15 +39,19 @@ within **10 business days**.
 | Browser bindings | `crates/db-wasm` |
 | Haystash DB: server, data and admin APIs, client, console, importer, the journal example | `crates/db`, `packages/db`, `packages/cli`, `apps/console`, `apps/site/demo` |
 | The Keeper (off by default) | `crates/keeper` |
+| Haystash Network prototype: spaces, member list and sync rules; pieces, placement and audits; relay; storage node; coordinator; member device, gate and recovery kit; bookkeeping; simulator; test network and hotel example | `crates/space`, `crates/pieces`, `crates/relay`, `crates/node`, `crates/coordinator`, `crates/device`, `crates/ledger`, `crates/sim`, `crates/devnet`, `crates/demo-pms` |
 
 Especially interesting: anything that lets the server, its operator, the platform or a network
 attacker read plaintext from a locked column, substitute keys, bypass the Key Gate, unlock
-without all required factors, or edit the access log without detection.
+without all required factors, or edit the access log without detection. In the Haystash
+Network: anything that lets a relay, storage node, coordinator, platform or sender read a
+space's data, or a removed member regain access.
 
 **Out of scope:**
 
 - Limits already documented under "Known limits" in
-  [`docs/db/SECURITY.md`](docs/db/SECURITY.md#known-limits) (for example metadata such as
+  [`docs/db/SECURITY.md`](docs/db/SECURITY.md#known-limits) or
+  [`docs/network/SECURITY.md`](docs/network/SECURITY.md#known-limits) (for example metadata such as
   timing and size ranges, or malware on the user's device). New ways to make those worse are
   in scope.
 - Volumetric denial of service, spam, social engineering of maintainers, and physical attacks.

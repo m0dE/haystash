@@ -128,6 +128,8 @@ async fn concurrent_walk_ins_over_http_and_unenrolled_property() {
         platform_id: "plat-test".into(),
         platform_key: SigningKey::generate(),
         admin_token: Some("t".into()),
+        enroll_token: None,
+        escrow_enroll_token: None,
         clock: Arc::new(haystash_relay::SystemClock),
     };
     let (_p, url, _task) = Platform::serve(cfg, "127.0.0.1:0".parse().unwrap())

@@ -44,6 +44,9 @@ pub async fn start_platform(
         platform_id: platform_id.to_string(),
         platform_key,
         admin_token: None,
+        enroll_token: None,
+        // The devnet's escrow takes enrolments with the device crate's test token.
+        escrow_enroll_token: Some(haystash_device::test_util::TEST_ENROLL_TOKEN.into()),
         clock,
     };
     let (platform, url, task) = Platform::serve(cfg, SocketAddr::from(([127, 0, 0, 1], 0)))

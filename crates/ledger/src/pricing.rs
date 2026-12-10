@@ -77,8 +77,15 @@ impl PriceList {
         relay_gb: Qty,
     ) -> Result<SpaceCharge> {
         let base = space_months.cost(self.space_price)?;
-        let stored_allow = self.included_stored_gb.times(space_months)?;
-        let traffic_allow = self.included_traffic_gb.times(space_months)?;
+        // An allowance too large to hold covers any usage: saturate rather than fail.
+        let stored_allow = self
+            .included_stored_gb
+            .times(space_months)
+            .unwrap_or(Qty(u64::MAX));
+        let traffic_allow = self
+            .included_traffic_gb
+            .times(space_months)
+            .unwrap_or(Qty(u64::MAX));
         let so = stored_gb_months.saturating_sub(stored_allow);
         let to = relay_gb.saturating_sub(traffic_allow);
         let stored_overage = so.cost(self.overage_stored_per_gb_month)?;

@@ -109,6 +109,8 @@ async fn main() {
                     .unwrap_or_else(|| die("--platform-id is needed")),
                 platform_key: SigningKey::from_seed(&seed),
                 admin_token: one(&f, "--admin-token"),
+                enroll_token: one(&f, "--enroll-token"),
+                escrow_enroll_token: one(&f, "--escrow-enroll-token"),
                 clock,
             };
             let listen = addr(&one(&f, "--listen").unwrap_or_else(|| "127.0.0.1:7750".into()));

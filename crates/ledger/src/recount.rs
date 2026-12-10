@@ -43,6 +43,10 @@ impl Difference {
 pub struct RecountResult {
     /// The report is internally consistent (conservation, root, commitment).
     pub report_integrity_ok: bool,
+    /// The report was settled for the same epoch (id and dates), under the same parameters
+    /// and tier prices as the recount. These are not metering, so no tolerance applies.
+    #[serde(default)]
+    pub terms_match: bool,
     pub differences: Vec<Difference>,
     /// Usage and work disagree in the raw records themselves (listed, not judged).
     pub metering_mismatches: Vec<MeteringMismatch>,
@@ -55,9 +59,10 @@ impl RecountResult {
     pub fn exact(&self) -> bool {
         self.report_integrity_ok && self.differences.is_empty()
     }
-    /// Every amount is within `tolerance` of the recount and the report is intact.
+    /// Every amount is within `tolerance` of the recount, the report is intact, and it was
+    /// settled for the same epoch under the same parameters and prices.
     pub fn within(&self, tolerance: Bps) -> bool {
-        self.report_integrity_ok && self.max_deviation <= tolerance
+        self.report_integrity_ok && self.terms_match && self.max_deviation <= tolerance
     }
 }
 
@@ -116,6 +121,16 @@ pub fn recount(
     let fresh = settle(raw, terms, prices, params)?;
     let mut differences = Vec::new();
     let integrity = report.verify_integrity().is_ok();
+    let terms_match = report.epoch == fresh.epoch
+        && report.params == fresh.params
+        && report.prices == fresh.prices;
+    if report.epoch != fresh.epoch {
+        differences.push(Difference {
+            item: "epoch (id or dates)".into(),
+            reported: None,
+            recounted: None,
+        });
+    }
     if report.input_digest != fresh.input_digest {
         differences.push(Difference {
             item: "input digest (records differ from the raw records)".into(),
@@ -149,6 +164,16 @@ pub fn recount(
             recounted: None,
         });
     }
+    // Everything the comparisons above do not name (work lines, light-node netting, totals,
+    // per-space usage) is covered by the commitment, which hashes the whole report. A report
+    // that differs anywhere from the recount therefore never counts as exact.
+    if report.commitment != fresh.commitment {
+        differences.push(Difference {
+            item: "report content (commitment)".into(),
+            reported: None,
+            recounted: None,
+        });
+    }
     let max_deviation = differences
         .iter()
         .map(|d| d.deviation())
@@ -156,6 +181,7 @@ pub fn recount(
         .unwrap_or_default();
     Ok(RecountResult {
         report_integrity_ok: integrity,
+        terms_match,
         differences,
         metering_mismatches: check_metering(raw)?,
         max_deviation,
