@@ -95,6 +95,7 @@ input[type=text]:focus { outline: none; border-color: var(--locked); }
 .hero { padding-top: 64px; padding-bottom: 64px; display: grid; grid-template-columns: minmax(0, 1fr); gap: 52px; }
 .hero .lede, .lede { font-size: 20px; line-height: 1.55; color: var(--ink-2); max-width: 58ch; margin-top: 22px; }
 .hero .ctas { display: flex; gap: 12px; margin-top: 30px; flex-wrap: wrap; }
+.hero-note { margin-top: 18px; }
 
 /* Screenshots: framed like a window, never cropped. */
 .shot { margin: 0; }
@@ -216,9 +217,9 @@ footer { padding: 40px 0 64px; border-top: 1px solid var(--line); color: var(--i
   .spec > div { grid-template-columns: minmax(0, 1fr); }
 }
 
-/* The old stack vs Haystash: two stacks, one 12s loop. Clients send, then an attacker breaches
-   the server on both sides. Base styles are the end state, so with reduced motion (animation off)
-   the diagram rests on the breach. */
+/* The old stack vs Haystash: two stacks, one 12s loop. Data flows in (old: to one backend; new: a
+   booking through the platform, sealed into a hotel's inbox), then an attacker breaches. Base
+   styles are the end state, so with reduced motion (animation off) the diagram rests on the breach. */
 .stacks-band { padding-top: 56px; }
 .stacks-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px 24px; flex-wrap: wrap; }
 .d-toggle { font: 500 13.5px var(--sans); color: var(--ink-2); background: transparent; border: 1px solid var(--line); border-radius: var(--r); padding: 5px 10px; cursor: pointer; }
@@ -238,24 +239,21 @@ footer { padding: 40px 0 64px; border-top: 1px solid var(--line); color: var(--i
 .lg { display: inline-block; width: 16px; height: 11px; border-radius: 2px; flex: none; }
 .lg-plain { background: var(--surface); border: 1.5px solid var(--ink); }
 .lg-locked { background: var(--locked); }
-.lg-halves { width: 14px; height: 14px; border-radius: 50%; background: linear-gradient(90deg, var(--locked) 0 50%, var(--amber) 50% 100%); }
 
 .d-svg text { font-family: var(--sans); font-size: 12.5px; fill: var(--ink); }
-.d-client rect, .d-server rect, .d-gate rect { fill: var(--surface); stroke: var(--ink); stroke-width: 1.5; }
+.d-client rect, .d-server rect { fill: var(--surface); stroke: var(--ink); stroke-width: 1.5; }
 .d-client text { text-anchor: middle; font-weight: 500; }
-.d-gate text { font-weight: 600; font-size: 12px; }
-.d-server .d-title { text-anchor: middle; font-weight: 600; font-size: 13.5px; }
+.d-svg .d-title { text-anchor: middle; font-weight: 600; font-size: 13.5px; }
 .d-svg .d-sub { fill: var(--ink-3); font-size: 11.5px; text-anchor: middle; }
 .d-db .d-sub { text-anchor: start; }
 .d-db-box { fill: var(--paper-2); stroke: var(--line); }
 .d-wire { stroke: var(--ink-3); stroke-width: 1.2; stroke-dasharray: 3 4; }
-.d-half-dev { fill: var(--locked); }
-.d-half-gate { fill: var(--amber); }
 .d-svg .d-note { font-size: 11px; fill: var(--ink-2); text-anchor: middle; font-weight: 500; }
 .d-row rect { fill: var(--surface); stroke: var(--line); }
 .d-svg .d-row text, .d-svg .d-hot text { font-family: var(--mono); font-size: 10.5px; fill: var(--ink); }
 .d-row-locked rect { fill: var(--locked-tint); stroke: color-mix(in srgb, var(--locked) 35%, transparent); }
 .d-svg .d-row-locked text { fill: var(--locked); }
+.stack-new .d-svg .d-row text, .stack-new .d-svg .d-hot text { font-size: 9.5px; }
 .d-hot rect { fill: color-mix(in srgb, var(--bad) 18%, var(--surface)); stroke: var(--bad); }
 .d-svg .d-hot text { fill: var(--bad); font-weight: 600; }
 .d-attacker circle, .d-attacker path { fill: var(--bad); }
@@ -275,17 +273,20 @@ footer { padding: 40px 0 64px; border-top: 1px solid var(--line); color: var(--i
 .d-cap-a { opacity: 0; }
 
 /* The loop. Every animated part shares the 12s cycle; delays only stagger within a phase. */
-.stacks .d-send, .stacks .d-leak, .stacks .d-row, .stacks .d-hot, .stacks .d-attacker, .stacks .d-bolt,
-.stacks .d-breach, .stacks .d-gate-note, .stacks .d-cap-a, .stacks .d-cap-b {
+.stacks .d-send, .stacks .d-seal, .stacks .d-deliver, .stacks .d-inbox, .stacks .d-leak, .stacks .d-row, .stacks .d-hot,
+.stacks .d-attacker, .stacks .d-bolt, .stacks .d-breach, .stacks .d-cap-a, .stacks .d-cap-b {
   animation-duration: 12s; animation-iteration-count: infinite; animation-fill-mode: both; animation-timing-function: ease-in-out;
 }
 .stacks .d-send { animation-name: d-send; }
+.stacks .d-seal { animation-name: d-seal; }
+.stacks .d-deliver { animation-name: d-deliver; }
 .stacks .d-row { animation-name: d-store; }
+.stacks .d-row.d-inbox { animation-name: d-inbox; }
+.stacks .d-row.d-static { animation: none; }
 .stacks .d-attacker { animation-name: d-attacker; }
 .stacks .d-bolt, .stacks .d-breach { animation-name: d-bolt; }
 .stacks .d-hot { animation-name: d-hot; }
 .stacks .d-leak { animation-name: d-leak; }
-.stacks .d-gate-note { animation-name: d-note; }
 .stacks .d-cap-a { animation-name: d-cap-a; }
 .stacks .d-cap-b { animation-name: d-cap-b; }
 .stacks.paused * { animation-play-state: paused !important; }
@@ -296,6 +297,19 @@ footer { padding: 40px 0 64px; border-top: 1px solid var(--line); color: var(--i
   14% { opacity: 1; transform: translate(var(--x1), var(--y1)); }
   16%, 100% { opacity: 0; transform: translate(var(--x1), var(--y1)); }
 }
+@keyframes d-seal {
+  0%, 14% { opacity: 0; transform: translate(var(--x0), var(--y0)); }
+  15% { opacity: 1; transform: translate(var(--x0), var(--y0)); }
+  23% { opacity: 1; transform: translate(var(--x1), var(--y1)); }
+  24%, 100% { opacity: 0; transform: translate(var(--x1), var(--y1)); }
+}
+@keyframes d-deliver {
+  0%, 23% { opacity: 0; transform: translate(var(--x0), var(--y0)); }
+  24% { opacity: 1; transform: translate(var(--x0), var(--y0)); }
+  33% { opacity: 1; transform: translate(var(--x1), var(--y1)); }
+  35%, 100% { opacity: 0; transform: translate(var(--x1), var(--y1)); }
+}
+@keyframes d-inbox { 0%, 32% { opacity: 0; } 35%, 90% { opacity: 1; } 96%, 100% { opacity: 0; } }
 @keyframes d-store { 0%, 13% { opacity: 0.2; } 16%, 90% { opacity: 1; } 96%, 100% { opacity: 0.2; } }
 @keyframes d-attacker {
   0%, 38% { opacity: 0; transform: translateX(18px); }
@@ -310,7 +324,6 @@ footer { padding: 40px 0 64px; border-top: 1px solid var(--line); color: var(--i
   68% { opacity: 1; transform: translate(var(--x1), var(--y1)); }
   71%, 100% { opacity: 0; transform: translate(var(--x1), var(--y1)); }
 }
-@keyframes d-note { 0%, 56% { opacity: 0; } 60%, 90% { opacity: 1; } 96%, 100% { opacity: 0; } }
 @keyframes d-cap-a { 0%, 42% { opacity: 1; } 45%, 93% { opacity: 0; } 97%, 100% { opacity: 1; } }
 @keyframes d-cap-b { 0%, 42% { opacity: 0; } 45%, 93% { opacity: 1; } 97%, 100% { opacity: 0; } }
 
