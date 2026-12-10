@@ -14,19 +14,37 @@ Status: prototype. Not audited. Built against design 01 §1–§4, §9, §10 and
 - **Genesis** is two claims: the root key signs the body (which carries the root public key; the
   space id is its `key_id`, so it is self-certifying) and the first device countersigns the
   genesis id. Genesis also publishes `box_0`, so senders can deliver before the first rekey.
-- **Member chain.** Each entry names one `prev` (genesis or an earlier entry), `seq = prev.seq + 1`
-  and `at_hlc > prev.at_hlc`. Order is `(at_hlc, signer, entry id)`. An entry counts if its `prev`
-  counted, its signer is active at that point, and its action is valid in the state so far.
-  Extra rules:
-  - A counted `revoke` of X also voids every X entry that is not an ancestor of the revoke (X's
-    acts the revoker had not seen) and everything built on them, then the chain is recomputed
-    without them. The void set only grows, so this ends. This stops a revoked device from
-    back-dating the add of a sleeper device.
-  - Relays admit a member entry pushed by a device only within 5 minutes of their clock, either
-    way (`relay_view::check_member_entry`, `sync::Ingress::Pushed`). Without this, a revoked
-    device could back-date a counter-revoke of its revoker (directly or through an accomplice)
-    and win "first in order". With it, the attacker must act within 5 minutes of the honest
-    revoke: a real race, decided by the design's rule.
+- **Member chain: one line (D5, revised during the build).** Each entry names one `prev`
+  (genesis or an earlier entry), `seq = prev.seq + 1` and `at_hlc > prev.at_hlc`.
+  - **Who gets in is decided by the line, not by times.** `chain::extend_line` is the one
+    ingress rule, used by `relay_view::check_member_entry`/`check_member_entries` and by
+    `sync::apply` for both `Ingress` modes: a store that holds entries takes a new one only if
+    its `prev` is the store's head (a batch is taken in `prev` order, each on the one before; if
+    two extend the same entry, the first in the batch wins). Anything else is a fork: not
+    stored, no effect on the view, reported as `MemberFork` (id, prev, signer, whether the
+    signature checks against a device the line knows, the claim) in
+    `sync::Applied::member_forks` (and in `rejected` with `sync::FORK_REASON`); a relay refuses
+    it with `Error::NotAuthorised(relay_view::NOT_THE_HEAD)`. The earlier design ordered
+    concurrent entries by `(at_hlc, signer, id)`, so a revoked device could sign "revoke my
+    revoker" with an earlier time on the old parent and win; now that entry is a fork.
+  - **Reading a line** is still `chain::resolve` with its rules: an entry counts if its `prev`
+    counted, its signer is active there and its action is valid in the state so far. On one
+    line the `(at_hlc, signer, id)` order is the line order (stamps rise along `prev`).
+  - **A store with no entries yet** (new device, restore, empty relay replica) takes the line it
+    is handed. If that batch holds a fork, the line is picked by following `prev` from genesis,
+    preferring entries in `(at_hlc, signer, id)` order (deterministic, whatever the batch
+    order); the other branch is reported. Last resort only.
+  - A counted `revoke` of X also voids every X entry that is not an ancestor of the revoke and
+    everything built on them (rule kept; on one line it has nothing left to do, it matters only
+    for the last resort above).
+  - Relays still admit a pushed member entry only within 5 minutes of their clock, either way
+    (`check_member_entry_fresh`, `Ingress::Pushed`). A cheap sanity check, no longer the defence.
+  - **Creating an entry stores nothing.** `Device::add_device`, `revoke`, `rekey`, ... only sign
+    on `view.head()`, and refuse (`NotAuthorised`) if this device is not active in `view`. The
+    caller pushes it; the relay stores it if `check_member_entry` (or `check_member_entries` for
+    `[revoke, rekey]`, all or nothing) is Ok; the device then stores it with `sync::apply(..,
+    Ingress::Replicated, ..)`. `NOT_THE_HEAD` means: pull, re-create on the new view, retry.
+    Storing before acceptance would make the device treat the relay's line as a fork.
   - Retire and revoke may not leave zero active devices. A device may not revoke itself (retire
     instead). A device id is never re-added.
   - `add` seals every secret the adder holds (all epochs), not only the current one, so a new
@@ -60,8 +78,9 @@ Status: prototype. Not audited. Built against design 01 §1–§4, §9, §10 and
   on top of a snapshot. The deliveries taken in the snapshot are final: a late change carrying one
   of them applies nothing, even if it would have come first in the order. Rare, and documented.
 - **Sync** sends the full set of member entry ids (chains are small) and per-device highest seq.
-  `apply` stores member entries only if they count once the batch is added (so relays and devices
-  converge on the same set), and resolves the chain once per batch.
+  `apply` stores only member entries that extend the line held (above). An entry that arrives
+  before its `prev` is reported as a fork that time and taken in the next round, when the peer
+  offers it again with its `prev`. Usually one `resolve` per batch.
 - **Request authentication** (`relay_view::check_auth`): a signed `space-auth` claim over the
   relay's challenge, valid for 5 minutes either way, from an active device or a listed sender.
 
@@ -93,17 +112,24 @@ Status: prototype. Not audited. Built against design 01 §1–§4, §9, §10 and
 
 ## What I would not trust yet
 
-- **The member-chain fork rules.** They are deterministic and tested (mutual revokes in any
-  arrival order, back-dated accomplices), but they are new and subtle. They need an outside
-  review and a model check over many concurrent adds, revokes and rekeys.
-- **Back-dating is bounded only at relay ingress.** A relay that colludes with a revoked device
-  can still admit back-dated member entries. A device that takes member entries from a LAN peer
-  must use `Ingress::Pushed` (5-minute window); entries older than that come only from relays.
-  Membership changes therefore need a relay: the device crate should create member entries only
-  when it can push them at once, and treat a refusal as "not done".
+- **A brand-new device trusts the line its relays show it.** With no history it cannot tell a
+  real line from one a relay (colluding with a revoked device) made up; the only check is the
+  approval code the user compares when the device is added. Once it holds a line, it never
+  takes another one; it reports it.
+- **With several relays, membership writes must go to one relay** and the others copy from it.
+  Two relays taking entries on the same head split the space: devices keep whichever line they
+  got first and report the other. Nothing here repairs a split (a person must choose), and a
+  quorum of relays for membership is not designed (decisions, "Revisions during the build").
+- **A relay can still refuse or withhold.** It cannot get a back-dated entry into a device that
+  holds the line, but it can refuse honest entries ("not the head" forever) or show a stale line.
+  `sync::behind` against a second relay or a LAN peer is the detection.
+- **The last-resort rule** (fresh store, forked batch) still orders by signer-written times.
+  Deterministic, but a revoked device's back-dated branch wins there if a relay hands it over.
+- **Resolve's void rules** are kept and tested, but new and subtle; they need an outside review
+  and a model check over many concurrent adds, revokes and rekeys.
 - **Relays cannot check payloads.** A member device can sign a change whose ciphertext nobody can
   open; relays accept it, members hold it as unreadable. This is inherent to D0.
-- **A compromised member wins a genuine race.** Two members revoking each other within 5 minutes:
-  the first by `(at_hlc, device id)` wins, as the design says. Freeze (D5) is the backstop.
+- **A compromised member wins a genuine race.** Two members revoking each other on the same
+  head: the first the relay takes wins, whatever the stamps say. Freeze (D5) is the backstop.
 - **Clock-dependent tests use a fixed clock.** The 5-minute rules take `now` from the caller; the
   device and relay crates must pass a real clock and must not trust a peer's.
