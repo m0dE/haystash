@@ -1,16 +1,21 @@
-# Haystash DB
+# Haystash
 
-> Haystash DB is a quantum-proof database for the columns you lock: Postgres with a data API, sign-in and a JavaScript client, like Supabase or Neon. Locked columns are encrypted on the user's device (AES-256-GCM). Their keys are sealed with hybrid X25519 + ML-KEM-1024, and every record is signed with hybrid Ed25519 + ML-DSA-87, so an attacker must break both the classical and the post-quantum algorithm. A user's key opens only with two parts: their device (or recovery code, or passkey) plus the server's Key Gate. Someone who copies the database, backups, server or hosting platform, at your provider or at Haystash, gets only ciphertext for locked columns; whoever serves the client code an app runs is trusted, so apps should bundle the client. Other columns are ordinary Postgres with row-level security written by the server. Self-hosting works today: one server beside your Postgres, with an admin console, a JavaScript client and an importer for Postgres and MongoDB data. The hosted service run by Haystash is open to everyone. It is an unaudited, uncertified prototype.
+> Haystash is a way to build business software where each customer's data lives in its own database, on its own devices. The platform (the software company, for example a hotel software vendor) sees only the open data it needs, such as dates, room types, prices and availability. It sees a new item, such as a booking, once as it delivers it, seals the private details to the customer's key and puts them in the customer's inbox, and keeps nothing readable. It holds a brake, not a key: unlocking a device needs a part held by the platform, so refusing it freezes a lost device, but that part opens nothing on its own. Between them, a network of relays and storage nodes syncs and backs up only sealed, signed bytes; backups are cut into 30 pieces, any 10 of which rebuild them, so no place holds a whole copy. Breaching the platform gets the open data and new items while the breach lasts, with no stored customer records; breaching a relay, a storage node or most of the network gets sealed bytes. A malicious update to the platform's app can read what the app can, for customers who install it. Data is sealed with AES-256-GCM, keys with hybrid X25519 + ML-KEM-1024, and signatures are hybrid Ed25519 + ML-DSA-87. It is a research prototype that runs as a local test network on one machine: not deployed and not audited.
 
 Each page below is plain Markdown, with links relative to this site.
 
 ## Docs
 
-- [Docs](/docs.md): quickstart (hosted or self-hosted, lock a column, the JavaScript client), concepts (locked columns, cells, keys, devices and recovery codes, access modes, the signed list of locked columns and `pinned`), example apps (two live: /demo/ and /offline-demo/), the client by example, apps with their own sign-in (tickets), migrating from Postgres or MongoDB, offline tables, the console and keys, the HTTP API, the security model and its limits, and what's next.
-- [Hosted: getting started](/hosted.md): Haystash runs it. Sign up, create a project, save the backend key, connect, settings, the CLI token, plans and prices, pausing, billing, backups, deleting, and what Haystash can and cannot see.
-- [Self-hosting](/self-hosting.md): what runs, local setup, Docker Compose, the binary, settings, TLS, backups (Postgres and the master key file), restoring, upgrades (including the one-time move of `gate.db` into Postgres).
-- [Haystash Network](/network.md): a research prototype, not a product. Each customer's data lives on that customer's own devices; relays and storage nodes carry and back up only sealed bytes. The idea, how it works, a hotel software example, who can see what, the durability numbers and their limits, what is built, and how to run it locally.
+- [Haystash Network](/network.md): the status, the idea, how it works, a hotel software example, who can see what, what a breach gets, the durability numbers and their limits, what is built, and how to run it locally.
+
+## Haystash DB, the earlier product
+
+Haystash started as Haystash DB: Postgres with a data API, sign-in and a JavaScript client, where the columns you lock are encrypted on the user's device and each user's key is split between the server's Key Gate and the user's device. It runs as one server. Self-hosting works, and the hosted service run by Haystash is open to everyone. It is an unaudited prototype.
+
+- [Docs](/docs.md): quickstart, concepts, example apps (two live: /demo/ and /offline-demo/), the client, apps with their own sign-in, migrating from Postgres or MongoDB, offline tables, the console and keys, the HTTP API, the security model and its limits.
+- [Hosted: getting started](/hosted.md): sign up, create a project, connect, plans and prices, billing, backups, and what Haystash can and cannot see.
+- [Self-hosting](/self-hosting.md): Docker Compose, the binary, settings, TLS, backups, restoring, upgrades.
 
 ## Optional
 
-- [Docs](/docs.html), [Hosted](/hosted.html), [Self-hosting](/self-hosting.html), [Network](/network.html) as HTML: same content.
+- [Haystash Network](/network.html), [Docs](/docs.html), [Hosted](/hosted.html), [Self-hosting](/self-hosting.html) as HTML: same content.
