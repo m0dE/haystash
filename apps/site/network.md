@@ -35,35 +35,35 @@ A company sells property management software to hotels. Bookings come in from bo
 
 ```
  Guest books                              THE PLATFORM (the software company's servers)
- Booking sites ┐                    ┌───────────────────────────────────────────────┐
- Hotel website ┴─► Channel manager ─►│ Booking fetcher                               │
-                       ▲            │  1. reads the booking once                    │
-                       │            │  2. updates availability (dates, room type)   │
-                       └─ rates and │  3. sends the confirmation email              │
-                       availability │  4. seals guest details to the property's key │
-                                    │  5. queues them in the property's inbox       │
-                                    │ Availability database (no guest details)      │
-                                    │ Freeze switch (can block a device, not read)  │
-                                    └──────────────────────┬────────────────────────┘
-                                                           │ sealed booking
-                                                           ▼
-                                    ┌───────────────────────────────────────────────┐
-                                    │ HAYSTASH NETWORK (sealed bytes only)          │
-                                    │  Relays:  inbox queue and live sync           │
-                                    │  Storage: 30 pieces on other customers' PCs   │
-                                    │           and always-on servers; any 10       │
-                                    │           rebuild the data                    │
-                                    └──────────────────────┬────────────────────────┘
-                            comes online and collects      │ ▲ sealed changes, backup
-                                                           ▼ │
-                                    ┌───────────────────────────────────────────────┐
-                                    │ THE PROPERTY (holds the only key)             │
-                                    │  Front desk PCs, manager's laptop             │
-                                    │  full local copy: search, check-in, reports   │
-                                    └──────────────────────┬────────────────────────┘
-                                                           │ open part only
-                                                           ▼ (room status, walk-ins)
-                                           the platform's availability database
+                                         +-----------------------------------------------+
+ Booking sites --+                       | Booking fetcher                               |
+ Hotel website --+--> Channel manager -->|  1. reads the booking once                    |
+                           ^             |  2. updates availability (dates, room type)   |
+                           |             |  3. seals guest details to the property's key |
+                           +-- rates and |  4. queues them in the property's inbox       |
+                           availability  |  5. sends the confirmation email              |
+                                         | Availability database (no guest details)      |
+                                         | Freeze switch (can block a device, not read)  |
+                                         +-----------------------------------------------+
+                                                                 | sealed booking
+                                                                 v
+                                         +-----------------------------------------------+
+                                         | HAYSTASH NETWORK (sealed bytes only)          |
+                                         |  Relays:  inbox queue and live sync           |
+                                         |  Storage: 30 pieces on other customers' PCs   |
+                                         |           and always-on servers; any 10       |
+                                         |           rebuild the data                    |
+                                         +-----------------------------------------------+
+                                      comes online and collects  | ^ sealed changes, backup
+                                                                 v |
+                                         +-----------------------------------------------+
+                                         | THE PROPERTY (holds the only key)             |
+                                         |  Front desk PCs, manager's laptop             |
+                                         |  full local copy: search, check-in, reports   |
+                                         +-----------------------------------------------+
+                                                                 | open part only
+                                                                 v (room status, walk-ins)
+                                            the platform's availability database
 ```
 
 The platform keeps what it needs to do its job: which rooms are free on which dates, at what price. It sees each new booking once, at the moment it fetches it, because it has to send the confirmation and update availability. It then seals the guest's details to the property and keeps nothing readable. When the front desk comes online, it collects its inbox, opens the bookings with its own key and works from its local copy.
