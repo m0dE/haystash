@@ -6,7 +6,7 @@
 [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [License: Apache-2.0](LICENSE)
 
 Haystash is a way to build business software where each customer's data lives in its own
-database, on its own devices. The platform (the software company) sees only the open data it
+database, on its own devices. The platform (the software company) sees only the non-sensitive data it
 needs, and the network in between, made of relays and storage nodes, carries only sealed,
 signed bytes. No server holds every customer's records.
 
@@ -32,7 +32,7 @@ deployed, nobody outside the project has audited it, and there is no desktop app
 
 | If an attacker breaches | They get |
 |---|---|
-| The platform's servers | The open data, and new items while the breach lasts. No stored customer records |
+| The platform's servers | Only non-sensitive data, and new items while the breach lasts. No stored customer records |
 | A relay, a storage node, or most of the network | Sealed bytes |
 | One customer's device | That customer's data, until the platform freezes the device |
 | The platform's app release process | What the app can read, for customers who install the update. The one broad risk left |
