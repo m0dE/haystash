@@ -22,9 +22,16 @@ export function deskView(el, ctx) {
         r?.status && r.status !== 'clean' && action === 'in' && h('span', { class: ['hk', r.status] }, ROOM_STATUS[r.status])),
       action && h('button', { class: 'btn secondary small', type: 'button', onclick: async e => {
         const state = action === 'in' ? S.INHOUSE : S.CHECKOUT;
-        const res = await busy(e.currentTarget, 'Saving', () => update('bookings', b.id, { state }));
-        if (res.error) return toast(ctx.writeError(res.error), 'error');
-        if (action === 'out' && r) await update('rooms', r.id, { status: 'dirty' });   // as miniCal: a departed room needs cleaning
+        const res = await busy(e.currentTarget, 'Saving', async () => {
+          // As miniCal, a departed room needs cleaning. Marked first: it is safe to repeat, so if
+          // the check-out then fails, pressing Check out again redoes both and nothing drifts.
+          if (action === 'out' && r) {
+            const dirty = await update('rooms', r.id, { status: 'dirty' });
+            if (dirty.error) return dirty;
+          }
+          return update('bookings', b.id, { state });
+        });
+        if (res.error) { toast(ctx.writeError(res.error), 'error'); return ctx.refresh(); }
         toast(`${g?.name || 'Guest'}: ${STATE_INFO[state].name.toLowerCase()}`);
         ctx.refresh();
       } }, action === 'in' ? 'Check in' : 'Check out'));
