@@ -370,11 +370,12 @@ impl Devnet {
         self.relays[i].revive().await
     }
 
-    /// A storage node stops answering (anchors refuse, light nodes stop polling).
-    pub fn kill_node(&self, id: &str) -> bool {
+    /// A storage node stops answering (anchors refuse, light nodes stop polling). Returns once
+    /// the node is silent: a poll already on its way has landed.
+    pub async fn kill_node(&self, id: &str) -> bool {
         match self.net.node(id) {
             Some(n) => {
-                n.go_dark();
+                n.go_dark_and_wait().await;
                 true
             }
             None => false,

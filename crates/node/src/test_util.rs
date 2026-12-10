@@ -173,6 +173,15 @@ impl TestNode {
     pub fn go_dark(&self) {
         self.core.set_dark(true);
     }
+    /// [`go_dark`](Self::go_dark), then wait for a poll already on its way to finish. Without
+    /// the wait, a light node's background poll can still land after the test has moved the
+    /// clock, and the coordinator then rightly counts the node as seen an epoch later.
+    pub async fn go_dark_and_wait(&self) {
+        self.core.set_dark(true);
+        if let Some(l) = &self.light {
+            l.idle().await;
+        }
+    }
     pub fn wake(&self) {
         self.core.set_dark(false);
     }
