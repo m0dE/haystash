@@ -57,6 +57,20 @@ pub const KIND_GRANT_REQUEST: &str = "cold-grant-request";
 /// A grant request must be this fresh (by the desk's clock).
 pub const GRANT_REQUEST_WINDOW_MS: u64 = 5 * 60_000;
 
+/// The device's clock as the coordinator client's (signed requests carry a time the coordinator
+/// checks against its own clock).
+struct CoordClock(Arc<dyn Clock>);
+
+impl haystash_coordinator::Clock for CoordClock {
+    fn now_ms(&self) -> u64 {
+        self.0.now_ms()
+    }
+}
+
+fn coordinator_client(url: &str, clock: &Arc<dyn Clock>) -> CoordinatorClient {
+    CoordinatorClient::new(url).with_clock(Arc::new(CoordClock(clock.clone())))
+}
+
 fn cold_err(e: impl std::fmt::Display) -> DeviceError {
     DeviceError::Cold(e.to_string())
 }
@@ -128,7 +142,7 @@ impl CoordinatorCold {
     /// [`GrantDesk`] routes), where grants come from and where the segment list is kept.
     pub fn new(coordinator: &str, platform: Option<&str>, clock: Arc<dyn Clock>) -> Self {
         CoordinatorCold {
-            client: CoordinatorClient::new(coordinator),
+            client: coordinator_client(coordinator, &clock),
             platform: platform.map(|p| p.trim_end_matches('/').to_string()),
             http: haystash_core::tls::http_client_builder()
                 .timeout(Duration::from_secs(30))
@@ -520,7 +534,7 @@ impl GrantDesk {
                 platform: platform.into(),
                 key,
                 relays,
-                coordinator: CoordinatorClient::new(coordinator),
+                coordinator: coordinator_client(coordinator, &clock),
                 clock,
                 db: Mutex::new(conn),
             }),
@@ -579,15 +593,18 @@ impl GrantDesk {
     }
 
     /// Record a segment in a space's list, once the coordinator confirms it holds it for this
-    /// platform under this space's billing id.
+    /// platform (the platform's own key may locate only segments billed to it) and its signed
+    /// manifest names this space.
     pub async fn record(&self, i: &IndexIn) -> std::result::Result<(), DeskError> {
-        let st = self
+        let loc = self
             .inner
             .coordinator
-            .status(&i.blind_id)
+            .locate(&self.inner.key, &i.blind_id, None)
             .await
-            .map_err(|e| DeskError(StatusCode::BAD_GATEWAY, e.to_string()))?;
-        if st.platform != self.inner.platform || st.billing_id != i.space || st.deleted {
+            .map_err(|e| DeskError(StatusCode::FORBIDDEN, e.to_string()))?;
+        let m = manifest_body(&loc.manifest)
+            .map_err(|e| DeskError(StatusCode::BAD_REQUEST, e.to_string()))?;
+        if m.space != i.space || m.blind_id() != i.blind_id {
             return refuse(StatusCode::FORBIDDEN, "not this space's segment");
         }
         self.inner
@@ -596,7 +613,11 @@ impl GrantDesk {
             .unwrap()
             .execute(
                 "INSERT OR IGNORE INTO cold_index (space, blind, at_ms) VALUES (?1, ?2, ?3)",
-                params![i.space, i.blind_id.to_b64(), self.inner.clock.now_ms() as i64],
+                params![
+                    i.space,
+                    i.blind_id.to_b64(),
+                    self.inner.clock.now_ms() as i64
+                ],
             )
             .map_err(|e| DeskError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
         Ok(())

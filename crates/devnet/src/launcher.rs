@@ -65,7 +65,11 @@ impl Launched {
     pub fn describe(&self) -> String {
         let mut s = String::from("haystash devnet (prototype, local only, not audited)\n");
         for (i, r) in self.relays.iter().enumerate() {
-            s += &format!("  relay {}        {r}{}\n", i + 1, if i == 0 { "  (member relay)" } else { "" });
+            s += &format!(
+                "  relay {}        {r}{}\n",
+                i + 1,
+                if i == 0 { "  (member relay)" } else { "" }
+            );
         }
         s += &format!("  coordinator    {}\n", self.coordinator);
         s += &format!("  gate           {}\n", self.gate);
@@ -201,11 +205,18 @@ pub async fn launch(cfg: &LaunchConfig) -> anyhow::Result<Launched> {
         };
         for j in 0..count {
             let is_anchor = *kind == GroupKind::Operator;
-            let dir = cfg.data.join(if is_anchor { "anchors" } else { "lights" }).join(format!("{gid}-{j}"));
+            let dir = cfg
+                .data
+                .join(if is_anchor { "anchors" } else { "lights" })
+                .join(format!("{gid}-{j}"));
             std::fs::create_dir_all(&dir)?;
             let settings = NodeSettings {
                 data_dir: dir,
-                kind: if is_anchor { NodeKind::Anchor } else { NodeKind::Light },
+                kind: if is_anchor {
+                    NodeKind::Anchor
+                } else {
+                    NodeKind::Light
+                },
                 group: gid.clone(),
                 isp: format!("isp-{}", n % 8),
                 site: (!is_anchor).then(|| format!("site-{gid}-{j}")),
@@ -243,7 +254,11 @@ pub async fn launch(cfg: &LaunchConfig) -> anyhow::Result<Launched> {
 
     // Gate and escrow.
     let rclock: Arc<dyn haystash_relay::clock::Clock> = Arc::new(haystash_relay::SystemClock);
-    let gate = GateService::new(Mode::Gate, rclock.clone(), Some(&cfg.data.join("gate.sqlite")))?;
+    let gate = GateService::new(
+        Mode::Gate,
+        rclock.clone(),
+        Some(&cfg.data.join("gate.sqlite")),
+    )?;
     let escrow = GateService::new(
         Mode::Escrow {
             delay_ms: RECOVERY_DELAY_MS,

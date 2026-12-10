@@ -55,23 +55,41 @@ async fn two_front_desks() {
     desk2
         .put("bookings", "B-2", obj(json!({"guest": "Bo", "nights": 1})))
         .unwrap();
-    desk1.patch("bookings", "B-2", obj(json!({"room": "204"}))).unwrap();
-    desk2.patch("bookings", "B-2", obj(json!({"note": "late arrival"}))).unwrap();
+    desk1
+        .patch("bookings", "B-2", obj(json!({"room": "204"})))
+        .unwrap();
+    desk2
+        .patch("bookings", "B-2", obj(json!({"note": "late arrival"})))
+        .unwrap();
     sync_all(&[desk1, desk2]).await;
     assert_eq!(desk1.state_hash(), desk2.state_hash());
     let b2 = desk2.get("bookings", "B-2").unwrap();
-    assert_eq!((b2["room"].clone(), b2["note"].clone()), (json!("204"), json!("late arrival")));
+    assert_eq!(
+        (b2["room"].clone(), b2["note"].clone()),
+        (json!("204"), json!("late arrival"))
+    );
 
     // The internet goes down at the hotel: both desks keep working on their own copy.
     let relays = dn.relay_urls();
     for d in [desk1, desk2] {
         d.set_relays(vec![DEAD.into()]).unwrap();
     }
-    desk1.patch("bookings", "B-1", obj(json!({"status": "checked-in"}))).unwrap();
-    desk2.put("bookings", "B-3", obj(json!({"guest": "Cy", "walk_in": true}))).unwrap();
+    desk1
+        .patch("bookings", "B-1", obj(json!({"status": "checked-in"})))
+        .unwrap();
+    desk2
+        .put(
+            "bookings",
+            "B-3",
+            obj(json!({"guest": "Cy", "walk_in": true})),
+        )
+        .unwrap();
     assert!(matches!(desk1.sync().await, Err(DeviceError::Offline)));
     assert!(desk1.warnings().iter().any(|w| w.kind == "relay-down"));
-    assert!(desk2.get("bookings", "B-3").is_some(), "local writes apply at once");
+    assert!(
+        desk2.get("bookings", "B-3").is_some(),
+        "local writes apply at once"
+    );
     assert!(desk1.get("bookings", "B-3").is_none());
 
     // Back online: everything converges.
@@ -81,7 +99,10 @@ async fn two_front_desks() {
     sync_all(&[desk1, desk2]).await;
     assert_eq!(desk1.state_hash(), desk2.state_hash());
     assert_eq!(desk1.list("bookings", None).len(), 3);
-    assert_eq!(desk2.get("bookings", "B-1").unwrap()["status"], json!("checked-in"));
+    assert_eq!(
+        desk2.get("bookings", "B-1").unwrap()["status"],
+        json!("checked-in")
+    );
 }
 
 // 2 -----------------------------------------------------------------------------------------------
@@ -164,7 +185,11 @@ async fn assert_spread(dn: &Devnet, blind: &H32) {
     let mut anchors = 0;
     let placed: Vec<_> = st.pieces.iter().filter_map(|p| p.node.clone()).collect();
     assert_eq!(placed.len(), 30, "every piece placed");
-    assert_eq!(placed.iter().collect::<BTreeSet<_>>().len(), 30, "one piece per node");
+    assert_eq!(
+        placed.iter().collect::<BTreeSet<_>>().len(),
+        30,
+        "one piece per node"
+    );
     for n in &placed {
         let e = list.get(n).expect("holder in the node list");
         *by.entry(format!("group/{}", e.group)).or_default() += 1;
@@ -202,20 +227,38 @@ async fn backup_and_loss() {
     let kit = desk1.create_recovery_kit().await.unwrap();
     for i in 0..6 {
         desk1
-            .put("bookings", &format!("A{i}"), obj(json!({"guest": format!("Guest A{i}"), "nights": i})))
+            .put(
+                "bookings",
+                &format!("A{i}"),
+                obj(json!({"guest": format!("Guest A{i}"), "nights": i})),
+            )
             .unwrap();
     }
     for i in 0..4 {
         desk2
-            .put("rooms", &format!("{}", 100 + i), obj(json!({"status": "clean"})))
+            .put(
+                "rooms",
+                &format!("{}", 100 + i),
+                obj(json!({"status": "clean"})),
+            )
             .unwrap();
     }
-    desk2.patch("bookings", "A0", obj(json!({"room": "101"}))).unwrap();
+    desk2
+        .patch("bookings", "A0", obj(json!({"room": "101"})))
+        .unwrap();
     sync_all(&[desk1, desk2]).await;
 
     // Each desk archives its own chain: two segments go to the cold tier.
-    desk1.close_segment().await.unwrap().expect("desk 1 closes a segment");
-    desk2.close_segment().await.unwrap().expect("desk 2 closes a segment");
+    desk1
+        .close_segment()
+        .await
+        .unwrap()
+        .expect("desk 1 closes a segment");
+    desk2
+        .close_segment()
+        .await
+        .unwrap()
+        .expect("desk 2 closes a segment");
     let space = desk1.space().to_string();
     let blinds = dn.desk.service.list(&space);
     assert_eq!(blinds.len(), 2, "the platform's desk lists both segments");
@@ -272,7 +315,10 @@ async fn backup_and_loss() {
     let st = dn.net.client.status(&target).await.unwrap();
     assert_eq!(st.health.healthy, 30, "{st:?}");
     assert_eq!(st.health.health, Health::Healthy);
-    assert!(holders(&dn, &target).await.iter().all(|h| !victims.contains(&h.1)));
+    assert!(holders(&dn, &target)
+        .await
+        .iter()
+        .all(|h| !victims.contains(&h.1)));
 
     // The fire: every device of the hotel is gone.
     let reference = desk1.state_hash();
@@ -289,7 +335,11 @@ async fn backup_and_loss() {
     let cold = CoordinatorCold::new(dn.coordinator_url(), Some(&dn.desk.url), dn.device_clock());
     cold.set_reader(
         reader.clone(),
-        Some(dn.desk.service.grant_for_key_id(&space, &key_id(reader.public()))),
+        Some(
+            dn.desk
+                .service
+                .grant_for_key_id(&space, &key_id(reader.public())),
+        ),
     );
     let clock = dn.device_clock();
     let r = recovery::recover(&kit.kit, &kit.code, Via::Gate, clock.as_ref(), &cold)
@@ -319,19 +369,32 @@ async fn stolen_laptop() {
     let dn = Devnet::start().await.unwrap();
     let d = dn.space(3).await.unwrap();
     let (desk, manager, laptop) = (&d[0], &d[1], &d[2]);
-    desk.put("bookings", "B-1", obj(json!({"guest": "Ada"}))).unwrap();
+    desk.put("bookings", "B-1", obj(json!({"guest": "Ada"})))
+        .unwrap();
     sync_all(&[desk, manager, laptop]).await;
     assert!(laptop.get("bookings", "B-1").is_some());
 
     // The laptop is stolen: the manager revokes it (a new space key epoch).
     manager.revoke(laptop.device_id()).await.unwrap();
-    desk.put("bookings", "B-2", obj(json!({"guest": "Bo, passport X123"}))).unwrap();
+    desk.sync().await.unwrap(); // the desk learns of the revoke (and the new key)
+    desk.put(
+        "bookings",
+        "B-2",
+        obj(json!({"guest": "Bo, passport X123"})),
+    )
+    .unwrap();
     sync_all(&[desk, manager]).await;
-    assert_eq!(manager.get("bookings", "B-2").unwrap()["guest"], json!("Bo, passport X123"));
+    assert_eq!(
+        manager.get("bookings", "B-2").unwrap()["guest"],
+        json!("Bo, passport X123")
+    );
     assert!(laptop.sync().await.is_err(), "the relays turn it away");
     assert!(laptop.get("bookings", "B-2").is_none());
     let newest = desk.own_changes().unwrap().pop().unwrap();
-    assert!(laptop.try_open(&newest).is_err(), "and the bytes do not open with its keys");
+    assert!(
+        laptop.try_open(&newest).is_err(),
+        "and the bytes do not open with its keys"
+    );
     assert!(manager.try_open(&newest).is_ok());
 
     // The manager's own PC is frozen by the platform (say, the account is suspended).
@@ -344,7 +407,10 @@ async fn stolen_laptop() {
     assert!(matches!(dn.reopen(&name).await, Err(DeviceError::Frozen)));
     dn.gate.service.unfreeze(&space, Some(&mid)).unwrap();
     let back = dn.reopen(&name).await.unwrap();
-    assert_eq!(back.get("bookings", "B-2").unwrap()["guest"], json!("Bo, passport X123"));
+    assert_eq!(
+        back.get("bookings", "B-2").unwrap()["guest"],
+        json!("Bo, passport X123")
+    );
     back.sync().await.unwrap();
 }
 
@@ -361,7 +427,9 @@ async fn a_relay_goes_down() {
     sync_all(&[desk1, desk2]).await;
 
     dn.kill_relay(0).await;
-    desk1.put("bookings", "B-9", obj(json!({"guest": "Dee"}))).unwrap();
+    desk1
+        .put("bookings", "B-9", obj(json!({"guest": "Dee"})))
+        .unwrap();
     let r = desk1.sync().await.unwrap();
     assert_eq!((r.relays_ok, r.relays_failed), (1, 1));
     let r = desk2.sync().await.unwrap();
@@ -382,7 +450,9 @@ async fn a_relay_goes_down() {
     tokio::time::sleep(Duration::from_millis(400)).await;
     sync_all(&[desk1, desk2]).await;
     assert!(!desk1.warnings().iter().any(|w| w.kind == "relay-down"));
-    desk1.put("bookings", "B-10", obj(json!({"guest": "Eve"}))).unwrap();
+    desk1
+        .put("bookings", "B-10", obj(json!({"guest": "Eve"})))
+        .unwrap();
     let r = desk1.sync().await.unwrap();
     assert_eq!((r.relays_ok, r.relays_failed), (2, 0));
 }
@@ -399,8 +469,12 @@ async fn the_bill() {
     let d = dn.space(1).await.unwrap();
     let desk = &d[0];
     for i in 0..50 {
-        desk.put("bookings", &format!("B{i}"), obj(json!({"guest": "x".repeat(2000), "i": i})))
-            .unwrap();
+        desk.put(
+            "bookings",
+            &format!("B{i}"),
+            obj(json!({"guest": "x".repeat(2000), "i": i})),
+        )
+        .unwrap();
     }
     desk.sync().await.unwrap();
     desk.close_segment().await.unwrap().unwrap();
@@ -418,15 +492,25 @@ async fn the_bill() {
     let params = dn.net.coordinator().ledger().params().settlement.clone();
     let rc = recount(report, &rec.input, &rec.terms, &rec.prices, &params).unwrap();
     assert!(rc.exact(), "{rc:?}");
-    // It balances: the gross splits into the three pools, platforms pay the sum of their nets.
+    // It balances: what platforms pay is exactly what is paid out (operators, coordinator,
+    // auditors, treasury), and what they pay is their gross less light-node earnings.
     let t = &report.totals;
     assert!(t.consumed_gross.as_micros() > 0);
+    let nets: i64 = report.platforms.iter().map(|p| p.net_due.as_micros()).sum();
+    let paid: i64 = report.payouts.iter().map(|l| l.amount.as_micros()).sum();
+    assert_eq!(nets, t.consumed_net.as_micros());
+    assert_eq!(paid, nets, "payouts conserve what platforms pay");
     assert_eq!(
-        t.operator_pool.as_micros() + t.coordination_pool.as_micros() + t.protocol_fee_pool.as_micros(),
+        t.consumed_net.as_micros() + t.light_node_offset.as_micros(),
         t.consumed_gross.as_micros()
     );
-    let nets: i64 = report.platforms.iter().map(|p| p.net_due.as_micros()).sum();
-    assert_eq!(nets, t.consumed_net.as_micros());
+    let pools = t.operator_pool.as_micros()
+        + t.coordination_pool.as_micros()
+        + t.protocol_fee_pool.as_micros();
+    assert!(
+        pools <= t.consumed_gross.as_micros() && t.consumed_gross.as_micros() - pools < 10,
+        "rounding dust only"
+    );
 
     // The hotel's platform: its light nodes held pieces, their earnings come off its bill.
     let plat = &dn.net.platforms[0].id;
@@ -438,7 +522,10 @@ async fn the_bill() {
     assert!(line.gross.as_micros() > 0);
     assert!(line.light_node_earned.as_micros() > 0, "{line:?}");
     assert!(line.offset.as_micros() > 0);
-    assert_eq!(line.net_due.as_micros(), line.gross.as_micros() - line.offset.as_micros());
+    assert_eq!(
+        line.net_due.as_micros(),
+        line.gross.as_micros() - line.offset.as_micros()
+    );
     assert!(line.net_due < line.gross);
 
     // The invoice for the period.
@@ -454,7 +541,12 @@ async fn the_bill() {
     // An operator checks its payout against the published root.
     let mut proof = None;
     for op in &dn.net.operators {
-        if let Ok(p) = dn.net.client.payout_proof(epoch, &PartyId::operator(&op.id)).await {
+        if let Ok(p) = dn
+            .net
+            .client
+            .payout_proof(epoch, &PartyId::operator(&op.id))
+            .await
+        {
             proof = Some(p);
             break;
         }
@@ -465,11 +557,17 @@ async fn the_bill() {
     assert!(commitment::verify(&p.payout_root, epoch, &p.line, &p.proof));
     let mut forged = p.line.clone();
     forged.amount = haystash_ledger::Usd(forged.amount.as_micros() + 1);
-    assert!(!commitment::verify(&p.payout_root, epoch, &forged, &p.proof));
+    assert!(!commitment::verify(
+        &p.payout_root,
+        epoch,
+        &forged,
+        &p.proof
+    ));
 
     // Dollars only.
     let all = format!("{text}\n{}", serde_json::to_string(&rec).unwrap()).to_lowercase();
-    for word in ["token", "\"hay\"", " hay ", "wallet", "stake"] {
+    // (The record names `staked_operators_paid`: stake is held in dollars, D6.)
+    for word in ["token", "\"hay\"", " hay ", "hay-", "wallet"] {
         assert!(!all.contains(word), "{word:?} in the bill");
     }
 }
@@ -504,21 +602,38 @@ async fn removed_device_tries_to_come_back() {
     };
     assert!(thief.status().members.epoch <= epoch);
     let r = thief.revoke(manager.device_id()).await;
-    assert!(r.is_err(), "the member relay refuses the back-dated revoke: {r:?}");
+    assert!(
+        r.is_err(),
+        "the member relay refuses the back-dated revoke: {r:?}"
+    );
     assert!(dn.now() > removed_at);
 
     // Nothing changed for the hotel, on either relay.
     for url in dn.relay_urls() {
-        let view = haystash_relay::RelayClient::new(&url).view(desk.space()).await.unwrap();
-        assert!(view.device(manager.device_id()).unwrap().is_active(), "{url}");
+        let view = haystash_relay::RelayClient::new(&url)
+            .view(desk.space())
+            .await
+            .unwrap();
+        assert!(
+            view.device(manager.device_id()).unwrap().is_active(),
+            "{url}"
+        );
         assert!(!view.device(&thief_id).unwrap().is_active(), "{url}");
     }
     desk.sync().await.unwrap();
     let m = desk.members();
-    assert!(m.devices.iter().any(|x| x.id == manager.device_id().as_str() && x.status == "active"));
-    assert!(m.devices.iter().any(|x| x.id == thief_id.as_str() && x.status == "revoked"));
+    assert!(m
+        .devices
+        .iter()
+        .any(|x| x.id == manager.device_id().as_str() && x.status == "active"));
+    assert!(m
+        .devices
+        .iter()
+        .any(|x| x.id == thief_id.as_str() && x.status == "revoked"));
     // And the thief cannot sync or write anything that counts.
-    thief.put("bookings", "forged", obj(json!({"guest": "nobody"}))).unwrap();
+    thief
+        .put("bookings", "forged", obj(json!({"guest": "nobody"})))
+        .unwrap();
     assert!(thief.sync().await.is_err());
     sync_all(&[desk, manager]).await;
     assert!(desk.get("bookings", "forged").is_none());
@@ -531,4 +646,68 @@ impl haystash_relay::clock::Clock for BackClock {
     fn now_ms(&self) -> u64 {
         self.0.now_ms() - self.1
     }
+}
+
+// 9 -----------------------------------------------------------------------------------------------
+// The platform's grant desk signs billing grants only for active devices of the space, and
+// lists in a space only segments the coordinator holds for that space.
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_grant_desk_refuses_strangers() {
+    use haystash_core::Claim;
+    use haystash_device::cold_coordinator::{
+        GrantIn, GrantRequestBody, IndexIn, KIND_GRANT_REQUEST,
+    };
+    let _one = ONE_AT_A_TIME.lock().await;
+    let dn = Devnet::start().await.unwrap();
+    let hotel = dn.create("hotel").await.unwrap();
+    let other = dn.create("other-hotel").await.unwrap();
+    let desk = &dn.desk.service;
+    let ask = |key: &SigningKey, space: &str, at_ms: u64| GrantIn {
+        space: space.into(),
+        member_key: haystash_core::encoding::b64(key.public()),
+        proof: Claim::sign(
+            key,
+            KIND_GRANT_REQUEST,
+            &GrantRequestBody {
+                space: space.into(),
+                at_ms,
+            },
+        ),
+    };
+    // A key that is not a device of the space gets nothing.
+    let stranger = SigningKey::generate();
+    let space = hotel.space().to_string();
+    assert!(desk.issue(&ask(&stranger, &space, dn.now())).await.is_err());
+    // A proof signed by another key than the one named.
+    let mut forged = ask(&stranger, &space, dn.now());
+    forged.member_key = haystash_core::encoding::b64(SigningKey::generate().public());
+    assert!(desk.issue(&forged).await.is_err());
+    // The device itself got its grant at its first segment, and it names its key.
+    hotel.put("rooms", "1", obj(json!({"v": 1}))).unwrap();
+    hotel.sync().await.unwrap();
+    hotel.close_segment().await.unwrap().unwrap();
+    let grant = hotel.cold.grant().expect("granted");
+    let body: haystash_coordinator::types::BillingGrant =
+        serde_json::from_slice(&haystash_core::encoding::unb64(&grant.body).unwrap()).unwrap();
+    assert_eq!(body.member, hotel.device_id().as_str());
+    assert_eq!(body.space, space);
+    // Another hotel cannot slip this hotel's segment into its own list (or the reverse).
+    let blind = dn.desk.service.list(&space)[0];
+    assert!(desk
+        .record(&IndexIn {
+            space: other.space().to_string(),
+            blind_id: blind,
+        })
+        .await
+        .is_err());
+    assert!(desk.list(other.space().as_str()).is_empty());
+    assert!(desk
+        .record(&IndexIn {
+            space: space.clone(),
+            blind_id: H32([7; 32]),
+        })
+        .await
+        .is_err());
+    assert_eq!(desk.list(&space).len(), 1);
 }

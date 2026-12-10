@@ -125,7 +125,10 @@ impl DevRelay {
                 }
             }
         }
-        Err(anyhow::anyhow!("could not bind {} again: {last:?}", self.addr))
+        Err(anyhow::anyhow!(
+            "could not bind {} again: {last:?}",
+            self.addr
+        ))
     }
 }
 
@@ -147,12 +150,9 @@ pub async fn start_relay_pair(dir: &Path, clock: DevClock) -> anyhow::Result<Vec
     let (a1, a2) = (l1.local_addr()?, l2.local_addr()?);
     let (s1, s2) = (crypto::random::<32>(), crypto::random::<32>());
     let mut out = vec![];
-    for (i, (l, addr, seed, peer_addr, peer_seed)) in [
-        (l1, a1, s1, a2, s2),
-        (l2, a2, s2, a1, s1),
-    ]
-    .into_iter()
-    .enumerate()
+    for (i, (l, addr, seed, peer_addr, peer_seed)) in [(l1, a1, s1, a2, s2), (l2, a2, s2, a1, s1)]
+        .into_iter()
+        .enumerate()
     {
         let d = dir.join(format!("relay-{}", i + 1));
         std::fs::create_dir_all(&d)?;
@@ -198,7 +198,10 @@ impl<T> Drop for Served<T> {
 }
 
 /// Serve an axum router on 127.0.0.1 (port 0 = random). Returns the URL and the task.
-pub async fn serve_router(router: axum::Router, port: u16) -> anyhow::Result<(String, JoinHandle<()>)> {
+pub async fn serve_router(
+    router: axum::Router,
+    port: u16,
+) -> anyhow::Result<(String, JoinHandle<()>)> {
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
     let url = format!("http://{}", listener.local_addr()?);
     let task = tokio::spawn(async move {
@@ -424,9 +427,13 @@ impl Devnet {
         let cold = self.new_cold();
         let dir = self.dir(name);
         std::fs::create_dir_all(&dir)?;
-        let node =
-            DeviceNode::create(&dir, self.config(), self.device_clock(), Self::dyn_cold(&cold))
-                .await?;
+        let node = DeviceNode::create(
+            &dir,
+            self.config(),
+            self.device_clock(),
+            Self::dyn_cold(&cold),
+        )
+        .await?;
         cold.attach(&node)?;
         Ok(Dev {
             name: name.into(),
@@ -514,7 +521,15 @@ impl Devnet {
         kind: &str,
         payload: &[u8],
     ) -> anyhow::Result<DeliveryOut> {
-        deliver_via(&self.relays[relay].url, space, sender, kind, payload, self.now()).await
+        deliver_via(
+            &self.relays[relay].url,
+            space,
+            sender,
+            kind,
+            payload,
+            self.now(),
+        )
+        .await
     }
 
     /// Every directory a network party or the platform wrote to: relays, coordinator, storage
@@ -540,16 +555,9 @@ pub async fn deliver_via(
     now: u64,
 ) -> anyhow::Result<DeliveryOut> {
     let c = haystash_relay::RelayClient::new(relay_url);
-    let b = c.space_box(space).await?;
-    let claim = sender.deliver(
-        space,
-        &b.space_box,
-        b.epoch,
-        DeliveryId::random(),
-        kind,
-        payload,
-        now,
-    )?;
+    // The box key comes from the member line the client verifies, never from `/box` alone.
+    let view = c.view(space).await?;
+    let claim = sender.deliver_in(&view, DeliveryId::random(), kind, payload, now)?;
     let s = c.login(space, sender, now).await?;
     Ok(s.deliver(&claim).await?)
 }

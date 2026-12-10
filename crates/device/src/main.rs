@@ -20,7 +20,8 @@
 use haystash_device::cold::{ColdStore, MemCold};
 use haystash_device::recovery::{self, RecoveryKit, Via};
 use haystash_device::{
-    api, Clock, CoordinatorCold, DeviceError, DeviceNode, JoinRequest, Joining, NodeConfig, Result, SystemClock,
+    api, Clock, CoordinatorCold, DeviceError, DeviceNode, JoinRequest, Joining, NodeConfig, Result,
+    SystemClock,
 };
 use haystash_space::SpaceId;
 use serde_json::Value;
@@ -117,7 +118,9 @@ fn cold_for(dir: Option<&Path>) -> Result<Option<Arc<dyn ColdStore>>> {
 
 /// The cold tier a configuration names: the coordinator's if set, else pieces in a directory.
 /// The coordinator's needs the device key: call `attach` once the device is open.
-fn cold_of(cfg: &NodeConfig) -> Result<(Option<Arc<dyn ColdStore>>, Option<Arc<CoordinatorCold>>)> {
+type ColdPair = (Option<Arc<dyn ColdStore>>, Option<Arc<CoordinatorCold>>);
+
+fn cold_of(cfg: &NodeConfig) -> Result<ColdPair> {
     if let Some(c) = CoordinatorCold::from_config(cfg, clock()) {
         let dynamic: Arc<dyn ColdStore> = c.clone();
         return Ok((Some(dynamic), Some(c)));
