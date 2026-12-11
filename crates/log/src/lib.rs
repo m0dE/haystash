@@ -12,6 +12,7 @@
 //!
 //! Every signed object is a `haystash_core::Claim`; every primitive is `haystash_core::crypto`.
 
+pub mod api;
 pub mod auth;
 pub mod entry;
 pub mod ids;

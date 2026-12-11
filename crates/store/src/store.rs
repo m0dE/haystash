@@ -1,0 +1,691 @@
+//! The store's logic, without HTTP.
+//!
+//! One log is a handful of object names under the log's id:
+//!
+//! | Object | Holds |
+//! |---|---|
+//! | `e/{position}` | The record at that position. Created with "write only if absent": this is what makes a position belong to one entry. The only source of truth. |
+//! | `i/{entry id}` | Where that entry is, so the same entry sent twice gets the first receipt. |
+//! | `head` | A hint: a recent position and the latest snapshot as of it. |
+//! | `trim` | How far the log is trimmed. Written only by a trim. |
+//! | `b/{blob id}` | A sealed blob. |
+//!
+//! `i/` and `head` are written after `e/` and can always be rebuilt from it: on loading a log
+//! the store starts at the hint and reads forward, so whatever a crash left unfinished is
+//! finished then. Each record names the control entry before it, so the control line is found
+//! by walking back from the head, with no index.
+//!
+//! What the store holds in memory is only a copy. Before it answers anything it looks for
+//! records after the last one it knows, so a second copy of the store on the same objects
+//! (during a restart, say) sees what the first one wrote: who was removed, where the log ends.
+//!
+//! The store decides what to accept with the same [`LogState`] every device uses. It holds no
+//! key that opens anything.
+
+use crate::backend::Backend;
+use haystash_core::crypto::{ct_eq, sha256, SigningKey, VerifyKey};
+use haystash_core::Claim;
+use haystash_log::api::Status;
+use haystash_log::auth::{self, ReceiptBody};
+use haystash_log::entry::{chain, entry_id, Record, KIND_CONTROL, KIND_GENESIS};
+use haystash_log::state::{LogState, Reason, Resume, Role, SnapshotAt};
+use haystash_log::H32;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::watch;
+use tokio::task::JoinSet;
+
+pub type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
+
+pub fn system_clock() -> Clock {
+    Arc::new(|| {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0)
+    })
+}
+
+#[derive(Clone, Debug)]
+pub struct Config {
+    pub max_entry_bytes: usize,
+    pub max_blob_bytes: usize,
+    /// Most records one read returns.
+    pub max_read: u64,
+    /// If not empty, creating a log needs one of these.
+    pub create_tokens: Vec<String>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            max_entry_bytes: 1 << 20,
+            max_blob_bytes: 64 << 20,
+            max_read: 500,
+            create_tokens: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum Refusal {
+    #[error("{0}")]
+    Rule(#[from] Reason),
+    #[error("no such log")]
+    NoLog,
+    #[error("{0}")]
+    Bad(String),
+    #[error("{0}")]
+    Auth(&'static str),
+    #[error("{0}")]
+    Forbidden(&'static str),
+    #[error("too large")]
+    TooLarge,
+    #[error("this sender has reached its limit for today")]
+    Quota,
+    #[error("storage: {0}")]
+    Storage(String),
+}
+
+impl Refusal {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Refusal::Rule(r) => r.code(),
+            Refusal::NoLog => "no-log",
+            Refusal::Bad(_) => "bad-request",
+            Refusal::Auth(_) => "bad-auth",
+            Refusal::Forbidden(_) => "forbidden",
+            Refusal::TooLarge => "too-large",
+            Refusal::Quota => "quota",
+            Refusal::Storage(_) => "storage",
+        }
+    }
+    pub fn status(&self) -> u16 {
+        match self {
+            Refusal::Rule(_) => 409,
+            Refusal::NoLog => 404,
+            Refusal::Bad(_) => 400,
+            Refusal::Auth(_) => 401,
+            Refusal::Forbidden(_) => 403,
+            Refusal::TooLarge => 413,
+            Refusal::Quota => 429,
+            Refusal::Storage(_) => 503,
+        }
+    }
+}
+
+fn storage(e: impl ToString) -> Refusal {
+    Refusal::Storage(e.to_string())
+}
+
+/// What a route needs of the key that signed the request.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Need {
+    /// Any key the log lists.
+    Listed,
+    /// A device or the root.
+    Read,
+    /// A device.
+    Write,
+}
+
+/// The `head` object: a position the log has reached and the latest snapshot as of it. It may
+/// lag (a crash, another copy of the store); loading reads forward from it.
+#[derive(Serialize, Deserialize, Default, Clone)]
+struct Hint {
+    position: u64,
+    snapshot: Option<SnapshotAt>,
+}
+
+/// The `trim` object.
+#[derive(Serialize, Deserialize, Default, Clone, Copy)]
+struct Trim {
+    /// Readers are told the log starts after this position.
+    trimmed_to: u64,
+    /// The records up to this position are really deleted (it trails `trimmed_to` only if a
+    /// trim was interrupted).
+    deleted_to: u64,
+}
+
+struct Loaded {
+    state: LogState,
+    trim: Trim,
+    /// Per sender: the day and how many deliveries it made that day. In memory only: a limit
+    /// on a leaked sender key, not a rule of the log.
+    sent: HashMap<String, (u64, u32)>,
+}
+
+struct Handle {
+    inner: tokio::sync::Mutex<Loaded>,
+    head: watch::Sender<u64>,
+}
+
+pub struct Store {
+    backend: Backend,
+    key: SigningKey,
+    id: String,
+    clock: Clock,
+    cfg: Config,
+    logs: Mutex<HashMap<H32, Arc<Handle>>>,
+}
+
+fn key_e(log: &H32, position: u64) -> String {
+    format!("{log}/e/{position:020}")
+}
+fn key_i(log: &H32, entry: &H32) -> String {
+    format!("{log}/i/{entry}")
+}
+fn key_b(log: &H32, blob: &H32) -> String {
+    format!("{log}/b/{blob}")
+}
+fn is_control(rec: &Record) -> bool {
+    rec.entry.kind == KIND_CONTROL || rec.entry.kind == KIND_GENESIS
+}
+
+const DAY_MS: u64 = 86_400_000;
+/// How many objects to fetch or delete at once.
+const FAN: usize = 32;
+
+impl Store {
+    pub fn new(backend: Backend, key: SigningKey, cfg: Config, clock: Clock) -> Arc<Store> {
+        let id = haystash_core::crypto::key_id(key.public());
+        Arc::new(Store {
+            backend,
+            key,
+            id,
+            clock,
+            cfg,
+            logs: Mutex::new(HashMap::new()),
+        })
+    }
+    /// The key id requests are addressed to.
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+    pub fn public_key(&self) -> &[u8] {
+        self.key.public()
+    }
+    pub fn config(&self) -> &Config {
+        &self.cfg
+    }
+
+    // ---- objects ---------------------------------------------------------------------------
+
+    async fn record(&self, log: &H32, position: u64) -> Result<Option<Record>, Refusal> {
+        match self
+            .backend
+            .get(&key_e(log, position))
+            .await
+            .map_err(storage)?
+        {
+            None => Ok(None),
+            Some(bytes) => serde_json::from_slice(&bytes).map(Some).map_err(storage),
+        }
+    }
+
+    /// The records at `positions` that exist, in order.
+    async fn records(&self, log: &H32, positions: Vec<u64>) -> Result<Vec<Record>, Refusal> {
+        let mut out = Vec::with_capacity(positions.len());
+        for chunk in positions.chunks(FAN) {
+            let mut set = JoinSet::new();
+            for &p in chunk {
+                let (backend, key) = (self.backend.clone(), key_e(log, p));
+                set.spawn(async move { backend.get(&key).await });
+            }
+            while let Some(done) = set.join_next().await {
+                if let Some(bytes) = done.map_err(storage)?.map_err(storage)? {
+                    out.push(serde_json::from_slice::<Record>(&bytes).map_err(storage)?);
+                }
+            }
+        }
+        out.sort_by_key(|r| r.position);
+        Ok(out)
+    }
+
+    async fn write_index(&self, log: &H32, rec: &Record) -> Result<(), Refusal> {
+        let id = entry_id(&rec.entry).map_err(storage)?;
+        let value = format!("{}:{}", rec.position, rec.head);
+        self.backend
+            .put(&key_i(log, &id), value.into_bytes())
+            .await
+            .map_err(storage)
+    }
+
+    async fn write_hint(&self, log: &H32, l: &Loaded) -> Result<(), Refusal> {
+        let hint = Hint {
+            position: l.state.position(),
+            snapshot: l.state.snapshot(),
+        };
+        self.backend
+            .put(&format!("{log}/head"), serde_json::to_vec(&hint).unwrap())
+            .await
+            .map_err(storage)
+    }
+
+    async fn read_trim(&self, log: &H32) -> Result<Trim, Refusal> {
+        match self
+            .backend
+            .get(&format!("{log}/trim"))
+            .await
+            .map_err(storage)?
+        {
+            Some(bytes) => serde_json::from_slice(&bytes).map_err(storage),
+            None => Ok(Trim::default()),
+        }
+    }
+
+    async fn write_trim(&self, log: &H32, trim: Trim) -> Result<(), Refusal> {
+        self.backend
+            .put(&format!("{log}/trim"), serde_json::to_vec(&trim).unwrap())
+            .await
+            .map_err(storage)
+    }
+
+    fn receipt(&self, log: &H32, position: u64, entry: H32, head: H32) -> Claim {
+        auth::sign_receipt(
+            &self.key,
+            &ReceiptBody {
+                log: *log,
+                position,
+                entry,
+                head,
+                at_ms: (self.clock)(),
+            },
+        )
+    }
+
+    // ---- loading a log ---------------------------------------------------------------------
+
+    /// Drop what is held in memory of a log, so the next request loads it from the backend.
+    /// Called when a write may or may not have happened: the backend is the truth.
+    fn forget(&self, log: &H32) {
+        self.logs.lock().unwrap().remove(log);
+    }
+
+    async fn load(&self, log: &H32) -> Result<Arc<Handle>, Refusal> {
+        if let Some(h) = self.logs.lock().unwrap().get(log) {
+            return Ok(h.clone());
+        }
+        let hint: Hint = match self
+            .backend
+            .get(&format!("{log}/head"))
+            .await
+            .map_err(storage)?
+        {
+            Some(bytes) => serde_json::from_slice(&bytes).map_err(storage)?,
+            None => Hint::default(),
+        };
+        let start = hint.position.max(1);
+        let Some(first) = self.record(log, start).await? else {
+            return Err(if start == 1 {
+                Refusal::NoLog
+            } else {
+                storage("the head record is missing")
+            });
+        };
+        // The control line, walking back from the record at the hint.
+        let mut control = Vec::new();
+        let mut at = if is_control(&first) {
+            start
+        } else {
+            first.control_before
+        };
+        while at != 0 {
+            let rec = match at == start {
+                true => first.clone(),
+                false => self
+                    .record(log, at)
+                    .await?
+                    .ok_or_else(|| storage("a control record is missing"))?,
+            };
+            at = rec.control_before;
+            control.push(rec);
+        }
+        control.reverse();
+        let control_at = match control.last() {
+            Some(rec) => entry_id(&rec.entry).map_err(storage)?,
+            None => return Err(storage("no control line")),
+        };
+        let resume = Resume {
+            position: first.position,
+            head: first.head,
+            control_at,
+        };
+        let mut state = LogState::resume(*log, &control, resume).map_err(storage)?;
+        state.restore_snapshot(hint.snapshot);
+        let mut loaded = Loaded {
+            state,
+            trim: self.read_trim(log).await?,
+            sent: HashMap::new(),
+        };
+        // Whatever was appended after the hint was written: take it, index it.
+        self.write_index(log, &first).await?;
+        self.catch_up(log, &mut loaded).await?;
+        self.finish_trim(log, &mut loaded).await?;
+        let (head, _) = watch::channel(loaded.state.position());
+        let handle = Arc::new(Handle {
+            inner: tokio::sync::Mutex::new(loaded),
+            head,
+        });
+        Ok(self
+            .logs
+            .lock()
+            .unwrap()
+            .entry(*log)
+            .or_insert(handle)
+            .clone())
+    }
+
+    /// Read forward from the state's position until there is no next record.
+    async fn catch_up(&self, log: &H32, l: &mut Loaded) -> Result<(), Refusal> {
+        let before = l.state.position();
+        while let Some(rec) = self.record(log, l.state.position() + 1).await? {
+            l.state
+                .accept(&rec)
+                .map_err(|e| storage(format!("the stored log does not check: {e}")))?;
+            self.write_index(log, &rec).await?;
+        }
+        if l.state.position() != before {
+            self.write_hint(log, l).await?;
+        }
+        Ok(())
+    }
+
+    // ---- the routes ------------------------------------------------------------------------
+
+    /// Check a signed request against the log's list of keys.
+    pub async fn authorize(
+        &self,
+        log: &H32,
+        header: Option<&str>,
+        method: &str,
+        path: &str,
+        body: &[u8],
+        need: Need,
+    ) -> Result<String, Refusal> {
+        let claim = header
+            .and_then(auth::parse_request)
+            .ok_or(Refusal::Auth("a signed request is needed"))?;
+        let handle = self.load(log).await?;
+        let mut l = handle.inner.lock().await;
+        self.catch_up(log, &mut l).await?;
+        let m = l
+            .state
+            .member(&claim.signer)
+            .filter(|m| !m.removed)
+            .ok_or(Refusal::Forbidden("this key is not listed in the log"))?;
+        let allowed = match need {
+            Need::Listed => true,
+            Need::Read => matches!(m.role, Role::Root | Role::Device { .. }),
+            Need::Write => matches!(m.role, Role::Device { .. }),
+        };
+        if !allowed {
+            return Err(Refusal::Forbidden("this key may not do that"));
+        }
+        let key = VerifyKey::from_bytes(&m.sign_pub).map_err(|_| Refusal::Auth("bad key"))?;
+        auth::verify_request(&claim, &key, &self.id, method, path, body, (self.clock)())
+            .map_err(Refusal::Auth)?;
+        Ok(claim.signer)
+    }
+
+    /// Create a log from its genesis entry. Sending the same genesis again returns a receipt
+    /// for the log that exists.
+    pub async fn create(&self, genesis: Claim, token: Option<&str>) -> Result<Claim, Refusal> {
+        let tokens = &self.cfg.create_tokens;
+        let has_token =
+            token.is_some_and(|t| tokens.iter().any(|x| ct_eq(x.as_bytes(), t.as_bytes())));
+        if !tokens.is_empty() && !has_token {
+            return Err(Refusal::Forbidden("creating a log needs a token"));
+        }
+        if genesis.kind != KIND_GENESIS {
+            return Err(Refusal::Bad("not a genesis entry".into()));
+        }
+        let log = entry_id(&genesis).map_err(|_| Refusal::Bad("unreadable entry".into()))?;
+        let rec = Record {
+            position: 1,
+            at_ms: (self.clock)(),
+            control_before: 0,
+            head: chain(&log, &H32::ZERO, 1, &log),
+            entry: genesis,
+        };
+        let bytes = serde_json::to_vec(&rec).map_err(storage)?;
+        if bytes.len() > self.cfg.max_entry_bytes {
+            return Err(Refusal::TooLarge);
+        }
+        LogState::genesis(log, &rec).map_err(|e| Refusal::Bad(e.to_string()))?;
+        self.backend
+            .put_if_absent(&key_e(&log, 1), bytes)
+            .await
+            .map_err(storage)?;
+        self.load(&log).await?;
+        Ok(self.receipt(&log, 1, log, rec.head))
+    }
+
+    /// Append an entry, or refuse it. The same entry sent again gets the first receipt.
+    pub async fn append(&self, log: &H32, entry: Claim) -> Result<Claim, Refusal> {
+        let id = entry_id(&entry).map_err(|_| Refusal::Bad("unreadable entry".into()))?;
+        let handle = self.load(log).await?;
+        let mut l = handle.inner.lock().await;
+        loop {
+            if let Some(found) = self.backend.get(&key_i(log, &id)).await.map_err(storage)? {
+                let found = String::from_utf8(found).map_err(storage)?;
+                let (position, head) = found.split_once(':').ok_or_else(|| storage("index"))?;
+                let position = position.parse().map_err(storage)?;
+                let head = H32::from_b64(head).map_err(storage)?;
+                return Ok(self.receipt(log, position, id, head));
+            }
+            let parsed = l.state.check(&entry)?;
+            if let Some(seen) = parsed.seen() {
+                // What a device says it saw must be what this log held there. Refusing a
+                // wrong value here is what lets every reader treat one as proof against the
+                // store (`Fatal::Split`), not as a device's mistake.
+                match self.head_at(log, &l, seen.position).await? {
+                    Some(h) if h == seen.head => {}
+                    Some(_) => {
+                        return Err(Refusal::Bad(
+                            "the entry names a chain value this log never had".into(),
+                        ))
+                    }
+                    None => return Err(Reason::StaleSeen.into()),
+                }
+            }
+            let now = (self.clock)();
+            let sender_limit = match l.state.member(&entry.signer).map(|m| &m.role) {
+                Some(Role::Sender { per_day, .. }) => Some(*per_day),
+                _ => None,
+            };
+            if let Some(per_day) = sender_limit {
+                let today = now / DAY_MS;
+                let used = l.sent.get(&entry.signer).filter(|s| s.0 == today);
+                if used.is_some_and(|s| s.1 >= per_day) {
+                    return Err(Refusal::Quota);
+                }
+            }
+            let position = l.state.position() + 1;
+            let rec = Record {
+                position,
+                at_ms: now,
+                control_before: l.state.control().last().map_or(0, |c| c.0),
+                head: chain(log, &l.state.chain_ref().head, position, &id),
+                entry: entry.clone(),
+            };
+            let bytes = serde_json::to_vec(&rec).map_err(storage)?;
+            if bytes.len() > self.cfg.max_entry_bytes {
+                return Err(Refusal::TooLarge);
+            }
+            match self
+                .backend
+                .put_if_absent(&key_e(log, position), bytes)
+                .await
+            {
+                Ok(true) => {
+                    // The entry is in the log. If anything after this fails, forget what is in
+                    // memory: the next request rebuilds it from the backend and finishes up.
+                    let done = async {
+                        l.state.accept(&rec).map_err(storage)?;
+                        self.write_index(log, &rec).await?;
+                        self.write_hint(log, &l).await
+                    }
+                    .await;
+                    if let Err(e) = done {
+                        self.forget(log);
+                        return Err(e);
+                    }
+                    if sender_limit.is_some() {
+                        let today = now / DAY_MS;
+                        let used = l.sent.entry(entry.signer.clone()).or_insert((today, 0));
+                        *used = if used.0 == today {
+                            (today, used.1 + 1)
+                        } else {
+                            (today, 1)
+                        };
+                    }
+                    handle.head.send_replace(position);
+                    return Ok(self.receipt(log, position, id, rec.head));
+                }
+                // Another writer took the position: read what it wrote and look again.
+                Ok(false) => self.catch_up(log, &mut l).await?,
+                Err(e) => {
+                    self.forget(log);
+                    return Err(storage(e));
+                }
+            }
+        }
+    }
+
+    async fn head_at(&self, log: &H32, l: &Loaded, position: u64) -> Result<Option<H32>, Refusal> {
+        if let Some(h) = l.state.head_at(position) {
+            return Ok(Some(h));
+        }
+        if let Some(s) = l.state.snapshot().filter(|s| s.covers == position) {
+            return Ok(Some(s.head));
+        }
+        Ok(self.record(log, position).await?.map(|r| r.head))
+    }
+
+    fn status_of(l: &Loaded) -> Status {
+        let at = l.state.chain_ref();
+        Status {
+            position: at.position,
+            head: at.head,
+            trimmed_to: l.trim.trimmed_to,
+            snapshot: l.state.snapshot(),
+            epoch: l.state.epoch(),
+        }
+    }
+
+    pub async fn status(&self, log: &H32) -> Result<Status, Refusal> {
+        let handle = self.load(log).await?;
+        let mut l = handle.inner.lock().await;
+        self.catch_up(log, &mut l).await?;
+        Ok(Self::status_of(&l))
+    }
+
+    /// The records after `after`, at most `limit`. With `wait_ms`, waits that long for one to
+    /// arrive if there is none yet.
+    pub async fn read(
+        &self,
+        log: &H32,
+        after: u64,
+        limit: u64,
+        wait_ms: u64,
+    ) -> Result<(Vec<Record>, Status), Refusal> {
+        let handle = self.load(log).await?;
+        if wait_ms > 0 {
+            let mut rx = handle.head.subscribe();
+            let arrived = rx.wait_for(|head| *head > after);
+            let _ = tokio::time::timeout(Duration::from_millis(wait_ms.min(30_000)), arrived).await;
+        }
+        let mut status = self.status(log).await?;
+        let limit = limit.clamp(1, self.cfg.max_read);
+        let to = status.position.min(after.saturating_add(limit));
+        let wanted: Vec<u64> = (after + 1..=to).collect();
+        let count = wanted.len();
+        let records = self.records(log, wanted).await?;
+        if records.len() < count && after >= status.trimmed_to {
+            // Records are missing above where this copy thought the log was trimmed: another
+            // copy of the store trimmed it. Learn how far before answering.
+            let mut l = handle.inner.lock().await;
+            l.trim = self.read_trim(log).await?;
+            status = Self::status_of(&l);
+        }
+        Ok((records, status))
+    }
+
+    /// The control records, oldest first.
+    pub async fn control(&self, log: &H32) -> Result<(Vec<Record>, Status), Refusal> {
+        let handle = self.load(log).await?;
+        let (positions, status) = {
+            let mut l = handle.inner.lock().await;
+            self.catch_up(log, &mut l).await?;
+            let positions = l.state.control().iter().map(|c| c.0).collect();
+            (positions, Self::status_of(&l))
+        };
+        Ok((self.records(log, positions).await?, status))
+    }
+
+    /// Delete the changes, deliveries and snapshots up to `up_to`. A snapshot must cover it.
+    /// Control entries stay.
+    pub async fn trim(&self, log: &H32, up_to: u64) -> Result<Status, Refusal> {
+        let handle = self.load(log).await?;
+        let mut l = handle.inner.lock().await;
+        self.catch_up(log, &mut l).await?;
+        let covered = l.state.snapshot().is_some_and(|s| up_to <= s.covers);
+        if !covered {
+            return Err(Refusal::Bad("no snapshot covers that position".into()));
+        }
+        l.trim = self.read_trim(log).await?;
+        if up_to > l.trim.trimmed_to {
+            // Say so first, then delete: readers are never served a log with holes in it.
+            l.trim.trimmed_to = up_to;
+            self.write_trim(log, l.trim).await?;
+        }
+        self.finish_trim(log, &mut l).await?;
+        Ok(Self::status_of(&l))
+    }
+
+    async fn finish_trim(&self, log: &H32, l: &mut Loaded) -> Result<(), Refusal> {
+        if l.trim.deleted_to >= l.trim.trimmed_to {
+            return Ok(());
+        }
+        let keep: HashSet<u64> = l.state.control().iter().map(|c| c.0).collect();
+        let doomed: Vec<u64> = (l.trim.deleted_to + 1..=l.trim.trimmed_to)
+            .filter(|p| !keep.contains(p))
+            .collect();
+        for chunk in doomed.chunks(FAN) {
+            let mut set = JoinSet::new();
+            for &p in chunk {
+                let (backend, key) = (self.backend.clone(), key_e(log, p));
+                set.spawn(async move { backend.delete(&key).await });
+            }
+            while let Some(done) = set.join_next().await {
+                done.map_err(storage)?.map_err(storage)?;
+            }
+        }
+        l.trim.deleted_to = l.trim.trimmed_to;
+        self.write_trim(log, l.trim).await
+    }
+
+    pub async fn put_blob(&self, log: &H32, id: &H32, bytes: Vec<u8>) -> Result<(), Refusal> {
+        if bytes.len() > self.cfg.max_blob_bytes {
+            return Err(Refusal::TooLarge);
+        }
+        if H32(sha256(&bytes)) != *id {
+            return Err(Refusal::Bad("a blob's id is the hash of its bytes".into()));
+        }
+        self.backend
+            .put(&key_b(log, id), bytes)
+            .await
+            .map_err(storage)
+    }
+
+    pub async fn get_blob(&self, log: &H32, id: &H32) -> Result<Option<Vec<u8>>, Refusal> {
+        self.backend.get(&key_b(log, id)).await.map_err(storage)
+    }
+
+    pub async fn delete_blob(&self, log: &H32, id: &H32) -> Result<(), Refusal> {
+        self.backend.delete(&key_b(log, id)).await.map_err(storage)
+    }
+}

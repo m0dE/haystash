@@ -105,6 +105,14 @@ pub fn hmac(key: &[u8; 32], data: &[u8]) -> [u8; 32] {
     m.finalize().into_bytes().into()
 }
 
+/// HMAC-SHA256 under a key of any length. Used only where another party's protocol sets the
+/// key (signing requests to a storage bucket); Haystash's own keys are always 32 bytes.
+pub fn hmac_any(key: &[u8], data: &[u8]) -> [u8; 32] {
+    let mut m = <Hmac<Sha256> as Mac>::new_from_slice(key).expect("any key length");
+    m.update(data);
+    m.finalize().into_bytes().into()
+}
+
 /// Constant-time equality (the time depends on the lengths only).
 pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0

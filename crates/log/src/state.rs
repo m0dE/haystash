@@ -249,6 +249,11 @@ impl LogState {
     pub fn snapshot(&self) -> Option<SnapshotAt> {
         self.snapshot
     }
+    /// After [`resume`](Self::resume), which cannot know it: the latest snapshot the caller
+    /// had recorded. Only the store needs this (it keeps the value beside the log).
+    pub fn restore_snapshot(&mut self, snapshot: Option<SnapshotAt>) {
+        self.snapshot = snapshot;
+    }
     /// Who a new epoch's secret must be sealed to: every device not removed, and the root.
     pub fn recipients(&self) -> Vec<(String, Vec<u8>)> {
         recipients_of(&self.members)
