@@ -2,7 +2,7 @@
 
 **Status: a proposal. Nothing in this document is built.** It describes a smaller design that
 would replace the network described in [`docs/network/`](network/README.md). No code has been
-removed. Section 10 lists what the owner still has to decide.
+removed. Section 10 records the decisions taken so far and the one still open.
 
 ## 1. The one problem
 
@@ -58,15 +58,21 @@ Every gap in section 6 is closed by one of these, not by an extra part.
    entry a device writes names the chain value that device last saw.
 4. **Rights and keys change only through control entries, and a control entry takes effect at
    its position.** Each control entry names the control entry before it, so they form one line
-   with no branches. An entry from a key that was removed earlier in the log does not count. An
-   entry sealed for an old epoch is refused.
+   with no branches. An entry from a key that was removed earlier in the log does not count. A
+   device's change sealed for an old epoch is refused: the device still holds the change, so it
+   seals it again. A sender's delivery is never refused for its epoch (section 5).
 
 ## 5. How it runs
 
-**A booking arrives.** The integration (or the platform) keeps the non-sensitive part, seals
-the rest to the customer's public box key, signs it and appends it. It gets a signed receipt.
-If the store is unreachable, it retries with the same sealed entry; the plaintext is never
-queued.
+**A booking arrives.** The integration (or the platform) keeps the non-sensitive part, asks
+the store for the log's current public box key, seals the rest to it, signs it and appends it.
+It gets a signed receipt. If the store is unreachable, it seals to the last key it saw and
+retries with the same sealed entry; the plaintext is never queued.
+
+**A sealed delivery never expires.** Devices keep the key of every past epoch, so a delivery
+sealed before a key change still opens when it arrives after it. It is old data arriving late,
+and the sender, which no longer holds the plaintext, is never asked to seal it again. There is
+no time limit and nothing to configure.
 
 **A device syncs.**
 
@@ -82,7 +88,8 @@ order, so a delivery takes effect once on each, and conflicting edits are settle
 everywhere by the app's own rule. The store keeps no per-device state.
 
 **A new device.** It makes its keys and shows a short code. An existing device checks the code
-and appends one control entry: the new key, its rights, and the current secrets sealed to it.
+and appends one control entry: the new key, its rights, and the log's secrets (past epochs and
+the current one) sealed to it.
 The new device checks the control line from genesis, loads the latest snapshot and reads on
 from there.
 
@@ -109,6 +116,7 @@ entries, which are public, so the store needs no account database.
 | The store drops an integration's delivery | Rule 3: the sender holds a signed receipt for it. |
 | A removed device or sender keeps writing, or back-dates an entry | Rule 4: position decides, not a clock. |
 | A device that missed a key change seals under the old key | Rule 4: the store refuses it; the device catches up and seals again. |
+| An integration's queued delivery arrives after a key change | A sealed delivery never expires: devices keep every past key. |
 | Two admins change the member list at once | Rule 4: control entries form one line; the second names a stale predecessor and does not count. |
 | A sender is tricked into sealing to the wrong key | The public box key is in the control line, which is checked from the log id. The sender holds the log id. |
 | The log grows for ever; a wiped device must restore | Snapshots and trim. The log is the backup; there is no separate backup system. |
@@ -135,7 +143,10 @@ These are not gaps to patch. They follow from the problem.
 7. **Members are trusted with content.** A device can write wrong data or a wrong snapshot.
 8. **An integration must get the customer's log id from the customer,** or trust the platform's
    word for it.
-9. **One object per entry.** Fine for a business's records; very high write rates would need
+9. **A delivery is only as protected as the key it was sealed to.** A delivery sealed before a
+   device was removed can be opened by that device, if it also gets hold of the stored bytes. A
+   sender seals to an old key after a removal only if it could not reach the store since.
+10. **One object per entry.** Fine for a business's records; very high write rates would need
    entries packed into larger objects.
 
 ## 8. Ours and the app's
@@ -176,16 +187,21 @@ the log.
 
 A protocol this size fits on a few pages, which makes an outside audit realistic.
 
-## 10. Decisions for the owner
+## 10. Decisions
 
-1. **The root key is always a recipient.** This builds last-resort recovery into the format.
-   The alternative is to leave recovery entirely to each app.
-2. **Deliveries after a key change.** Proposed: the store accepts a delivery sealed for the
-   previous epoch for 24 hours, so an integration's queued entry is not lost. In those hours a
-   removed device that also got hold of the stored bytes could read new deliveries. The strict
-   alternative refuses them at once.
-3. **Post-quantum signatures on every entry.** They add about 4.7 KB to each entry. Encryption
-   stays post-quantum either way. The alternative is to use them only on control entries.
-4. **The object storage provider.** The store needs "write only if absent"; Amazon S3 and
-   Cloudflare R2 support it with the same request header.
-5. **When the old code goes.** Proposed: only after the tests in section 9 pass.
+**Decided by the owner:**
+
+1. **The root key is always a recipient.** Last-resort recovery is part of the format. An app
+   that wants none destroys the root key after setup.
+2. **Post-quantum signatures on every entry.** One rule everywhere; about 4.7 KB per entry,
+   removed with the entry when the log is trimmed.
+3. **Storage.** The store is written against the S3 interface and starts on Cloudflare R2, with
+   a plain-folder backend for tests and local runs. It needs "write only if absent", which
+   Amazon S3 and Cloudflare R2 support with the same request header.
+4. **The old code goes only after the tests in section 9 pass** and the hotel example runs on
+   the log. The old tree is tagged first and removed in one commit.
+
+**Proposed, not yet confirmed:**
+
+5. **A sealed delivery never expires** (section 5), in place of an earlier idea of accepting
+   old-epoch deliveries for 24 hours. The cost is limit 9 in section 7.
