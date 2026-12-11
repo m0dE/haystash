@@ -1,0 +1,15 @@
+[package]
+name = "haystash-log"
+description = "The sealed log: entries, the control line, epochs, the chain and the checks. No I/O."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+haystash-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

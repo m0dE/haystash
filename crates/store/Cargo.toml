@@ -1,0 +1,28 @@
+[package]
+name = "haystash-store"
+description = "The store: keeps each sealed log in order on a folder or a bucket. Holds no key that opens anything."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "haystash-store"
+path = "src/main.rs"
+
+[dependencies]
+haystash-core = { workspace = true, features = ["tls"] }
+haystash-log.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+axum.workspace = true
+reqwest.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

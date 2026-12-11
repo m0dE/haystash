@@ -824,6 +824,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "haystash-client"
+version = "0.1.0"
+dependencies = [
+ "haystash-core",
+ "haystash-log",
+ "haystash-store",
+ "proptest",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "haystash-coordinator"
 version = "0.1.0"
 dependencies = [
@@ -949,6 +966,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "haystash-log"
+version = "0.1.0"
+dependencies = [
+ "haystash-core",
+ "proptest",
+ "serde",
+ "serde_json",
+ "thiserror 1.0.69",
+]
+
+[[package]]
 name = "haystash-node"
 version = "0.1.0"
 dependencies = [
@@ -1015,6 +1043,23 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 1.0.69",
+]
+
+[[package]]
+name = "haystash-store"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "haystash-core",
+ "haystash-log",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
