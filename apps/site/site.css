@@ -198,7 +198,7 @@ footer { padding: 40px 0 64px; border-top: 1px solid var(--line); color: var(--i
 .nowrap { white-space: nowrap; }
 .hero h1 { max-width: 15ch; font-size: clamp(36px, 7.5vw, 96px); line-height: 0.94; letter-spacing: -0.045em; }
 
-#split-key .table-scroll { margin-top: 44px; }
+#how .table-scroll { margin-top: 44px; }
 .links a { margin-right: 18px; }
 
 /* Quantum: the algorithms, each hybrid pair shown as its two halves. */
@@ -218,7 +218,7 @@ footer { padding: 40px 0 64px; border-top: 1px solid var(--line); color: var(--i
 
 /* The old stack vs Haystash: the same blocks (users, platform, integration, database) in both
    stacks, one 12s loop. An integration sends new data to the platform (old: stored readable in one
-   database with every user's data; new: the private part sealed into that user's own database), then
+   database with every user's data; new: the private part sealed to that user's key), then
    an attacker breaches the platform and walks off with what it can read. Base styles are the end
    state, so with reduced motion (animation off) the diagram rests on the breach. */
 .stacks-band { padding-top: 56px; }

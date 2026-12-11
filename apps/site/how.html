@@ -1,0 +1,201 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>How Haystash works: the sealed log · Haystash</title>
+  <meta name="description" content="How Haystash works: each customer gets one sealed log that only that customer's devices can open. A library in the app writes and reads it; one small stateless service on object storage keeps it in order and holds no key. The idea, a hotel software example, who can see what, what a breach gets, the limits, what is built, and how to run it locally.">
+  <link rel="stylesheet" href="/fonts/fonts.css">
+  <link rel="stylesheet" href="/site.css">
+  <link rel="alternate" type="text/markdown" href="/how.md" title="This page as Markdown">
+</head>
+<body>
+<header class="wrap nav">
+  <a class="logo" href="/index.html"><span class="logo-mark" aria-hidden="true"></span>Haystash</a>
+  <nav aria-label="Main">
+    <a href="/how.html" aria-current="page">How it works</a>
+    <a href="/how.html#try">Run it locally</a>
+    <a class="nav-gh" href="https://github.com/m0dE/haystash" target="_blank" rel="noopener"><svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true" focusable="false"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg>GitHub</a>
+  </nav>
+</header>
+
+<div class="wrap docs">
+  <aside aria-label="Contents">
+    <div class="group">The sealed log</div>
+    <a href="#status">Status</a>
+    <a href="#idea">The idea</a>
+    <a href="#how">How it works</a>
+    <a href="#example">Example: hotel software</a>
+    <div class="group">Trust</div>
+    <a href="#who-sees">Who can see what</a>
+    <a href="#breach">What a breach gets</a>
+    <a href="#store">What the store can and cannot do</a>
+    <a href="#limits">Limits</a>
+    <div class="group">Running it</div>
+    <a href="#code">What using it looks like</a>
+    <a href="#built">What is built</a>
+    <a href="#try">Run it locally</a>
+  </aside>
+
+  <article>
+    <h1>How Haystash works</h1>
+    <p style="margin-top:14px">Storage a software company can run for its customers without being able to read it. Each customer gets one sealed log. A library in the app writes and reads it, and one small service keeps it in order.</p>
+
+    <h2 id="status">Status</h2>
+    <p><b>A research prototype.</b> Everything on this page is built and tested in the <a href="https://github.com/m0dE/haystash">repository</a>, and runs on one machine. Nothing is deployed. Nobody outside the project has audited it. The storage backend for S3-compatible buckets has only been run against a stand-in bucket in tests, never a real one. Do not put real data in it yet.</p>
+
+    <h2 id="idea">The idea</h2>
+    <p><b>The problem.</b> In ordinary business software, every customer's data sits readable in one company's cloud. An attacker gets in somewhere small, reaches something with broad access, and takes every customer's data at once.</p>
+    <p><b>What Haystash does.</b> The software company (the platform) runs its product without its servers holding anything readable about its customers. New data from integrations still reaches the customer, and the customer's devices stay in step with each other.</p>
+    <p>That is all it does. What the data means, how conflicting edits are combined, how an app searches and shows it, and how the vendor bills or suspends an account are the app's business.</p>
+
+    <h2 id="how">How it works</h2>
+    <p>There are two parts. Neither is a database.</p>
+    <table>
+      <tr><th>Part</th><th>What it does</th><th>What it never has</th></tr>
+      <tr><td><b>A library</b> in the app and in each integration</td><td>Seals, signs, opens and checks entries. Hands keys from one of the customer's devices to the next.</td><td>Nothing to hide: it runs where the key is.</td></tr>
+      <tr><td><b>A store</b>: one small stateless service on ordinary object storage</td><td>Keeps each customer's log in order. Checks every entry's signature and its author's rights.</td><td>Any key that opens anything.</td></tr>
+    </table>
+    <ul>
+      <li><b>One log per customer.</b> Each customer (one hotel, one clinic, one law firm) has one log: an ordered list of entries. Changes, new data from integrations, adding and removing devices, and snapshots are all entries in it. There is no second queue and no side channel.</li>
+      <li><b>Changes are sealed and signed on the device.</b> Every change is encrypted with the customer's key and signed by the device that made it. Only the customer's devices hold that key.</li>
+      <li><b>Integrations deliver without reading.</b> A sender the customer has listed, such as a booking channel, seals new data to the log's public key and appends it. It cannot read it back, and it cannot read anything else in the log. It gets a signed receipt.</li>
+      <li><b>A sealed delivery never expires.</b> Devices keep the key of every past period, so a delivery sealed before the keys changed still opens when it arrives after. The sender seals once and is never asked to seal again.</li>
+      <li><b>The store puts entries in one order.</b> It gives each entry the next position and chains it to everything before. Every device applies the same entries in the same order, so a delivery takes effect once on each, and two edits made at the same time are settled the same way everywhere by the app's own rule.</li>
+      <li><b>Devices check the store.</b> A device stops if the chain it is shown does not continue the one it holds. Every entry a device writes names what that device had seen, so a store that shows two devices different histories is exposed by the first entry that crosses from one to the other.</li>
+      <li><b>A change is kept until it is read back.</b> A device saves a change the moment the app writes it, online or not, and drops it from its queue only when it reads it back at its place in the log, never on the store's word alone.</li>
+      <li><b>A new device joins with a typed code.</b> It shows a 24-character code; a person types it into a device with the admin right, and that device adds the new one and hands it the keys. Part of the code is a hash of the new device's keys, so whoever carried the request cannot have swapped them.</li>
+      <li><b>Removing a device changes the key in the same step.</b> From that position on, the removed device's entries do not count, the store answers none of its requests, and it can open nothing new.</li>
+      <li><b>A root key survives the loss of every device.</b> It is made when the log is created and can read everything and admit a new device. Where it is kept (printed, split between two people, in a vault) is the app's choice.</li>
+      <li><b>Snapshots keep the log short.</b> A device seals its whole state as one blob, and the entries before it are trimmed. A new device, or one that was away for a long time, starts from the snapshot. The log is the backup; there is no separate backup system.</li>
+    </ul>
+
+    <h2 id="example">Example: hotel software</h2>
+    <p>A company sells property management software to hotels. Bookings come in from booking sites through a channel manager, day and night, whether or not the hotel's computers are on.</p>
+<pre><code> Guest books                              THE PLATFORM (the software company's servers)
+                                         +-----------------------------------------------+
+ Booking sites --+                       | Booking fetcher                               |
+ Hotel website --+--&gt; Channel manager --&gt;|  1. reads the booking once                    |
+                           ^             |  2. updates availability (dates, room type)   |
+                           |             |  3. seals guest details to the property's key |
+                           +-- rates and |  4. appends them to the property's log        |
+                           availability  |  5. sends the confirmation email              |
+                                         | Availability data (no guest details)          |
+                                         +-----------------------------------------------+
+                                                                 | sealed delivery
+                                                                 v
+                                         +-----------------------------------------------+
+                                         | THE STORE (sealed bytes only, holds no key)   |
+                                         |  one ordered, chained log per property        |
+                                         |  kept as objects in an ordinary bucket        |
+                                         +-----------------------------------------------+
+                                         reads what is new       | ^ sealed changes
+                                                                 v |
+                                         +-----------------------------------------------+
+                                         | THE PROPERTY (holds the only keys)            |
+                                         |  Front desk PCs, manager's laptop             |
+                                         |  open, check and apply every entry, in order  |
+                                         +-----------------------------------------------+</code></pre>
+    <p>The platform keeps what it needs to do its job: which rooms are free on which dates, at what price. It sees each new booking once, at the moment it fetches it, because it has to send the confirmation and update availability. It then seals the guest's details to the property's key and keeps nothing readable. If the channel manager seals and posts the booking itself, the platform does not see it at all.</p>
+    <p>The repository has the property's side of this as a small example (<code>crates/hotel</code>): front desks that book, move, check in, check out and take payments, and booking channels that deliver reservations. When two front desks, both offline, give the same room to two guests, the log puts one booking first; the other keeps its guest and dates and is listed as unassigned for a person to sort out. No booking is dropped and no room is held twice. The example does not include the platform's availability service.</p>
+    <p>Hotel software is only the example. The same shape fits any business software where each customer's records are that customer's own.</p>
+
+    <h2 id="who-sees">Who can see what</h2>
+    <table>
+      <tr><th>Party</th><th>Sees</th><th>Never sees</th></tr>
+      <tr><td>The customer's devices</td><td>Everything of that customer</td><td>Other customers</td></tr>
+      <tr><td>A sender (a booking channel, or the platform delivering for one)</td><td>Each new item once, as it arrives</td><td>Anything in the log, including what it delivered</td></tr>
+      <tr><td>The platform's own servers</td><td>The non-sensitive data the platform keeps for itself (dates, room types, prices, status)</td><td>Names, contacts, payment details, notes, documents, once sealed</td></tr>
+      <tr><td>The store, and the bucket under it</td><td>Sealed bytes, padded sizes, timing, key ids, how many devices a customer has, which sender posts to which log</td><td>Any content, or any key that opens it</td></tr>
+    </table>
+
+    <h2 id="breach">What a breach gets</h2>
+    <table>
+      <tr><th>Breached</th><th>The attacker gets</th></tr>
+      <tr><td>The store, or the bucket under it</td><td>Sealed bytes, padded sizes, timing, key ids</td></tr>
+      <tr><td>The platform's servers</td><td>The non-sensitive data, and new items passing through for as long as the breach lasts, unless integrations seal them themselves. No stored customer records.</td></tr>
+      <tr><td>One of a customer's devices</td><td>That one customer's data, up to the moment another of the customer's devices removes it</td></tr>
+      <tr><td>A sender's key</td><td>The ability to deliver false items to that customer until the customer removes the sender. It reads nothing.</td></tr>
+      <tr><td>The platform's app release process</td><td>Everything the app can read, for customers who install the update. This is the one broad risk left, and it sits with each platform.</td></tr>
+    </table>
+
+    <h2 id="store">What the store can and cannot do</h2>
+    <p>The store is not trusted with content or with history. It is trusted only to be there.</p>
+    <table>
+      <tr><th>If the store tries to</th><th>What happens</th></tr>
+      <tr><td>Read an entry</td><td>It has no key.</td></tr>
+      <tr><td>Alter or invent an entry</td><td>The signature fails and the reading device stops.</td></tr>
+      <tr><td>Reorder, drop or rewrite history</td><td>A device's next read does not continue the chain it holds, and it stops.</td></tr>
+      <tr><td>Show two devices different histories</td><td>The first entry that crosses from one history to the other exposes it.</td></tr>
+      <tr><td>Repeat a device's old change at a new position, or put its changes out of order</td><td>A device numbers its changes, and one counts only as its author's next. The repeat has no effect.</td></tr>
+      <tr><td>Acknowledge a change and drop it</td><td>The device still holds the change and sends it again; it lets go only when it reads it back.</td></tr>
+      <tr><td>Drop an integration's delivery</td><td>The sender holds the store's signed receipt for it.</td></tr>
+      <tr><td>Stop answering, or hold back the newest entries</td><td>It can. Devices keep working on what they have and keep their unsent changes. This shows as missing data, not as proof.</td></tr>
+    </table>
+    <p>The store keeps its state as objects in a bucket (or files in a folder) and nothing else. It claims each position by writing an object that must not already exist, which object stores do atomically, so two copies of the service can run side by side and never hand out the same position.</p>
+
+    <h2 id="limits">Limits</h2>
+    <ul>
+      <li><b>Prototype.</b> Not audited, not deployed, and never run against a real storage bucket.</li>
+      <li><b>The platform's app is trusted by its customers.</b> It runs with the keys. A malicious update can read what the app can.</li>
+      <li><b>The platform sees each delivery once, in memory,</b> unless the integration seals and posts it directly.</li>
+      <li><b>A compromised device reads its customer's data.</b> So does malware on it. Every device of a customer can read all of that customer's log; roles inside a customer's team are the app's to enforce.</li>
+      <li><b>A removed device keeps what it already had.</b> It can open nothing new.</li>
+      <li><b>Lose every device and the root key, lose the data.</b> Nobody else holds a key.</li>
+      <li><b>The store can stop answering, or hide the newest entries for a while.</b> It can keep two devices apart only for as long as neither ever sees an entry of the other.</li>
+      <li><b>The store sees</b> padded sizes, timing, key ids, how many devices a customer has, and which sender posts to which log.</li>
+      <li><b>No server-side search over sealed data.</b> Search and reports run on the customer's devices.</li>
+      <li><b>An integration must get the customer's log id from the customer,</b> or trust the platform's word for it.</li>
+      <li><b>A delivery is only as protected as the key it was sealed to.</b> One sealed before a device was removed can be opened by that device, if it also gets hold of the stored bytes.</li>
+      <li><b>A store that misbehaves can show one delivery twice.</b> Both copies have the same id, and the app tells them apart by it.</li>
+      <li><b>A device that was away for a very long time trusts the snapshot for continuity.</b> If the log was trimmed more than 1,024 entries past where it had read, it cannot check that the snapshot continues the history it knew. It still checks that a listed device signed it.</li>
+      <li><b>A removed admin who works with the store can mislead someone who has not seen the removal.</b> It still holds its key and can sign another list of devices from the point before it was removed. Devices that have read past the removal are not fooled, and a device that joins is told by its approver what to expect. A device that was offline since before the removal, a sender on its first contact, and a recovery with the root key can be shown the other list, and would then seal new data to a key the removed admin holds.</li>
+      <li><b>One object per entry.</b> Fine for a business's records. Very high write rates would need entries packed into larger objects.</li>
+    </ul>
+    <p>The full list, with the reasoning, is in <a href="https://github.com/m0dE/haystash/blob/main/docs/SEALED-LOG.md">docs/SEALED-LOG.md</a>.</p>
+
+    <h2 id="code">What using it looks like</h2>
+<pre><code>// A device of the customer's.
+let (mut device, root_key) = Device::create(store_url, vault, None).await?;
+device.write(b"room 12: Ada Lovelace, 3 to 5 May")?;     // saved at once, online or not
+for item in device.sync().await? {                        // everyone's entries, in one order
+    apply(item);
+}
+device.ack()?;
+
+// An integration. It can deliver; it can read nothing.
+let mut sender = Sender::new(store_url, log_id, sender_key);
+let receipt = sender.deliver(b"new booking: Grace Hopper").await?;</code></pre>
+    <p>An app's whole job to stay in step is that loop: sync, apply each item, save, acknowledge. Until it acknowledges, a restart hands the same items out again.</p>
+
+    <h2 id="built">What is built</h2>
+    <p>All of it is in the <a href="https://github.com/m0dE/haystash">repository</a>, in Rust: about 6,300 lines, and 4,200 lines of tests.</p>
+    <table>
+      <tr><th>Part</th><th>Crate</th><th>What it does</th></tr>
+      <tr><td>Core</td><td><code>crates/core</code></td><td>The cryptography every other part uses: AES-256-GCM for data, X25519 with ML-KEM-1024 for keys, Ed25519 with ML-DSA-87 for signatures</td></tr>
+      <tr><td>Log</td><td><code>crates/log</code></td><td>The rules: entries, the chain, who may write what at each position, sealing, signed requests and receipts</td></tr>
+      <tr><td>Store</td><td><code>crates/store</code></td><td>The service, with folder, S3-compatible and in-memory backends</td></tr>
+      <tr><td>Client</td><td><code>crates/client</code></td><td>What an app links: a device, a sender, the root key</td></tr>
+      <tr><td>Example</td><td><code>crates/hotel</code></td><td>A small hotel's front desks and booking channels, and the stress test</td></tr>
+    </table>
+    <p><b>How it is tested.</b> Beyond the tests of each rule, two tests try to break it as a whole. One has devices, senders and admins act in random order, with restarts, two copies of the store, and copies going down; 600 such schedules run clean, and 25 run on every change. The other runs four front desks and two booking channels at once through restarts, a store that stops and starts, snapshots, a desk joining and a desk removed; every desk must end with the same hotel, nothing lost or doubled, and no guest's name in any file the store wrote.</p>
+    <p><b>Not built:</b> a hosted service, a desktop app or installer, a run against a real storage bucket, and an outside security audit.</p>
+    <p>An earlier design, a network of relays and storage nodes with a database on each device, was removed in favour of this one. It is at the git tag <code>last-network-tree</code>.</p>
+
+    <h2 id="try">Run it locally</h2>
+    <p>With Rust and <code>curl</code> installed, from the repository:</p>
+<pre><code>scripts/dev.sh              # start a store on a local folder and run the hotel example against it
+scripts/dev.sh --smoke      # the same, then stop: prints PASS or FAIL
+cargo test --workspace      # every test, about a minute after building</code></pre>
+    <p>The script starts one store on <code>127.0.0.1:7800</code> that keeps its objects as plain files under <code>.dev/store</code>. The example opens a hotel with two front desks (the second joins with a typed code), books the same room at both before either has synced, takes a reservation from a booking site, restarts a desk, makes a snapshot, then loses every device and restores with the root key. The script then looks through the store's files for any guest's name.</p>
+
+  </article>
+</div>
+<footer>
+  <div class="wrap foot">
+    <p>Haystash is open source (Apache-2.0).</p>
+    <p><a href="/how.html">How it works</a> <a href="https://github.com/m0dE/haystash">GitHub</a> <a href="/terms.html">Terms</a> <a href="/privacy.html">Privacy</a></p>
+  </div>
+</footer>
+</body>
+</html>

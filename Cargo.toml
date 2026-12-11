@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/core", "crates/space", "crates/pieces", "crates/ledger", "crates/relay", "crates/node", "crates/coordinator", "crates/device", "crates/sim", "crates/demo-pms", "crates/devnet"]
+members = ["crates/core", "crates/log", "crates/store", "crates/client", "crates/hotel"]
 exclude = ["private"]
 
 [workspace.package]
@@ -10,13 +10,10 @@ license = "Apache-2.0"
 
 [workspace.dependencies]
 haystash-core = { path = "crates/core" }
-haystash-space = { path = "crates/space" }
-haystash-pieces = { path = "crates/pieces" }
-haystash-ledger = { path = "crates/ledger" }
-haystash-relay = { path = "crates/relay" }
-haystash-node = { path = "crates/node" }
-haystash-coordinator = { path = "crates/coordinator" }
-haystash-device = { path = "crates/device" }
+haystash-log = { path = "crates/log" }
+haystash-store = { path = "crates/store" }
+haystash-client = { path = "crates/client" }
+haystash-hotel = { path = "crates/hotel" }
 serde = { version = "1", features = ["derive"] }
 # float_roundtrip: a number read back must be the same number that was written.
 serde_json = { version = "1", features = ["float_roundtrip"] }
@@ -31,7 +28,6 @@ x25519-dalek = { version = "3", features = ["static_secrets"] }
 getrandom = "0.2"
 tokio = { version = "1", features = ["full"] }
 axum = "0.7"
-tower-http = { version = "0.6", features = ["cors", "fs", "timeout"] }
 # TLS everywhere is rustls with the aws-lc-rs provider and `prefer-post-quantum`, so the hybrid
 # post-quantum group X25519MLKEM768 is offered and preferred. ring's TLS provider is not compiled
 # in, so nothing can fall back to classical-only key exchange.
@@ -39,14 +35,8 @@ rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs
 # `-no-provider`: reqwest 0.12 has no aws-lc-rs feature. It uses the process-default rustls
 # provider, which each crate installs (aws-lc-rs) before building a client; see `tls` helpers.
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-webpki-roots-no-provider"] }
-rusqlite = { version = "0.44", features = ["bundled"] }
-reed-solomon-erasure = { version = "6", default-features = false }
-futures = "0.3"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-proptest = "1"
-anyhow = "1"
-regex = "1"
 
 [profile.dev]
 debug = 0
