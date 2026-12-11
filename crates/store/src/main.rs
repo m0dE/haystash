@@ -113,7 +113,7 @@ async fn main() {
         .await
         .unwrap_or_else(|e| fail(&format!("cannot listen on {listen}: {e}")));
     tracing::info!("haystash-store {} listening on {listen}", store.id());
-    if let Err(e) = haystash_store::http::serve(store, listener).await {
+    if let Err(e) = haystash_store::http::serve(store, listener, std::future::pending()).await {
         fail(&e.to_string());
     }
 }

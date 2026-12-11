@@ -298,12 +298,12 @@ async fn trimming_deletes_the_data_keeps_the_control_line_and_says_so() {
     assert_eq!((status.trimmed_to, status.position), (4, 6));
     assert_eq!(status.snapshot.unwrap().covers, 4);
 
-    // Positions 2 and 4 (changes) are gone from the objects; 1 and 3 (control) remain.
+    // Positions 2 and 4 (changes) hold only a marker now; 1 and 3 (control) remain.
     let left: Vec<u64> = {
         let map = objects.0.lock().unwrap();
-        map.keys()
-            .filter(|k| k.contains("/e/"))
-            .map(|k| k.rsplit('/').next().unwrap().parse().unwrap())
+        map.iter()
+            .filter(|(k, v)| k.contains("/e/") && v.as_slice() != b"trimmed")
+            .map(|(k, _)| k.rsplit('/').next().unwrap().parse().unwrap())
             .collect()
     };
     assert_eq!(left, vec![1, 3, 5, 6]);
@@ -337,6 +337,73 @@ async fn trimming_deletes_the_data_keeps_the_control_line_and_says_so() {
         fresh.append(&w.log, old).await,
         Err(Refusal::Rule(Reason::StaleSeen))
     ));
+}
+
+/// Found by the client's random-schedule test. A copy of the store that has not looked at the
+/// log for a while holds an old position. If a trim removed the objects, that copy's "write
+/// only if absent" at its next position would succeed, in the middle of the trimmed log.
+#[tokio::test]
+async fn a_copy_that_is_behind_cannot_write_into_what_was_trimmed() {
+    let objects = Memory::default();
+    let key = SigningKey::generate();
+    let open = || {
+        Store::new(
+            Backend::Memory(objects.clone()),
+            key.clone(),
+            Config::default(),
+            system_clock(),
+        )
+    };
+    let (ahead, behind) = (open(), open());
+    let w = World::created(&ahead).await;
+    ahead
+        .append(&w.log, w.data(&ahead, b"one").await)
+        .await
+        .unwrap();
+    // `behind` loads the log here, at position 2, and then hears nothing.
+    let late = w.data(&behind, b"sealed at 2").await;
+    assert_eq!(behind.status(&w.log).await.unwrap().position, 2);
+
+    for i in 0..5 {
+        let entry = w.data(&ahead, format!("more {i}").as_bytes()).await;
+        ahead.append(&w.log, entry).await.unwrap();
+    }
+    let at = w.seen(&ahead).await;
+    let (blob, sealed) = w.ring.seal_blob(&w.log, 0, b"state at 7").unwrap();
+    ahead.put_blob(&w.log, &blob, sealed).await.unwrap();
+    let marker = keys::snapshot(&w.dev.signing, &w.log, 0, at, w.log, blob);
+    ahead.append(&w.log, marker).await.unwrap();
+    ahead.trim(&w.log, at.position).await.unwrap();
+
+    // `behind` is asked to append. It must not take position 3.
+    let refused = behind.append(&w.log, late).await;
+    assert!(matches!(refused, Err(Refusal::Rule(Reason::StaleSeen))));
+    let fresh = w.data(&behind, b"sealed at the end").await;
+    let receipt = behind.append(&w.log, fresh).await.unwrap();
+    let body = haystash_log::auth::verify_receipt(
+        &receipt,
+        &haystash_core::crypto::VerifyKey::from_bytes(key.public()).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(body.position, 9);
+    // Both copies and a third, new one agree on the whole log.
+    let third = open();
+    let end = ahead.status(&w.log).await.unwrap();
+    assert_eq!(end.position, 9);
+    assert_eq!(behind.status(&w.log).await.unwrap(), end);
+    assert_eq!(third.status(&w.log).await.unwrap(), end);
+    let (records, _) = third.read(&w.log, at.position, 100, 0).await.unwrap();
+    assert_eq!(records.len(), 2);
+
+    // Even if the `trim` object were lost, the markers say how far the log is trimmed.
+    objects.0.lock().unwrap().remove(&format!("{}/trim", w.log));
+    let fourth = open();
+    let (records, status) = fourth.read(&w.log, 0, 100, 0).await.unwrap();
+    assert_eq!(status.trimmed_to, at.position);
+    assert_eq!(
+        records.iter().map(|r| r.position).collect::<Vec<_>>(),
+        [1, 8, 9]
+    );
 }
 
 #[tokio::test]
@@ -377,8 +444,8 @@ async fn an_interrupted_trim_is_finished_on_the_next_load() {
             .0
             .lock()
             .unwrap()
-            .keys()
-            .filter(|k| k.contains("/e/"))
+            .iter()
+            .filter(|(k, v)| k.contains("/e/") && v.as_slice() != b"trimmed")
             .count()
     };
     assert!(count() > 2 && count() < 22);

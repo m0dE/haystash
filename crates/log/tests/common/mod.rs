@@ -41,7 +41,7 @@ impl Chain {
         (c, root, Dev { id: device, ring })
     }
 
-    fn next(&self, entry: Claim) -> Record {
+    pub fn next(&self, entry: Claim) -> Record {
         let position = self.state.position() + 1;
         let id = entry_id(&entry).unwrap();
         Record {

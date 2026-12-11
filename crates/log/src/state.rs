@@ -5,9 +5,10 @@
 //! store keeps one to decide what to accept; every device keeps one to decide what counts.
 //!
 //! - [`LogState::check`]: would this entry count if it were appended next?
-//! - [`LogState::accept`]: take the record at the next position. The chain must continue
-//!   ([`Fatal`] if it does not: the store misbehaved, and the caller stops). An entry that
-//!   breaks a rule stays in the chain but is [`What::Ignored`]: it has no effect anywhere.
+//! - [`LogState::accept`]: take the record at the next position. The chain must continue and
+//!   the signature must verify ([`Fatal`] if not: the store misbehaved, and the caller
+//!   stops). An entry that breaks a rule stays in the chain but is [`What::Ignored`]: it has
+//!   no effect anywhere, and every reader ignores it alike.
 //!
 //! The rules:
 //!
@@ -125,6 +126,8 @@ pub enum Fatal {
     Malformed { position: u64 },
     #[error("split history: the entry at position {position} by {author} saw a different chain")]
     Split { position: u64, author: String },
+    #[error("the entry at position {position} is chained with a signature that does not verify")]
+    Signature { position: u64 },
     #[error("genesis: {0}")]
     Genesis(&'static str),
     #[error("the control line: {0}")]
@@ -147,6 +150,9 @@ pub struct SnapshotAt {
     /// The position its state covers, and the chain value there.
     pub covers: u64,
     pub head: H32,
+    /// The sealed blob that holds the state, and the epoch it is sealed under.
+    pub blob: H32,
+    pub epoch: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -328,6 +334,46 @@ impl LogState {
         s.head = at.head;
         s.heads = VecDeque::from([at.head]);
         Ok(s)
+    }
+
+    /// Take a state another device saved in its snapshot. The lists of keys and epochs are
+    /// not taken on its word: they must be exactly what the control line gives at that
+    /// position. What is taken on its word is the memory behind rules 6 and 7 (the recent
+    /// chain values and what each device last wrote), from the same device whose snapshot of
+    /// the data is being trusted.
+    pub fn restore(saved: LogState, log: H32, control: &[Record]) -> Result<LogState, Fatal> {
+        let at = Resume {
+            position: saved.position,
+            head: saved.head,
+            control_at: saved.control_tip_checked()?,
+        };
+        let checked = Self::resume(log, control, at)?;
+        let same = saved.log == log
+            && saved.root == checked.root
+            && saved.members == checked.members
+            && saved.epochs == checked.epochs
+            && saved.control == checked.control
+            && saved.heads.back() == Some(&saved.head)
+            && saved.heads.len() <= HEADS_WINDOW;
+        if !same {
+            return Err(Fatal::ControlLine(
+                "the snapshot's lists are not the control line's".into(),
+            ));
+        }
+        Ok(saved)
+    }
+
+    fn control_tip_checked(&self) -> Result<H32, Fatal> {
+        let tip = self.control.last().map(|c| c.1);
+        tip.ok_or(Fatal::ControlLine(
+            "the snapshot names no control entry".into(),
+        ))
+    }
+
+    /// Rule 7's memory for one device: the highest position it said it saw, and the ids of its
+    /// counted entries that named exactly that position.
+    pub fn written(&self, device: &str) -> Option<(u64, &[H32])> {
+        self.written.get(device).map(|(p, ids)| (*p, &ids[..]))
     }
 
     fn from_genesis(log: H32, rec: &Record) -> Result<LogState, Fatal> {
@@ -634,6 +680,11 @@ impl LogState {
         }
         let author = rec.entry.signer.clone();
         let what = match self.judge(&rec.entry, true) {
+            // An entry's id, and so the chain, does not cover its signature. A store could
+            // spoil the signature for one reader and not another, and the two would disagree
+            // about whether the entry counts while holding the same chain. So this one is not
+            // ignored: an honest store never chains it, and the reader stops.
+            Err(Reason::BadSignature) => return Err(Fatal::Signature { position }),
             Err(reason) => What::Ignored(reason),
             Ok((entry, lists)) => {
                 // Rule 6. `judge` made sure the position named is not ahead of ours.
@@ -661,6 +712,8 @@ impl LogState {
                                 position,
                                 covers,
                                 head: b.seen.head,
+                                blob: b.blob,
+                                epoch: b.epoch,
                             });
                         }
                         What::Snapshot(b)

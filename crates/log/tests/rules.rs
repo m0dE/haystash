@@ -341,26 +341,30 @@ fn an_entry_for_another_log_does_not_count() {
 }
 
 #[test]
-fn a_changed_signature_is_ignored_and_a_changed_body_breaks_the_chain() {
+fn a_changed_signature_and_a_changed_body_both_stop_the_reader() {
     let (mut c, _root, a) = Chain::new();
     let good = a.data(&c, b"hello");
 
-    // The id does not cover the signature, so the chain still holds; the entry is ignored.
+    // The id does not cover the signature, so the chain still holds. A reader that ignored
+    // the entry would disagree with one that was shown the true signature: it stops instead.
     let mut sig = unb64(&good.sig).unwrap();
     sig[100] ^= 1;
     let mut bad_sig = good.clone();
     bad_sig.sig = b64(&sig);
     assert_eq!(c.state.check(&bad_sig).unwrap_err(), Reason::BadSignature);
-    assert_eq!(ignored(&c.force(bad_sig)), Some(&Reason::BadSignature));
+    let spoiled = c.next(bad_sig);
+    assert_eq!(
+        c.state.clone().accept(&spoiled).unwrap_err(),
+        Fatal::Signature { position: 2 }
+    );
 
     // A store that changes a body after chaining it is caught by the chain.
     c.append(a.data(&c, b"real")).unwrap();
     let mut reader = LogState::genesis(c.log, &c.records[0]).unwrap();
-    reader.accept(&c.records[1]).unwrap();
-    let mut altered = c.records[2].clone();
+    let mut altered = c.records[1].clone();
     altered.entry = a.data(&c, b"fake");
-    assert_eq!(reader.accept(&altered), Err(Fatal::Chain { position: 3 }));
-    assert_eq!(reader.position(), 2);
+    assert_eq!(reader.accept(&altered), Err(Fatal::Chain { position: 2 }));
+    assert_eq!(reader.position(), 1);
 }
 
 #[test]

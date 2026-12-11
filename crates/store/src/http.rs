@@ -34,8 +34,15 @@ pub fn router(store: Arc<Store>) -> Router {
         .with_state(store)
 }
 
-pub async fn serve(store: Arc<Store>, listener: tokio::net::TcpListener) -> std::io::Result<()> {
-    axum::serve(listener, router(store)).await
+/// Serve until `stop` completes; then finish the requests in flight and close.
+pub async fn serve(
+    store: Arc<Store>,
+    listener: tokio::net::TcpListener,
+    stop: impl std::future::Future<Output = ()> + Send + 'static,
+) -> std::io::Result<()> {
+    axum::serve(listener, router(store))
+        .with_graceful_shutdown(stop)
+        .await
 }
 
 fn refuse(r: Refusal) -> Response {
