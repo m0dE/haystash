@@ -4,16 +4,17 @@
 //!
 //! | Object | Holds |
 //! |---|---|
-//! | `e/{position}` | The record at that position. Created with "write only if absent": this is what makes a position belong to one entry. The only source of truth. A trim replaces the record with a short marker and never removes the object, so a position, once taken, stays taken. |
+//! | `e/{position}` | The record at that position. Created with "write only if absent": this is what makes a position belong to one entry. The only source of truth. A trim replaces the record with a short marker that says how far that trim went, and never removes the object: a position, once taken, stays taken. |
 //! | `i/{entry id}` | Where that entry is, so the same entry sent twice gets the first receipt. |
 //! | `head` | A hint: a recent position and the latest snapshot as of it. |
-//! | `trim` | How far the log is trimmed and the snapshot that allowed it. Written only by a trim. |
+//! | `trim` | A hint: how far the log is trimmed, and how far the markers have been written. |
 //! | `b/{blob id}` | A sealed blob. |
 //!
-//! `i/` and `head` are written after `e/` and can always be rebuilt from it: on loading a log
-//! the store starts at the hint and reads forward, so whatever a crash left unfinished is
-//! finished then. Each record names the control entry before it, so the control line is found
-//! by walking back from the head, with no index.
+//! `i/`, `head` and `trim` can always be rebuilt from `e/`, and a stale one does no harm. On
+//! loading a log the store starts at the later of the two hints and reads forward; where it
+//! meets a marker it goes on from where the marker says the log now starts. Whatever a crash
+//! left unfinished is finished then. Each record names the control entry before it, so the
+//! control line is found by walking back, with no index.
 //!
 //! What the store holds in memory is only a copy. Before it answers anything it looks for
 //! records after the last one it knows, so a second copy of the store on the same objects
@@ -21,15 +22,17 @@
 //! A copy that is behind can never write into the past: the position it would write is taken,
 //! by a record or by a trim's marker, and it reads on from there.
 //!
-//! The store decides what to accept with the same [`LogState`] every device uses. It holds no
-//! key that opens anything.
+//! The store holds every entry to rules 1 to 6 with the same [`LogState`] every device uses
+//! (rule 7 is the reader's: see `haystash_log::state`). It holds no key that opens anything.
 
 use crate::backend::Backend;
 use haystash_core::crypto::{ct_eq, sha256, SigningKey, VerifyKey};
 use haystash_core::Claim;
 use haystash_log::api::Status;
 use haystash_log::auth::{self, ReceiptBody};
-use haystash_log::entry::{chain, entry_id, Entry, Record, KIND_CONTROL, KIND_GENESIS};
+use haystash_log::entry::{
+    chain, entry_id, Entry, Record, SnapshotBody, KIND_CONTROL, KIND_GENESIS, KIND_SNAPSHOT,
+};
 use haystash_log::state::{LogState, Reason, Resume, Role, SnapshotAt};
 use haystash_log::H32;
 use serde::{Deserialize, Serialize};
@@ -87,6 +90,8 @@ pub enum Refusal {
     TooLarge,
     #[error("this sender has reached its limit for today")]
     Quota,
+    #[error("the entry says it saw a position this log no longer holds: read on and seal again")]
+    StaleSeen,
     #[error("storage: {0}")]
     Storage(String),
 }
@@ -101,12 +106,13 @@ impl Refusal {
             Refusal::Forbidden(_) => "forbidden",
             Refusal::TooLarge => "too-large",
             Refusal::Quota => "quota",
+            Refusal::StaleSeen => "stale-seen",
             Refusal::Storage(_) => "storage",
         }
     }
     pub fn status(&self) -> u16 {
         match self {
-            Refusal::Rule(_) => 409,
+            Refusal::Rule(_) | Refusal::StaleSeen => 409,
             Refusal::NoLog => 404,
             Refusal::Bad(_) => 400,
             Refusal::Auth(_) => 401,
@@ -141,27 +147,30 @@ struct Hint {
     snapshot: Option<SnapshotAt>,
 }
 
-/// The `trim` object.
+/// The `trim` object. Like `head` it may lag: the markers are what say how far a log is
+/// trimmed.
 #[derive(Serialize, Deserialize, Default, Clone, Copy)]
 struct Trim {
-    /// Readers are told the log starts after this position.
+    /// Readers are told the log starts after this position. A snapshot covers it, and that
+    /// snapshot's entry is later still: the record right after `trimmed_to` always exists.
     trimmed_to: u64,
     /// The records up to this position are really replaced by markers (it trails
     /// `trimmed_to` only if a trim was interrupted).
     deleted_to: u64,
-    /// The snapshot that covers `trimmed_to`. Its entry is after `trimmed_to`, so the record
-    /// right after `trimmed_to` always exists: a log can be loaded from there.
-    #[serde(default)]
-    snapshot: Option<SnapshotAt>,
 }
 
-/// What a trim leaves in place of a record.
-const TRIMMED: &[u8] = b"trimmed";
+/// What a trim leaves in place of a record: this, then how far that trim went.
+const TRIMMED: &str = "trimmed:";
+
+fn marker(trimmed_to: u64) -> Vec<u8> {
+    format!("{TRIMMED}{trimmed_to}").into_bytes()
+}
 
 /// What the object at a position holds.
 enum Slot {
     Record(Box<Record>),
-    Trimmed,
+    /// Trimmed, by a trim that went as far as this position.
+    Trimmed(u64),
 }
 
 struct Loaded {
@@ -196,11 +205,28 @@ fn key_b(log: &H32, blob: &H32) -> String {
     format!("{log}/b/{blob}")
 }
 fn parse_slot(bytes: &[u8]) -> Result<Slot, Refusal> {
-    if bytes == TRIMMED {
-        return Ok(Slot::Trimmed);
+    if let Some(to) = bytes.strip_prefix(TRIMMED.as_bytes()) {
+        let to = std::str::from_utf8(to).map_err(storage)?;
+        return Ok(Slot::Trimmed(to.parse().map_err(storage)?));
     }
     let rec = serde_json::from_slice(bytes).map_err(storage)?;
     Ok(Slot::Record(Box::new(rec)))
+}
+/// If `rec` is a snapshot's entry, what it says. Only for records this store chained, which
+/// it checked then.
+fn snapshot_in(rec: &Record) -> Option<SnapshotAt> {
+    if rec.entry.kind != KIND_SNAPSHOT {
+        return None;
+    }
+    let body = haystash_core::encoding::unb64(&rec.entry.body).ok()?;
+    let body: SnapshotBody = serde_json::from_slice(&body).ok()?;
+    Some(SnapshotAt {
+        position: rec.position,
+        covers: body.seen.position,
+        head: body.seen.head,
+        blob: body.blob,
+        epoch: body.epoch,
+    })
 }
 fn is_control(rec: &Record) -> bool {
     rec.entry.kind == KIND_CONTROL || rec.entry.kind == KIND_GENESIS
@@ -251,8 +277,8 @@ impl Store {
         })
     }
 
-    /// The records at `positions` that are there and not trimmed, in order; and the highest
-    /// of the positions that is trimmed (0 if none).
+    /// The records at `positions` that are there and not trimmed, in order; and how far the
+    /// markers among them say the log is trimmed (0 if there is none).
     async fn records(&self, log: &H32, positions: Vec<u64>) -> Result<(Vec<Record>, u64), Refusal> {
         let mut out = Vec::with_capacity(positions.len());
         let mut trimmed = 0;
@@ -270,7 +296,7 @@ impl Store {
                     .transpose()?
                 {
                     Some(Slot::Record(rec)) => out.push(*rec),
-                    Some(Slot::Trimmed) => trimmed = trimmed.max(p),
+                    Some(Slot::Trimmed(to)) => trimmed = trimmed.max(to).max(p),
                     None => {}
                 }
             }
@@ -333,17 +359,11 @@ impl Store {
 
     // ---- loading a log ---------------------------------------------------------------------
 
-    /// Drop what is held in memory of a log, so the next request loads it from the backend.
-    /// Called when a write may or may not have happened: the backend is the truth.
-    fn forget(&self, log: &H32) {
-        self.logs.lock().unwrap().remove(log);
-    }
-
     async fn load(&self, log: &H32) -> Result<Arc<Handle>, Refusal> {
         if let Some(h) = self.logs.lock().unwrap().get(log) {
             return Ok(h.clone());
         }
-        let mut loaded = self.resume(log).await?;
+        let mut loaded = self.resume(log, 1).await?;
         // Whatever was appended after the hint was written: take it, index it.
         self.catch_up(log, &mut loaded).await?;
         self.finish_trim(log, &mut loaded).await?;
@@ -361,9 +381,14 @@ impl Store {
             .clone())
     }
 
-    /// The log's state at a record that is known to be there: the one the hint names, or the
-    /// first one after the trim if the hint is older than that.
-    async fn resume(&self, log: &H32) -> Result<Loaded, Refusal> {
+    /// The log's state at a record that is there: the one the `head` hint names, or the first
+    /// one after the trim if that is later. `from` is the least position to start at (a
+    /// marker said the log starts there).
+    ///
+    /// Everything the store judges by is exact from there on: the lists come from the control
+    /// line, and the latest snapshot is the hint's or, if the hint is older than the trim, is
+    /// found reading on, because the entry of the snapshot that allowed a trim lies after it.
+    async fn resume(&self, log: &H32, from: u64) -> Result<Loaded, Refusal> {
         let hint: Hint = match self
             .backend
             .get(&format!("{log}/head"))
@@ -373,13 +398,17 @@ impl Store {
             Some(bytes) => serde_json::from_slice(&bytes).map_err(storage)?,
             None => Hint::default(),
         };
-        let trim = self.read_trim(log).await?;
+        let mut trim = self.read_trim(log).await?;
+        trim.trimmed_to = trim.trimmed_to.max(from - 1);
         let mut start = hint.position.max(trim.trimmed_to + 1);
         let first = loop {
             match self.slot(log, start).await? {
                 Some(Slot::Record(rec)) => break *rec,
-                // The `trim` object is older than a trim that happened: go on to its end.
-                Some(Slot::Trimmed) => start += 1,
+                // A trim went further than the `trim` object says: the marker says how far.
+                Some(Slot::Trimmed(to)) => {
+                    trim.trimmed_to = trim.trimmed_to.max(to).max(start);
+                    start = trim.trimmed_to + 1;
+                }
                 None if start == 1 => return Err(Refusal::NoLog),
                 None => return Err(storage("the head record is missing")),
             }
@@ -413,8 +442,8 @@ impl Store {
             control_at,
         };
         let mut state = LogState::resume(*log, &control, resume).map_err(storage)?;
-        // The latest snapshot either object knows of. One after `start` is found reading on.
-        let known = [hint.snapshot, trim.snapshot];
+        // The latest snapshot as of `first`: what the hint knew, or `first` itself.
+        let known = [hint.snapshot, snapshot_in(&first)];
         state.restore_snapshot(known.into_iter().flatten().max_by_key(|s| s.covers));
         self.write_index(log, &first).await?;
         Ok(Loaded {
@@ -431,14 +460,16 @@ impl Store {
             match self.slot(log, l.state.position() + 1).await? {
                 None => break,
                 Some(Slot::Record(rec)) => {
+                    // The index line first: if it cannot be written, this record is not taken
+                    // either, and the next look writes both.
+                    self.write_index(log, &rec).await?;
                     l.state
                         .accept(&rec)
                         .map_err(|e| storage(format!("the stored log does not check: {e}")))?;
-                    self.write_index(log, &rec).await?;
                 }
                 // Another copy of the store trimmed past where this one had read. Start
                 // again from where the log starts now.
-                Some(Slot::Trimmed) => *l = self.resume(log).await?,
+                Some(Slot::Trimmed(to)) => *l = self.resume(log, to + 1).await?,
             }
         }
         if l.state.position() != before {
@@ -523,6 +554,8 @@ impl Store {
         let handle = self.load(log).await?;
         let mut l = handle.inner.lock().await;
         loop {
+            // Another copy of the store may have written since: judge against the log as it is.
+            self.catch_up(log, &mut l).await?;
             if let Some(found) = self.backend.get(&key_i(log, &id)).await.map_err(storage)? {
                 let found = String::from_utf8(found).map_err(storage)?;
                 let (position, head) = found.split_once(':').ok_or_else(|| storage("index"))?;
@@ -542,7 +575,7 @@ impl Store {
                             "the entry names a chain value this log never had".into(),
                         ))
                     }
-                    None => return Err(Reason::StaleSeen.into()),
+                    None => return Err(Refusal::StaleSeen),
                 }
             }
             let now = (self.clock)();
@@ -553,7 +586,7 @@ impl Store {
             if let Some(per_day) = sender_limit {
                 let today = now / DAY_MS;
                 let used = l.sent.get(&entry.signer).filter(|s| s.0 == today);
-                if used.is_some_and(|s| s.1 >= per_day) {
+                if used.map_or(0, |s| s.1) >= per_day {
                     return Err(Refusal::Quota);
                 }
             }
@@ -575,19 +608,13 @@ impl Store {
                 .await
             {
                 Ok(true) => {
-                    // The entry is in the log. If anything after this fails, forget what is in
-                    // memory: the next request rebuilds it from the backend and finishes up.
+                    // The entry is in the log. Its index line comes before anything else: if
+                    // that fails, what is in memory has not moved, and whoever looks next
+                    // (this copy or another) finds the record and writes the line.
                     let before = l.state.snapshot();
-                    let done = async {
-                        l.state.accept(&rec).map_err(storage)?;
-                        self.write_index(log, &rec).await?;
-                        self.write_hint(log, &l).await
-                    }
-                    .await;
-                    if let Err(e) = done {
-                        self.forget(log);
-                        return Err(e);
-                    }
+                    self.write_index(log, &rec).await?;
+                    l.state.accept(&rec).map_err(storage)?;
+                    self.write_hint(log, &l).await?;
                     if let Entry::Snapshot(b) = &parsed {
                         // One snapshot blob is kept: the latest. Whichever of the two is not
                         // it is deleted (a failure here leaves a blob nobody reads).
@@ -614,11 +641,9 @@ impl Store {
                     return Ok(self.receipt(log, position, id, rec.head));
                 }
                 // Another writer took the position: read what it wrote and look again.
-                Ok(false) => self.catch_up(log, &mut l).await?,
-                Err(e) => {
-                    self.forget(log);
-                    return Err(storage(e));
-                }
+                Ok(false) => {}
+                // Written or not: the next look at the backend tells.
+                Err(e) => return Err(storage(e)),
             }
         }
     }
@@ -669,7 +694,7 @@ impl Store {
         let mut status = self.status(log).await?;
         let limit = limit.clamp(1, self.cfg.max_read);
         let to = status.position.min(after.saturating_add(limit));
-        let wanted: Vec<u64> = (after + 1..=to).collect();
+        let wanted: Vec<u64> = (after.saturating_add(1)..=to).collect();
         let (records, trimmed) = self.records(log, wanted).await?;
         if trimmed > status.trimmed_to {
             // Another copy of the store trimmed the log further than this one knew. The
@@ -699,9 +724,9 @@ impl Store {
         let handle = self.load(log).await?;
         let mut l = handle.inner.lock().await;
         self.catch_up(log, &mut l).await?;
-        let Some(snapshot) = l.state.snapshot().filter(|s| up_to <= s.covers) else {
+        if l.state.snapshot().is_none_or(|s| up_to > s.covers) {
             return Err(Refusal::Bad("no snapshot covers that position".into()));
-        };
+        }
         let stored = self.read_trim(log).await?;
         if stored.trimmed_to > l.trim.trimmed_to {
             l.trim = stored;
@@ -709,7 +734,6 @@ impl Store {
         if up_to > l.trim.trimmed_to {
             // Say so first, then drop: readers are never served a log with holes in it.
             l.trim.trimmed_to = up_to;
-            l.trim.snapshot = Some(snapshot);
             self.write_trim(log, l.trim).await?;
         }
         self.finish_trim(log, &mut l).await?;
@@ -724,11 +748,12 @@ impl Store {
         let doomed: Vec<u64> = (l.trim.deleted_to + 1..=l.trim.trimmed_to)
             .filter(|p| !keep.contains(p))
             .collect();
+        let marker = marker(l.trim.trimmed_to);
         for chunk in doomed.chunks(FAN) {
             let mut set = JoinSet::new();
             for &p in chunk {
-                let (backend, key) = (self.backend.clone(), key_e(log, p));
-                set.spawn(async move { backend.put(&key, TRIMMED.to_vec()).await });
+                let (backend, key, marker) = (self.backend.clone(), key_e(log, p), marker.clone());
+                set.spawn(async move { backend.put(&key, marker).await });
             }
             while let Some(done) = set.join_next().await {
                 done.map_err(storage)?.map_err(storage)?;

@@ -295,6 +295,7 @@ pub fn data(
     log: &H32,
     epoch: u32,
     seen: ChainRef,
+    n: u64,
     plaintext: &[u8],
 ) -> Result<Claim> {
     let author = crypto::key_id(key.public());
@@ -307,6 +308,7 @@ pub fn data(
         log: *log,
         epoch,
         seen,
+        n,
         iv: iv.to_vec(),
         ct,
     };

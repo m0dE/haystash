@@ -18,7 +18,12 @@ use std::sync::Arc;
 type S = State<Arc<Store>>;
 
 pub fn router(store: Arc<Store>) -> Router {
-    let limit = store.config().max_blob_bytes + 4096;
+    // No body is read past what its route can take: an entry everywhere but on the blob route.
+    let (entry, blob) = (
+        store.config().max_entry_bytes,
+        store.config().max_blob_bytes,
+    );
+    let blobs = put(put_blob).get(get_blob).delete(delete_blob);
     Router::new()
         .route("/v1/info", get(info))
         .route("/v1/logs", post(create))
@@ -26,11 +31,11 @@ pub fn router(store: Arc<Store>) -> Router {
         .route("/v1/logs/:log/entries", post(append).get(read))
         .route("/v1/logs/:log/control", get(control))
         .route("/v1/logs/:log/trim", post(trim))
+        .layer(DefaultBodyLimit::max(entry))
         .route(
             "/v1/logs/:log/blobs/:id",
-            put(put_blob).get(get_blob).delete(delete_blob),
+            blobs.layer(DefaultBodyLimit::max(blob)),
         )
-        .layer(DefaultBodyLimit::max(limit))
         .with_state(store)
 }
 

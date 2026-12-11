@@ -43,8 +43,16 @@ async fn the_store_refuses_what_the_rules_refuse() {
     let w = World::created(&s).await;
     let stranger = World::new();
     let seen = w.seen(&s).await;
-    let by_stranger =
-        keys::data(&stranger.dev.signing, &stranger.ring, &w.log, 0, seen, b"x").unwrap();
+    let by_stranger = keys::data(
+        &stranger.dev.signing,
+        &stranger.ring,
+        &w.log,
+        0,
+        seen,
+        1,
+        b"x",
+    )
+    .unwrap();
     assert!(matches!(
         s.append(&w.log, by_stranger).await,
         Err(Refusal::Rule(Reason::UnknownSigner))
@@ -302,7 +310,7 @@ async fn trimming_deletes_the_data_keeps_the_control_line_and_says_so() {
     let left: Vec<u64> = {
         let map = objects.0.lock().unwrap();
         map.iter()
-            .filter(|(k, v)| k.contains("/e/") && v.as_slice() != b"trimmed")
+            .filter(|(k, v)| k.contains("/e/") && !v.starts_with(b"trimmed"))
             .map(|(k, _)| k.rsplit('/').next().unwrap().parse().unwrap())
             .collect()
     };
@@ -325,17 +333,18 @@ async fn trimming_deletes_the_data_keeps_the_control_line_and_says_so() {
         .append(&w.log, w.data(&fresh, b"after the trim").await)
         .await
         .unwrap();
-    // An entry sealed before the snapshot is told to seal again.
+    // An entry that says it saw a record that is trimmed is told to seal again: the store can
+    // no longer check what it says.
     let old = w.data_at(
         ChainRef {
-            position: 1,
-            head: control_line[0].head,
+            position: 2,
+            head: H32([9; 32]),
         },
         b"x",
     );
     assert!(matches!(
         fresh.append(&w.log, old).await,
-        Err(Refusal::Rule(Reason::StaleSeen))
+        Err(Refusal::StaleSeen)
     ));
 }
 
@@ -377,7 +386,7 @@ async fn a_copy_that_is_behind_cannot_write_into_what_was_trimmed() {
 
     // `behind` is asked to append. It must not take position 3.
     let refused = behind.append(&w.log, late).await;
-    assert!(matches!(refused, Err(Refusal::Rule(Reason::StaleSeen))));
+    assert!(matches!(refused, Err(Refusal::StaleSeen)));
     let fresh = w.data(&behind, b"sealed at the end").await;
     let receipt = behind.append(&w.log, fresh).await.unwrap();
     let body = haystash_log::auth::verify_receipt(
@@ -445,7 +454,7 @@ async fn an_interrupted_trim_is_finished_on_the_next_load() {
             .lock()
             .unwrap()
             .iter()
-            .filter(|(k, v)| k.contains("/e/") && v.as_slice() != b"trimmed")
+            .filter(|(k, v)| k.contains("/e/") && !v.starts_with(b"trimmed"))
             .count()
     };
     assert!(count() > 2 && count() < 22);
@@ -453,6 +462,67 @@ async fn an_interrupted_trim_is_finished_on_the_next_load() {
     let next = open(Backend::Memory(objects.clone()));
     assert_eq!(next.status(&w.log).await.unwrap().trimmed_to, at.position);
     assert_eq!(count(), 2);
+}
+
+/// `head` and `trim` are hints. Whatever they say (nothing, something old), a copy of the store
+/// that loads the log ends up where the records and the markers say it is.
+#[tokio::test]
+async fn stale_hints_do_no_harm() {
+    let objects = Memory::default();
+    let s = store(Backend::Memory(objects.clone()));
+    let w = World::created(&s).await;
+    let sender = SigningKey::generate();
+    s.append(&w.log, w.data(&s, b"one").await).await.unwrap();
+    // A control entry in the middle of what will be trimmed: it stays, between markers.
+    let add = w
+        .control(&s, w.log, vec![World::sender_op(&sender, 10)])
+        .await;
+    s.append(&w.log, add).await.unwrap();
+    let old_hints: Vec<(String, Vec<u8>)> = {
+        let map = objects.0.lock().unwrap();
+        let hint = |k: &&String| k.ends_with("/head") || k.ends_with("/trim");
+        let found = map.keys().filter(hint);
+        found.map(|k| (k.clone(), map[k].clone())).collect()
+    };
+    s.append(&w.log, w.data(&s, b"two").await).await.unwrap();
+    s.append(&w.log, w.data(&s, b"three").await).await.unwrap();
+    // The snapshot's entry directly follows what it covers, as a device makes it.
+    let at = w.seen(&s).await;
+    let state = verified(&s, &w.log).await.0;
+    let (control_at, box_pub) = (state.control_tip(), state.box_pub(0).unwrap().to_vec());
+    let (blob, sealed) = w.ring.seal_blob(&w.log, 0, b"state").unwrap();
+    s.put_blob(&w.log, &blob, sealed).await.unwrap();
+    let snapshot = keys::snapshot(&w.dev.signing, &w.log, 0, at, control_at, blob);
+    s.append(&w.log, snapshot).await.unwrap();
+    s.trim(&w.log, at.position).await.unwrap();
+    s.append(&w.log, w.data(&s, b"four").await).await.unwrap();
+    let status = s.status(&w.log).await.unwrap();
+    assert_eq!((status.position, status.trimmed_to), (7, 5));
+    assert_eq!(status.snapshot.unwrap().covers, 5);
+
+    let hints = |put: &[(String, Vec<u8>)]| {
+        let mut map = objects.0.lock().unwrap();
+        map.retain(|k, _| !k.ends_with("/head") && !k.ends_with("/trim"));
+        map.extend(put.iter().cloned());
+    };
+    // No hints at all, then the hints as they were at position 3, before the trim.
+    for stale in [&[][..], &old_hints[..]] {
+        hints(stale);
+        let fresh = store(Backend::Memory(objects.clone()));
+        assert_eq!(fresh.status(&w.log).await.unwrap(), status);
+        let (line, _) = fresh.control(&w.log).await.unwrap();
+        assert_eq!(line.iter().map(|r| r.position).collect::<Vec<_>>(), [1, 3]);
+    }
+    // And it goes on from there: the sender added at 3 is known, the next position is 8.
+    hints(&old_hints);
+    let fresh = store(Backend::Memory(objects.clone()));
+    let delivery = keys::delivery(&sender, &w.log, 0, &box_pub, b"booking").unwrap();
+    let receipt = fresh.append(&w.log, delivery).await.unwrap();
+    let store_key = VerifyKey::from_bytes(fresh.public_key()).unwrap();
+    assert_eq!(
+        auth::verify_receipt(&receipt, &store_key).unwrap().position,
+        8
+    );
 }
 
 #[tokio::test]
@@ -696,7 +766,7 @@ async fn a_second_copy_of_the_store_sees_what_the_first_did() {
         .collect();
     let (epoch, _) = keys::start_epoch(&w.log, 1, &left).unwrap();
     let seen = w.seen(&a).await;
-    let stale = keys::data(&other.signing, &w.ring, &w.log, 0, seen, b"x").unwrap();
+    let stale = keys::data(&other.signing, &w.ring, &w.log, 0, seen, 1, b"x").unwrap();
     let removal = w
         .control(
             &a,

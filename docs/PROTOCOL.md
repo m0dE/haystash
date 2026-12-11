@@ -33,14 +33,16 @@ is verified as bytes and parsed only afterwards, as the type the caller asked fo
 | Kind | Signed by | Body |
 |---|---|---|
 | `log/genesis` | the root key | `root_sign`, `root_box`, `device_sign`, `device_box` (the first device, which has the admin right), `epoch` (epoch 0, see below), `nonce` |
-| `log/control` | an admin device or the root | `log`, `prev` (the id of the control entry before it; the log id for the first), `seen` (optional for the root), `ops` |
-| `log/data` | a device | `log`, `epoch`, `seen`, `iv`, `ct` |
+| `log/control` | an admin device or the root | `log`, `prev` (the id of the control entry before it; the log id for the first), `seen` (only the root may leave it out), `ops` |
+| `log/data` | a device | `log`, `epoch`, `seen`, `n` (which of its author's changes this is: 1, 2, 3 …), `iv`, `ct` |
 | `log/delivery` | a sender | `log`, `epoch`, `sealed` |
 | `log/snapshot` | a device | `log`, `epoch`, `seen` (the position the snapshot covers), `control_at` (the control entry in force there), `blob` |
 
 - The **log id** is the id of the genesis entry.
 - `seen` is `{ position, head }`: the last position the author had read and the chain value
   there.
+- A change or a delivery holds at most 500,000 bytes before sealing. Sealed, padded and
+  signed, that still fits in the megabyte a store allows a record. Larger things are blobs.
 - Control `ops`, applied in order:
   `add_device { sign_pub, box_pub, admin, secrets: [{ epoch, sealed }] }` (one secret for every
   epoch so far), `add_sender { sign_pub, label, per_day }`, `remove { key }`,
@@ -76,7 +78,7 @@ control entry is) are conveniences: no rule depends on them.
 
 ## 5. The rules (`crates/log/src/state.rs`)
 
-One implementation, `LogState`, used by the store to decide what to accept and by every reader
+One implementation, `LogState`, used by the store to decide what to chain and by every reader
 to decide what counts.
 
 A reader **stops** (the store did not serve an honest log) when:
@@ -86,8 +88,8 @@ A reader **stops** (the store did not serve an honest log) when:
 - an entry says it saw a chain value that is not the one the reader holds for that position;
 - a chained entry's signature does not verify.
 
-Otherwise an entry **counts** only if all of these hold. One that does not is refused by the
-store; if a store chains it anyway, every reader ignores it alike.
+Otherwise an entry **counts** only if all of these hold. One that does not has no effect, for
+every reader alike.
 
 1. Its signer is listed and not removed at that position.
 2. Devices write changes and snapshots; senders write deliveries; admin devices and the root
@@ -98,14 +100,23 @@ store; if a store chains it anyway, every reader ignores it alike.
    sealed to exactly the devices that remain and the root.
 4. A change or a snapshot is sealed for the current epoch. A delivery may be sealed for any
    epoch the log has had.
-5. `seen.position` is not ahead of the log, and not before the position the latest snapshot
-   covers.
-6. For a device's entry: `seen.position` is not lower than in that device's last counted
-   entry, and the entry is not one already counted at that position.
-7. A snapshot names the control entry that was in force at the position it covers.
+5. `seen.position` is not ahead of the log.
+6. A snapshot names the control entry that was in force at the position it covers.
+7. A change is its author's next one: its `n` is one more than the number of that device's
+   changes that have counted.
 
-A delivery carries no `seen`, so rule 6 does not reach it: a store that misbehaves can chain
-the same delivery twice. Both have the same id.
+The store holds an entry to rules 1 to 6 before it chains it. Rule 7 needs a count for each
+device, which only a reader of the log has (from the first entry, or from a snapshot, which
+carries the counts): it is the reader's rule, and it is what makes a change that a store
+chains twice count once. A change keeps its number if it has to be sealed again (after a new
+epoch, say), so of all the entries ever made for one change only one can count, and a device
+knows its own change by its number and its bytes whichever of them that is. A device that
+reads the entry it sealed for a change back with no effect seals the change again.
+
+Nothing else needs such a rule. A control entry names the one before it, so it can count in
+one place only. A snapshot entry chained again changes nothing, because the latest snapshot is
+the one that covers most. A delivery has no memory behind it (a sender keeps no state), so a
+store that misbehaves can chain the same delivery twice; both have the same id.
 
 ## 6. Requests and receipts (`crates/log/src/auth.rs`)
 
@@ -132,9 +143,11 @@ For each entry it accepts the store signs a claim of kind `log/receipt`:
 | `PUT`, `GET`, `DELETE /v1/logs/{log}/blobs/{id}` | a device (`GET`: also the root) | Sealed bytes; the id must be their hash |
 
 A refusal is `{ "error": "<code>", "message": "..." }`. Codes a client acts on: `stale-epoch`
-and `stale-seen` (read on, seal again), `stale-control` (the lists changed, make the entry
-again), `forbidden`, `removed`, `unknown-signer` (this key is not on the list), `quota` (a
-sender's daily limit). Default limits: 1 MiB per entry, 64 MiB per blob, 500 records per read.
+(the epoch changed) and `stale-seen` (the entry says it saw a record that has since been
+trimmed, so the store can no longer check what it says): read on, seal again. `stale-control`
+(the lists changed): make the entry again. `forbidden`, `removed`, `unknown-signer`: this key
+is not on the list. `quota`: a sender's daily limit. Default limits: 1 MiB per record, 64 MiB
+per blob, 500 records per read. No route reads a body larger than it can take.
 
 ## 8. What the store keeps (`crates/store/src/store.rs`, `backend.rs`)
 
@@ -143,11 +156,17 @@ replace, read, delete. There is no listing.
 
 | Object | Holds |
 |---|---|
-| `e/{position, 20 digits}` | The record. Created only if absent: this is what gives a position to exactly one entry. A trim replaces it with the bytes `trimmed` and never removes it. |
+| `e/{position, 20 digits}` | The record. Created only if absent: this is what gives a position to exactly one entry. A trim replaces it with the marker `trimmed:{how far that trim went}` and never removes it. |
 | `i/{entry id}` | `position:head`, so the same entry sent again gets the first receipt. |
-| `head` | A hint: a recent position and the latest snapshot as of it. May lag; loading reads forward from it. |
-| `trim` | How far the log is trimmed, and the snapshot that covers it. |
+| `head` | A hint: a recent position and the latest snapshot as of it. |
+| `trim` | A hint: how far the log is trimmed, and how far the markers are written. |
 | `b/{blob id}` | A sealed blob. One snapshot blob is kept: the latest. |
+
+Only `e/` is the truth. The other three can lag or be lost: a store that loads a log starts at
+the later of the two hints and reads forward, writing the `i/` line of each record before it
+takes the record; where it meets a marker it goes on from where the marker says the log now
+starts. The entry of the snapshot that allowed a trim always lies after the trim, so it is
+found on the way.
 
 Control records are never trimmed. Each record names the control record before it, so the
 control line is found by walking back from any record.
@@ -159,6 +178,13 @@ SigV4), and memory for tests.
 ## 9. What a device keeps (`crates/client/src/device.rs`)
 
 One blob, in a `Vault` the app supplies: the store's address and key id, the log id, the
-device's two key seeds, the log's state and every epoch secret as of the last `ack`, and the
-queue of changes not yet read back (each with its sealed entry once sealed). The root key is
-never in it: it is returned once when the log is created, as one line of text.
+device's two key seeds, the control entry it was admitted by, the log's state and every epoch
+secret as of the last `ack`, and the queue of changes not yet read back (each with its sealed
+entry once sealed). The root key is never in it: it is returned once when the log is created,
+as one line of text.
+
+A joining device is handed a **welcome** by the device that approved it: the log id, the
+store's address and key id, and the id of the latest control entry the approver held (the one
+that admits the new device, or a later one). It is sealed to the new device's box key with a
+context made from the typed code, so only that device opens it and only the approver could
+have made it. The new device takes no control line that does not hold that entry.

@@ -102,7 +102,8 @@ pub struct ControlBody {
     /// The control entry before this one (the genesis id for the first). A control entry whose
     /// `prev` is not the latest control entry does not count.
     pub prev: H32,
-    /// What the author had seen of the chain. The root key may leave it out.
+    /// What the author had seen of the chain. Only the root key, which holds no copy of the
+    /// log, may leave it out.
     pub seen: Option<ChainRef>,
     pub ops: Vec<Op>,
 }
@@ -112,6 +113,9 @@ pub struct DataBody {
     pub log: H32,
     pub epoch: u32,
     pub seen: ChainRef,
+    /// The author's own count: its first change is 1, its next 2. A change counts only if it
+    /// is its author's next one, so the same change chained twice counts once.
+    pub n: u64,
     #[serde(with = "b64bytes")]
     pub iv: Vec<u8>,
     #[serde(with = "b64bytes")]
@@ -158,6 +162,10 @@ impl Entry {
         }
     }
 }
+
+/// The most bytes one change or one delivery may hold. Sealed, padded and signed, an entry of
+/// this size still fits in the megabyte a store allows a record. Larger things are blobs.
+pub const MAX_BODY: usize = 500_000;
 
 /// What the store keeps and serves for one position.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]

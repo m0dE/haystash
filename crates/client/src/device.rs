@@ -48,6 +48,8 @@ pub enum Kind {
     Delivery { from: String, bytes: Vec<u8> },
     /// Replace the app's state with this one: the state after every entry up to `position`.
     /// A new device starts with it; so does a device that was away while the log was trimmed.
+    /// Changes of this device's that are inside the snapshot are not handed over one by one:
+    /// what is still on its way afterwards is what [`Device::unsent`] lists.
     Snapshot { bytes: Vec<u8> },
     /// The lists of devices and senders changed. See [`Device::members`].
     Members,
@@ -82,6 +84,9 @@ struct Welcome {
     log: H32,
     url: String,
     store: String,
+    /// The latest control entry the approving device held, at or after the one that admits
+    /// the new device. The new device takes no control line that does not hold it.
+    control: H32,
 }
 
 fn welcome_context(device: &str, secret: &ApprovalSecret) -> String {
@@ -111,7 +116,7 @@ impl Joining {
         let plain = crypto::box_open(&self.me.boxk, welcome, &context)
             .map_err(|_| Error::Bad("the welcome is not for this device and code".into()))?;
         let w: Welcome = serde_json::from_slice(&plain).map_err(bad)?;
-        Device::fresh(&w.url, w.store, w.log, self.me, vault)
+        Device::fresh(&w.url, w.store, w.log, self.me, Some(w.control), vault)
     }
 }
 
@@ -172,7 +177,10 @@ impl RootKey {
             }];
             let entry = keys::control(&self.me.signing, &self.log, &tip.control_tip(), None, ops);
             match http.append(&self.log, &entry).await {
-                Ok(_) => return Device::fresh(store_url, store, self.log, device, vault),
+                Ok(_) => {
+                    let admitted = Some(entry_id(&entry)?);
+                    return Device::fresh(store_url, store, self.log, device, admitted, vault);
+                }
                 Err(Error::Refused { code, .. }) if code == "stale-control" => continue,
                 Err(e) => return Err(e),
             }
@@ -276,21 +284,28 @@ struct At {
     ring: Vec<(u32, String)>,
 }
 
-/// A change this device wrote that it has not yet read back from the log.
+/// A change this device wrote that the app has not yet been handed back from the log.
 #[derive(Serialize, Deserialize)]
 struct Unsent {
     ticket: u64,
     #[serde(with = "b64bytes")]
     bytes: Vec<u8>,
+    /// Which of this device's changes it is: its first, its second … Given when it is first
+    /// sealed and kept if it has to be sealed again, so that of all the entries ever made for
+    /// one change, only one can count.
+    n: Option<u64>,
     /// Once sealed, it is saved before it is sent, so a retry sends the same entry.
     sealed: Option<Sealed>,
+    /// Read back from the log, where it counted. It stays here until the next
+    /// [`Device::ack`], so that after a restart before then it is known as this device's
+    /// again. Not saved: a restart reads it back anew.
+    #[serde(skip)]
+    read: bool,
 }
 
 #[derive(Serialize, Deserialize)]
 struct Sealed {
     id: H32,
-    /// The position the entry says its author had seen.
-    seen: u64,
     entry: Claim,
 }
 
@@ -303,6 +318,9 @@ struct Saved {
     log: H32,
     sign_seed: String,
     box_seed: String,
+    /// A control entry the log's control line must hold: the one this device was admitted
+    /// by, or a later one. `None` for a log's first device.
+    admitted: Option<H32>,
     /// Where the app has got to ([`Device::ack`]). `None` until the first one.
     at: Option<At>,
     unsent: Vec<Unsent>,
@@ -347,7 +365,7 @@ impl Device {
             head: chain(&log, &H32::ZERO, 1, &log),
             entry: genesis,
         };
-        let mut device = Device::fresh(store_url, store, log, me, vault)?;
+        let mut device = Device::fresh(store_url, store, log, me, None, vault)?;
         device.state = Some(LogState::genesis(log, &first)?);
         device.ring = ring;
         device.ack()?;
@@ -360,6 +378,7 @@ impl Device {
         store: String,
         log: H32,
         me: Identity,
+        admitted: Option<H32>,
         vault: Box<dyn Vault>,
     ) -> Result<Device> {
         let (sign, boxk) = me.seeds();
@@ -369,6 +388,7 @@ impl Device {
             log,
             sign_seed: b64(&sign),
             box_seed: b64(&boxk),
+            admitted,
             at: None,
             unsent: Vec::new(),
             next_ticket: 1,
@@ -434,7 +454,8 @@ impl Device {
     }
     /// Tickets of the changes written here that are not yet in the log.
     pub fn unsent(&self) -> Vec<u64> {
-        self.saved.unsent.iter().map(|u| u.ticket).collect()
+        let waiting = self.saved.unsent.iter().filter(|u| !u.read);
+        waiting.map(|u| u.ticket).collect()
     }
     /// Devices, senders and the root, as of the last sync.
     pub fn members(&self) -> Vec<MemberInfo> {
@@ -471,14 +492,22 @@ impl Device {
 
     /// Queue a change. It is saved in the vault at once and sent on the next
     /// [`sync`](Self::sync); it comes back as an [`Item`] at its place in the log, like
-    /// everyone else's, marked with the ticket returned here.
+    /// everyone else's, marked with the ticket returned here. At most [`MAX_BODY`] bytes:
+    /// anything larger goes in a blob ([`put_blob`](Self::put_blob)), with its reference here.
     pub fn write(&mut self, bytes: &[u8]) -> Result<u64> {
+        if bytes.len() > MAX_BODY {
+            return Err(Error::Bad(format!(
+                "a change holds at most {MAX_BODY} bytes: put larger things in a blob"
+            )));
+        }
         let ticket = self.saved.next_ticket;
         self.saved.next_ticket += 1;
         self.saved.unsent.push(Unsent {
             ticket,
             bytes: bytes.to_vec(),
+            n: None,
             sealed: None,
+            read: false,
         });
         self.save()?;
         Ok(ticket)
@@ -503,7 +532,7 @@ impl Device {
         }
         self.pull(0).await?;
         if !self.removed() {
-            if !self.saved.unsent.is_empty() {
+            if self.saved.unsent.iter().any(|u| !u.read) {
                 self.flush().await?;
                 self.pull(0).await?;
             } else if wait_ms > 0 && self.out.is_empty() {
@@ -526,6 +555,7 @@ impl Device {
                 state: state.clone(),
                 ring: self.ring.export(),
             });
+            self.saved.unsent.retain(|u| !u.read);
             self.save()?;
         }
         Ok(())
@@ -569,12 +599,14 @@ impl Device {
                 ));
             }
         }
-        if self.expect.is_some() && !self.removed() {
-            return Err(Error::Store(
+        // Nothing is handed over on the word of a snapshot the log has not been seen to name.
+        match self.expect {
+            Some(_) if self.removed() => Err(Error::Removed),
+            Some(_) => Err(Error::Store(
                 "the snapshot this device started from is not in the log".into(),
-            ));
+            )),
+            None => Ok(()),
         }
-        Ok(())
     }
 
     /// Start from the latest snapshot, or from the first entry if there is none. For a new
@@ -588,6 +620,12 @@ impl Device {
         let log = self.log();
         let line: ReadReply = self.get(&format!("/v1/logs/{log}/control")).await?;
         let tip = tip_of(log, &line.records)?;
+        let held = |id: &H32| tip.control().iter().any(|c| c.1 == *id);
+        if !self.saved.admitted.as_ref().is_none_or(held) {
+            return Err(Error::Store(
+                "the control line does not hold the entry this device was admitted by".into(),
+            ));
+        }
         let mut ring = self.ring.clone();
         take_secrets(&mut ring, &log, &self.me, &line.records, &tip);
 
@@ -658,13 +696,11 @@ impl Device {
             }
             self.expect = None;
             // Changes of this device's that counted before the snapshot are inside it and
-            // will not be read back. A device's entries count in the order it sealed them, so
-            // those are exactly the ones at or before the last one the log remembers.
-            if let Some((last, ids)) = state.written(&self.id) {
-                let counted = |s: &Sealed| s.seen < last || (s.seen == last && ids.contains(&s.id));
-                let unsent = &mut self.saved.unsent;
-                unsent.retain(|u| !u.sealed.as_ref().is_some_and(counted));
-            }
+            // will not be read back. The log says how many of this device's changes have
+            // counted, and each sealed change says which one it is.
+            let counted = state.count(&self.id);
+            let unsent = &mut self.saved.unsent;
+            unsent.retain(|u| u.read || !u.n.is_some_and(|n| n <= counted));
         }
         let kind = match a.what {
             What::Control(ops) => {
@@ -678,15 +714,22 @@ impl Device {
                 Kind::Members
             }
             What::Data(b) => {
-                let unsent = &mut self.saved.unsent;
-                let sent = |u: &Unsent| u.sealed.as_ref().is_some_and(|s| s.id == a.id);
-                let mine = unsent
-                    .iter()
-                    .position(sent)
-                    .map(|i| unsent.remove(i).ticket);
-                match self.ring.open_data(&a.author, &b) {
-                    Ok(bytes) => Kind::Change { bytes, mine },
-                    Err(_) => Kind::Unreadable,
+                let bytes = self.ring.open_data(&a.author, &b).ok();
+                // This device's own, if it is the entry this device sealed for a change, or
+                // an earlier sealing of it: the same number and the same bytes.
+                let sent = |u: &&mut Unsent| {
+                    let earlier = a.author == self.id && u.n == Some(b.n);
+                    u.sealed.as_ref().is_some_and(|s| s.id == a.id)
+                        || (earlier && bytes.as_ref() == Some(&u.bytes))
+                };
+                let waiting = self.saved.unsent.iter_mut().filter(|u| !u.read);
+                let mine = { waiting }.find(sent).map(|u| {
+                    u.read = true;
+                    u.ticket
+                });
+                match bytes {
+                    Some(bytes) => Kind::Change { bytes, mine },
+                    None => Kind::Unreadable,
                 }
             }
             What::Delivery(b) => {
@@ -701,8 +744,13 @@ impl Device {
             }
             What::Snapshot(_) => return Ok(()),
             What::Ignored(reason) => {
-                // An honest store refuses these, so this one did not come through one.
                 tracing::warn!(position = a.position, "an entry with no effect: {reason}");
+                // If it is the entry this device sealed for a change, that entry can never
+                // count: the change is sealed again.
+                let mine = |u: &&mut Unsent| u.sealed.as_ref().is_some_and(|s| s.id == a.id);
+                if let Some(u) = self.saved.unsent.iter_mut().find(mine) {
+                    u.sealed = None;
+                }
                 return Ok(());
             }
         };
@@ -717,22 +765,38 @@ impl Device {
     }
 
     /// Send the queued changes, in the order they were written. Called right after a pull.
+    ///
+    /// Each is numbered as this device's next change after the ones the log has counted,
+    /// sealed, saved, and sent only when the one before it is in. If the store refuses one
+    /// because the log moved on since it was sealed (a new epoch, a trim), the device reads on
+    /// and seals what is still waiting again, under the same numbers.
     async fn flush(&mut self) -> Result<()> {
-        for attempt in 0.. {
+        for _ in 0..TRIES {
             let state = self.state.as_ref().expect("pull starts the state");
+            let mut n = state.count(&self.id);
             let mut sealed_any = false;
-            for u in self.saved.unsent.iter_mut().filter(|u| u.sealed.is_none()) {
+            for u in self.saved.unsent.iter_mut().filter(|u| !u.read) {
+                n += 1;
+                // The numbers of what is waiting follow on from what has counted. If one
+                // does not (another holder of this device's key took its number), it and
+                // those after it are numbered and sealed again.
+                if u.n != Some(n) {
+                    (u.n, u.sealed) = (Some(n), None);
+                }
+                if u.sealed.is_some() {
+                    continue;
+                }
                 let entry = keys::data(
                     &self.me.signing,
                     &self.ring,
                     &self.saved.log,
                     state.epoch(),
                     state.chain_ref(),
+                    n,
                     &u.bytes,
                 )?;
                 u.sealed = Some(Sealed {
                     id: entry_id(&entry)?,
-                    seen: state.position(),
                     entry,
                 });
                 sealed_any = true;
@@ -741,14 +805,12 @@ impl Device {
                 self.save()?;
             }
             let mut stale = false;
-            for u in &self.saved.unsent {
+            for u in self.saved.unsent.iter().filter(|u| !u.read) {
                 let entry = &u.sealed.as_ref().expect("sealed above").entry;
                 match removed(self.http.append(&self.saved.log, entry).await) {
                     Ok(_) => {}
-                    // The log moved on (a new epoch, a snapshot) since this was sealed.
                     Err(Error::Refused { code, .. })
-                        if (code == "stale-epoch" || code == "stale-seen")
-                            && attempt + 1 < TRIES =>
+                        if code == "stale-epoch" || code == "stale-seen" =>
                     {
                         stale = true;
                         break;
@@ -757,16 +819,17 @@ impl Device {
                 }
             }
             if !stale {
-                break;
+                return Ok(());
             }
-            // Read on: what did get in is read back and leaves the queue. The rest is sealed
-            // again against the log as it is now.
+            // Read on: what did get in is read back. The rest is sealed again against the log
+            // as it is now.
             self.pull(0).await?;
-            for u in &mut self.saved.unsent {
-                u.sealed = None;
-            }
+            let waiting = self.saved.unsent.iter_mut().filter(|u| !u.read);
+            waiting.for_each(|u| u.sealed = None);
         }
-        Ok(())
+        Err(Error::Offline(
+            "the log kept moving while sending; try again".into(),
+        ))
     }
 
     // ---- the lists -------------------------------------------------------------------------
@@ -830,6 +893,7 @@ impl Device {
             log: self.log(),
             url: self.saved.url.clone(),
             store: self.saved.store.clone(),
+            control: self.started()?.control_tip(),
         };
         let plain = serde_json::to_vec(&welcome).expect("serializes");
         let context = welcome_context(&new, &secret);

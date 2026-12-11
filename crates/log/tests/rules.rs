@@ -16,6 +16,10 @@ fn ignored(a: &Accepted) -> Option<&Reason> {
     }
 }
 
+fn counted(a: &Accepted) -> bool {
+    ignored(a).is_none()
+}
+
 #[test]
 fn a_change_and_a_delivery_reach_every_device_and_nobody_else() {
     let (mut c, _root, a) = Chain::new();
@@ -242,7 +246,7 @@ fn each_key_writes_only_its_kind() {
         Reason::NotAllowed
     );
     // A sender cannot write a change or a control entry; a device cannot write a delivery.
-    let as_data = keys::data(&sender, &a.ring, &c.log, 0, c.seen(), b"x").unwrap();
+    let as_data = keys::data(&sender, &a.ring, &c.log, 0, c.seen(), 1, b"x").unwrap();
     assert_eq!(c.append(as_data).unwrap_err(), Reason::NotAllowed);
     let as_control = keys::control(
         &sender,
@@ -336,7 +340,7 @@ fn control_entries_that_break_a_rule_do_not_count() {
 fn an_entry_for_another_log_does_not_count() {
     let (mut c, _root, a) = Chain::new();
     let (other, _, _) = Chain::new();
-    let foreign = keys::data(&a.id.signing, &a.ring, &other.log, 0, c.seen(), b"x").unwrap();
+    let foreign = keys::data(&a.id.signing, &a.ring, &other.log, 0, c.seen(), 1, b"x").unwrap();
     assert_eq!(c.append(foreign).unwrap_err(), Reason::WrongLog);
 }
 
@@ -399,54 +403,69 @@ fn a_store_cannot_reorder_drop_or_replay_records() {
 }
 
 #[test]
-fn a_devices_entry_counts_once() {
+fn a_devices_change_counts_once_and_in_its_turn() {
     let (mut c, _root, a) = Chain::new();
     let first = a.data(&c, b"charge 50");
-    c.append(first.clone()).unwrap();
+    assert!(counted(&c.force(first.clone())));
     let second = a.data(&c, b"charge 20");
-    c.append(second.clone()).unwrap();
+    assert!(counted(&c.force(second.clone())));
 
-    // A store appends an entry it already has, under a fresh position: the newest, an older one.
-    assert_eq!(c.append(second.clone()).unwrap_err(), Reason::Replayed);
-    assert_eq!(ignored(&c.force(second)), Some(&Reason::Replayed));
-    assert_eq!(ignored(&c.force(first)), Some(&Reason::Replayed));
-    // The device goes on writing.
-    assert!(c.append(a.data(&c, b"charge 5")).is_ok());
+    // A store chains a change it already has, under a fresh position: the newest, an older one.
+    assert_eq!(ignored(&c.force(second)), Some(&Reason::OutOfTurn));
+    assert_eq!(ignored(&c.force(first)), Some(&Reason::OutOfTurn));
+    assert_eq!(c.state.count(&a.key_id()), 2);
 
-    // Two different entries written without reading in between both count.
+    // A store chains the device's fourth change before its third: the fourth has no effect
+    // there, the third counts, and the fourth counts when it is chained in its turn.
     let seen = c.seen();
-    let x = keys::data(&a.id.signing, &a.ring, &c.log, 0, seen, b"x").unwrap();
-    let y = keys::data(&a.id.signing, &a.ring, &c.log, 0, seen, b"y").unwrap();
-    assert!(c.append(x.clone()).is_ok() && c.append(y).is_ok());
-    assert_eq!(c.append(x).unwrap_err(), Reason::Replayed);
+    let make = |n, text: &[u8]| keys::data(&a.id.signing, &a.ring, &c.log, 0, seen, n, text);
+    let (third, fourth) = (make(3, b"x").unwrap(), make(4, b"y").unwrap());
+    assert_eq!(ignored(&c.force(fourth.clone())), Some(&Reason::OutOfTurn));
+    assert!(counted(&c.force(third)));
+    assert!(counted(&c.force(fourth)));
+
+    // Control and snapshot entries are not numbered, and do not disturb the count.
+    c.append(a.control(&c, vec![sender_op(&Identity::generate().signing)]))
+        .unwrap();
+    assert!(counted(&c.force(a.data(&c, b"charge 5"))));
+    // A reader from the first record agrees on every one of them.
+    assert_eq!(c.replay().0, c.state);
 }
 
 #[test]
-fn an_entry_older_than_the_latest_snapshot_is_sealed_again() {
+fn a_control_entry_and_a_snapshot_chained_again_change_nothing() {
     let (mut c, _root, a) = Chain::new();
-    let mut b = Dev::new();
-    let added = c
-        .append(a.control(&c, vec![a.add_op(&c, &b.id, false)]))
-        .unwrap();
-    b.absorb(&c, &added);
-    // B seals a change, then loses its connection before sending it.
-    let waiting = b.data(&c, b"sealed, then offline");
+    let add = a.control(&c, vec![sender_op(&Identity::generate().signing)]);
+    c.append(add.clone()).unwrap();
+    assert_eq!(ignored(&c.force(add)), Some(&Reason::StaleControl));
+
     c.append(a.data(&c, b"1")).unwrap();
-    let (blob, _) = a.ring.seal_blob(&c.log, 0, b"state").unwrap();
-    let marker = keys::snapshot(
-        &a.id.signing,
-        &c.log,
-        0,
-        c.seen(),
-        c.state.control_tip(),
-        blob,
-    );
-    c.append(marker).unwrap();
-    // It names a position before the snapshot. A reader that starts at the snapshot could not
-    // tell it from a replay, so it is refused and B, which still holds the change, seals again.
-    assert_eq!(c.append(waiting.clone()).unwrap_err(), Reason::StaleSeen);
-    assert_eq!(ignored(&c.force(waiting)), Some(&Reason::StaleSeen));
-    assert!(c.append(b.data(&c, b"sealed again")).is_ok());
+    let snapshot = |c: &Chain, state: &[u8]| {
+        let (blob, _) = a.ring.seal_blob(&c.log, 0, state).unwrap();
+        let tip = c.state.control_tip();
+        keys::snapshot(&a.id.signing, &c.log, 0, c.seen(), tip, blob)
+    };
+    let old = snapshot(&c, b"an older state");
+    c.append(old.clone()).unwrap();
+    c.append(a.data(&c, b"2")).unwrap();
+    let covers = c.seen().position;
+    c.append(snapshot(&c, b"a newer state")).unwrap();
+    let latest = c.state.snapshot();
+    // The older snapshot's entry, chained again: the latest snapshot is still the latest.
+    c.force(old);
+    assert_eq!(c.state.snapshot(), latest);
+    assert_eq!(latest.unwrap().covers, covers);
+}
+
+#[test]
+fn only_the_root_may_leave_out_what_it_saw() {
+    let (mut c, root, a) = Chain::new();
+    let op = || vec![sender_op(&Identity::generate().signing)];
+    let tip = c.state.control_tip();
+    let blind = keys::control(&a.id.signing, &c.log, &tip, None, op());
+    assert!(matches!(c.append(blind), Err(Reason::BadOps(_))));
+    let by_root = keys::control(&root.signing, &c.log, &tip, None, op());
+    assert!(c.append(by_root).is_ok());
 }
 
 #[test]
@@ -495,7 +514,7 @@ fn an_entry_cannot_claim_to_have_seen_the_future() {
         position: 99,
         head: H32([1; 32]),
     };
-    let entry = keys::data(&a.id.signing, &a.ring, &c.log, 0, ahead, b"x").unwrap();
+    let entry = keys::data(&a.id.signing, &a.ring, &c.log, 0, ahead, 1, b"x").unwrap();
     assert_eq!(c.append(entry).unwrap_err(), Reason::SeenAhead);
 }
 

@@ -86,7 +86,7 @@ To run a store yourself: `cargo run -p haystash-store -- --data ./objects` (a fo
 | `apps/site` | The website (haystash.com). After editing `how.html`, run `node scripts/agent-docs.mjs` to refresh its Markdown copy for AI agents. |
 | `docs/` | [`SEALED-LOG.md`](docs/SEALED-LOG.md) (the design, its limits, and which test backs which claim), [`PROTOCOL.md`](docs/PROTOCOL.md) (the exact formats), [`QUANTUM.md`](docs/QUANTUM.md) (the algorithms). |
 
-About 6,300 lines of Rust and 3,300 of tests. The network this replaced (relays, storage
+About 6,300 lines of Rust and 4,200 of tests. The network this replaced (relays, storage
 nodes, a coordinator, erasure-coded pieces, a ledger, per-device SQLite) is at the git tag
 `last-network-tree`.
 

@@ -104,13 +104,16 @@ impl Dev {
     pub fn data(&self, c: &Chain, plaintext: &[u8]) -> Claim {
         self.data_in(c, c.state.epoch(), plaintext)
     }
+    /// This device's next change.
     pub fn data_in(&self, c: &Chain, epoch: u32, plaintext: &[u8]) -> Claim {
+        let n = c.state.count(&self.key_id()) + 1;
         keys::data(
             &self.id.signing,
             &self.ring,
             &c.log,
             epoch,
             c.seen(),
+            n,
             plaintext,
         )
         .unwrap()

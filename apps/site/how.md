@@ -105,7 +105,7 @@ The store is not trusted with content or with history. It is trusted only to be 
 | Alter or invent an entry | The signature fails and the reading device stops. |
 | Reorder, drop or rewrite history | A device's next read does not continue the chain it holds, and it stops. |
 | Show two devices different histories | The first entry that crosses from one history to the other exposes it. |
-| Repeat a device's old entry at a new position | A device's entry counts once; the repeat has no effect. |
+| Repeat a device's old change at a new position, or put its changes out of order | A device numbers its changes, and one counts only as its author's next. The repeat has no effect. |
 | Acknowledge a change and drop it | The device still holds the change and sends it again; it lets go only when it reads it back. |
 | Drop an integration's delivery | The sender holds the store's signed receipt for it. |
 | Stop answering, or hold back the newest entries | It can. Devices keep working on what they have and keep their unsent changes. This shows as missing data, not as proof. |
@@ -127,6 +127,7 @@ The store keeps its state as objects in a bucket (or files in a folder) and noth
 - **A delivery is only as protected as the key it was sealed to.** One sealed before a device was removed can be opened by that device, if it also gets hold of the stored bytes.
 - **A store that misbehaves can show one delivery twice.** Both copies have the same id, and the app tells them apart by it.
 - **A device that was away for a very long time trusts the snapshot for continuity.** If the log was trimmed more than 1,024 entries past where it had read, it cannot check that the snapshot continues the history it knew. It still checks that a listed device signed it.
+- **A removed admin who works with the store can mislead someone who has not seen the removal.** It still holds its key and can sign another list of devices from the point before it was removed. Devices that have read past the removal are not fooled, and a device that joins is told by its approver what to expect. A device that was offline since before the removal, a sender on its first contact, and a recovery with the root key can be shown the other list, and would then seal new data to a key the removed admin holds.
 - **One object per entry.** Fine for a business's records. Very high write rates would need entries packed into larger objects.
 
 The full list, with the reasoning, is in [docs/SEALED-LOG.md](https://github.com/m0dE/haystash/blob/main/docs/SEALED-LOG.md).
@@ -151,7 +152,7 @@ An app's whole job to stay in step is that loop: sync, apply each item, save, ac
 
 ## What is built
 
-All of it is in the [repository](https://github.com/m0dE/haystash), in Rust: about 6,300 lines, and 3,300 lines of tests.
+All of it is in the [repository](https://github.com/m0dE/haystash), in Rust: about 6,300 lines, and 4,200 lines of tests.
 
 | Part | Crate | What it does |
 | --- | --- | --- |

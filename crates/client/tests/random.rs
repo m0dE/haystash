@@ -109,7 +109,12 @@ impl World {
                 let _ = self.members[i].app.dev.sync().await;
                 self.members[i].app.reopen();
             }
-            65..=69 => self.members[i].app.reopen(),
+            65..=67 => self.members[i].app.reopen(),
+            68..=69 => {
+                // From now on it talks to one of the two copies of the store, maybe the other.
+                let url = self.url();
+                self.members[i].app.repoint(&url);
+            }
             70..=79 => self.deliver().await,
             80..=82 if n < 5 => self.admit(i).await,
             83..=84 if n > 2 => self.remove(i).await,
@@ -188,14 +193,14 @@ impl World {
         }
     }
 
-    async fn post_all(&mut self) {
-        let mut left = Vec::new();
+    /// Post what is sealed and waiting. Returns why the last one that could not be posted
+    /// could not.
+    async fn post_all(&mut self) -> Option<String> {
+        let (mut left, mut why) = (Vec::new(), None);
         for (s, sealed, text) in std::mem::take(&mut self.undelivered) {
             let posted = self.senders[s].0.post(&sealed).await;
             if let Err(e) = &posted {
-                if std::env::var("HAYSTASH_TRACE").is_ok() {
-                    eprintln!("seed {} post: {e}", self.seed);
-                }
+                why = Some(e.to_string());
             }
             match self.ok("post", posted) {
                 Some(_) => self.delivered.push(text),
@@ -203,6 +208,7 @@ impl World {
             }
         }
         self.undelivered = left;
+        why
     }
 
     async fn admit(&mut self, i: usize) {
@@ -285,8 +291,16 @@ async fn schedule(seed: u64, steps: usize) {
             w.copies[c] = Some(store_at(&w.addrs[c], &w.mem, &w.key).await);
         }
     }
-    w.post_all().await;
-    assert!(w.undelivered.is_empty());
+    // A sender that is told the store cannot be reached asks again: its first try after a
+    // copy came back may still go down a connection to the copy that stopped.
+    let mut why = None;
+    for _ in 0..3 {
+        why = w.post_all().await;
+        if w.undelivered.is_empty() {
+            break;
+        }
+    }
+    assert!(w.undelivered.is_empty(), "seed {seed}: post: {why:?}");
     for _ in 0..3 {
         let mut i = 0;
         while i < w.members.len() {

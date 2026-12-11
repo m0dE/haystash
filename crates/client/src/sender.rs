@@ -6,7 +6,7 @@ use haystash_core::crypto::{key_id, SigningKey, VerifyKey};
 use haystash_core::Claim;
 use haystash_log::api::ReadReply;
 use haystash_log::auth::{verify_receipt, ReceiptBody};
-use haystash_log::entry::entry_id;
+use haystash_log::entry::{entry_id, MAX_BODY};
 use haystash_log::state::{LogState, Role};
 use haystash_log::{keys, H32};
 
@@ -65,7 +65,24 @@ impl Sender {
     /// first; if the store cannot be reached, uses the last key seen. The result can be kept
     /// and posted any time later: a sealed delivery never expires.
     pub async fn seal(&mut self, plaintext: &[u8]) -> Result<Claim> {
+        if plaintext.len() > MAX_BODY {
+            return Err(Error::Bad(format!(
+                "a delivery holds at most {MAX_BODY} bytes"
+            )));
+        }
         match self.lists().await {
+            // The control line only grows. One that does not continue the line this sender
+            // has already checked is an older one, or another one: not the customer's.
+            Ok(lists)
+                if self
+                    .seen
+                    .as_ref()
+                    .is_some_and(|old| !lists.control().starts_with(old.control())) =>
+            {
+                return Err(Error::Store(
+                    "the control line is not a continuation of the one seen before".into(),
+                ))
+            }
             Ok(lists) => self.seen = Some(lists),
             Err(Error::Offline(e)) if self.seen.is_none() => return Err(Error::Offline(e)),
             Err(Error::Offline(_)) => {}

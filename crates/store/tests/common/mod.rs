@@ -6,6 +6,7 @@ use haystash_log::keys::{self, Identity, KeyRing};
 use haystash_log::state::LogState;
 use haystash_log::{ChainRef, H32};
 use haystash_store::{system_clock, Backend, Config, Store};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 /// One log's root and first device, and the entries they write.
@@ -15,6 +16,8 @@ pub struct World {
     pub ring: KeyRing,
     pub log: H32,
     pub genesis: Claim,
+    /// How many changes the device has made.
+    pub made: AtomicU64,
 }
 
 impl World {
@@ -27,6 +30,7 @@ impl World {
             ring,
             log,
             genesis,
+            made: AtomicU64::new(0),
         }
     }
     pub async fn created(store: &Store) -> World {
@@ -41,8 +45,10 @@ impl World {
             head: s.head,
         }
     }
+    /// The device's next change.
     pub fn data_at(&self, seen: ChainRef, text: &[u8]) -> Claim {
-        keys::data(&self.dev.signing, &self.ring, &self.log, 0, seen, text).unwrap()
+        let n = self.made.fetch_add(1, Ordering::SeqCst) + 1;
+        keys::data(&self.dev.signing, &self.ring, &self.log, 0, seen, n, text).unwrap()
     }
     pub async fn data(&self, store: &Store, text: &[u8]) -> Claim {
         self.data_at(self.seen(store).await, text)

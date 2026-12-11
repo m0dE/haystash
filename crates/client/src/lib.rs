@@ -22,6 +22,8 @@ mod vault;
 
 pub use device::{BlobRef, Device, Item, JoinRequest, Joining, Kind, MemberInfo, RootKey};
 pub use haystash_core::crypto::SigningKey;
+pub use haystash_core::Claim;
+pub use haystash_log::entry::MAX_BODY;
 pub use haystash_log::state::{Fatal, Role};
 pub use haystash_log::H32;
 pub use sender::{Receipt, Sender};

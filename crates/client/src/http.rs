@@ -7,6 +7,7 @@ use haystash_log::api::*;
 use haystash_log::auth::{sign_request, AUTH_HEADER};
 use haystash_log::H32;
 use serde::de::DeserializeOwned;
+use std::time::Duration;
 
 pub(crate) fn now_ms() -> u64 {
     std::time::SystemTime::now()
@@ -23,8 +24,15 @@ pub(crate) struct Http {
 
 impl Http {
     pub fn new(url: &str) -> Http {
+        // A store that goes silent is a store that cannot be reached. The longest it may
+        // rightly stay quiet is a read that waits for news, 30 seconds.
+        let client = haystash_core::tls::http_client_builder()
+            .connect_timeout(Duration::from_secs(10))
+            .read_timeout(Duration::from_secs(45))
+            .build()
+            .expect("an HTTP client (TLS backend)");
         Http {
-            client: haystash_core::tls::http_client(),
+            client,
             url: url.trim_end_matches('/').to_string(),
         }
     }

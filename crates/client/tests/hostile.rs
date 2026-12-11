@@ -6,7 +6,7 @@
 
 mod common;
 use common::*;
-use haystash_client::{Error, Sender, SigningKey, H32};
+use haystash_client::{Error, Joining, MemVault, Sender, SigningKey, H32};
 use haystash_core::encoding::{b64, unb64};
 use haystash_core::Claim;
 use haystash_log::entry::{chain, entry_id, Record, KIND_CONTROL, KIND_GENESIS};
@@ -264,4 +264,83 @@ async fn a_snapshot_the_log_does_not_name_is_not_taken() {
     mem.0.lock().unwrap().insert(blob_key, real);
     b.sync().await.unwrap();
     assert_eq!(b.seen, a.seen);
+}
+
+/// An admin that was removed still holds its key. With the store's help it can sign another
+/// continuation of the control line from just before its removal, and the store can show
+/// that line to someone who has only the log's id. A joining device has more than the id:
+/// its approver tells it, in the welcome only the two of them can make and open, which
+/// control entry it was admitted by. It takes no control line without that entry.
+#[tokio::test]
+async fn a_new_device_takes_no_control_line_without_its_admission() {
+    let (mem, key) = (Memory::default(), SigningKey::generate());
+    let s = store(&mem, &key).await;
+    let (mut a, _root) = App::create(&s.url).await;
+    let mut removed = a.admit(true).await;
+    a.sync().await.unwrap();
+    removed.sync().await.unwrap();
+    let earlier = mem.fork();
+    a.dev.remove(removed.dev.id()).await.unwrap();
+
+    let (joining, request, code) = Joining::start();
+    let welcome = a.dev.approve(&request, &code, false).await.unwrap();
+
+    // The store goes back to the log as it was before the removal, and the removed admin
+    // admits the new device there. (It uses the code here only to make the entry; the entry
+    // itself needs no code.)
+    let at = addr(&s);
+    s.stop().await;
+    let _fork = store_at(&at, &earlier, &key).await;
+    removed.dev.approve(&request, &code, false).await.unwrap();
+
+    let vault = MemVault::default();
+    let dev = joining.finish(&welcome, Box::new(vault.clone())).unwrap();
+    let mut new = App::of(dev, vault);
+    let shown = new.sync().await;
+    assert!(matches!(shown, Err(Error::Store(_))), "{shown:?}");
+    assert!(new.seen.is_empty());
+}
+
+fn epoch_of(sealed: &Claim) -> u64 {
+    let body: serde_json::Value = serde_json::from_slice(&unb64(&sealed.body).unwrap()).unwrap();
+    body["epoch"].as_u64().unwrap()
+}
+
+/// A sender keeps the control line it last checked. A store that then serves the line as it
+/// was before a device was removed would have it seal to the old key, which the removed
+/// device holds. The sender takes only a line that continues the one it has.
+#[tokio::test]
+async fn a_sender_does_not_go_back_to_a_control_line_it_has_seen_replaced() {
+    let (mem, key) = (Memory::default(), SigningKey::generate());
+    let s = store(&mem, &key).await;
+    let (mut a, _root) = App::create(&s.url).await;
+    let b = a.admit(false).await;
+    let sender_key = SigningKey::generate();
+    a.dev
+        .add_sender(sender_key.public(), "bookings", 1000)
+        .await
+        .unwrap();
+    let mut sender = Sender::new(&s.url, a.dev.log(), sender_key);
+    assert_eq!(epoch_of(&sender.seal(b"one").await.unwrap()), 0);
+    let earlier = mem.fork();
+
+    a.dev.remove(b.dev.id()).await.unwrap();
+    assert_eq!(
+        epoch_of(&sender.seal(b"two").await.unwrap()),
+        1,
+        "the sender has seen the removal and the new epoch"
+    );
+
+    // The store now serves the log as it was before the removal.
+    let at = addr(&s);
+    s.stop().await;
+    let _old = store_at(&at, &earlier, &key).await;
+    match sender.seal(b"three").await {
+        Err(Error::Store(_)) => {}
+        Err(e) => panic!("expected the sender to report the store, got: {e}"),
+        Ok(sealed) => panic!(
+            "the sender sealed under epoch {} again, after it had sealed under epoch 1",
+            epoch_of(&sealed)
+        ),
+    }
 }

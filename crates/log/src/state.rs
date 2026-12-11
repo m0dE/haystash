@@ -23,13 +23,20 @@
 //!    remaining device and the root. A new device gets every epoch's secret.
 //! 6. An entry that says what its author saw of the chain must agree with the chain
 //!    ([`Fatal::Split`] if it does not: two devices were shown different histories).
-//! 7. A device's entry counts once. What a device has seen only moves forward, so an entry
-//!    that names an older position than the device's last one, or is that same entry again,
-//!    is a replay. And it must not be older than the latest snapshot: a device that was away
-//!    reads on first and seals again.
+//! 7. A device numbers its changes 1, 2, 3 …, and a change counts only if it is its author's
+//!    next one. So a change chained twice counts once, and a device always knows which of its
+//!    changes have counted.
 //!
-//! A delivery has a stable id but no memory behind it (a sender keeps no state), so a store
-//! that misbehaves can show one twice. The app tells them apart by the id.
+//! Rules 1 to 6 need only the control line and the chain, so the store holds every entry to
+//! them before it chains it ([`LogState::check`]). Rule 7 needs a count per device, which only
+//! a reader of the log from its start, or from a snapshot, has: it is the reader's rule
+//! ([`LogState::accept`]), and the store does not judge by it.
+//!
+//! Nothing else needs a rule against being chained twice. A control entry names the one
+//! before it, so it can count at one place only. A snapshot entry chained again changes
+//! nothing: the latest snapshot is the one that covers most. A delivery has a stable id but no
+//! memory behind it (a sender keeps no state), so a store that misbehaves can show one twice;
+//! the app tells them apart by the id.
 
 use crate::entry::*;
 use crate::ids::{b64bytes, Bytes, ChainRef, H32};
@@ -83,10 +90,8 @@ pub enum Reason {
     UnknownEpoch,
     #[error("says it saw a position the log has not reached")]
     SeenAhead,
-    #[error("written before the latest snapshot: read on and seal again")]
-    StaleSeen,
-    #[error("this device's entry was already counted")]
-    Replayed,
+    #[error("not its author's next change")]
+    OutOfTurn,
     #[error("the snapshot does not name the control entry in force at its position")]
     BadSnapshot,
     #[error("the control entry breaks a rule: {0}")]
@@ -107,8 +112,7 @@ impl Reason {
             Reason::StaleEpoch => "stale-epoch",
             Reason::UnknownEpoch => "unknown-epoch",
             Reason::SeenAhead => "seen-ahead",
-            Reason::StaleSeen => "stale-seen",
-            Reason::Replayed => "replayed",
+            Reason::OutOfTurn => "out-of-turn",
             Reason::BadSnapshot => "bad-snapshot",
             Reason::BadOps(_) => "bad-ops",
         }
@@ -190,9 +194,8 @@ pub struct LogState {
     /// Chain values of the last positions up to `position`, oldest first.
     heads: VecDeque<H32>,
     snapshot: Option<SnapshotAt>,
-    /// Rule 7, per device: the highest position it has said it saw, and the ids of its
-    /// counted entries that named exactly that position.
-    written: BTreeMap<String, (u64, Vec<H32>)>,
+    /// Rule 7: how many changes of each device have counted.
+    counts: BTreeMap<String, u64>,
 }
 
 type Lists = (BTreeMap<String, Member>, Vec<Bytes>);
@@ -255,8 +258,8 @@ impl LogState {
     pub fn snapshot(&self) -> Option<SnapshotAt> {
         self.snapshot
     }
-    /// After [`resume`](Self::resume), which cannot know it: the latest snapshot the caller
-    /// had recorded. Only the store needs this (it keeps the value beside the log).
+    /// After [`resume`](Self::resume), which cannot know it: the latest snapshot as of the
+    /// position resumed at. Only the store needs this (it keeps the value beside the log).
     pub fn restore_snapshot(&mut self, snapshot: Option<SnapshotAt>) {
         self.snapshot = snapshot;
     }
@@ -339,8 +342,8 @@ impl LogState {
     /// Take a state another device saved in its snapshot. The lists of keys and epochs are
     /// not taken on its word: they must be exactly what the control line gives at that
     /// position. What is taken on its word is the memory behind rules 6 and 7 (the recent
-    /// chain values and what each device last wrote), from the same device whose snapshot of
-    /// the data is being trusted.
+    /// chain values and how many changes of each device have counted), from the same device
+    /// whose snapshot of the data is being trusted.
     pub fn restore(saved: LogState, log: H32, control: &[Record]) -> Result<LogState, Fatal> {
         let at = Resume {
             position: saved.position,
@@ -370,10 +373,9 @@ impl LogState {
         ))
     }
 
-    /// Rule 7's memory for one device: the highest position it said it saw, and the ids of its
-    /// counted entries that named exactly that position.
-    pub fn written(&self, device: &str) -> Option<(u64, &[H32])> {
-        self.written.get(device).map(|(p, ids)| (*p, &ids[..]))
+    /// How many changes of `device` have counted.
+    pub fn count(&self, device: &str) -> u64 {
+        self.counts.get(device).copied().unwrap_or(0)
     }
 
     fn from_genesis(log: H32, rec: &Record) -> Result<LogState, Fatal> {
@@ -447,13 +449,14 @@ impl LogState {
             head: rec.head,
             heads: VecDeque::from([rec.head]),
             snapshot: None,
-            written: BTreeMap::new(),
+            counts: BTreeMap::new(),
         })
     }
 
     // ---- the rules -------------------------------------------------------------------------
 
-    /// Would `entry` count if it were appended next? The store refuses what this refuses.
+    /// Does `entry` keep rules 1 to 6 if it is appended next? The store refuses what this
+    /// refuses.
     pub fn check(&self, entry: &Claim) -> Result<Entry, Reason> {
         self.judge(entry, true).map(|(e, _)| e)
     }
@@ -468,25 +471,11 @@ impl LogState {
         if m.removed {
             return Err(Reason::Removed);
         }
-        // Rules 6 and 7 for what a device says it saw. Not while replaying the control line:
-        // there the line's own order (rule 3) is the check.
-        let seen_ok = |seen: ChainRef| {
-            if !live {
-                return Ok(());
-            }
-            if seen.position > self.position {
-                return Err(Reason::SeenAhead);
-            }
-            if self.snapshot.is_some_and(|s| seen.position < s.covers) {
-                return Err(Reason::StaleSeen);
-            }
-            if let Some((last, ids)) = self.written.get(&claim.signer) {
-                let id = entry_id(claim).map_err(|_| Reason::BadSignature)?;
-                if seen.position < *last || (seen.position == *last && ids.contains(&id)) {
-                    return Err(Reason::Replayed);
-                }
-            }
-            Ok(())
+        // Nobody has seen what is not there yet. Not asked while replaying the control line,
+        // when the position is not yet known: there the line's own order (rule 3) is the check.
+        let seen_ok = |seen: ChainRef| match live && seen.position > self.position {
+            true => Err(Reason::SeenAhead),
+            false => Ok(()),
         };
         let current = self.epoch();
         match claim.kind.as_str() {
@@ -503,8 +492,10 @@ impl LogState {
                 if b.prev != self.control_tip() {
                     return Err(Reason::StaleControl);
                 }
-                if let Some(seen) = b.seen {
-                    seen_ok(seen)?;
+                match b.seen {
+                    Some(seen) => seen_ok(seen)?,
+                    None if m.role == Role::Root => {}
+                    None => return Err(Reason::BadOps("a device must say what it saw")),
                 }
                 let lists = self.apply_ops(&b.ops)?;
                 Ok((Entry::Control(b), Some(lists)))
@@ -692,18 +683,20 @@ impl LogState {
                     if self.head_at(seen.position).is_some_and(|h| h != seen.head) {
                         return Err(Fatal::Split { position, author });
                     }
-                    let w = self.written.entry(author.clone()).or_default();
-                    if seen.position > w.0 {
-                        *w = (seen.position, Vec::new());
-                    }
-                    w.1.push(id);
                 }
                 match entry {
                     Entry::Control(b) => {
                         self.apply_control(position, id, lists.expect("control entries list"));
                         What::Control(b.ops)
                     }
-                    Entry::Data(b) => What::Data(b),
+                    // Rule 7.
+                    Entry::Data(b) if b.n != self.count(&author) + 1 => {
+                        What::Ignored(Reason::OutOfTurn)
+                    }
+                    Entry::Data(b) => {
+                        self.counts.insert(author.clone(), b.n);
+                        What::Data(b)
+                    }
                     Entry::Delivery(b) => What::Delivery(b),
                     Entry::Snapshot(b) => {
                         let covers = b.seen.position;
