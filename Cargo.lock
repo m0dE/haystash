@@ -955,6 +955,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "haystash-hotel"
+version = "0.1.0"
+dependencies = [
+ "haystash-client",
+ "haystash-store",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "haystash-ledger"
 version = "0.1.0"
 dependencies = [

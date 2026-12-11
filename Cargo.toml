@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/core", "crates/space", "crates/pieces", "crates/ledger", "crates/relay", "crates/node", "crates/coordinator", "crates/device", "crates/sim", "crates/demo-pms", "crates/devnet", "crates/log", "crates/store", "crates/client"]
+members = ["crates/core", "crates/space", "crates/pieces", "crates/ledger", "crates/relay", "crates/node", "crates/coordinator", "crates/device", "crates/sim", "crates/demo-pms", "crates/devnet", "crates/log", "crates/store", "crates/client", "crates/hotel"]
 exclude = ["private"]
 
 [workspace.package]
