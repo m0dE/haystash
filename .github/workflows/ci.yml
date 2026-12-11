@@ -31,6 +31,12 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Markdown copies of the site for agents are up to date
         run: node scripts/agent-docs.mjs --check
+      - name: No database in the dependency tree
+        run: |
+          if grep -n -i -E '^name = "(rusqlite|libsqlite3-sys|sqlx.*|diesel|postgres.*|tokio-postgres|mysql.*|redis|sled|rocksdb|librocksdb-sys|lmdb.*|heed|redb|surrealdb|mongodb)"' Cargo.lock; then
+            echo "Haystash keeps objects, not a database. Remove the crate above." >&2
+            exit 1
+          fi
 
   test:
     name: cargo test
@@ -41,8 +47,10 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
-      - name: Unit, property and system tests
+      - name: Unit, system, hostile-store, random-schedule and stress tests
         run: cargo test --workspace
+      - name: The hotel example against the real store binary
+        run: scripts/dev.sh --smoke
 
   audit:
     name: cargo audit

@@ -1,9 +1,9 @@
 # Security policy
 
-> **Status: a research prototype, not audited.** Haystash runs as a local test network on one
-> machine; nothing is deployed. It has had no outside security audit. Do not use it for real data
-> until one is complete. The threat model, guarantees with their tests, and known limits are in
-> [`docs/network/SECURITY.md`](docs/network/SECURITY.md).
+> **Status: a research prototype, not audited.** Haystash runs and is tested on one machine;
+> nothing is deployed. It has had no outside security audit. Do not use it for real data until
+> one is complete. What it protects against, the limits that stay, and which test backs which
+> claim are in [`docs/SEALED-LOG.md`](docs/SEALED-LOG.md).
 
 ## Reporting a vulnerability
 
@@ -33,19 +33,22 @@ within **10 business days**.
 
 | In scope | Path |
 |---|---|
-| Core cryptography: keys, encryption, signatures, custody, encoding | `crates/core` |
-| The network: spaces, member list and sync rules; pieces, placement and audits; relay; storage node; coordinator; member device, gate and recovery kit; bookkeeping; simulator; test network and hotel example | `crates/space`, `crates/pieces`, `crates/relay`, `crates/node`, `crates/coordinator`, `crates/device`, `crates/ledger`, `crates/sim`, `crates/devnet`, `crates/demo-pms` |
+| Core cryptography: keys, encryption, signatures, the signed claim, the approval code | `crates/core` |
+| The sealed log's rules: entries, the chain, rights at each position, sealing, requests and receipts | `crates/log` |
+| The store and its backends | `crates/store` |
+| The library: devices, senders, the root key | `crates/client` |
 
-Especially interesting: anything that lets a relay, storage node, coordinator, platform, sender
-or network attacker read a space's data, substitute keys, unlock a device without both factors,
-or forge a change; and anything that lets a removed member regain access.
+Especially interesting: anything that lets the store, the platform, a sender or a network
+attacker read a log's data, substitute keys, forge or replay an entry that counts, or make two
+devices end in different states without either noticing; and anything that lets a removed
+device or sender regain access.
 
 **Out of scope:**
 
-- Limits already documented under "Known limits" in
-  [`docs/network/SECURITY.md`](docs/network/SECURITY.md#known-limits) (for example metadata such as
-  timing and size ranges, or malware on the user's device). New ways to make those worse are
-  in scope.
+- Limits already documented under "Limits that stay" in
+  [`docs/SEALED-LOG.md`](docs/SEALED-LOG.md#7-limits-that-stay) (for example metadata such as
+  timing and size ranges, a store that stops answering, or malware on the user's device). New
+  ways to make those worse are in scope.
 - Volumetric denial of service, spam, social engineering of maintainers, and physical attacks.
 - Vulnerabilities in third-party dependencies with no demonstrated impact on Haystash (report those
   upstream; we track them with `cargo audit`).
@@ -79,8 +82,8 @@ We follow coordinated disclosure with a **90-day** default:
 We will not pursue or support legal action against anyone who researches and reports
 vulnerabilities in good faith under this policy. Good faith means you:
 
-- only test against systems you own or run yourself (for example a local test network started
-  with `scripts/net-dev.sh`), or have explicit permission to test;
+- only test against systems you own or run yourself (for example a local store started with
+  `scripts/dev.sh`), or have explicit permission to test;
 - do not access, change or destroy data that is not yours, and stop as soon as you reach
   someone else's data;
 - do not degrade service for others (no denial-of-service testing on shared infrastructure);

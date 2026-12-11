@@ -3,10 +3,10 @@
 //!
 //! * AES-256-GCM                   — content encryption and key wrapping
 //! * HKDF-SHA256                   — key derivation
-//! * HMAC-SHA256                   — keyed tokens
-//! * Ed25519 + ML-DSA-87 (FIPS 204) — hybrid signatures (devices, senders, relays, nodes)
-//! * X25519 + ML-KEM-1024 (FIPS 203) — hybrid sealed boxes (device approval, space secrets, inbox
-//!   deliveries, the gate's answer at unlock)
+//! * HMAC-SHA256                   — only for signing requests to a storage bucket
+//! * Ed25519 + ML-DSA-87 (FIPS 204) — hybrid signatures (devices, senders, the root, the store)
+//! * X25519 + ML-KEM-1024 (FIPS 203) — hybrid sealed boxes (deliveries, an epoch's secret sealed
+//!   to each device, the welcome to a new device)
 //!
 //! Each hybrid holds only if both of its halves hold: a signature verifies only if both halves
 //! verify, and a box key is derived from both shared secrets.
@@ -34,7 +34,7 @@ pub fn random<const N: usize>() -> [u8; N] {
     b
 }
 
-/// Overwrite key bytes with zeros (review L4). `black_box` keeps the compiler from removing the
+/// Overwrite key bytes with zeros. `black_box` keeps the compiler from removing the
 /// writes as dead stores; there is no stronger guarantee in safe Rust, and copies made earlier
 /// (by `seed()`, `derive()`, or a move) are not reached.
 pub fn wipe(bytes: &mut [u8]) {
@@ -44,11 +44,11 @@ pub fn wipe(bytes: &mut [u8]) {
 
 // ---- Secrets -------------------------------------------------------------------------------
 
-/// A 32-byte secret (a user's root, a device or gate factor).
+/// A 32-byte secret (an epoch's secret).
 ///
-/// Rule M4: it has no `Serialize`, `Debug` or `Display`. The only ways out are `seal_secret`
-/// (to a recipient's public key), `Wrap::seal` (under two factors), and the one named exception
-/// for a device's own storage (`export_factor`). It wipes itself when dropped.
+/// It has no `Serialize`, `Debug` or `Display`. The only ways out are `seal_secret` (to a
+/// recipient's public key) and the one named exception for a device's own storage
+/// (`export_factor`). It wipes itself when dropped.
 #[derive(Clone, PartialEq, Eq)]
 #[repr(transparent)]
 pub struct Secret([u8; 32]);
@@ -60,15 +60,12 @@ impl Secret {
     pub fn derive(&self, label: &str) -> [u8; 32] {
         hkdf32(&self.0, label)
     }
-    pub(crate) fn bytes(&self) -> &[u8; 32] {
-        &self.0
-    }
-    /// From 32 raw bytes (a passkey's PRF output, say); importing is always safe (rule M4).
+    /// From 32 raw bytes. Importing is always safe; only exporting is restricted.
     pub fn from_bytes(b: [u8; 32]) -> Self {
         Secret(b)
     }
-    /// Named exception: a *factor* (a device secret, never a root) persisted by the device that
-    /// owns it.
+    /// The named exception: for the storage of the device that holds the secret, and nowhere
+    /// else.
     pub fn export_factor(&self) -> String {
         encoding::b64(&self.0)
     }
@@ -97,12 +94,6 @@ pub fn hkdf32(ikm: &[u8], info: &str) -> [u8; 32] {
     hk.expand(info.as_bytes(), &mut out)
         .expect("32 bytes is a valid HKDF length");
     out
-}
-
-pub fn hmac(key: &[u8; 32], data: &[u8]) -> [u8; 32] {
-    let mut m = <Hmac<Sha256> as Mac>::new_from_slice(key).expect("any key length");
-    m.update(data);
-    m.finalize().into_bytes().into()
 }
 
 /// HMAC-SHA256 under a key of any length. Used only where another party's protocol sets the
@@ -279,24 +270,7 @@ impl VerifyKey {
         ml_dsa_87::verify(&self.pq, msg, MLDSA_CONTEXT, &pq_sig)
             .map_err(|_| Error::Crypto("bad signature"))
     }
-    /// Only the classical half: `sig` must be exactly the 64-byte Ed25519 signature (strict).
-    ///
-    /// For archived objects whose post-quantum half was removed because a hybrid signature over
-    /// their hash covers them (a network segment manifest). Never enough on its own: a caller
-    /// must also check the object's hash against such a hybrid-signed list.
-    pub fn verify_classical(&self, msg: &[u8], sig: &[u8]) -> Result<()> {
-        if sig.len() != ED_SIG_LEN {
-            return Err(Error::Crypto("bad signature length"));
-        }
-        let ed_sig = ed25519_dalek::Signature::from_bytes(sig.try_into().unwrap());
-        self.ed
-            .verify_strict(msg, &ed_sig)
-            .map_err(|_| Error::Crypto("bad signature"))
-    }
 }
-
-/// Length of the classical (Ed25519) half of a hybrid signature; it comes first.
-pub const ED_SIG_LEN: usize = 64;
 
 /// Short identifier of a public key. Claims name their signer by this id.
 pub fn key_id(public: &[u8]) -> String {
@@ -455,7 +429,7 @@ pub fn box_open(me: &BoxKey, sealed: &[u8], context: &str) -> Result<Vec<u8>> {
     open(&key, &iv, &sealed[BOX_HEADER..], context.as_bytes())
 }
 
-/// Seal a secret to a recipient's hybrid box key (rule M4, first exit).
+/// Seal a secret to a recipient's hybrid box key.
 pub fn seal_secret(recipient: &[u8], secret: &Secret, context: &str) -> Result<Vec<u8>> {
     box_seal(recipient, &secret.0, context)
 }
@@ -589,7 +563,7 @@ mod tests {
         assert_eq!(wipes(), start + 2);
     }
 
-    /// Review L4: key material is overwritten when it is dropped.
+    /// Key material is overwritten when it is dropped.
     #[test]
     fn key_material_is_wiped_on_drop() {
         assert_eq!(left_after_drop(Secret::from_bytes([7; 32]), 0), [0; 32]);

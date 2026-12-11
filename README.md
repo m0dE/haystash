@@ -1,95 +1,104 @@
 # Haystash
 
-**A web stack for building secure apps in the AI era.**
+**Storage a software company can run for its customers without being able to read it.**
 
-[Website](https://haystash.com) · [How it works](https://haystash.com/network.html) ·
-[Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [License: Apache-2.0](LICENSE)
+[Website](https://haystash.com) · [How it works](docs/SEALED-LOG.md) ·
+[Protocol](docs/PROTOCOL.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) ·
+[License: Apache-2.0](LICENSE)
 
-Haystash is a way to build business software where each customer's data lives in its own
-database, on its own devices. The platform (the software company) sees only the non-sensitive data it
-needs, and the network in between, made of relays and storage nodes, carries only sealed,
-signed bytes. No server holds every customer's records.
+Each customer gets one **sealed log**. The customer's devices write changes to it and read it
+back in one order, so they stay in step. Integrations deliver new data into it, sealed to the
+customer's public key: they cannot read the log, and neither can the service that stores it.
+That is all Haystash does. What the data means, and how an app merges, searches and shows it,
+is the app's business.
 
-**Status:** a research prototype. It runs as a local test network on one machine. Nothing is
-deployed, nobody outside the project has audited it, and there is no desktop app.
+**Status:** a research prototype. It runs and is tested on one machine. Nothing is deployed,
+nobody outside the project has audited it, and the S3 backend has not been run against a real
+bucket.
 
-## How it works
+## Two parts
 
-- **A space per customer.** Each customer (one hotel, one clinic) has a space: its data, sealed
-  with a key that exists only on its own devices. Each device keeps a full local copy, so
-  search, reports and daily work happen there, online or offline.
-- **Sealed, signed changes.** Every change is encrypted for the space and signed by the device
-  that made it. Relays pass changes between a customer's devices; they cannot open anything.
-- **The platform sees only what it needs.** In the hotel example it keeps dates, room types,
-  prices and availability. It reads a new booking once, seals the guest's details to the
-  hotel's key and queues them in the hotel's inbox, and keeps nothing readable.
-- **Backup in pieces.** Older data is cut into 30 pieces, any 10 of which rebuild it, spread
-  over storage nodes so that no place holds a whole copy.
-- **A brake, not a key.** A device unlocks with two parts: one on the device, one at the
-  platform. Refusing its part freezes a lost or stolen device; that part opens nothing alone.
-- **Post-quantum.** X25519 + ML-KEM-1024 (FIPS 203) for keys, Ed25519 + ML-DSA-87 (FIPS 204)
-  for signatures, AES-256-GCM for data. An attacker has to break both halves.
+| Part | What it does | What it never has |
+|---|---|---|
+| **A library** in the app and in each integration (`haystash-client`) | Seals, signs, opens and checks. Hands keys from one of the customer's devices to the next. | Nothing to hide: it runs where the key is. |
+| **A store** (`haystash-store`): one small stateless service on a bucket or a folder | Keeps each log in order. Checks every entry's signature and its author's rights. | Any key that opens anything. No database. |
+
+- **Order without trust.** The store gives each entry a position and chains it. A device stops
+  if the chain it is shown does not continue the one it holds, and every entry a device writes
+  says what that device had seen, so a store that shows two devices different histories is
+  exposed by the first entry that crosses over.
+- **A sealed delivery never expires.** An integration seals once and posts when it can. Devices
+  keep the key of every past period, so it still opens after the keys have changed.
+- **Removing a device** changes the key in the same step. **Losing every device** is survived
+  by the root key, made when the log is created and kept wherever the app chooses.
+- **Post-quantum.** X25519 + ML-KEM-1024 for keys, Ed25519 + ML-DSA-87 for signatures,
+  AES-256-GCM for data. An attacker has to break both halves ([`docs/QUANTUM.md`](docs/QUANTUM.md)).
 
 | If an attacker breaches | They get |
 |---|---|
-| The platform's servers | Only non-sensitive data, and new items while the breach lasts. No stored customer records |
-| A relay, a storage node, or most of the network | Sealed bytes |
-| One customer's device | That customer's data, until the platform freezes the device |
+| The store, or the bucket under it | Sealed bytes, padded sizes, timing, key ids |
+| The platform's servers | What the platform keeps for itself (the non-sensitive part), and deliveries passing through while the breach lasts, unless integrations seal them themselves |
+| One customer's device | That customer's data, until another device removes it |
 | The platform's app release process | What the app can read, for customers who install the update. The one broad risk left |
 
-The full threat model and limits are in [`docs/network/SECURITY.md`](docs/network/SECURITY.md).
+The limits are listed plainly in [`docs/SEALED-LOG.md`](docs/SEALED-LOG.md#7-limits-that-stay).
+
+## What using it looks like
+
+```rust
+// A device of the customer's.
+let (mut device, root_key) = Device::create(store_url, vault, None).await?;
+device.write(b"room 12: Ada Lovelace, 3 to 5 May")?;     // saved at once, online or not
+for item in device.sync().await? {                        // everyone's entries, in one order
+    apply(item);
+}
+device.ack()?;
+
+// An integration. It can deliver; it can read nothing.
+let mut sender = Sender::new(store_url, log_id, sender_key);
+let receipt = sender.deliver(b"new booking: Grace Hopper").await?;
+```
+
+A complete small app is in [`crates/hotel`](crates/hotel/src/lib.rs).
 
 ## Run it
 
 You need Rust and `curl`. Everything runs on `127.0.0.1`.
 
 ```bash
-scripts/net-dev.sh              # start relays, a coordinator, storage nodes and the hotel example
-scripts/net-dev.sh --smoke      # the same, make one booking end to end, print PASS or FAIL
+scripts/dev.sh              # start a store on a local folder and run the hotel example against it
+scripts/dev.sh --smoke      # the same, then stop: prints PASS or FAIL
 ```
 
-The front desks open at `http://127.0.0.1:7761` and `:7762`. Details are in
-[`docs/network/README.md`](docs/network/README.md#run-it-locally).
-
-## Documentation
-
-| Page | For |
-|---|---|
-| [`docs/network/README.md`](docs/network/README.md) | What the network is, its parts, the hotel example, running it locally |
-| [`docs/network/PROTOCOL.md`](docs/network/PROTOCOL.md) | How the network works, mechanism by mechanism, with where the code is |
-| [`docs/network/SECURITY.md`](docs/network/SECURITY.md) | The threat model, guarantees with their tests, known limits |
-| [`docs/network/DURABILITY.md`](docs/network/DURABILITY.md) | The durability arithmetic, simulator results and what is unmeasured |
-| [`docs/QUANTUM.md`](docs/QUANTUM.md) | Which algorithms protect what, and what "post-quantum" does and does not mean here |
+To run a store yourself: `cargo run -p haystash-store -- --data ./objects` (a folder), or with
+`--s3-endpoint` and `--s3-bucket` (an S3-compatible bucket; see the top of
+[`crates/store/src/main.rs`](crates/store/src/main.rs)).
 
 ## What's in the repo
 
 | Path | What |
 |---|---|
-| `crates/core` | The cryptography every other crate uses: keys, encryption, signatures, signed claims, two-factor key wrapping. No networking, no storage; optional post-quantum TLS helpers for outgoing HTTPS (feature `tls`). |
-| `crates/space` | Keys and epochs, the member list, signed and sealed changes and their order, the inbox, segments, snapshots, sync rules. |
-| `crates/pieces` | 10-of-30 erasure coding, Merkle roots, manifests, placement under the spread rule, audits, repair planning. |
-| `crates/relay` | The relay server (sync, inbox, the 30-day hot tier, copying between relays). |
-| `crates/node` | The storage node, as an always-on anchor or a light node on a customer's PC. |
-| `crates/coordinator` | The coordinator (node list, placement, audits, repair, deletion, metering). |
-| `crates/device` | A member device (local store, sync, backup, restore, gate and freeze, recovery kit, local API, command line). |
-| `crates/ledger` | Bookkeeping in dollars (usage, settlement, invoices, recount). Nothing is charged. |
-| `crates/sim` | Durability arithmetic and failure scenarios on the real placement and repair code. |
-| `crates/devnet` | Starts every part together, in one process for the end-to-end tests or on local ports for `scripts/net-dev.sh`. |
-| `crates/demo-pms` | The hotel software example (the platform's server and a front desk page). |
-| `apps/site` | The website (haystash.com). After editing `network.html`, run `node scripts/agent-docs.mjs` to refresh its Markdown copy for AI agents. |
-| `docs/` | The network docs (`docs/network/`) and the algorithm list (`QUANTUM.md`). |
+| `crates/core` | The cryptography every other crate uses: keys, encryption, signatures, the signed claim, the code that ties a new device to its approver. No I/O. |
+| `crates/log` | The sealed log's rules: entries, the chain, who may write what at each position, sealing, signed requests and receipts. No I/O. |
+| `crates/store` | The store: the service, and its folder, S3 and in-memory backends. |
+| `crates/client` | What an app links: `Device`, `Sender`, `RootKey`, `Vault`. |
+| `crates/hotel` | An example app (a small hotel's front desks and booking channels) and the stress test. |
+| `apps/site` | The website (haystash.com). After editing `how.html`, run `node scripts/agent-docs.mjs` to refresh its Markdown copy for AI agents. |
+| `docs/` | [`SEALED-LOG.md`](docs/SEALED-LOG.md) (the design, its limits, and which test backs which claim), [`PROTOCOL.md`](docs/PROTOCOL.md) (the exact formats), [`QUANTUM.md`](docs/QUANTUM.md) (the algorithms). |
+
+About 6,300 lines of Rust and 3,300 of tests. The network this replaced (relays, storage
+nodes, a coordinator, erasure-coded pieces, a ledger, per-device SQLite) is at the git tag
+`last-network-tree`.
 
 ## Tests
 
-You need only Rust. No database, Node or browser.
+You need only Rust.
 
 ```bash
-cargo test -p haystash-devnet            # end-to-end: relays, coordinator, storage nodes, devices
-cargo test -p haystash-space             # one crate at a time (also core, pieces, relay, node,
-                                         # coordinator, device, ledger, sim, demo-pms)
-cargo run -p haystash-sim -- report      # the durability scenarios
-scripts/net-dev.sh --smoke               # the whole network and the hotel example, one booking
-                                         # end to end, PASS or FAIL
+cargo test --workspace                                   # everything, about a minute after building
+HAYSTASH_SEEDS=600 cargo test -p haystash-client --test random     # more random schedules
+HOTEL_STRESS=5 cargo test -p haystash-hotel --test stress -- --nocapture   # a larger stress run
+scripts/dev.sh --smoke                                   # the example against the real store binary
 ```
 
 ## Contributing, security and license

@@ -3,11 +3,11 @@
 use crate::http::Http;
 use crate::vault::Vault;
 use crate::{Error, Result};
-use haystash_core::crypto::{self, key_id};
-use haystash_core::custody::{
+use haystash_core::approval::{
     approval_code_matches, approval_context, full_approval_code, split_approval_code,
     ApprovalSecret,
 };
+use haystash_core::crypto::{self, key_id};
 use haystash_core::encoding::{b64, unb64};
 use haystash_core::Claim;
 use haystash_log::api::ReadReply;

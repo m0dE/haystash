@@ -18,4 +18,3 @@ tracing.workspace = true
 [dev-dependencies]
 haystash-store.workspace = true
 tempfile = "3"
-proptest.workspace = true

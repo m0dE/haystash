@@ -7,9 +7,9 @@
   <title>Haystash: A web stack for building secure apps in the AI era</title>
   <meta property="og:title" content="Haystash: A web stack for building secure apps in the AI era">
   <meta name="twitter:title" content="Haystash: A web stack for building secure apps in the AI era">
-  <meta property="og:description" content="Each customer’s data lives in its own database, on its own devices. Your platform sees only the non-sensitive data it needs, and the network in between carries sealed bytes. No server holds every customer’s records.">
-  <meta name="twitter:description" content="Each customer’s data lives in its own database, on its own devices. Your platform sees only the non-sensitive data it needs, and the network in between carries sealed bytes. No server holds every customer’s records.">
-  <meta name="description" content="Each customer’s data lives in its own database, on its own devices. Your platform sees only the non-sensitive data it needs, and the network in between carries sealed bytes. No server holds every customer’s records.">
+  <meta property="og:description" content="Each customer’s data is one sealed log that only that customer’s devices can open. Your platform keeps the non-sensitive data it needs and seals everything else to the customer as it arrives. No server holds a readable copy of anyone’s records.">
+  <meta name="twitter:description" content="Each customer’s data is one sealed log that only that customer’s devices can open. Your platform keeps the non-sensitive data it needs and seals everything else to the customer as it arrives. No server holds a readable copy of anyone’s records.">
+  <meta name="description" content="Each customer’s data is one sealed log that only that customer’s devices can open. Your platform keeps the non-sensitive data it needs and seals everything else to the customer as it arrives. No server holds a readable copy of anyone’s records.">
   <link rel="stylesheet" href="/fonts/fonts.css">
   <link rel="stylesheet" href="/site.css">
 </head>
@@ -17,8 +17,8 @@
 <header class="wrap nav">
   <a class="logo" href="/index.html"><span class="logo-mark" aria-hidden="true"></span>Haystash</a>
   <nav aria-label="Main">
-    <a href="/network.html">How it works</a>
-    <a href="/network.html#try">Run it locally</a>
+    <a href="/how.html">How it works</a>
+    <a href="/how.html#try">Run it locally</a>
     <a class="nav-gh" href="https://github.com/m0dE/haystash" target="_blank" rel="noopener"><svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true" focusable="false"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg>GitHub</a>
   </nav>
 </header>
@@ -27,12 +27,12 @@
   <section class="wrap hero">
     <div class="hero-text">
       <h1>A web stack for building secure apps in the AI era.</h1>
-      <p class="lede">Each customer’s data lives in its own database, on its own devices. Your platform sees only the non-sensitive data it needs, and the network in between carries sealed bytes. No server holds every customer’s records.</p>
+      <p class="lede">Each customer’s data is one sealed log that only that customer’s devices can open. Your platform keeps the non-sensitive data it needs and seals everything else to the customer as it arrives. No server holds a readable copy of anyone’s records.</p>
       <div class="ctas">
-        <a class="btn" href="/network.html">How it works</a>
-        <a class="btn ghost" href="/network.html#try">Run it locally</a>
+        <a class="btn" href="/how.html">How it works</a>
+        <a class="btn ghost" href="/how.html#try">Run it locally</a>
       </div>
-      <p class="note hero-note">A research prototype: it runs as a local test network, not yet deployed or audited.</p>
+      <p class="note hero-note">A research prototype: built and tested, not yet deployed or audited.</p>
     </div>
   </section>
 
@@ -85,8 +85,8 @@
           <p class="d-cap" aria-hidden="true"><span class="d-cap-a">New data: the platform stores it readable, in one database with every user’s data.</span><span class="d-cap-b">Breach the platform: every user’s names, emails, payment details and private files.</span></p>
         </div>
         <div class="stack stack-new">
-          <h3>Haystash <span class="stack-kind">each user keeps their own data</span></h3>
-    <svg class="d-svg" viewBox="0 0 360 312" role="img" aria-label="Haystash: three users, each with their own database on their own devices, holding the key, linked by a network of relays and storage nodes that carries only sealed bytes. The platform, your app's backend, holds only non-sensitive data and no personal data. An integration, a third-party API, sends new data to the platform, which keeps only the non-sensitive part, seals the private part and sends it through the network to User A's database, where User A opens it. An attacker breaches the platform and gets only non-sensitive data, no personal data.">
+          <h3>Haystash <span class="stack-kind">each user holds their own key</span></h3>
+    <svg class="d-svg" viewBox="0 0 360 312" role="img" aria-label="Haystash: three users, each holding their own key on their own devices. A store holds one sealed log per user and no key; it carries only sealed bytes. The platform, your app's backend, holds only non-sensitive data and no personal data. An integration, a third-party API, sends new data to the platform, which keeps the non-sensitive part and seals the private part to User A's key; it passes through the store sealed and only User A's devices open it. An attacker breaches the platform and gets only non-sensitive data, no personal data.">
       <g class="d-server"><rect x="4" y="10" width="108" height="44" rx="8"/><text class="d-title" x="58" y="29">Integration</text><text class="d-sub" x="58" y="45">third-party API</text></g>
       <line class="d-wire" x1="58" y1="54" x2="58" y2="90"/>
       <line class="d-wire" x1="112" y1="150" x2="126" y2="150"/>
@@ -94,15 +94,15 @@
       <line class="d-wire" x1="230" y1="130" x2="244" y2="130"/>
       <line class="d-wire" x1="230" y1="200" x2="244" y2="200"/>
       <g class="d-server"><rect x="4" y="90" width="108" height="118" rx="8"/><text class="d-title" x="58" y="110">Platform</text><text class="d-sub" x="58" y="125">your app’s backend</text><text class="d-note" x="58" y="156">non-sensitive</text><text class="d-note" x="58" y="170">data only</text><text class="d-note d-note-ok" x="58" y="192">no personal data</text></g>
-      <g class="d-net"><rect class="d-db-box" x="126" y="10" width="104" height="220" rx="8"/><text class="d-title" x="178" y="30">Network</text><text class="d-sub" x="178" y="45">relays, storage</text><text class="d-sub" x="178" y="59">sealed bytes</text></g>
+      <g class="d-net"><rect class="d-db-box" x="126" y="10" width="104" height="220" rx="8"/><text class="d-title" x="178" y="30">Store</text><text class="d-sub" x="178" y="45">a sealed log each</text><text class="d-sub" x="178" y="59">holds no key</text></g>
       <g class="d-pkt-locked" transform="translate(152 96)"><rect x="-13" y="-8" width="26" height="16" rx="3"/><rect class="d-lock" x="-4" y="-1" width="8" height="6" rx="1"/><path class="d-shackle" d="M-2.5 -1 v-2 a2.5 2.5 0 0 1 5 0 v2"/></g>
       <g class="d-pkt-locked" transform="translate(200 92)"><rect x="-13" y="-8" width="26" height="16" rx="3"/><rect class="d-lock" x="-4" y="-1" width="8" height="6" rx="1"/><path class="d-shackle" d="M-2.5 -1 v-2 a2.5 2.5 0 0 1 5 0 v2"/></g>
       <g class="d-pkt-locked" transform="translate(178 176)"><rect x="-13" y="-8" width="26" height="16" rx="3"/><rect class="d-lock" x="-4" y="-1" width="8" height="6" rx="1"/><path class="d-shackle" d="M-2.5 -1 v-2 a2.5 2.5 0 0 1 5 0 v2"/></g>
       <g class="d-pkt-locked" transform="translate(152 200)"><rect x="-13" y="-8" width="26" height="16" rx="3"/><rect class="d-lock" x="-4" y="-1" width="8" height="6" rx="1"/><path class="d-shackle" d="M-2.5 -1 v-2 a2.5 2.5 0 0 1 5 0 v2"/></g>
       <g class="d-pkt-locked" transform="translate(204 200)"><rect x="-13" y="-8" width="26" height="16" rx="3"/><rect class="d-lock" x="-4" y="-1" width="8" height="6" rx="1"/><path class="d-shackle" d="M-2.5 -1 v-2 a2.5 2.5 0 0 1 5 0 v2"/></g>
-      <g class="d-client"><rect x="244" y="10" width="112" height="80" rx="8"/><text x="300" y="28">User A</text><text class="d-sub" x="300" y="42">own database</text></g>
-      <g class="d-client"><rect x="244" y="100" width="112" height="60" rx="8"/><text x="300" y="118">User B</text><text class="d-sub" x="300" y="132">own database</text></g>
-      <g class="d-client"><rect x="244" y="170" width="112" height="60" rx="8"/><text x="300" y="188">User C</text><text class="d-sub" x="300" y="202">own database</text></g>
+      <g class="d-client"><rect x="244" y="10" width="112" height="80" rx="8"/><text x="300" y="28">User A</text><text class="d-sub" x="300" y="42">holds the key</text></g>
+      <g class="d-client"><rect x="244" y="100" width="112" height="60" rx="8"/><text x="300" y="118">User B</text><text class="d-sub" x="300" y="132">holds the key</text></g>
+      <g class="d-client"><rect x="244" y="170" width="112" height="60" rx="8"/><text x="300" y="188">User C</text><text class="d-sub" x="300" y="202">holds the key</text></g>
       <g class="d-row d-static"><rect x="250" y="50" width="100" height="16" rx="3"/><text x="256" y="61.5">Ana Ruiz</text></g>
       <g class="d-row d-inbox"><rect x="250" y="70" width="100" height="16" rx="3"/><text x="256" y="81.5">card 5531 0072</text></g>
       <g class="d-row d-static"><rect x="250" y="140" width="100" height="16" rx="3"/><text x="256" y="151.5">Ben Cole</text></g>
@@ -119,7 +119,7 @@
       <g class="d-pkt d-pkt-plain d-leak" style="--x0:58px;--y0:162px;--x1:137px;--y1:276px"><rect x="-13" y="-8" width="26" height="16" rx="3"/><text y="3">data</text></g>
       <g class="d-loot d-pkt-plain" style="animation-delay:0s"><rect x="84" y="268" width="106" height="16" rx="3"/><text x="137" y="279">non-sensitive data</text></g>
     </svg>
-          <p class="d-cap" aria-hidden="true"><span class="d-cap-a">New data: the platform keeps the non-sensitive part and seals the private part to User A’s database.</span><span class="d-cap-b">Breach the platform: only non-sensitive data. No personal data.</span></p>
+          <p class="d-cap" aria-hidden="true"><span class="d-cap-a">New data: the platform keeps the non-sensitive part and seals the private part to User A’s key.</span><span class="d-cap-b">Breach the platform: only non-sensitive data. No personal data.</span></p>
         </div>
         <figcaption class="d-legend">
           <span><i class="lg lg-plain"></i>Readable data</span>
@@ -135,36 +135,36 @@
       <h2>What changes</h2>
       <ul class="cards">
         <li>
-          <h3>No single point of failure</h3>
-          <p>In the old stack one backend holds every customer’s records. With Haystash each customer’s data lives on its own devices, and no server holds a readable copy.</p>
+          <h3>No readable copy on any server</h3>
+          <p>In the old stack one backend holds every customer’s records. With Haystash each customer’s records are one sealed log, and only that customer’s devices hold the key.</p>
         </li>
         <li>
           <h3>The platform sees only what it needs</h3>
-          <p>Counts, plans, prices, availability. It sees a new record once, as it seals it into the customer’s inbox, and keeps nothing readable. An AI agent on its servers finds no customer records.</p>
+          <p>Counts, plans, prices, availability. It sees a new record once, as it seals it to the customer’s key, and keeps nothing readable. An AI agent on its servers finds no customer records.</p>
         </li>
         <li>
-          <h3>The network carries sealed bytes</h3>
-          <p>Relays sync each customer’s devices. Backups are cut into 30 pieces, any 10 of which rebuild them, so no place holds a whole copy.</p>
+          <h3>Two parts, no database</h3>
+          <p>A library in your app, and one small stateless service on ordinary object storage that keeps each log in order. It holds no key and needs no database.</p>
         </li>
       </ul>
     </div>
   </section>
 
-  <section class="band" id="split-key">
+  <section class="band" id="how">
     <div class="wrap">
-      <h2>How the split key works</h2>
+      <h2>How it works</h2>
       <ol class="steps">
         <li>
           <h3>Seal on the device</h3>
           <p>Every change is encrypted with the customer’s key and signed by the device that made it. Only the customer’s devices hold that key.</p>
         </li>
         <li>
-          <h3>Split the unlock</h3>
-          <p>A device opens its keys with two parts: one on the device, one at the platform. The platform’s part alone opens nothing.</p>
+          <h3>One log, one order</h3>
+          <p>The store gives each sealed entry the next position and chains it to everything before. Every device applies the same entries in the same order, and a store that alters or reorders them is caught.</p>
         </li>
         <li>
-          <h3>A brake, not a key</h3>
-          <p>Refusing its part freezes a lost or stolen device. If every device is lost, the customer’s recovery kit (a file plus a printed code) reads the backup.</p>
+          <h3>Deliver without reading</h3>
+          <p>An integration seals new data to the customer’s public key and adds it to the log. It cannot read it back, and a sealed delivery never expires.</p>
         </li>
       </ol>
       <div class="table-scroll"><table class="compare leak" aria-label="What a breach exposes: the old stack compared with Haystash">
@@ -172,8 +172,8 @@
         <tbody>
           <tr><th scope="row">The platform’s servers</th><td class="bad" data-label="Old stack">Every customer’s records</td><td class="locked-col" data-label="Haystash">The non-sensitive data, and new records while the breach lasts. <span class="ok">No stored customer records.</span></td></tr>
           <tr><th scope="row">Full database access, for a person or an AI agent</th><td class="bad" data-label="Old stack">Reads and writes everything</td><td class="locked-col" data-label="Haystash"><span class="ok">Non-sensitive data only</span></td></tr>
-          <tr><th scope="row">Backups, a relay or a storage node, even most of the network</th><td class="bad" data-label="Old stack">Everything is readable</td><td class="locked-col" data-label="Haystash"><span class="ok">Sealed bytes</span></td></tr>
-          <tr><th scope="row">One customer’s computer</th><td class="bad" data-label="Old stack">That customer’s data</td><td class="locked-col" data-label="Haystash">That customer’s data, until the platform freezes the device</td></tr>
+          <tr><th scope="row">The store, or the storage bucket under it</th><td class="bad" data-label="Old stack">Everything is readable</td><td class="locked-col" data-label="Haystash"><span class="ok">Sealed bytes</span></td></tr>
+          <tr><th scope="row">One customer’s computer</th><td class="bad" data-label="Old stack">That customer’s data</td><td class="locked-col" data-label="Haystash">That customer’s data, until another of the customer’s devices removes it</td></tr>
           <tr><th scope="row">The platform’s app updates</th><td class="bad" data-label="Old stack">Everything</td><td class="locked-col" data-label="Haystash">What the app can read, for customers who install it. The one broad risk left.</td></tr>
         </tbody>
       </table></div>
@@ -211,15 +211,16 @@
     <div class="wrap grid2">
       <div>
         <h2>Limits</h2>
-        <p class="lede-sm">All of them are on the <a href="/network.html#limits">network page</a>.</p>
+        <p class="lede-sm">All of them are on the <a href="/how.html#limits">how it works page</a>.</p>
       </div>
       <ul class="limits">
-        <li><b>Prototype.</b> Runs as a local test network on one machine. Not deployed, not audited, no desktop app.</li>
+        <li><b>Prototype.</b> Built and tested on one machine. Not deployed, not audited, never run against a real storage bucket.</li>
         <li><b>The platform’s app is trusted.</b> A malicious update can read what the app can.</li>
-        <li><b>A device reads its customer’s data.</b> So can malware on it, or a thief, until the platform freezes it.</li>
+        <li><b>A device reads its customer’s data.</b> So can malware on it, or a thief, until the customer removes the device. It keeps what it already had.</li>
         <li><b>The platform still sees what it must:</b> the non-sensitive data, and each new record once on its way in.</li>
         <li><b>Search and reports run on the customer’s devices.</b> No server-side search over sealed data.</li>
-        <li><b>Lose every device and the recovery kit, lose the data.</b> Nobody else holds a key.</li>
+        <li><b>The store can stop answering.</b> It cannot read, alter or reorder what it holds without being caught, but it can be down or hold back the newest entries.</li>
+        <li><b>Lose every device and the root key, lose the data.</b> Nobody else holds a key.</li>
       </ul>
     </div>
   </section>
@@ -228,7 +229,7 @@
 <footer>
   <div class="wrap foot">
     <p>Haystash is open source (Apache-2.0).</p>
-    <p><a href="/network.html">How it works</a> <a href="https://github.com/m0dE/haystash">GitHub</a> <a href="/terms.html">Terms</a> <a href="/privacy.html">Privacy</a></p>
+    <p><a href="/how.html">How it works</a> <a href="https://github.com/m0dE/haystash">GitHub</a> <a href="/terms.html">Terms</a> <a href="/privacy.html">Privacy</a></p>
   </div>
 </footer>
 <script>
